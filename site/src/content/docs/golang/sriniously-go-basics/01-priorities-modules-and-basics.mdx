@@ -1,0 +1,131 @@
+---
+title: 'Part 1 · Priorities, go.mod, UTF-8, Packages & Variables'
+description: Notes for 00:00–1:37:04 of Sriniously's Go basics video—learning priorities, go.mod, main.go, UTF-8 bytes vs runes, go build, packages, functions, and variables.
+sidebar:
+  label: '1 · Priorities, go.mod & Variables'
+  order: 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Video segment: 00:00 → 1:37:04">
+Watch along: [Start at 00:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=0s) · [Jump to `go.mod` (27:51)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=1671s) · Try code live in **[Go Playground](https://go.dev/play/)**.
+</Aside>
+
+## `00:00` · Priorities & How to Learn Go
+
+[Watch 00:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=0s)
+
+- **Don't chase 100% comprehension on pass one.** Beginners burn out when they pause on every keyword trying to memorize every edge case before writing code.
+- **Lean into pattern matching.** Read code, type it out, break it, and see how production Go codebases look. Concepts that feel fuzzy at minute 40 click effortlessly once you see them in 5 real files.
+- **The 2-step starter plan:**
+  1. Spend **2–3 hours** completing [A Tour of Go](https://go.dev/tour/welcome/1) to absorb Go's small syntax surface.
+  2. Read real open-source Go backends (the video inspects **[Fider](https://github.com/getfider/fider)** and **[Apache Answer](https://github.com/apache/answer)**) to connect basics to real HTTP servers, repositories, and services.
+- **Priority order for backend engineers:** Clarity, readability, and shipping working systems beat clever abstractions. Go's tiny feature set is a strength, not a limitation.
+
+## `27:51` · `go.mod` File
+
+[Watch 27:51](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=1671s)
+
+Every Go project is a **module** anchored by a `go.mod` file at its root (created with `go mod init <module-path>`):
+
+```text
+module github.com/yourname/myapp
+
+go 1.24.0
+
+require (
+	github.com/jackc/pgx/v5 v5.7.1
+)
+```
+
+Key takeaways on `go.mod`:
+- **Module path (`module ...`):** The base import prefix for every internal package inside your repo (e.g., `import "github.com/yourname/myapp/internal/user"`). Even for local learning projects, convention uses a domain-style path (`example.com/myapp` or `github.com/user/repo`) so imports never collide with standard library packages like `"fmt"` or `"net/http"`.
+- **`go 1.24.x` directive:** Declares the language version semantics the compiler applies to your module (for example, Go 1.22+ per-iteration loop variable scoping).
+- **`require` & `go.sum`:** `go get <pkg>` adds direct dependencies to `go.mod` and writes cryptographic hashes into `go.sum` for reproducible, tamper-proof builds.
+- **`go mod tidy`:** Syncs `go.mod` and `go.sum` with your actual `.go` imports—adding missing packages and pruning unused ones.
+
+## `37:13` · `main.go`
+
+[Watch 37:13](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=2233s)
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("Hello, Go!")
+}
+```
+
+- **`package main` is special:** It tells the Go compiler *"build an executable program, not a reusable library."*
+- **`func main()` is the entrypoint:** Takes **no arguments** and returns **no values** (command-line arguments live in `os.Args`, and exit codes are set via `os.Exit(code)`).
+- Every `.go` file starts with a `package` clause, followed by `import`s, followed by declarations (`const`, `var`, `type`, `func`).
+
+## `44:43` · UTF-8 in Go
+
+[Watch 44:43](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=2683s)
+
+Go was designed by Ken Thompson and Rob Pike (the creators of UTF-8!), so **UTF-8 is native everywhere**:
+- Go source files themselves are UTF-8 encoded.
+- A Go **`string`** is an immutable **read-only slice of bytes (`[]byte`)**, typically holding UTF-8 text.
+- **`byte` vs `rune`:**
+  - `byte` is an alias for `uint8` (1 raw byte). `len(s)` returns the number of **bytes**, not visual characters!
+  - `rune` is an alias for `int32` (1 Unicode code point, like `'A'`, `'é'`, `'न'`, or `'🚀'`).
+- **Rule:** Indexing `s[i]` gives you a `byte` (which can split a multi-byte character in half!). Iterating `for i, r := range s` decodes full UTF-8 **`rune`s** safely, and `utf8.RuneCountInString(s)` counts real characters.
+
+## `47:00` · `go build`
+
+[Watch 47:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=2820s)
+
+- **`go run .`**: Compiles your package into a temporary directory and runs it immediately—convenient during local development.
+- **`go build -o app .`**: Compiles your Go source plus the Go runtime (scheduler + garbage collector) into **one native machine-code executable binary**. No JVM, Node.js, or Python interpreter is needed on the target server!
+- **Cross-compilation is built in:** Setting `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build` compiles a production Linux server binary right from Windows or macOS.
+
+## `51:48` · Packages
+
+[Watch 51:48](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=3108s)
+
+- **One directory = one package.** All `.go` files inside `internal/mathutil/` share the same `package mathutil` namespace and can call each other's unexported functions directly.
+- **Visibility has no `public`/`private` keywords:**
+  - **Capitalized** first letter (`CalculateTotal`, `User`) → **Exported** (accessible from other packages).
+  - **Lowercase** first letter (`calculateTax`, `secretKey`) → **Unexported** (private to that package).
+- **Factored imports:** Group imports inside `import ( ... )`; unused imports are compile errors so dead imports never accumulate.
+- **No circular imports:** If package `A` imports `B`, `B` cannot import `A`. This forces clean, layered architecture.
+
+## `1:00:25` · Functions
+
+[Watch 1:00:25](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=3625s)
+
+- **Type comes *after* the name** (reads naturally left-to-right: `x int` = "x is an int"):
+  ```go
+  // Shared type shorthand: (a, b int) == (a int, b int)
+  func divide(a, b float64) (float64, error) {
+  	if b == 0 {
+  		return 0, errors.New("division by zero")
+  	}
+  	return a / b, nil
+  }
+  ```
+- **Multiple return values** are a core Go idiom—most functions return `(result, error)` instead of throwing hidden exceptions.
+- **Named return values & naked `return`:** You can name return parameters (`func split(sum int) (x, y int)`), which initializes them as zero-valued local variables and lets a bare `return` return them. **Best practice:** use named returns sparingly (mainly for short docs or `defer` error mutation) and prefer explicit `return x, y` in longer functions for readability.
+
+## `1:09:12` · Variables & Types
+
+[Watch 1:09:12](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=4152s)
+
+| Syntax | Where allowed | Example |
+|---|---|---|
+| `var name Type = value` | Package-level or inside functions | `var timeout int = 30` |
+| `var name Type` | Package-level or inside functions (gets zero value) | `var count int` (`0`) |
+| `name := value` | **Inside functions only** (short declaration, inferred type) | `user := "Asha"` |
+| `const name = value` | Package-level or inside functions (compile-time constant) | `const maxRetries = 3` |
+
+Critical Go rules from this chapter:
+1. **Zero values (no `undefined`):** Uninitialized variables always start cleanly: `0` for numbers, `""` for `string`, `false` for `bool`, `nil` for pointers/slices/maps/interfaces/channels/functions.
+2. **Basic types:** `bool`, `string`, `int`/`int64`/`uint64`, `byte` (`uint8`), `rune` (`int32`), `float32`/`float64` (prefer `int` for normal counts, `int64` for DB IDs/money in cents, `float64` for floating point).
+3. **No implicit type conversions:** `var i int = 42; var f float64 = float64(i)` — Go never silently coerces types across expressions.
+4. **Unused local variables are compile errors** (use `_` to explicitly discard an unwanted return value).
+
+**Next:** [Part 2 · Loops, Conditions, Switches & `defer`](../02-control-flow-and-defer/).

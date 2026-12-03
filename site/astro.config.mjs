@@ -109,6 +109,10 @@ export default defineConfig({
               label: 'Go Backend Mastery (Zero to Pro)',
               items: [{ autogenerate: { directory: 'golang/backend-mastery' } }],
             },
+            {
+              label: 'Sriniously: LAST Go Basics Video',
+              items: [{ autogenerate: { directory: 'golang/sriniously-go-basics' } }],
+            },
           ],
         },
         { label: 'Maths: build a duel game', items: [{ autogenerate: { directory: 'maths' } }] },

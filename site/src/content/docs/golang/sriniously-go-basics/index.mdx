@@ -1,0 +1,74 @@
+---
+title: 'Sriniously: The LAST Go Basics Video (Notes)'
+description: Complete timestamp-linked study notes for Sriniously's 5h 54m Go basics walkthrough ("The LAST Go basics video you will ever watch"), covering Priorities, go.mod, UTF-8, Slices, Maps vs Structs, Closures, Interfaces, Generics, and Concurrency.
+sidebar:
+  label: Overview & timestamps
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Source video">
+**Video:** [The LAST Go basics video you will ever watch](https://www.youtube.com/watch?v=tgGNwG_UxFo) by **Sriniously (K Srinivas Rao)** (~5h 54m)  
+**Built around:** Official [A Tour of Go](https://go.dev/tour/welcome/1) paired with real production Go codebases ([getfider/fider](https://github.com/getfider/fider) and [apache/answer](https://github.com/apache/answer)).  
+**Try any code snippet live:** Open **[Go Playground (`go.dev/play`)](https://go.dev/play/)**, paste, and click **Run**.
+</Aside>
+
+## The Big Idea of This Video (`00:00`)
+
+Before touching a single line of syntax, Sriniously spends the opening ~28 minutes fixing **how beginners study Go**:
+
+<CardGrid>
+  <Card title="Pattern matching over perfection" icon="rocket">
+    Do **not** stop every 5 minutes trying to memorize or master every syntax rule on your first pass. Trying to understand 100% immediately overwhelms beginners and makes them quit. Let your brain pattern-match through repeated exposure.
+  </Card>
+  <Card title="Tour of Go first, real repos second" icon="open-book">
+    Spend 2–3 focused hours walking through the official **Tour of Go** to map the language's shape, then read real production Go repositories (like **Fider** and **Apache Answer**) to see how each basic feature is actually used in backends.
+  </Card>
+</CardGrid>
+
+## Study Notes by Part
+
+| Part | Video Range | Topics Covered |
+|---|---|---|
+| **[Part 1 · Priorities, `go.mod`, UTF-8, Packages & Variables](./01-priorities-modules-and-basics/)** | `00:00` – `1:37:04` | Learning mindset, `go.mod`, `main.go`, UTF-8 (`byte` vs `rune`), `go build`, packages, functions, variables & types |
+| **[Part 2 · Loops, Conditions, Switches & `defer`](./02-control-flow-and-defer/)** | `1:37:04` – `2:03:27` | `for` loops, `if` short statements, `switch` rules, and `defer` argument evaluation + LIFO execution |
+| **[Part 3 · Reference Types, Structs, Arrays & Slices](./03-reference-types-structs-arrays-and-slices/)** | `2:03:27` – `3:19:30` | Pointers & reference semantics, structs, arrays, slice header internals (`ptr`/`len`/`cap`), `append`, `range`, & codebase examples |
+| **[Part 4 · Maps vs Structs, Closures, Methods & Interfaces](./04-maps-closures-methods-and-interfaces/)** | `3:19:30` – `4:46:40` | Maps, when to choose Maps vs Structs, anonymous functions, closures, value vs pointer receivers, implicit interfaces |
+| **[Part 5 · Generics & Concurrency](./05-generics-and-concurrency/)** | `4:46:40` – `5:54:00` | Type parameters & constraints (`any`/`comparable`), goroutines, channels, `select`, `sync.Mutex`, & next steps |
+
+## Complete Clickable Timestamp Index
+
+Click any timestamp to jump directly to that exact moment in the YouTube video:
+
+| Timestamp | Chapter | Note Page |
+|---|---|---|
+| [00:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=0s) | Priorities & learning mindset | [Part 1](./01-priorities-modules-and-basics/#0000--priorities--how-to-learn-go) |
+| [27:51](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=1671s) | `go.mod` file | [Part 1](./01-priorities-modules-and-basics/#2751--gomod-file) |
+| [37:13](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=2233s) | `main.go` | [Part 1](./01-priorities-modules-and-basics/#3713--maingo) |
+| [44:43](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=2683s) | UTF-8 | [Part 1](./01-priorities-modules-and-basics/#4443--utf-8-in-go) |
+| [47:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=2820s) | `go build` | [Part 1](./01-priorities-modules-and-basics/#4700--go-build) |
+| [51:48](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=3108s) | Packages | [Part 1](./01-priorities-modules-and-basics/#5148--packages) |
+| [1:00:25](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=3625s) | Functions | [Part 1](./01-priorities-modules-and-basics/#10025--functions) |
+| [1:09:12](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=4152s) | Variables | [Part 1](./01-priorities-modules-and-basics/#10912--variables--types) |
+| [1:37:04](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=5824s) | Loops | [Part 2](./02-control-flow-and-defer/#13704--loops) |
+| [1:44:15](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=6255s) | Conditions | [Part 2](./02-control-flow-and-defer/#14415--conditions-ifelse) |
+| [1:47:47](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=6467s) | Switches | [Part 2](./02-control-flow-and-defer/#14747--switches) |
+| [1:50:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=6600s) | `defer` | [Part 2](./02-control-flow-and-defer/#15000--defer) |
+| [2:03:27](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=7407s) | Reference types | [Part 3](./03-reference-types-structs-arrays-and-slices/#20327--reference-types--pointers) |
+| [2:10:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=7800s) | Struct | [Part 3](./03-reference-types-structs-arrays-and-slices/#21000--structs) |
+| [2:22:34](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=8554s) | Arrays | [Part 3](./03-reference-types-structs-arrays-and-slices/#22234--arrays) |
+| [2:25:34](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=8734s) | Slices | [Part 3](./03-reference-types-structs-arrays-and-slices/#22534--slices) |
+| [2:59:15](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=10755s) | Append on slices | [Part 3](./03-reference-types-structs-arrays-and-slices/#25915--append-on-slices) |
+| [3:17:33](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=11853s) | Loop over slices (`range`) | [Part 3](./03-reference-types-structs-arrays-and-slices/#31733--loop-over-slices-range--31840-codebase-examples) |
+| [3:18:40](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=11920s) | Codebase examples of slices | [Part 3](./03-reference-types-structs-arrays-and-slices/#31733--loop-over-slices-range--31840-codebase-examples) |
+| [3:19:30](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=11970s) | Maps | [Part 4](./04-maps-closures-methods-and-interfaces/#31930--maps) |
+| [3:30:40](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=12640s) | When to use maps vs structs | [Part 4](./04-maps-closures-methods-and-interfaces/#33040--when-to-use-maps-vs-structs) |
+| [3:33:10](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=12790s) | Codebase example of maps | [Part 4](./04-maps-closures-methods-and-interfaces/#33310--codebase-examples-of-maps) |
+| [3:34:10](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=12850s) | Anonymous functions | [Part 4](./04-maps-closures-methods-and-interfaces/#33410--anonymous-functions--33734-closures) |
+| [3:37:34](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=13054s) | Closures | [Part 4](./04-maps-closures-methods-and-interfaces/#33410--anonymous-functions--33734-closures) |
+| [3:42:21](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=13341s) | Methods | [Part 4](./04-maps-closures-methods-and-interfaces/#34221--methods) |
+| [4:02:14](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=14534s) | Interfaces | [Part 4](./04-maps-closures-methods-and-interfaces/#40214--interfaces) |
+| [4:46:40](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=17200s) | Generics | [Part 5](./05-generics-and-concurrency/#44640--generics) |
+| [4:53:57](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=17637s) | Concurrency | [Part 5](./05-generics-and-concurrency/#45357--concurrency) |
+| [5:51:58](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=21118s) | Outro | [Part 5](./05-generics-and-concurrency/#55158--outro--what-to-build-next) |

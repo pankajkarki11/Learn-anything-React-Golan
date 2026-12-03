@@ -1,0 +1,136 @@
+---
+title: 'Part 2 · Loops, Conditions, Switches & defer'
+description: Notes for 1:37:04–2:03:27 of Sriniously's Go basics video—for as Go's only loop, if short statements, clean switch statements, and how defer evaluates arguments and executes in LIFO order.
+sidebar:
+  label: '2 · Loops, Switch & defer'
+  order: 2
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Video segment: 1:37:04 → 2:03:27">
+Watch along: [Loops (1:37:04)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=5824s) · [`defer` (1:50:00)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=6600s) · Try code live in **[Go Playground](https://go.dev/play/)**.
+</Aside>
+
+## `1:37:04` · Loops
+
+[Watch 1:37:04](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=5824s)
+
+Go deliberately has **only one loop keyword: `for`** (no `while`, no `do-while`, no parentheses around the header, and braces `{ }` are mandatory):
+
+```go
+// 1. Classic 3-part loop (init; condition; post)
+for i := 0; i < 5; i++ {
+	fmt.Println(i)
+}
+
+// 2. While-style loop (condition only)
+retries := 3
+for retries > 0 {
+	retries--
+}
+
+// 3. Infinite loop (common for background workers & server accept loops)
+for {
+	if shouldStop() {
+		break
+	}
+}
+
+// 4. Modern Go 1.22+ range over integer
+for i := range 5 {
+	fmt.Println(i) // prints 0, 1, 2, 3, 4
+}
+```
+
+Use `continue` to skip to the next iteration and `break` to exit the loop early.
+
+## `1:44:15` · Conditions (`if`/`else`)
+
+[Watch 1:44:15](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=6255s)
+
+- No parentheses around the condition; curly braces `{ }` are always required (even for 1-line bodies).
+- **Short init statement inside `if`:** You can declare a scoped variable right before the condition—this is one of Go's signature patterns for error checks and map lookups:
+
+```go
+if err := saveUser(u); err != nil {
+	return fmt.Errorf("save user: %w", err)
+}
+// err is out of scope here, keeping the outer function clean!
+```
+
+- **Guard-clause style (idiomatic Go):** Handle error/early-exit cases first with `if err != nil { return ... }` instead of nesting 4 levels of `else` blocks. Keep the "happy path" flush-left!
+
+## `1:47:47` · Switches
+
+[Watch 1:47:47](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=6467s)
+
+Go's `switch` is cleaner and safer than C/Java/JavaScript:
+
+1. **No automatic fallthrough:** Each `case` breaks automatically when finished—no forgotten `break` bugs! (Use the explicit `fallthrough` keyword only in the rare case you truly want it.)
+2. **Multiple values per case** and **optional short init statement**:
+   ```go
+   switch env := os.Getenv("APP_ENV"); env {
+   case "prod", "production":
+   	fmt.Println("strict mode")
+   case "staging":
+   	fmt.Println("staging mode")
+   default:
+   	fmt.Println("development mode")
+   }
+   ```
+3. **Tagless `switch` (clean replacement for long `if / else if` chains):**
+   ```go
+   switch {
+   case status >= 500:
+   	return "server error"
+   case status >= 400:
+   	return "client error"
+   default:
+   	return "ok"
+   }
+   ```
+4. Cases are evaluated **top-to-bottom**, stopping as soon as one matches (cases don't even have to be constants!).
+
+## `1:50:00` · `defer`
+
+[Watch 1:50:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=6600s)
+
+`defer` schedules a function call to execute **right after the surrounding function returns** (whether via normal `return`, early error `return`, or a `panic`).
+
+### Three critical rules of `defer`
+
+1. **Arguments are evaluated IMMEDIATELY, execution happens LATER:**
+   ```go
+   x := 10
+   defer fmt.Println("deferred x =", x) // captures 10 right now!
+   x = 99
+   fmt.Println("current x =", x)
+   // Output:
+   // current x = 99
+   // deferred x = 10
+   ```
+   *(If you want the deferred call to observe the final value of `x` at return time, wrap it in a closure: `defer func() { fmt.Println(x) }()`.)*
+
+2. **Stacking `defer` runs in LIFO (Last-In, First-Out) order:**
+   ```go
+   defer fmt.Println("first deferred -> runs LAST")
+   defer fmt.Println("second deferred -> runs FIRST")
+   ```
+   Think of a stack of plates: the last resource opened is the first resource closed.
+
+3. **Keep acquisition and cleanup on adjacent lines** (the #1 reason `defer` exists in backend Go):
+   ```go
+   f, err := os.Open("config.json")
+   if err != nil {
+   	return err
+   }
+   defer f.Close() // guaranteed to close on every return path below!
+   ```
+   Same pattern everywhere in Go backends: `defer rows.Close()`, `defer mu.Unlock()`, `defer resp.Body.Close()`, `defer tx.Rollback(ctx)`, `defer cancel()`.
+
+<Aside type="caution" title="Don't defer inside a long-running loop">
+Because `defer` runs when the **function** returns (not when a loop iteration ends!), calling `defer f.Close()` inside a `for` loop opening 10,000 files holds all 10,000 file descriptors open until the loop finishes. Extract the loop body into a small helper function so `defer` runs on each iteration!
+</Aside>
+
+**Next:** [Part 3 · Reference Types, Structs, Arrays & Slices](../03-reference-types-structs-arrays-and-slices/).

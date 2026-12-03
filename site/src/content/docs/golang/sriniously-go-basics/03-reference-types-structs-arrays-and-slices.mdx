@@ -1,0 +1,137 @@
+---
+title: 'Part 3 · Reference Types, Structs, Arrays & Slices'
+description: Notes for 2:03:27–3:19:30 of Sriniously's Go basics video—pointers and reference semantics, structs, fixed arrays, slice header internals (ptr/len/cap), append reallocation traps, range loops, and real codebase slice patterns.
+sidebar:
+  label: '3 · Pointers, Structs & Slices'
+  order: 3
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Video segment: 2:03:27 → 3:19:30">
+Watch along: [Reference types (2:03:27)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=7407s) · [Structs (2:10:00)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=7800s) · [Slices (2:25:34)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=8734s) · [Append (2:59:15)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=10755s) · Try code live in **[Go Playground](https://go.dev/play/)**.
+</Aside>
+
+## `2:03:27` · Reference Types & Pointers
+
+[Watch 2:03:27](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=7407s)
+
+**Everything in Go is passed by value** (a copy is passed into every function). However, what *gets copied* depends on the type:
+
+- **Value types** (`int`, `string`, `bool`, `struct`, `[N]T` arrays): Copying duplicates the entire data. Changing the copy inside a function does **not** change the caller's variable.
+- **Pointers (`*T`):** Hold the memory address of a value.
+  - `&x` takes the **address** of `x` (produces `*T`).
+  - `*p` **dereferences** `p` to read or mutate the underlying value.
+  - Zero value of a pointer is `nil` (dereferencing `nil` panics!). Unlike C, Go has **no pointer arithmetic**.
+- **Reference-like built-in types (`slice`, `map`, `chan`, `func`):** Internally, these are tiny descriptor headers containing a pointer to a shared underlying backing structure (array or hash table). Passing a `map` or `slice` copies the tiny header—so mutating elements (`m["k"] = v` or `s[0] = 99`) **is visible to the caller**!
+
+## `2:10:00` · Structs
+
+[Watch 2:10:00](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=7800s)
+
+A `struct` is a typed collection of named fields—Go's primary tool for modeling domain entities (users, posts, orders, configs):
+
+```go
+type Post struct {
+	ID        int64  `json:"id"`
+	Title     string `json:"title"`
+	Votes     int    `json:"votes"`
+	Published bool   `json:"published"`
+}
+
+// Always prefer named fields over positional literals (safe if fields reorder later!)
+p := Post{
+	ID:    1,
+	Title: "Add dark mode",
+}
+// Unspecified fields automatically get their zero values: Votes=0, Published=false
+```
+
+Key struct rules:
+- **Pointer to struct convenience:** If `ptr := &p`, Go lets you write `ptr.Title` directly (automatic shorthand for `(*ptr).Title`).
+- **Struct tags** (backtick strings like `` `json:"title"` `` or `` `db:"title"` ``) attach metadata read by packages like `encoding/json` or validators—and remember, external packages can only inspect **Capitalized (exported)** fields!
+- **Structs are value types:** Pass `*Post` when you want to mutate fields or avoid copying large structs.
+
+## `2:22:34` · Arrays
+
+[Watch 2:22:34](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=8554s)
+
+An array has a **fixed length baked into its type**: `[3]int` and `[4]int` are completely different, incompatible types!
+
+```go
+var a [3]int = [3]int{10, 20, 30}
+```
+
+- Arrays **cannot resize** and are copied entirely by value when passed to functions.
+- In day-to-day Go backends, you rarely declare arrays directly (except for fixed-size crypto hashes like `[32]byte` SHA-256 digests); instead you use **slices**, which are dynamic views *over* arrays.
+
+## `2:25:34` · Slices
+
+[Watch 2:25:34](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=8734s)
+
+This is one of the longest, most important chapters in the video—mastering slices prevents 80% of subtle Go bugs!
+
+Under the hood, a slice `[]T` is a **3-word header (24 bytes on 64-bit CPUs)**:
+
+```text
+Slice Header (24 bytes)
+┌──────────────────────┐         Backing Array in memory
+│ ptr  ────────────────┼────────▶ [ 10 | 20 | 30 | 40 | _ | _ ]
+│ len  = 4             │            ◄──── len (4) ────►
+│ cap  = 6             │            ◄──────── cap (6) ────────►
+└──────────────────────┘
+```
+
+- **`len(s)`**: Number of elements currently accessible (`0 .. len-1`).
+- **`cap(s)`**: Total slots available in the backing array starting from `ptr` before Go must allocate a bigger array.
+- **Slicing (`s[low:high]`) does NOT copy data!** It creates a brand-new slice header pointing into the **exact same backing array**. Modifying `sub[0]` modifies `s[0]`!
+- **Creating slices with `make`:**
+  ```go
+  s := make([]int, 0, 10) // len=0, cap=10 (preallocated — avoids reallocations!)
+  ```
+- **`nil` slice vs empty slice:**
+  - `var s []int` → `s == nil`, `len(s) == 0`, `cap(s) == 0` (safe to `append` to! Serializes to JSON `null`).
+  - `s := []int{}` or `make([]int, 0)` → `s != nil`, `len(s) == 0` (serializes to JSON `[]` — preferred in REST API responses!).
+
+## `2:59:15` · `append` on Slices
+
+[Watch 2:59:15](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=10755s)
+
+```go
+nums := []int{1, 2}
+nums = append(nums, 3, 4)
+nums = append(nums, otherSlice...) // "..." unpacks another slice
+```
+
+How `append` works under the hood:
+1. **If `len < cap`:** `append` writes directly into the existing backing array and returns a slice header with `len + 1`.
+2. **If `len == cap` (full):** `append` allocates a **brand-new, larger backing array** (roughly 2× for small slices, smoothly scaling down toward ~1.25× for huge slices), copies all old elements over, appends the new item, and returns a new slice header pointing to the new array.
+3. **Why you MUST always reassign (`s = append(s, x)`):** Because `append` may return a header pointing to a brand-new backing array!
+4. **The classic sub-slice overwrite trap:**
+   ```go
+   base := []int{10, 20, 30, 40}
+   sub := base[:2]           // len=2, cap=4 (shares base's backing array!)
+   sub = append(sub, 999)    // overwrites base[2] -> base is now [10, 20, 999, 40]!
+   // Fix: use full-slice expression base[:2:2] or slices.Clone(sub) / copy()
+   ```
+
+## `3:17:33` · Loop Over Slices (`range`) & `3:18:40` Codebase Examples
+
+[Watch 3:17:33](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=11853s) · [Codebase examples (3:18:40)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=11920s)
+
+```go
+for i, v := range items {
+	fmt.Println(i, v) // v is a COPY of items[i]!
+}
+for _, v := range items { // discard index
+	fmt.Println(v)
+}
+for i := range items { // index only (mutate items[i] in place!)
+	items[i] *= 2
+}
+```
+
+- **Key gotcha:** `v` in `for _, v := range items` is a **copy** of each element! Changing `v.Votes++` on a slice of value structs `[]Post` does **not** update `items[i]`. Use `items[i].Votes++` (or use `[]*Post`) to mutate in place.
+- **How real Go codebases (like Fider & Apache Answer) use slices:** Returning lists of DTOs from database queries (`posts := make([]*Post, 0, len(rows))`), collecting validation errors (`var errs []FieldError`), registering ordered HTTP middleware slices, and filtering/mapping collections cleanly with `for range` or Go's standard `slices` package.
+
+**Next:** [Part 4 · Maps vs Structs, Closures, Methods & Interfaces](../04-maps-closures-methods-and-interfaces/).

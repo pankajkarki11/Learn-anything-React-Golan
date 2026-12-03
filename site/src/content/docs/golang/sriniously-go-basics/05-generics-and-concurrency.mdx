@@ -1,0 +1,110 @@
+---
+title: 'Part 5 · Generics & Concurrency'
+description: Notes for 4:46:40–5:54:00 of Sriniously's Go basics video—Go generics (type parameters & constraints), goroutines, unbuffered vs buffered channels, range/close, select, sync.Mutex, and where to go next.
+sidebar:
+  label: '5 · Generics & Concurrency'
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Video segment: 4:46:40 → 5:54:00">
+Watch along: [Generics (4:46:40)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=17200s) · [Concurrency (4:53:57)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=17637s) · [Outro (5:51:58)](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=21118s) · Try code live in **[Go Playground](https://go.dev/play/)**.
+</Aside>
+
+## `4:46:40` · Generics
+
+[Watch 4:46:40](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=17200s)
+
+Added in Go 1.18, **generics** let you write reusable functions and data structures across multiple types while keeping full compile-time type safety (no `any` casting!):
+
+```go
+// Generic function: T must support == and != (comparable constraint)
+func IndexOf[T comparable](items []T, target T) int {
+	for i, v := range items {
+		if v == target {
+			return i
+		}
+	}
+	return -1
+}
+
+// Generic type: reusable container for any element type T
+type APIResponse[T any] struct {
+	Data  T      `json:"data"`
+	Error string `json:"error,omitempty"`
+}
+```
+
+Key takeaways on Generics:
+- **Type parameters live in square brackets `[T Constraint]`** right before normal parameters.
+- **Built-in constraints:**
+  - `any` (alias for `interface{}`): accepts every type—great for containers (`Page[T]`, `Stack[T]`, `APIResponse[T]`).
+  - `comparable`: accepts types supporting `==` and `!=`—required for equality checks and map keys.
+  - Custom union constraints (e.g., `type Number interface { ~int | ~int64 | ~float64 }`, where `~` matches underlying types too).
+- **When to use Generics vs Interfaces:**
+  - Use **interfaces** when behavior differs by type (`io.Reader`, `UserStore`).
+  - Use **generics** when the *exact same algorithm or container* operates on different concrete types (`Filter`, `Contains`, `Page[T]`, `Set[T]`). Don't add generics just to look clever!
+
+## `4:53:57` · Concurrency
+
+[Watch 4:53:57](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=17637s)
+
+Concurrency is Go's superpower—built directly into the language and runtime rather than bolted on as an afterthought.
+
+### 1. Goroutines (`go fn()`)
+- Prefix any function call with `go` to execute it concurrently in a lightweight **goroutine** (~2 KB initial stack, multiplexed by Go's scheduler onto OS threads).
+- **Wait for goroutines to finish:** When `main()` exits, all running goroutines are terminated immediately. Coordinate completion using channels or `sync.WaitGroup` (`wg.Add(1)` → `defer wg.Done()` → `wg.Wait()`).
+
+### 2. Channels (`chan T`)
+Channels are typed pipes that let goroutines synchronize and pass values safely:
+
+```go
+ch := make(chan int)    // unbuffered: send blocks until a receiver is ready!
+buf := make(chan int, 4) // buffered: send blocks ONLY when buffer (4) is full
+
+ch <- 42    // send
+val := <-ch // receive
+```
+
+- **Deadlock trap:** Sending to an unbuffered channel inside `main()` with no other goroutine receiving causes `fatal error: all goroutines are asleep - deadlock!`.
+- **`close(ch)` & `range`:** Only the **sender** should close a channel when no more values will be sent. Receivers can loop cleanly with `for v := range ch` (which stops automatically on close) or check `v, ok := <-ch` (`ok == false` means closed and drained). Sending on a closed channel panics!
+
+### 3. `select` (Multiplexing Channels)
+`select` blocks until one of multiple channel operations is ready—essential for timeouts, cancellation (`<-ctx.Done()`), and non-blocking sends (`default:`):
+
+```go
+select {
+case msg := <-messages:
+	fmt.Println("got:", msg)
+case <-time.After(2 * time.Second):
+	fmt.Println("timed out")
+}
+```
+If multiple cases are ready simultaneously, Go picks one **at random** to avoid starvation.
+
+### 4. `sync.Mutex` (Guarding Shared State)
+When multiple goroutines need to read and update the same struct or `map` in memory (like a shared counter or cache), protect it with a **`sync.Mutex`** (or `sync.RWMutex`):
+
+```go
+type SafeCounter struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (c *SafeCounter) Inc() {
+	c.mu.Lock()
+	defer c.mu.Unlock() // guarantees unlock even on early return or panic
+	c.n++
+}
+```
+
+- **Rule of thumb:** Use **channels** to pass ownership of data, coordinate pipelines, or signal cancellation; use **`sync.Mutex`** to guard shared in-memory state. Always test concurrent code with **`go test -race ./...`**!
+
+## `5:51:58` · Outro & What to Build Next
+
+[Watch 5:51:58](https://www.youtube.com/watch?v=tgGNwG_UxFo&t=21118s)
+
+Once these basics feel familiar through pattern matching, stop re-watching basic syntax tutorials and **start building real Go backends**:
+1. Continue straight into **[Go Backend Mastery (Zero to Pro)](../../backend-mastery/)** (Modules 1–16) to apply these exact building blocks to REST APIs, PostgreSQL (`pgx`/`sqlc`), ACID transactions, JWT auth, worker pools, Redis, testing, SSE/WebSockets, Outbox queues, gRPC, and Docker deployment.
+2. Browse the two real open-source Go repositories referenced in the video—**[getfider/fider](https://github.com/getfider/fider)** and **[apache/answer](https://github.com/apache/answer)**—and notice how every single file is just structs, slices, maps, interfaces, `defer`, and `if err != nil`!
