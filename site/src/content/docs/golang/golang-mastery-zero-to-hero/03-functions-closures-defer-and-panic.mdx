@@ -1,0 +1,322 @@
+---
+title: '3 · Functions, Closures, defer, init & panic/recover'
+description: Master Go first-class functions and closures (including Go 1.22+ loop scoping), named returns, defer eager-argument and for-loop FD leak traps, init() execution order, and panic/recover middleware.
+sidebar:
+  label: '3 · Closures, defer & panic'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**First-class functions, closures & variadics** → **Named returns & `defer` traps** → **`init()` execution order** → **`panic` unwinding & `recover()` HTTP middleware**. Win: you'll dodge Go's infamous `defer`-in-a-loop resource leak and write panic-safe middleware.
+</Aside>
+
+## Recall (from memory)
+
+Connect what you know from C functions and `goto cleanup;` to Go's control flow.
+
+<Think id="gohero-l03-recall-1" prompt="In C, if a function opens two files or locks a mutex and has four early `return` error paths, how do programmers normally avoid leaking resources—and what goes wrong if you forget one path?" revealLabel="Check">
+C code either duplicates `fclose()`/`unlock()` before every `return`, or jumps to a `goto cleanup;` label at the bottom. If a developer adds a new early `return` and forgets the cleanup call, that file descriptor or mutex leaks permanently.
+</Think>
+
+<Think id="gohero-l03-recall-2" prompt="If you push three cleanup tasks onto a stack (`task 1`, then `task 2`, then `task 3`), in what order must they execute when unwinding?" revealLabel="Check">
+Last-In, First-Out (**LIFO**): `task 3` runs first, then `task 2`, then `task 1`—ensuring inner resources (like a file opened after acquiring a directory lock) are released before outer ones.
+</Think>
+
+## Brick 1 · Functions, closures, Go 1.22+ loop scoping & variadics
+
+In C, passing behavior requires function pointers (`int (*op)(int)`) with no built-in way to capture local variables. In Go, **functions are first-class values** (`func(int) int`), and anonymous functions form **closures** that capture surrounding variables **by reference** (not by value copy!).
+
+```go
+func makeCounter() func() int {
+	count := 0
+	return func() int {
+		count++ // captures count by reference; escapes to heap safely
+		return count
+	}
+}
+```
+
+### Go 1.22+ fixed the classic `for`-loop closure bug
+
+Before Go 1.22, a `for i := 0; i < 3; i++` loop reused **one** `i` variable across every iteration, so three closures saved in a slice all printed `3` when invoked later. **Starting in Go 1.22, every iteration of a `for` loop creates a fresh per-iteration variable**, so closures inside loops capture each iteration's own `i` cleanly (`0`, `1`, `2`).
+
+<Aside type="caution" title="Where C students get confused: closure capture vs variadic unpacking">
+- A closure captures variables by **reference**: if you modify `x = 99` *inside the same scope* after defining `fn := func() { fmt.Println(x) }`, calling `fn()` prints `99`.
+- Variadic functions accept zero or more arguments as a slice: `func sum(nums ...int) int`. Inside `sum`, `nums` has type `[]int`. To pass an existing slice `s`, unpack it with trailing dots: `sum(s...)`.
+</Aside>
+
+### Named return values: when they help vs hurt
+
+Go lets you name return variables in the signature:
+
+```go
+func openAndRead(path string) (data []byte, err error)
+```
+
+Named returns initialize zero values (`data = nil, err = nil`) and allow a bare `return`. **Rule of thumb:** avoid bare `return` in long functions because readers lose track of what is returned. Only name return values when a `defer` block needs to inspect or modify the returned `err` (e.g., attaching a `Close()` error if `err == nil`).
+
+## Brick 2 · `defer` mechanics and its two classic traps
+
+`defer` schedules a function call to run right before the **enclosing function** returns (whether via normal `return` or `panic`).
+
+<Stepper
+  caption="Step through how Go evaluates arguments immediately vs runs deferred calls in LIFO order"
+  steps={[
+    {
+      title: '1. Arguments evaluate IMMEDIATELY at the defer line',
+      art: `x := 10
+defer fmt.Println("deferred x =", x) // x=10 is captured NOW!
+x = 99
+fmt.Println("body x =", x)`,
+      note: 'Do NOT assume defer waits until return to evaluate its arguments. Go evaluates the callee and every argument expression at the moment the defer statement executes.',
+    },
+    {
+      title: '2. Multiple defers push onto a per-call LIFO stack',
+      art: `defer fmt.Println("first")   // pushed bottom
+defer fmt.Println("second")  // pushed middle
+defer fmt.Println("third")   // pushed top`,
+      note: 'Each defer pushes a frame onto the current function call stack.',
+    },
+    {
+      title: '3. Enclosing function returns -> stack pops LIFO',
+      art: `Output:
+  body x = 99
+  third
+  second
+  first
+  deferred x = 10`,
+      note: 'If you DO want a defer to see x=99, wrap it in a closure: defer func() { fmt.Println(x) }() because closures read x by reference when invoked.',
+    },
+  ]}
+/>
+
+### The `for`-loop `defer` file-descriptor leak
+
+Look at this seemingly clean Go loop:
+
+```go
+func processAll(paths []string) error {
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer f.Close() // BUG: waits until processAll() returns!
+	}
+	return nil
+}
+```
+
+Because `defer` belongs to the **function**, not the `for` block, opening 1,000 files holds **all 1,000 file descriptors open simultaneously** until `processAll` exits—exhausting your OS `ulimit` (`too many open files`).
+
+**The fix:** Extract the loop body into a helper function (preferred) or wrap it in an immediate anonymous closure:
+
+```go
+for _, p := range paths {
+	if err := processOne(p); err != nil { // processOne's defer runs on each iteration!
+		return err
+	}
+}
+```
+
+> 📖 **Primary source:** [The Go Language Specification: Defer statements](https://go.dev/ref/spec#Defer_statements) and [Go 1.22 Loopvar FAQ](https://go.dev/blog/loopvar-preview).
+
+## Brick 3 · Package initialization & `init()` execution order
+
+Go has no manual constructor registry; before `main()` runs, the runtime initializes packages deterministically:
+
+```mermaid
+flowchart LR
+    A["1. Imported Packages<br/>(depth-first, once each)"] --> B["2. Package-Level<br/>const & var (dependency order)"]
+    B --> C["3. File init() Functions<br/>(source order)"]
+    C --> D["4. package main<br/>func main()"]
+```
+
+You can define multiple `func init()` functions even in the same file—they take no arguments, return nothing, and cannot be called manually.
+
+<Aside type="caution" title="Where C students get confused: avoid hidden magic inside init()">
+Because `init()` runs automatically on `import` with no way to pass configuration or return an `error`, teams avoid putting database connections, network calls, or file reads in `init()`. Prefer explicit `NewStore(cfg)` constructors called from `main()` so tests stay fast and predictable.
+</Aside>
+
+## Brick 4 · `panic` & `recover()`: stack unwinding done safely
+
+In Go, normal errors are returned values (`error`). Reserve **`panic`** strictly for unrecoverable programmer bugs (out-of-bounds slice access, nil pointer dereference) or impossible startup states.
+
+When `panic("boom")` executes:
+
+1. Normal execution of the current function stops immediately.
+2. All `defer`red calls registered in that function run in LIFO order.
+3. The panic unwinds up the call stack, running each caller's `defer`red calls until `main` crashes—**unless** a deferred function calls `recover()`.
+
+**Critical rule:** `recover()` **only** catches a panic and returns the panicked value if called **directly inside a `defer`red function** (not inside a deeper helper function called by that deferred function, and never outside `defer` where it simply returns `nil`).
+
+That exact pattern powers every production Go HTTP server's crash-protection middleware:
+
+```go
+func recoverMiddleware(next func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("caught panic cleanly: %v (returning 500 instead of crashing)\n", r)
+		}
+	}()
+	next()
+}
+```
+
+> 📖 **Primary source:** [Go Blog: Defer, Panic, and Recover](https://go.dev/blog/defer-panic-and-recover).
+
+## Hands-on: verify closures, `defer` traps, `init()`, and `recover()`
+
+Let's run one complete program demonstrating all four behaviors side by side.
+
+<Steps>
+
+1. **Create a practice module.**
+
+   ```powershell
+   mkdir go-l03-closures-defer
+   cd go-l03-closures-defer
+   go mod init example.com/l03
+   ```
+
+2. **Save the runnable code as `main.go`.**
+
+   ```go
+   package main
+
+   import "fmt"
+
+   var pkgReady = func() bool {
+   	fmt.Println("1. package var initialized")
+   	return true
+   }()
+
+   func init() {
+   	fmt.Println("2. init() ran before main(); pkgReady =", pkgReady)
+   }
+
+   func sum(nums ...int) int {
+   	total := 0
+   	for _, n := range nums {
+   		total += n
+   	}
+   	return total
+   }
+
+   func demoDeferEagerAndLIFO() {
+   	x := 10
+   	defer fmt.Println("defer #1 (eager arg x):", x)
+   	defer func() {
+   		fmt.Println("defer #2 (closure reads x):", x)
+   	}()
+   	x = 99
+   	fmt.Println("body x:", x)
+   }
+
+   func processItemSafely(id int) {
+   	defer fmt.Printf("  closed resource %d immediately\n", id)
+   	fmt.Printf("  working on resource %d\n", id)
+   }
+
+   func recoverWrapper(fn func()) {
+   	defer func() {
+   		if r := recover(); r != nil {
+   			fmt.Println("middleware recovered panic:", r)
+   		}
+   	}()
+   	fn()
+   }
+
+   func main() {
+   	fmt.Println("3. main() started")
+
+   	// Go 1.22+ per-iteration loop closures
+   	funcs := make([]func() int, 0, 3)
+   	for i := range 3 {
+   		funcs = append(funcs, func() int { return i })
+   	}
+   	fmt.Println("loop closures:", funcs[0](), funcs[1](), funcs[2]())
+
+   	// Variadic unpacking
+   	vals := []int{4, 5, 6}
+   	fmt.Println("variadic sum:", sum(vals...))
+
+   	// Eager defer arg vs closure + LIFO
+   	demoDeferEagerAndLIFO()
+
+   	// Loop cleanup via helper function (no FD leak)
+   	for i := range 2 {
+   		processItemSafely(i)
+   	}
+
+   	// HTTP-style panic recovery
+   	recoverWrapper(func() {
+   		panic("unexpected nil config")
+   	})
+   	fmt.Println("server still alive after recover!")
+   }
+   ```
+
+3. **Predict the exact output before running.**
+
+   <Think id="gohero-l03-hands-on" prompt="Before running `go run .`, predict: (1) in `demoDeferEagerAndLIFO()`, which `defer` line prints first and what value of `x` does each print? (2) Does `main()` reach `'server still alive after recover!'`?" revealLabel="Check prediction">
+   `demoDeferEagerAndLIFO()` prints `body x: 99`, then `defer #2 (closure reads x): 99` (LIFO pops #2 first, and the closure reads updated `x`), then `defer #1 (eager arg x): 10` (because `x=10` was evaluated when `defer` ran). Afterward, `recoverWrapper` catches the panic so `main()` reaches `server still alive after recover!`.
+   </Think>
+
+   ```powershell
+   go vet ./...
+   go run .
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="What does this function print? `x := 1; defer fmt.Print(x); x = 2; fmt.Print(x)`"
+  options={[
+    '`22` — `defer` reads `x` when the function returns',
+    '`21` — `x` is `2` during the body, and `defer` evaluated its argument `x` (`1`) immediately at the `defer` statement',
+    '`12` — `defer` executes before the rest of the function body',
+  ]}
+  answer={1}
+>
+Go evaluates all arguments to a `defer`red call immediately when the `defer` statement runs (`x = 1`), then executes the call right before returning (`2` prints first, then `1`).
+</Quiz>
+
+<Quiz
+  question="You loop over 5,000 file paths and put `f, _ := os.Open(p); defer f.Close()` directly inside the `for` loop. What happens?"
+  options={[
+    'Each file closes at the end of every loop iteration automatically',
+    'The compiler rejects `defer` inside `for` loops',
+    'All 5,000 files stay open until the enclosing function returns, risking an OS file-descriptor exhaustion error',
+  ]}
+  answer={2}
+>
+`defer` is scoped to the **enclosing function**, not a `{ ... }` block or `for` loop. Extracting the iteration body into a helper function runs `defer f.Close()` on every iteration.
+</Quiz>
+
+<Quiz
+  question="Where must `recover()` be called to catch a `panic` cleanly?"
+  options={[
+    'Anywhere inside a `main()` function after calling a panicking helper',
+    'Directly inside a `defer`red function (for example inside `defer func() { if r := recover(); r != nil { ... } }()`)',
+    'Inside an `init()` function at program startup',
+  ]}
+  answer={1}
+>
+`recover()` only stops panicking and returns the panic value when called directly by a `defer`red function during stack unwinding; everywhere else it returns `nil`.
+</Quiz>
+
+## Your turn
+
+<Think id="gohero-l03-teachback" prompt="Explain to a C programmer: (1) why `defer` arguments evaluate eagerly instead of at `return`, (2) how to fix a `for`-loop `defer f.Close()` leak, and (3) what order package variables, `init()`, and `main()` run in." revealLabel="Compare with a model answer">
+*Model answer:* When `defer fn(arg)` runs, Go evaluates `arg` immediately and pushes `(fn, arg)` onto a per-function LIFO stack; the call itself executes right before the enclosing function returns (if you want late evaluation, use a closure `defer func() { ... }()`). Because `defer` waits until the enclosing function returns—not the end of a `for` block—putting `defer f.Close()` inside a loop leaks open file descriptors until the outer function exits; moving the per-item work into a helper function makes each iteration's `defer` run right away. Finally, Go initializes imported packages first, then package-level constants/variables, then `init()` functions, and only then runs `main()`.
+</Think>
+
+**Next:** [Module 4: Types, Method Sets, Interface Internals & Typed-Nil](../04-type-system-interfaces-and-typed-nil/)—inspect Go's 2-word `(type, value)` interface layout, master `T` vs `*T` method sets, and eliminate the typed-nil error bug.

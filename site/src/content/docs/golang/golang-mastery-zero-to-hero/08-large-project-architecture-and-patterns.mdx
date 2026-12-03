@@ -1,0 +1,377 @@
+---
+title: '8 · Medium & Large Go Projects: Architecture, Cycles & Code Review'
+description: Scale a Go codebase cleanly from a single main.go to 50+ files, eliminate import cycle errors with three proven patterns, choose wisely between interfaces, generics, reflection, and go generate, and master go.work, build tags, and the Senior Go Code Review Checklist.
+sidebar:
+  label: '8 · Large Project Architecture'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈45 min">
+**1 `main.go` → 50+ files** → **Breaking `import cycle not allowed` (3 fixes)** → **Package rules & composition root** → **Interfaces vs Generics vs Reflection vs `go generate`** → **`go.work`, build tags & Senior Code Review Checklist**. Win: you'll refactor a real circular-import bug into clean, decoupled Go packages.
+</Aside>
+
+## Recall (from memory)
+
+Before looking at multi-package architecture, test your intuition on why Go behaves differently from Java, TypeScript, or C.
+
+<Think id="gohero-l08-recall-1" prompt="If package `orders` imports package `billing` AND package `billing` imports package `orders`, Java and TypeScript allow it—what does the Go compiler do, and why?" revealLabel="Check">
+Go refuses to compile and fails immediately with `import cycle not allowed`. Go compiles packages as a strict Directed Acyclic Graph (DAG) with no header files so package initialization (`init()`) order is deterministic, incremental builds are fast, and dependencies stay clean and unidirectional.
+</Think>
+
+<Think id="gohero-l08-recall-2" prompt="Why do senior Go engineers immediately reject pull requests that introduce packages named `internal/utils` or `internal/common`?" revealLabel="Check">
+Packages named `utils` or `common` have no clear responsibility—they become junk drawers that every package imports, creating hidden coupling and circular-dependency traps. Go packages should be named after what they *provide* (`clock`, `slug`, `money`, `paginate`).
+</Think>
+
+## Brick 1 · Evolving cleanly from 1 `main.go` to 50+ files
+
+Every Go project does not start with 12 folders on day one. Over-engineering a 100-line script into six packages creates boilerplate for zero benefit. Instead, Go codebases evolve naturally in three phases:
+
+1. **Phase 1 — Single `main.go` (1–300 lines):** Everything lives in `package main`. If a file gets long, split it into `main.go`, `handlers.go`, and `store.go` *inside the same package `main`*. Zero import boundaries yet!
+2. **Phase 2 — Feature packages under `internal/` (5–20 files):** Once domains separate clearly (tasks, billing, persistence, HTTP API), move them into `internal/<feature>/` packages. The Go compiler guarantees no external module can import anything under `internal/`.
+3. **Phase 3 — Multi-binary / multi-team repo (50+ files):** Split entrypoints into `cmd/api/main.go`, `cmd/worker/main.go`, and `cmd/cli/main.go`. Each binary is a thin **composition root** sharing well-defined `internal/` packages. Only add `pkg/` if another separate repository genuinely imports your code as a public library.
+
+```text
+myservice/
+├── cmd/
+│   ├── api/main.go          # HTTP server composition root
+│   └── worker/main.go       # Background worker composition root
+├── internal/
+│   ├── domain/              # Pure types, errors & rules (zero internal imports!)
+│   ├── store/               # File/SQL persistence implementing domain or consumer interfaces
+│   ├── worker/              # Background jobs & channels
+│   └── httpapi/             # HTTP routing, JSON decode/encode, middleware
+├── go.mod
+└── go.sum
+```
+
+> 📖 **Primary source:** [Go documentation: Organizing a Go module](https://go.dev/doc/modules/layout).
+
+## Brick 2 · Circular imports (`import cycle not allowed`) and the 3 clean fixes
+
+In C, header files (`.h`) break circular dependencies via forward declarations. In Java or TypeScript, classes in `A` and `B` can import each other at runtime. Go strictly forbids cycles at compile time: if `A` imports `B` and `B` imports `A` (directly or through `C`), `go build` halts with `import cycle not allowed`.
+
+Why is this a gift? Because dependency cycles turn a clean layered codebase into spaghetti where nothing can be tested or reasoned about in isolation.
+
+Here is how a real cycle happens—and the three clean ways to eliminate it:
+
+```mermaid
+flowchart LR
+  subgraph Before["Before: import cycle not allowed"]
+    direction LR
+    O1["internal/orders"] -->|imports| B1["internal/billing"]
+    B1 -->|imports| O1
+  end
+
+  subgraph After["After: Strict DAG (Fix 1 or Fix 2)"]
+    direction TB
+    M["cmd/shop/main.go (wires concrete billing into orders)"]
+    O2["internal/orders (defines Charger interface)"]
+    B2["internal/billing (implements Charge method)"]
+    D["internal/domain (shared Order & Receipt types)"]
+    M --> O2
+    M --> B2
+    O2 --> D
+    B2 --> D
+  end
+```
+
+### The 3 clean fixes for `import cycle not allowed`
+
+1. **Fix 1 (Best for behavior): Invert the dependency with a consumer-defined interface.**
+   In Go, **interfaces belong to the consumer, not the producer**. Instead of `orders` importing `billing` and `billing` importing `orders`, `orders` declares the tiny interface it actually needs right inside `internal/orders`:
+
+   ```go
+   // internal/orders/service.go
+   package orders
+
+   type Charger interface {
+       Charge(ctx context.Context, customerID string, cents int64) error
+   }
+   ```
+
+   Now `internal/orders` does **not** import `internal/billing` at all! Meanwhile, `internal/billing` implements `Charge(...)` (implicitly—it doesn't even need to import `orders` to satisfy the interface), and `cmd/shop/main.go` wires them together.
+
+2. **Fix 2 (Best for shared structs/errors): Extract shared domain types into a leaf package (`internal/domain`).**
+   If `orders` only imported `billing` for a `Money` struct while `billing` imported `orders` for an `Order` struct, move `Order`, `Money`, and typed errors (`ErrInsufficientFunds`) into `internal/domain`. Both `orders` and `billing` import `internal/domain`, which imports **zero** internal packages.
+
+3. **Fix 3 (Best when over-split): Merge the two packages.**
+   If `internal/ordervalidation` and `internal/ordercalc` constantly import each other's unexported helpers and cannot exist independently, they are not two abstractions—they are one cohesive `internal/orders` package. Merge them!
+
+> 📖 **Primary source:** [Go Code Review Comments: Interfaces](https://go.dev/wiki/CodeReviewComments#interfaces).
+
+## Brick 3 · Package design rules & `main.go` as composition root
+
+Follow these four rules as your repo grows beyond 10 files:
+
+- **Name packages by what they *provide*, never what they *contain*.**
+  - Bad: `utils`, `helpers`, `common`, `models`, `types` (vague junk drawers).
+  - Good: `clock`, `slug`, `money`, `paginate`, `store`, `httpapi`.
+- **Keep `internal/domain` dependency-free.** Your core structs, `iota` enums, validation rules, and sentinel errors (`ErrNotFound`) should depend only on the Go standard library.
+- **Avoid package-level mutable globals.** Never store a global `var DB *sql.DB` or global `var Cache` inside `internal/`. Pass dependencies explicitly into constructors (`NewService(store, logger)`).
+- **`main.go` is the single composition root.** Only `cmd/<app>/main.go` reads flags/env, opens files or network pools, constructs services bottom-up, and tears them down in **reverse order** on shutdown:
+
+```text
+Startup order:   1. Store/DB  ──▶ 2. Background Worker  ──▶ 3. HTTP Server
+Shutdown order:  3. Stop HTTP ──▶ 2. Drain Worker       ──▶ 1. Flush & Close Store
+```
+
+<Stepper
+  caption="Step through clean startup and reverse-order graceful shutdown in cmd/app/main.go"
+  steps={[
+    {
+      title: '1. Construct dependencies bottom-up',
+      art: `store   := filestore.New(cfg.DataPath)
+worker  := reminder.New(store, ch)
+handler := httpapi.New(store, logger)`,
+      note: 'Zero circular imports: main.go sits at the top of the DAG and wires concrete types into consumer interfaces.',
+    },
+    {
+      title: '2. Start background worker & HTTP server',
+      art: `ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+go worker.Run(ctx)
+go srv.ListenAndServe()`,
+      note: 'Each goroutine listens to ctx.Done() or srv.Shutdown() so nothing leaks.',
+    },
+    {
+      title: '3. Ctrl+C arrives → tear down in REVERSE order',
+      art: `<-ctx.Done()                    // signal received
+srv.Shutdown(shutdownCtx)       // 1. Stop new HTTP requests, finish in-flight ones
+wg.Wait()                       // 2. Wait for background worker to exit cleanly
+store.Close()                   // 3. Flush/close persistence last`,
+      note: 'Never close the store while HTTP handlers or workers are still writing to it!',
+    },
+  ]}
+/>
+
+## Brick 4 · Choosing the right Go abstraction
+
+Junior engineers reach for reflection or generics everywhere; senior Go engineers pick the simplest tool that keeps types clear and performance predictable:
+
+| Tool | When to use it | When to avoid it |
+| :--- | :--- | :--- |
+| **Interfaces** | Decoupling behavior across packages (`TaskStore`, `io.Reader`), injecting mocks in tests | Over-abstracting a single struct with a 10-method interface "just in case" |
+| **Generics (`[T any]`)** | Type-safe containers & algorithms where the logic is identical across types (`Page[T]`, `Set[T comparable]`, `slices.Clone`) | Behavioral polymorphism (use interfaces instead!) or wrapping simple functions in unreadable type constraints |
+| **Reflection (`reflect`)** | Generic serialization (`encoding/json`), struct-tag validators, ORMs | Business logic, hot loops, or anywhere compile-time type safety matters (`reflect` errors only appear at runtime) |
+| **Code Gen (`go generate`)** | Zero-runtime-overhead enums (`stringer`), type-safe SQL queries (`sqlc`), protobuf/OpenAPI stubs | Simple 20-line helpers you can write directly in plain Go |
+
+Here is a quick side-by-side sanity check:
+- Need `Paginate(items []T, page, size int) Page[T]`? Use **Generics** (`[T any]`).
+- Need `ReminderWorker` to read tasks from either `FileStore` or an in-memory test stub? Use a small consumer **Interface** (`type TaskLister interface { List(ctx context.Context) ([]domain.Task, error) }`).
+- Need to parse custom `json:"..."` tags dynamically? Only then use **Reflection**.
+
+> 📖 **Primary source:** [Go Blog: When To Use Generics](https://go.dev/blog/when-generics).
+
+## Brick 5 · Scaling workflows: `go.work`, build tags & Senior Code Review Checklist
+
+### Multi-module workspaces with `go.work`
+
+Suppose your team maintains two separate Go modules side by side locally: `./taskvault` (your app) and `./shared-auth` (your company auth library). Editing `go.mod` with temporary `replace ../shared-auth` directives risks accidentally committing local filesystem paths to Git.
+
+Instead, create a `go.work` file at the parent directory (and add `go.work` to `.gitignore` for local-only use):
+
+```powershell
+go work init ./taskvault ./shared-auth
+```
+
+```text
+// go.work
+go 1.24.0
+
+use (
+	./taskvault
+	./shared-auth
+)
+```
+
+Now `go test ./...` and `go run ./cmd/taskvault` automatically resolve `./shared-auth` from your local disk without ever touching `go.mod`!
+
+### Build tags (`//go:build integration`)
+
+Keep `go test ./...` blazingly fast (under 1 second) by guarding slow database, Docker, or external API tests with a build constraint on line 1 of the file (followed by a blank line!):
+
+```go
+//go:build integration
+
+package store_test
+
+import "testing"
+
+func TestPostgresStoreRoundTrip(t *testing.T) {
+	// Runs only when invoked with: go test -tags=integration ./...
+}
+```
+
+### The Senior Go Code Review Checklist
+
+Before opening or approving any Go pull request, scan for these five non-negotiable items:
+
+1. **`ctx context.Context` is the first parameter** of every I/O, network, or blocking function—and is never stored inside a struct field.
+2. **Errors are wrapped with `%w`** (`fmt.Errorf("load tasks: %w", err)`) and inspected with `errors.Is` / `errors.As`—never `err.Error() == "..."` string matching.
+3. **No `sync.Mutex` or `sync.WaitGroup` copied by value** (`go vet` catches `copylocks`; always use pointer receivers `func (s *Store) Add(...)` and pass `&wg` by pointer).
+4. **Bounded goroutines**: every `go func()` has a clear exit condition (`<-ctx.Done()` or closed channel) and is tracked by a `sync.WaitGroup`—never fire-and-forget unbounded goroutines in HTTP handlers.
+5. **`Close()` and `Sync()` errors checked on writes**: `defer f.Close()` is fine for read-only files, but on writable files/streams an OS buffer flush error happens inside `Sync()` or `Close()`, so check it explicitly!
+
+> 📖 **Primary sources:** [Go Workspaces Tutorial](https://go.dev/doc/tutorial/workspaces), [Go Build Constraints](https://pkg.go.dev/go/build#hdr-Build_Constraints), and [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments).
+
+## Hands-on · Break an `import cycle not allowed` bug
+
+Let's simulate a real circular import between `internal/orders` and `internal/billing`, watch Go catch it, and fix it cleanly using a consumer-defined interface + composition root.
+
+<Steps>
+
+1. **Create a small workspace `cycle-fix` with `go.mod`.**
+
+   ```powershell
+   mkdir cycle-fix
+   cd cycle-fix
+   go mod init cyclefix
+   ```
+
+2. **Create `internal/billing/billing.go` (concrete payment client with zero dependency on `orders`).**
+
+   ```go
+   package billing
+
+   import (
+   	"context"
+   	"fmt"
+   )
+
+   type Client struct{}
+
+   func NewClient() *Client { return &Client{} }
+
+   func (c *Client) Charge(ctx context.Context, customerID string, cents int64) error {
+   	if cents <= 0 {
+   		return fmt.Errorf("invalid charge amount %d", cents)
+   	}
+   	fmt.Printf("charged %s for %d cents\n", customerID, cents)
+   	return nil
+   }
+   ```
+
+3. **Create `internal/orders/service.go` using a consumer-defined `Charger` interface (Fix 1).**
+
+   Notice that `orders` defines *only* the one-method `Charger` interface it needs and never imports `cyclefix/internal/billing`!
+
+   ```go
+   package orders
+
+   import (
+   	"context"
+   	"fmt"
+   )
+
+   // Consumer-defined interface: orders owns the contract it needs.
+   type Charger interface {
+   	Charge(ctx context.Context, customerID string, cents int64) error
+   }
+
+   type Service struct {
+   	charger Charger
+   }
+
+   func NewService(charger Charger) *Service {
+   	return &Service{charger: charger}
+   }
+
+   func (s *Service) PlaceOrder(ctx context.Context, customerID string, cents int64) error {
+   	if err := s.charger.Charge(ctx, customerID, cents); err != nil {
+   		return fmt.Errorf("place order for %s: %w", customerID, err)
+   	}
+   	return nil
+   }
+   ```
+
+4. **Wire both packages in `cmd/shop/main.go` (the composition root).**
+
+   ```go
+   package main
+
+   import (
+   	"context"
+   	"log/slog"
+   	"os"
+   	"time"
+
+   	"cyclefix/internal/billing"
+   	"cyclefix/internal/orders"
+   )
+
+   func main() {
+   	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+   	defer cancel()
+
+   	billingClient := billing.NewClient()
+   	orderSvc := orders.NewService(billingClient)
+
+   	if err := orderSvc.PlaceOrder(ctx, "cust_42", 1999); err != nil {
+   		slog.Error("order failed", "err", err)
+   		os.Exit(1)
+   	}
+   }
+   ```
+
+5. **Verify zero cycles and zero `go vet` warnings.**
+
+   <Think id="gohero-l08-hands-on" prompt="Why does `orders.NewService(billingClient)` compile without `internal/billing` ever importing `internal/orders` to say `implements Charger`?" revealLabel="Check prediction">
+   Go interfaces are satisfied **implicitly** (structural typing). Because `*billing.Client` defines a `Charge(ctx context.Context, customerID string, cents int64) error` method with the exact signature required by `orders.Charger`, it satisfies the interface automatically—breaking the dependency cycle while keeping `billing` and `orders` completely decoupled!
+   </Think>
+
+   ```powershell
+   go vet ./...
+   go run ./cmd/shop
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Packages `orders` and `billing` fail to compile with `import cycle not allowed` because `orders` calls `billing.Charge()` and `billing` needs an `Order` struct from `orders`. What are the cleanest ways to break the cycle?"
+  options={[
+    'Add a `//go:ignore-cycle` comment at the top of `billing.go`',
+    'Define a consumer interface in `orders` (inversion), extract shared `Order` types into `internal/domain`, or merge over-split packages',
+    'Move both packages into `internal/utils` so every package imports `utils`',
+  ]}
+  answer={1}
+>
+Go has no cycle-suppression flag and rejects `utils` junk drawers. Inverting behavior via a consumer-defined interface, moving shared domain models to a leaf `internal/domain` package, or merging two tightly coupled packages breaks the cycle cleanly.
+</Quiz>
+
+<Quiz
+  question="You need a reusable `Page[T]` pagination helper that works identically for `Task`, `User`, and `Invoice` slices without type assertions. Which Go abstraction fits best?"
+  options={[
+    'Generics (`Page[T any]`), because the container shape and slicing algorithm are identical across types',
+    '`reflect.ValueOf` inside a loop so any slice works at runtime',
+    'Writing a separate `go generate` template for every entity type',
+  ]}
+  answer={0}
+>
+Generics shine for type-safe containers and data structures whose logic does not depend on the element type, avoiding `reflect` runtime overhead and boilerplate duplication.
+</Quiz>
+
+<Quiz
+  question="During a Go code review, you see `func (s Store) Save(w io.Writer)` where `Store` embeds a `sync.Mutex`, and `defer f.Close()` on a newly written file without checking its return error. Which two checklist rules did this code violate?"
+  options={[
+    'Using `io.Writer` instead of `os.File` and missing `omitzero`',
+    'Copying a `sync.Mutex` by value (value receiver) and ignoring `Close()` errors on writes',
+    'Missing `go.work` and missing `//go:build integration`',
+  ]}
+  answer={1}
+>
+A value receiver `(s Store)` copies the `sync.Mutex` on every method call (breaking mutual exclusion, flagged by `go vet`), and ignoring `Close()` on a writable file can silently drop buffered disk-full write errors.
+</Quiz>
+
+## Your turn
+
+<Think id="gohero-l08-teachback" prompt="A teammate coming from Java asks: 'Why won't Go let two packages import each other, where do I put shared helper functions if I can't make a `common/` package, and what should `cmd/api/main.go` actually contain?' Give a crisp architectural answer." revealLabel="Compare with a model answer">
+*Model answer:* Go enforces a strict acyclic package dependency graph so builds stay fast and `init()` order is deterministic. Whenever two packages want to import each other, we either invert the dependency with a small consumer-defined interface, move shared domain structs/errors into a leaf `internal/domain` package, or merge packages that were split prematurely. Instead of a `common/` or `utils/` junk drawer, we create focused packages named for what they provide—like `clock`, `slug`, or `paginate`. Finally, `cmd/api/main.go` stays a thin composition root: it reads config, constructs the store, workers, and HTTP handlers bottom-up, runs them, and tears them down in reverse order on shutdown.
+</Think>
+
+**Next:** [Module 9: Simple Project Guide — Build TaskVault Using Every Topic](../09-project-guide-taskvault/)—put every single concept from Modules 1–8 to work by building **TaskVault**, a zero-database concurrent CLI + HTTP Task Manager with atomic JSON storage, background reminders, tests, benchmarks, and fuzzing.

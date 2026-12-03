@@ -105,6 +105,10 @@ export default defineConfig({
             { label: '5 · Concurrency & mutexes', slug: 'golang/0005-concurrency-goroutines-channels-mutex' },
             { label: '6 · Embedding React & shipping', slug: 'golang/0006-embedding-react-and-shipping' },
             {
+              label: 'Golang Mastery: From Zero to Hero',
+              items: [{ autogenerate: { directory: 'golang/golang-mastery-zero-to-hero' } }],
+            },
+            {
               label: 'Go Backend Mastery (Zero to Pro)',
               items: [{ autogenerate: { directory: 'golang/backend-mastery' } }],
             },

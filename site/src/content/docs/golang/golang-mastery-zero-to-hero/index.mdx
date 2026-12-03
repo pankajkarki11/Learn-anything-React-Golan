@@ -1,0 +1,84 @@
+---
+title: 'Golang Mastery: From Zero to Hero'
+description: A C-programmer's bridge into idiomatic Go—covering UTF-8 strings, slice headers, defer traps, typed-nil interfaces, escape analysis, the G-M-P scheduler, clean package architecture, and the TaskVault project.
+sidebar:
+  label: 'Overview & C-to-Go audit'
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Written from a C student's perspective">
+I came into Go knowing only C basics—`for` loops, `if`/`else`, functions, structs, pointers, and `malloc`/`free`. Every fast Go tutorial assumes you will magically infer how Go differs under the hood. This track does not skip those mental models: every module builds from what C taught you, exposes the exact trap, and verifies it with runnable Go code.
+</Aside>
+
+## Why C basics help—and where they actively mislead you
+
+Coming from C makes Go look deceptively familiar at first glance. You see curly braces, `if` without parentheses, `for` loops, `struct`s, and `*T` pointers, and you think: *"Great, this is just C with garbage collection."*
+
+Then you read real Go code—or try to write your own—and hit seven walls that fast tutorials gloss over.
+
+## The 7 conceptual gaps a C programmer hits in Go
+
+<CardGrid>
+  <Card title="1. UTF-8 strings vs char*" icon="document">
+    In C, `s[0]` is a `char` and `strlen(s)` counts bytes you treat as characters. In Go, a `string` is an immutable UTF-8 byte sequence: `len("नमस्ते")` is `18` bytes, not `6` characters, and `s[0] = 'x'` won't even compile.
+  </Card>
+  <Card title="2. Slice headers & backing-array leaks" icon="puzzle">
+    A slice is not a C pointer—it is a 3-word struct `(ptr, len, cap)` passed by value. Changing `s[0]` inside a function mutates the caller's array, `append` may or may not, and a 2-byte sub-slice can pin a 10 MB buffer in memory unless you use `a[1:3:3]` or `slices.Clone`.
+  </Card>
+  <Card title="3. defer evaluation vs for-loop traps" icon="warning">
+    `defer` looks like automatic cleanup, until you discover arguments evaluate *immediately* when `defer` runs (not on `return`) and putting `defer f.Close()` inside a `for` loop leaks every file descriptor until the outer function exits.
+  </Card>
+  <Card title="4. Typed-nil (type, value) interfaces" icon="error">
+    In C, a `NULL` pointer is simply `0`. In Go, an interface value is a two-word pair `(concreteType, pointerValue)`. Returning a `nil` `*MyError` inside an `error` interface creates `(*MyError, nil)`, so `err != nil` evaluates to `true`!
+  </Card>
+  <Card title="5. Why &localStruct doesn't crash" icon="approve-check-circle">
+    In C, returning `&x` from a function is classic undefined behavior (dangling stack pointer). In Go, the compiler runs **escape analysis**: if `&x` outlives the function, Go silently allocates `x` on the heap and lets the garbage collector track it.
+  </Card>
+  <Card title="6. M:N G-M-P scheduler & 4 channel axioms" icon="rocket">
+    `go f()` does not spawn a heavy OS thread. Go multiplexes thousands of 2 KB-stack **goroutines (`G`)** onto OS **threads (`M`)** via logical **processors (`P`)**. Meanwhile, channels obey 4 strict axioms for `nil`, open, and closed states that cause deadlocks or panics if guessed.
+  </Card>
+  <Card title="7. Circular-import-free architecture" icon="setting">
+    In C, `#include` guards let headers cross-reference each other. Go **forbids circular package imports at compile time**. Large Go codebases stay clean by putting concrete types in `internal/` and defining small interfaces where they are *consumed*.
+  </Card>
+</CardGrid>
+
+## Track progression: C basics to TaskVault
+
+```mermaid
+flowchart TD
+    C["Starting Point: C Basics<br/>loops, functions, structs, pointers"] --> M1["01 · C to Go, 25 Keywords & UTF-8<br/>byte vs rune, iota, strings.Builder"]
+    M1 --> M2["02 · Slices, Arrays & Maps<br/>(ptr, len, cap), a[1:3:3], map sets"]
+    M2 --> M3["03 · Functions, Closures, defer & panic<br/>LIFO, loop FD leak, init, recover"]
+    M3 --> M4["04 · Types, Interfaces & Typed-Nil<br/>T vs *T method sets, (type, value), embedding"]
+    M4 --> M5["05 · Memory, Escape Analysis & GC<br/>2 KB stacks, stack vs heap, tri-color GC"]
+    M5 --> M6["06 · Concurrency: Channels, G-M-P & Sync<br/>4 channel axioms, select, Mutex, copylocks"]
+    M6 --> M7["07 · Stdlib: Files, Time, JSON & CLI<br/>atomic writes, omitzero, flag, slices/maps"]
+    M7 --> M8["08 · Large Project Architecture<br/>import cycles, generics vs reflect, go.work"]
+    M8 --> M9["09 · Project Guide: TaskVault<br/>Clean CLI + HTTP JSON task manager"]
+```
+
+## Official Go references we rely on
+
+- [The Go Programming Language Specification](https://go.dev/ref/spec) — exact rules for keywords, slices, `defer`, interfaces, and types
+- [Effective Go](https://go.dev/doc/effective_go) — idiomatic Go patterns from the Go team
+- [Go Standard Library (`pkg.go.dev/std`)](https://pkg.go.dev/std) — authoritative docs for `unicode/utf8`, `slices`, `maps`, `sync`, `context`, and `net/http`
+
+## Curriculum roadmap
+
+Work through modules `01` to `09` in sequence. Modules `01`–`03` build your core runtime intuition before touching interfaces, memory, concurrency, and architecture.
+
+| # | Module | What C intuition gets upgraded |
+|---|---|---|
+| 1 | [1 · From C to Go: All 25 Keywords, Types, Strings & Runes](./01-c-to-go-keywords-types-and-utf8/) | C vs Go mental map, all 25 keywords, strict numeric types, `iota`, UTF-8 `byte` vs `rune` |
+| 2 | [2 · Slices, Arrays & Maps Under the Hood](./02-slices-arrays-and-maps-internals/) | `[N]T` value copy vs 3-word slice header, `a[1:3:3]`, backing-array leaks, `nil` vs `[]`, map internals |
+| 3 | [3 · Functions, Closures, defer, init & panic/recover](./03-functions-closures-defer-and-panic/) | Closures & Go 1.22 loop scoping, eager `defer` eval, loop FD leak, `init()` order, `panic`/`recover` |
+| 4 | [4 · Types, Method Sets, Interface Internals & Typed-Nil](./04-type-system-interfaces-and-typed-nil/) | Defined types vs aliases, `T` vs `*T` method sets, 2-word interface layout, typed-nil trap, embedding |
+| 5 | [5 · Memory, Stack vs Heap, Escape Analysis & Garbage Collector](./05-memory-stack-heap-escape-analysis-and-gc/) | Why `&local` is safe, growable 2 KB stacks, escape analysis, tri-color GC, struct padding |
+| 6 | [6 · Deep Concurrency: Channels, G-M-P Scheduler & Sync Toolkit](./06-concurrency-channels-scheduler-and-sync/) | G-M-P scheduler, buffered vs unbuffered channels, 4 axioms, `select`, `sync.Mutex`, atomics, `copylocks` |
+| 7 | [7 · Standard Library Mastery: Files, Time, JSON Edge Cases & CLI](./07-standard-library-io-time-json-and-cli/) | Atomic temp-file writes, `time` monotonic clocks, `omitzero` & JSON edge cases, `flag`, `regexp` |
+| 8 | [8 · Medium & Large Go Projects: Architecture, Cycles & Code Review](./08-large-project-architecture-and-patterns/) | Eliminating import cycles, interfaces vs generics vs `reflect`, `go.work`, build tags, code review |
+| 9 | [9 · Project Guide: TaskVault](./09-project-guide-taskvault/) | End-to-end clean-architecture Go app combining CLI, JSON persistence, concurrency, and tests |
+
+**Ready to start?** Begin with [Module 1: From C to Go: All 25 Keywords, Types, Strings & Runes](./01-c-to-go-keywords-types-and-utf8/).

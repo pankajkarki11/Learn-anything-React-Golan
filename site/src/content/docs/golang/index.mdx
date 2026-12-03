@@ -53,6 +53,7 @@ Go is the language that powers both the **Maths Duel** backend and the **digital
 | **4 · `net/http` JSON API** | `http.Handler`, Go 1.22+ `ServeMux`, `encoding/json`, middleware | an HTTP API tested live with `curl` |
 | **5 · Concurrency** | goroutines, data races, `sync.RWMutex`, channels, `context`, graceful shutdown | a race caught and fixed with `go test -race` |
 | **6 · Embedding React & shipping** | `//go:embed all:dist`, SPA fallback, cross-compiling, multi-stage Docker | a single binary serving both React and `/api/` |
+| **Golang Mastery: Zero to Hero (9 modules)** | C-to-Go bridge: all 25 keywords, UTF-8/runes, slice/map internals, closures/`defer`/`recover`, typed-nil interfaces, stack vs heap & GC, G-M-P & channel axioms, stdlib traps, large-project architecture | complete language mastery + **TaskVault** capstone project |
 | **Go Backend Mastery (12 modules)** | REST design, middleware, `context`, PostgreSQL (`pgx`, `sqlc`, migrations), ACID, JWT/RBAC, worker pools, Redis, `httptest`/Testcontainers/fuzzing, `slog`/`pprof`, Docker & CI | full **Junior Go Backend Developer** readiness from zero |
 
 ## Lessons
@@ -65,7 +66,17 @@ Every concept, what it rests on, and when it's taught: **[the knowledge map](./m
 4. [Building an HTTP JSON API with `net/http`](./0004-http-server-and-json-api/)
 5. [Concurrency: goroutines, channels and mutexes](./0005-concurrency-goroutines-channels-mutex/)
 6. [Embedding React in Go and building binaries](./0006-embedding-react-and-shipping/)
-7. **[Go Backend Mastery: Zero to Pro (12-module track)](./backend-mastery/)** — everything you need to go from zero backend knowledge to a job-ready Junior Go Backend Developer:
+7. **[Golang Mastery: From Zero to Hero (C-basics → Senior Go fluency)](./golang-mastery-zero-to-hero/)** — fills every gap a C/loops student hits when scaling to medium and large Go projects:
+   - [1 · From C to Go: All 25 Keywords, Types, Strings & Runes](./golang-mastery-zero-to-hero/01-c-to-go-keywords-types-and-utf8/)
+   - [2 · Slices, Arrays & Maps Under the Hood](./golang-mastery-zero-to-hero/02-slices-arrays-and-maps-internals/)
+   - [3 · Functions, Closures, `defer`, `init` & `panic`/`recover`](./golang-mastery-zero-to-hero/03-functions-closures-defer-and-panic/)
+   - [4 · Types, Method Sets, Interface Internals & Typed-Nil](./golang-mastery-zero-to-hero/04-type-system-interfaces-and-typed-nil/)
+   - [5 · Memory, Stack vs Heap, Escape Analysis & GC](./golang-mastery-zero-to-hero/05-memory-stack-heap-escape-analysis-and-gc/)
+   - [6 · Deep Concurrency: Channels, G-M-P Scheduler & Sync](./golang-mastery-zero-to-hero/06-concurrency-channels-scheduler-and-sync/)
+   - [7 · Standard Library Mastery: Files, Time, JSON & CLI](./golang-mastery-zero-to-hero/07-standard-library-io-time-json-and-cli/)
+   - [8 · Medium & Large Go Projects: Architecture & Code Review](./golang-mastery-zero-to-hero/08-large-project-architecture-and-patterns/)
+   - [9 · Simple Project Guide: Build TaskVault Using Every Topic](./golang-mastery-zero-to-hero/09-project-guide-taskvault/)
+8. **[Go Backend Mastery: Zero to Pro (12-module track)](./backend-mastery/)** — everything you need to go from zero backend knowledge to a job-ready Junior Go Backend Developer:
    - [1 · How Backends Work & Go Project Setup](./backend-mastery/01-how-the-backend-works-and-project-setup/)
    - [2 · Generics, Embedding & Idiomatic Go](./backend-mastery/02-generics-composition-and-idiomatic-go/)
    - [3 · REST API Design, Routing & Validation](./backend-mastery/03-rest-api-design-routing-and-validation/)

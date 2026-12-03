@@ -1,0 +1,286 @@
+---
+title: '1 · From C to Go: All 25 Keywords, Types, Strings & Runes'
+description: Translate your C fundamentals into Go—compare every core construct, learn all 25 Go keywords, master strict numeric types and iota bitflags, and understand UTF-8 byte vs rune strings.
+sidebar:
+  label: '1 · C to Go, Keywords & UTF-8'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈35 min">
+**C-vs-Go mental map** → **All 25 Go keywords** → **Strict numeric types, constants & `iota`** → **UTF-8 `string`, `byte`, `rune` & `strings.Builder`**. Win: you'll read any Go file fluently and avoid C's classic UTF-8 indexing trap.
+</Aside>
+
+## Recall (from memory)
+
+Before looking at any syntax tables, test what your C instincts already predict.
+
+<Think id="gohero-l01-recall-1" prompt="In C, if a string contains non-ASCII text (like an emoji or Devanagari word) and you access `s[0]` or call `strlen(s)`, what do you actually get—a full character or a raw byte?" revealLabel="Check">
+You get a single raw `char` (one byte), not a full character! In UTF-8, characters outside ASCII take 2 to 4 bytes, so `s[0]` slices off a broken fragment of the first character and `strlen(s)` counts bytes rather than human-readable characters.
+</Think>
+
+<Think id="gohero-l01-recall-2" prompt="Why does C let you write `int x = 5; double y = x;` silently, and what bug can silent numeric promotion cause in systems code?" revealLabel="Check">
+C implicitly converts smaller or integer types to larger or floating-point types automatically. That silent coercion can unexpectedly drop precision (`int64` to `float64`), turn negative signed values into huge unsigned integers, or hide subtle arithmetic bugs during refactoring.
+</Think>
+
+## Brick 1 · Your C-to-Go translation map
+
+Go was designed by systems programmers (Ken Thompson, Rob Pike, Robert Griesemer) who loved C's simplicity and compile speed, but wanted to eliminate C's footguns: dangling pointers, header files, implicit conversions, and null-terminated `char*` buffers.
+
+| Concept | In C | In Go | Why Go changed it |
+|---|---|---|---|
+| Entry point & output | `int main(void)` + `printf(...)` | `func main()` + `fmt.Printf(...)` | Clean type-checked formatting (`%v` prints any value) |
+| Empty pointer / zero | `NULL` (`0`) | `nil` (typed zero value) | Uninitialized vars are always zeroed (`0`, `""`, `false`, `nil`)—no garbage memory |
+| Heap memory | `malloc()` / `free()` | Garbage Collector + Escape Analysis | No double-free or use-after-free bugs |
+| Enumerations | `enum Color { RED, GREEN };` | `const ( Red = iota; Green )` | Untyped/typed constants + bitflags without C's weak enum rules |
+| Methods & data | `struct` + standalone functions | `struct` + methods (`func (u User) Name()`) | Behavior attaches directly to types without classes or inheritance |
+| Pointer dereference | `p->field` vs `(*p).field` | Always `p.field` | Go auto-dereferences struct pointers—there is no `->` operator |
+| Pointer math | `p++`, `*(p + 4)` | Forbidden (`unsafe` only) | Prevents out-of-bounds memory corruption |
+| Loops | `for`, `while`, `do-while` | Only `for` (`for cond`, `for {}`, `for range`) | One unified loop construct handles every case |
+
+<Aside type="caution" title="Where C students get confused: variable declarations read left-to-right">
+In C, types wrap around names awkwardly (`int (*fp)(int)`). In Go, **the variable name comes first and the type comes second**: `var count int = 5`, or inside a function with type inference: `count := 5`. Notice also: Go has **no semicolons** in normal code (the lexer inserts them at line ends automatically, which is why `{` must stay on the same line as `func`, `if`, or `for`).
+</Aside>
+
+## Brick 2 · All 25 Go keywords in one place
+
+C89 has 32 keywords and C++ has over 90. **Go has only 25 keywords in the entire language**, and you can group all 25 by role:
+
+```mermaid
+flowchart LR
+    K["All 25 Go Keywords"] --> D["Declarations (8)<br/>var · const · type · func<br/>struct · interface · map · chan"]
+    K --> P["Packages (2)<br/>package · import"]
+    K --> C["Control Flow (12)<br/>if · else · switch · case · default<br/>for · range · break · continue<br/>goto · fallthrough · return"]
+    K --> X["Concurrency & Cleanup (3)<br/>defer · go · select"]
+```
+
+Let's verify every single group so none feel mysterious:
+
+1. **Declarations (`var`, `const`, `type`, `func`, `struct`, `interface`, `map`, `chan`)**:
+   - `var` declares mutable variables (with zero values if uninitialized).
+   - `const` declares compile-time constants.
+   - `type` creates named types or type aliases (`type UserID int64`).
+   - `func` defines functions and methods.
+   - `struct`, `interface`, `map`, and `chan` define Go's composite types: structs, behavioral contracts, hash tables, and concurrent channels.
+2. **Packages (`package`, `import`)**:
+   - Every `.go` file begins with `package name` (no `.h` header files!) and pulls in dependencies via `import`.
+3. **Control flow (`if`, `else`, `switch`, `case`, `default`, `for`, `range`, `break`, `continue`, `goto`, `fallthrough`, `return`)**:
+   - Notice `switch` does **not** fall through by default—no forgetting `break`! You only fall through if you explicitly write `fallthrough`.
+   - `range` iterates over slices, strings, maps, channels, and integers (`for i := range 5`).
+4. **Concurrency & cleanup (`defer`, `go`, `select`)**:
+   - `defer` schedules cleanup when the enclosing function returns.
+   - `go` starts a lightweight concurrent goroutine.
+   - `select` waits on multiple channel operations simultaneously.
+
+> 📖 **Primary source:** [The Go Language Specification: Keywords](https://go.dev/ref/spec#Keywords).
+
+## Brick 3 · Numeric types, strict conversions & `iota`
+
+In C, `int` can be 16 or 32 bits depending on platform, and `int` mixes freely with `long` or `double`. Go makes sizes explicit and **forbids all implicit type conversion**:
+
+- **Sized integers**: `int8`, `int16`, `int32` (alias `rune`), `int64`, and unsigned `uint8` (alias `byte`), `uint16`, `uint32`, `uint64`, `uintptr`.
+- **Platform-sized integers**: `int` and `uint` are 64-bit on 64-bit machines (32-bit on 32-bit machines)—use `int` by default for counts and slice indexes.
+- **Floats**: `float32` and `float64` (prefer `float64` for standard math).
+
+Try mixing `int` and `int64` in Go and the compiler stops you immediately:
+
+```go
+var a int = 10
+var b int64 = 20
+// sum := a + b        // COMPILE ERROR: mismatched types int and int64
+sum := int64(a) + b    // Explicit conversion works: 30
+```
+
+Why then does `var x float64 = 5` compile without `float64(5)`? Because literals in Go are **untyped constants**:
+
+- An **untyped constant** (`const limit = 100`) has arbitrary precision and adapts automatically to `int`, `int64`, or `float64` where used.
+- A **typed constant** (`const limit int = 100`) locks down a concrete type and behaves like a strict typed variable.
+
+To replace C's `enum`, Go uses `const` blocks with **`iota`**, a counter starting at `0` that increments by `1` on each line inside the `const (...)` block:
+
+```go
+type Permission uint8
+
+const (
+	PermRead    Permission = 1 << iota // 1 (binary 001)
+	PermWrite                          // 2 (binary 010)
+	PermExecute                        // 4 (binary 100)
+)
+```
+
+<Aside type="caution" title="Where C students get confused: untyped constants can hold huge numbers">
+In C, `1 << 40` on a 32-bit `int` is undefined behavior. In Go, untyped integer constants have at least 256 bits of precision at compile time, so `const Big = 1 << 100` followed by `const Result = Big >> 90` (`1024`) is completely valid!
+</Aside>
+
+## Brick 4 · Strings, `byte` (`uint8`), `rune` (`int32`) & `strings.Builder`
+
+In C, a string is a mutable `char*` array terminated by a `'\0'` null byte. Indexing `s[i]` grabs the `i`-th byte.
+
+In Go, a `string` is a **read-only (immutable) slice of bytes** (`len` + pointer, no null terminator) conventionally storing **UTF-8** encoded text.
+
+<Stepper
+  caption="Step through how Go sees the UTF-8 string &quot;नमस्ते&quot; vs C's byte view"
+  steps={[
+    {
+      title: '1. What a C programmer expects: 6 characters = 6 bytes',
+      art: `Visual glyphs:  न   म   स   ्   त   े
+Expected len:   6`,
+      note: 'In ASCII, 1 character = 1 byte. In Devanagari, Arabic, Chinese, or emoji, 1 character takes 3 to 4 bytes in UTF-8.',
+    },
+    {
+      title: '2. What Go actually stores in memory: 18 UTF-8 bytes',
+      art: `s := "नमस्ते"
+Bytes (hex): [e0 a4 a8] [e0 a4 ae] [e0 a4 b8] [e0 a5 8d] [e0 a4 a4] [e0 a5 87]
+                न(3B)      म(3B)      स(3B)      ्(3B)      त(3B)      े(3B)
+len(s) == 18`,
+      note: 'len(s) and s[i] ALWAYS operate on raw bytes (uint8 / byte), making them O(1) operations—just like C strlen if length were cached.',
+    },
+    {
+      title: '3. How range decodes UTF-8 into runes (int32)',
+      art: `for idx, r := range "नमस्ते"
+  idx=0  r='न' (U+0928)
+  idx=3  r='म' (U+092E)
+  idx=6  r='स' (U+0938)
+  idx=9  r='्' (U+094D)
+  idx=12 r='त' (U+0924)
+  idx=15 r='े' (U+0947)
+utf8.RuneCountInString(s) == 6`,
+      note: 'Notice idx jumps by 3 each step! for _, r := range s decodes multi-byte UTF-8 sequences into rune (int32 Unicode code points).',
+    },
+  ]}
+/>
+
+Three critical rules about Go strings:
+
+1. **Strings are immutable.** Writing `s[0] = 'x'` fails to compile. Because strings cannot mutate, Go can safely share string memory across goroutines and slice substrings (`s[0:3]`) without copying. To modify text, convert to `[]byte(s)` or `[]rune(s)`, mutate, and convert back.
+2. **`byte` is an alias for `uint8`; `rune` is an alias for `int32`.** Single-quoted `'A'` or `'न'` is a `rune` literal (Unicode code point), while double-quoted `"A"` is a `string`.
+3. **Use `strings.Builder` for loops.** Because strings are immutable, writing `out += chunk` inside a `for` loop allocates a brand-new string on every iteration (`O(n²)` copying). `strings.Builder` appends into an internal byte buffer and converts to `string` once at the end (`O(n)`).
+
+> 📖 **Primary source:** [Go Blog: Strings, bytes, runes and characters in Go](https://go.dev/blog/strings) and [`unicode/utf8`](https://pkg.go.dev/unicode/utf8).
+
+## Hands-on: verify keywords, `iota`, and UTF-8 runes live
+
+Let's run a single self-contained program that demonstrates strict types, `iota` bitflags, UTF-8 byte vs rune counting, string immutability, and `strings.Builder`.
+
+<Steps>
+
+1. **Create a practice folder and initialize a Go module.**
+
+   ```powershell
+   mkdir go-l01-basics
+   cd go-l01-basics
+   go mod init example.com/l01
+   ```
+
+2. **Create `main.go` with the full runnable example.**
+
+   ```go
+   package main
+
+   import (
+   	"fmt"
+   	"strings"
+   	"unicode/utf8"
+   )
+
+   type Permission uint8
+
+   const (
+   	PermRead    Permission = 1 << iota // 1
+   	PermWrite                          // 2
+   	PermExecute                        // 4
+   )
+
+   func main() {
+   	// 1. Strict numeric types + untyped constants
+   	const multiplier = 2 // untyped constant
+   	var count int = 5
+   	var bigCount int64 = 10
+   	total := int64(count)*multiplier + bigCount
+   	fmt.Printf("total=%d (type %T)\n", total, total)
+
+   	// 2. Bitflags with iota
+   	perms := PermRead | PermExecute
+   	fmt.Printf("perms=%03b, canWrite=%v\n", perms, perms&PermWrite != 0)
+
+   	// 3. UTF-8 byte length vs rune count
+   	word := "नमस्ते"
+   	fmt.Printf("word=%q | byte len=%d | rune count=%d\n",
+   		word, len(word), utf8.RuneCountInString(word))
+
+   	for idx, r := range word {
+   		fmt.Printf("  byteOffset=%2d rune=%c (U+%04X)\n", idx, r, r)
+   	}
+
+   	// 4. Mutating via []rune & building with strings.Builder
+   	// word[0] = 'x' // <-- uncommenting fails: cannot assign to word[0]
+   	var b strings.Builder
+   	for i := range 3 {
+   		fmt.Fprintf(&b, "step-%d ", i)
+   	}
+   	fmt.Println("built:", strings.TrimSpace(b.String()))
+   }
+   ```
+
+3. **Predict the output before running.**
+
+   <Think id="gohero-l01-hands-on" prompt="Before running `go run .`, predict: what will `len(word)` print vs `utf8.RuneCountInString(word)` for `'नमस्ते'`, and what will the `byteOffset` values be inside `for idx, r := range word`?" revealLabel="Check prediction">
+   `len(word)` will print `18` (bytes), while `utf8.RuneCountInString(word)` will print `6` (runes). Inside the `range` loop, `idx` jumps by 3 bytes on every Devanagari code point: `0, 3, 6, 9, 12, 15`.
+   </Think>
+
+   ```powershell
+   go vet ./...
+   go run .
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="In Go, what happens if you write `s := 'hello'; s[0] = 'H'` (using double quotes for the string)?"
+  options={[
+    'It changes the first character to H in place, just like C char arrays',
+    'It panics at runtime because string literals sit in read-only memory',
+    'It fails to compile because Go strings are immutable',
+  ]}
+  answer={2}
+>
+Go forbids assigning to `s[0]` at compile time! Unlike C's mutable `char[]`, Go strings are strictly immutable byte sequences.
+</Quiz>
+
+<Quiz
+  question="What do `len(s)` and `for _, r := range s` return when `s` holds `'Go🚀'` (`G` = 1 byte, `o` = 1 byte, `🚀` = 4 bytes)?"
+  options={[
+    '`len(s)` returns `3`, and `range` runs 6 times (once per byte)',
+    '`len(s)` returns `6` (bytes), and `range` runs 3 times (decoding one `rune` per character)',
+    '`len(s)` returns `6` and `range` runs 6 times',
+  ]}
+  answer={1}
+>
+`len(s)` always returns the byte length (`1 + 1 + 4 = 6`), whereas `for _, r := range s` automatically decodes UTF-8 code points, yielding `'G'`, `'o'`, and `'🚀'`.
+</Quiz>
+
+<Quiz
+  question="Why does `var a int = 4; var b float64 = a` fail to compile in Go?"
+  options={[
+    'Go forbids implicit conversions between distinct numeric types—you must write `float64(a)` explicitly',
+    'Go does not allow converting `int` to `float64` at all',
+    '`var` cannot declare `float64` values; you must use `:=`',
+  ]}
+  answer={0}
+>
+Go rejects silent type promotion. Explicit `float64(a)` makes every precision change and bit-width conversion visible in source code.
+</Quiz>
+
+## Your turn
+
+<Think id="gohero-l01-teachback" prompt="Imagine explaining Go strings to a classmate who only knows C `char*`. How do `string`, `byte`, and `rune` relate to UTF-8, why does `len(s)` differ from `utf8.RuneCountInString(s)`, and why do we use `strings.Builder` in loops?" revealLabel="Compare with a model answer">
+*Model answer:* In C, `char*` is a mutable byte array terminated by `'\0'`, and `s[i]` grabs one byte assuming 1 byte = 1 character. In Go, a `string` is an immutable UTF-8 byte sequence (with an explicit length, no null terminator). A `byte` (`uint8`) is one raw byte, while a `rune` (`int32`) is a full Unicode code point. `len(s)` returns the raw byte count in O(1), which is larger than `utf8.RuneCountInString(s)` whenever multi-byte UTF-8 characters appear, while `for _, r := range s` decodes each UTF-8 rune. Because strings are immutable, concatenating with `+` in a loop reallocates on every step, so we use `strings.Builder` to buffer bytes efficiently and convert to `string` once.
+</Think>
+
+**Next:** [Module 2: Slices, Arrays & Maps Under the Hood](../02-slices-arrays-and-maps-internals/)—unpack the 3-word slice header `(ptr, len, cap)`, prevent sub-slice corruption with `a[1:3:3]`, and learn why `&m[k]` doesn't compile.
