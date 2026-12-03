@@ -381,11 +381,22 @@ If a column name or parameter type doesn't match the migration schema, **`sqlc g
    curl -i http://localhost:8080/accounts/1
    ```
 
-   And verify index usage in `psql`:
+   And verify index usage in `psql` (or paste the `CREATE TABLE` + `EXPLAIN ANALYZE` queries straight into **[DB Fiddle (`dbfiddle.uk`)](https://dbfiddle.uk/)** with PostgreSQL 16/17 selected if you want to experiment without Docker):
 
    ```powershell
    docker exec -i pg-wallet psql -U postgres -d wallet -c "EXPLAIN ANALYZE SELECT id, amount_cents FROM ledger_entries WHERE account_id = 1 ORDER BY created_at DESC LIMIT 10;"
    ```
+
+5. **Run `goose` migrations & `sqlc generate` end-to-end (recommended!).**
+
+   Install both CLIs once (`go install github.com/pressly/goose/v3/cmd/goose@latest` and `go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest`), save `migrations/00001_create_accounts.sql`, `sqlc.yaml`, and `db/query.sql` from Bricks 3–4, then run:
+
+   ```powershell
+   goose -dir migrations postgres "postgres://postgres:secret@localhost:5432/wallet?sslmode=disable" up
+   sqlc generate
+   ```
+
+   Open the generated `internal/db/query.sql.go` file—notice how `sqlc` generated clean, zero-reflection `pgx` code with strongly typed `GetAccount(ctx, id)` and `CreateAccount(ctx, arg)` methods!
 
 </Steps>
 
@@ -435,6 +446,40 @@ With `sqlc`, you keep full control of your SQL and `EXPLAIN` plans while getting
 
 <Think id="goback-l05-teachback" prompt="Explain to a teammate how an HTTP GET /accounts/{id} request travels safely through pgxpool to PostgreSQL—covering why we store money in BIGINT cents with CHECK constraints, why $1 prevents SQL injection, and how an index + EXPLAIN ANALYZE keeps reads fast at 10 million rows." revealLabel="Compare with a model answer">
 *Model answer:* First, the handler parses the integer `id` and borrows an existing warm connection from `pgxpool` (bounded by `MaxConns` and recycled by `MaxConnLifetime`) instead of opening a fresh TCP/TLS connection. It sends `WHERE id = $1` with `id` bound separately as a parameter so Postgres never parses user input as SQL. Postgres uses the primary-key B-tree index (`O(log N)` instead of a full `Seq Scan`, verifiable with `EXPLAIN ANALYZE`) to fetch the row, where `balance_cents` is stored as an exact `BIGINT` protected by `CHECK (balance_cents >= 0)`. Finally, passing `r.Context()` cancels abandoned queries cleanly, and `defer rows.Close()` + `rows.Err()` ensures connections are never leaked or errors swallowed on multi-row queries.
+</Think>
+
+## Build it yourself (unguided challenge)
+
+<Think id="goback-l05-challenge" prompt={'Add `POST /accounts` to `main.go` that accepts `{"owner":"Rohan","balance_cents":10000}`, validates `balance_cents >= 0`, inserts with `INSERT INTO accounts (owner, balance_cents) VALUES ($1, $2) RETURNING id, owner, balance_cents, created_at`, and maps PostgreSQL duplicate-owner error (`*pgconn.PgError` code `23505`) to `409 Conflict`.'} revealLabel="Show reference solution">
+```go
+// Add import "github.com/jackc/pgx/v5/pgconn"
+mux.HandleFunc("POST /accounts", func(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Owner        string `json:"owner"`
+		BalanceCents int64  `json:"balance_cents"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Owner == "" || req.BalanceCents < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid owner and non-negative balance_cents required"})
+		return
+	}
+	var a Account
+	err := pool.QueryRow(r.Context(),
+		`INSERT INTO accounts (owner, balance_cents) VALUES ($1, $2)
+		 RETURNING id, owner, balance_cents, created_at`,
+		req.Owner, req.BalanceCents,
+	).Scan(&a.ID, &a.Owner, &a.BalanceCents, &a.CreatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "owner already exists"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
+		return
+	}
+	writeJSON(w, http.StatusCreated, a)
+})
+```
 </Think>
 
 **Next:** [Lesson 6: Transactions, ACID & Concurrency in Postgres](../06-transactions-acid-and-data-integrity/). Now that single queries are fast and safe, let's make multi-step money transfers atomic and race-free.

@@ -1,0 +1,152 @@
+---
+title: '0 · Setup, Tooling, Debugging & Live Playgrounds'
+description: Set up Go, VS Code with gopls, Delve breakpoint debugging, Docker, and curl.exe—plus free browser playgrounds and live public APIs so you can copy, paste, and test every concept immediately.
+sidebar:
+  label: '0 · Setup, debugging & playgrounds'
+  order: 0.7
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: Day 0 setup · ≈20 min">
+**Install Go & VS Code (`gopls`)** → **Breakpoint debugging with Delve (`dlv`)** → **Live browser playgrounds & public test APIs** → **Your first live HTTP + Go check**. Win: you'll have a real Go dev environment, step through a breakpoint in a debugger, and hit a live public JSON API from your terminal.
+</Aside>
+
+## Why start with tooling and live playgrounds?
+
+When you are brand new to Go and backend engineering, two things waste more time than the language itself:
+1. Guessing what a bug is doing with 20 `fmt.Println` statements instead of pausing on a **breakpoint**.
+2. Waiting until you install Postgres, Redis, or a remote server just to try one small idea.
+
+Below is your complete **local setup** *plus* a **bookmarkable live sandbox toolkit** you can open in your browser whenever you want to paste a snippet and see real output in seconds.
+
+## Brick 1 · Install Go, VS Code (`gopls`) & Docker
+
+1. **Install Go (1.24+):** Download the official installer from [go.dev/dl](https://go.dev/dl/). Open a new terminal and confirm:
+   ```powershell
+   go version
+   ```
+   You should see something like `go version go1.24.x windows/amd64` (or `darwin/arm64` / `linux/amd64`).
+2. **Install VS Code + the official Go extension:** In VS Code, search for **`Go` (published by Go Team at Google)** and install it. Then open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), run **`Go: Install/Update Tools`**, select all checkboxes, and click OK. That installs:
+   - **`gopls`**: Go's language server (instant autocomplete, go-to-definition, auto-imports, inline compiler errors).
+   - **`dlv` (Delve)**: Go's debugger for breakpoints and step-by-step inspection.
+   - **`staticcheck`**: extra static bug checks right inside your editor.
+3. **Install Docker Desktop (needed starting in Backend Mastery Module 5):** Download from [docker.com/products/docker-desktop](https://www.docker.com/products/docker-desktop/) so you can launch PostgreSQL and Redis in one command without cluttering your OS.
+
+## Brick 2 · Debugging Go with Delve (`dlv`) & VS Code Breakpoints
+
+Stop relying only on `fmt.Println`! With Delve installed, debugging any Go file or unit test takes two clicks:
+
+1. Click the left margin next to any line number in `main.go` to place a **red breakpoint dot**.
+2. Press **`F5`** in VS Code (or click **`debug test`** right above any `func Test...(t *testing.T)` function!).
+3. Execution pauses on your line—you can inspect every local variable, slice length/capacity, struct field, and active **goroutine** in the sidebar, then step line-by-line with **`F10`** (Step Over) and **`F11`** (Step Into).
+
+Prefer the terminal? Delve works directly from your shell too:
+
+```powershell
+# Start debugging the current Go package
+dlv debug .
+# Inside dlv:
+#   break main.main   (set breakpoint)
+#   continue          (run until breakpoint)
+#   next              (step over one line)
+#   print score       (inspect variable)
+#   goroutines        (list all active goroutines!)
+```
+
+> 📖 **Primary source:** [Delve Debugger Documentation](https://github.com/go-delve/delve/tree/master/Documentation).
+
+## Brick 3 · Free Live Playgrounds & Public Test APIs (Copy, Paste & See!)
+
+Bookmark this table—throughout the course we give you ready-to-paste snippets for these free live tools so you can test concepts immediately with zero setup:
+
+| What you want to test | Free live tool | What to try right now |
+|---|---|---|
+| **Run Go code in browser** | [Go Playground (`go.dev/play`)](https://go.dev/play/) | Paste any Lesson 1–3 Go snippet and click **Run** |
+| **Practice PostgreSQL SQL** | [DB Fiddle (`dbfiddle.uk`)](https://dbfiddle.uk/) | Choose **PostgreSQL 16/17**, paste `CREATE TABLE` + `SELECT` joins |
+| **Test HTTP requests visually** | [Hoppscotch (`hoppscotch.io`)](https://hoppscotch.io/) | Send `GET`/`POST`/`PATCH` with headers & inspect JSON responses |
+| **Live echo & status test API** | [httpbin.org](https://httpbin.org/) | Test real timeouts (`/delay/2`), retries (`/status/503`), and headers (`/anything`) |
+| **Live fake REST JSON API** | [JSONPlaceholder](https://jsonplaceholder.typicode.com/) | Fetch real JSON users/todos (`GET /todos/1`, `POST /posts`) |
+| **Inspect & decode JWTs** | [jwt.io](https://jwt.io/) | Paste any JWT from Module 7 to see `Header.Payload.Signature` live |
+| **Catch outgoing Webhooks** | [webhook.site](https://webhook.site/) | Get a unique live URL, send a Go `POST` from Module 14, watch headers arrive live |
+
+## Brick 4 · Calling APIs from Windows PowerShell vs macOS/Linux
+
+On macOS and Linux, `curl` works out of the box. On **Windows PowerShell 5.1**, typing `curl` actually runs PowerShell's `Invoke-WebRequest` alias—which breaks standard `-i`, `-X`, and `-d` flags!
+
+**Rule on Windows:** Always write **`curl.exe`** (which ships built into Windows 10/11), or use [Hoppscotch](https://hoppscotch.io/) / [Bruno](https://www.usebruno.com/) for a visual GUI.
+
+## Hands-on: test Go, a live public API, and a breakpoint
+
+<Steps>
+
+1. **Hit two live public APIs right now from your terminal** (no server code needed yet—see real HTTP headers and JSON come back over the internet!).
+
+   ```powershell
+   # Windows PowerShell (macOS/Linux: replace curl.exe with curl)
+   curl.exe -i https://jsonplaceholder.typicode.com/todos/1
+   curl.exe -i -X POST https://httpbin.org/anything -H "Content-Type: application/json" -d "{\"player\":\"You\",\"ready\":true}"
+   ```
+
+   Look closely at the response from `httpbin.org/anything`: it echoes back the exact HTTP method, headers, and JSON body your terminal sent!
+
+2. **Try Go right now in the browser (zero install) OR locally.**
+
+   Open [go.dev/play](https://go.dev/play/), paste this snippet, and click **Run**:
+
+   ```go
+   package main
+
+   import "fmt"
+
+   func main() {
+   	scores := map[string]int{"You": 3, "Sita": 4}
+   	for name, pts := range scores {
+   		fmt.Printf("%s has %d points\n", name, pts)
+   	}
+   }
+   ```
+
+   Click **Run** 3 times in a row—notice the print order flips randomly! That's Go's randomized map iteration in action (you'll learn why in Lesson 1).
+
+3. **Practice setting your first breakpoint locally.**
+
+   Save that same snippet in a folder with `go mod init example.com/day0`, open it in VS Code, click to place a red breakpoint dot on the `fmt.Printf` line, press **`F5`**, and inspect `scores`, `name`, and `pts` in the Variables panel.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why should Windows PowerShell 5.1 users run `curl.exe` instead of `curl` when testing Go HTTP endpoints?"
+  options={[
+    'Windows does not include curl at all',
+    'In PowerShell 5.1, `curl` is an alias for `Invoke-WebRequest`, which rejects standard curl flags like `-i` and `-X POST`',
+    '`curl.exe` automatically formats Go code',
+  ]}
+  answer={1}
+>
+PowerShell 5.1 aliases `curl` to `Invoke-WebRequest`. Calling `curl.exe` invokes the real curl binary included in Windows 10/11.
+</Quiz>
+
+<Quiz
+  question="Which tool powers VS Code breakpoints and step-by-step goroutine inspection in Go?"
+  options={[
+    '`go fmt`',
+    'Delve (`dlv`)',
+    '`go mod tidy`',
+  ]}
+  answer={1}
+>
+Delve (`dlv`) is Go's dedicated debugger, integrated into VS Code's official Go extension for breakpoints, variable inspection, and goroutine stacks.
+</Quiz>
+
+## Your turn
+
+<Think id="go-l0-ready" prompt="Before moving to Lesson 1, confirm: (1) does `go version` print Go 1.22+, (2) did `curl.exe -i https://jsonplaceholder.typicode.com/todos/1` return `200 OK` with JSON, and (3) did you try running the snippet in go.dev/play?" revealLabel="Ready check">
+If all three worked, your local toolchain and browser sandbox are ready—you can now learn Go from Lesson 1 all the way through production backend mastery without tooling friction!
+</Think>
+
+**Next:** [Lesson 1: Packages, variables, types and loops](../0001-go-basics-keywords-and-types/). Let's build your first compiled Go module from scratch.

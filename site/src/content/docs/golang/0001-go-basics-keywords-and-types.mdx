@@ -175,7 +175,7 @@ If you loop over a map with `for k, v := range scores`, Go randomizes the order 
 
 ## Hands-on: build and run your first Go module
 
-Let's put all four bricks together into a runnable round scorer.
+Let's put all four bricks together into a runnable round scorer. Want to test instantly without creating local files first? Paste `main.go` straight into the **[Go Playground (`go.dev/play`)](https://go.dev/play/)** and click **Run**!
 
 <Steps>
 
@@ -280,6 +280,37 @@ Reading a missing key from `map[string]int` returns `0` without error. The two-v
 
 <Think id="go-l1-teachback" prompt="Without looking back, explain: (1) how Go controls whether a symbol is visible outside its package, (2) why you always write `s = append(s, x)`, and (3) what `v, ok := m[k]` tells you that `v := m[k]` does not." revealLabel="Compare with a model answer">
 *Model answer:* (1) An uppercase first letter exports an identifier to other packages; lowercase keeps it package-private. (2) If appending exceeds the slice's capacity, `append` allocates a new backing array and returns a new slice header, so you must assign the result back. (3) `v, ok := m[k]` separates a missing key (`ok == false`) from a key present with a zero value (`ok == true`, `v == 0`).
+</Think>
+
+## Build it yourself (unguided challenge)
+
+<Think id="go-l1-challenge" prompt={'In a blank `main.go` (or on go.dev/play), write a program that starts with `scores := map[string]int{"Asha": 12, "Sita": 15, "Rohan": 15}` and prints the highest score and every player tied for first—sorted alphabetically using `slices.Sort`. Try writing it yourself before revealing!'} revealLabel="Show reference solution">
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+func main() {
+	scores := map[string]int{"Asha": 12, "Sita": 15, "Rohan": 15}
+	best := 0
+	for _, pts := range scores {
+		if pts > best {
+			best = pts
+		}
+	}
+	var winners []string
+	for name, pts := range scores {
+		if pts == best {
+			winners = append(winners, name)
+		}
+	}
+	slices.Sort(winners)
+	fmt.Printf("Top score: %d | Winners: %v\n", best, winners)
+}
+```
 </Think>
 
 **Next:** [Lesson 2: functions, structs, pointers and errors](../0002-functions-structs-pointers-errors/). Now that you have basic types and maps, let's model a real `Duel`, mutate it without accidental copies, and handle failures the Go way.

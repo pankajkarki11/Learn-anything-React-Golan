@@ -1,0 +1,293 @@
+---
+title: '16 · Full Production Wiring, Zero-Downtime Migrations & Going Live'
+description: Glue every module into one unified production Go repository using the run(ctx) composition root, run zero-downtime Expand-and-Contract database migrations, deploy behind automatic HTTPS with Caddy, and test every layer end-to-end.
+sidebar:
+  label: '16 · Full Wiring & Going Live'
+  order: 16
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min · The Final Glue">
+**One unified repo layout** → **The `run(ctx)` composition root in `cmd/api/main.go`** → **Zero-downtime Expand-and-Contract migrations** → **Going live with Caddy HTTPS, Managed Postgres & `govulncheck`**. Win: you'll see how every single package from Modules 1–15 wires together into one clean, deployable Go backend.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l16-recall-1" prompt="During graceful shutdown, why must `srv.Shutdown(ctx)` finish BEFORE you call `emailPool.Shutdown()` and `pool.Close()`?" revealLabel="Check">
+Because in-flight HTTP handlers may still be enqueuing jobs onto `emailPool` or running SQL queries on `pool`. Stopping HTTP traffic first ensures no active handler panics on a closed channel or fails on a closed DB pool.
+</Think>
+
+<Think id="goback-l16-recall-2" prompt="Why does setting `GOMEMLIMIT` to ~80–85% of your container's memory limit protect a deployed Go backend?" revealLabel="Check">
+It gives Go's Garbage Collector a soft ceiling so GC reclaims heap memory aggressively before Linux's OOM killer terminates your container during a traffic spike.
+</Think>
+
+## Brick 1 · One Unified Production Repository (No More Toy `main.go`s)
+
+Across Modules 1–15, you mastered each piece in isolation so you could focus on one concept at a time. In a real job—or your flagship **Wallet / TaskForge** portfolio project—everything lives cleanly inside **one** repository with strict one-way dependency arrows:
+
+```text
+wallet-api/
+├── cmd/
+│   └── api/
+│       └── main.go              # ONLY wiring: run(ctx) builds & shuts down all layers
+├── internal/
+│   ├── config/                  # Env vars loaded & validated once at startup
+│   ├── apperr/                  # Sentinel errors (ErrNotFound, ErrConflict, ValidationError)
+│   ├── domain/                  # Pure structs (Account, Transfer, User) — zero imports of HTTP/SQL
+│   ├── store/                   # PostgreSQL (pgxpool + sqlc generated queries + WithTx)
+│   ├── cache/                   # Redis cache-aside (non-ledger profiles, rate limits, Pub/Sub)
+│   ├── worker/                  # Bounded email pool + Outbox webhook relay
+│   ├── service/                 # Business logic (depends ONLY on small interfaces!)
+│   ├── middleware/              # RequestID → Recover → Logger → CORS → RateLimit → Auth
+│   └── handler/                 # HTTP routes, DecodeJSON, WriteProblem, SSE/WebSockets
+├── migrations/                  # Versioned goose / golang-migrate SQL files
+├── sqlc.yaml
+├── Dockerfile                   # ~15 MB multi-stage distroless non-root image
+├── Caddyfile                    # Automatic HTTPS reverse proxy in production
+├── docker-compose.yml           # Local Postgres + Redis + Migrations + API
+└── .github/workflows/ci.yml     # go vet + go test -race + golangci-lint + govulncheck
+```
+
+Notice the rule that keeps a 50,000-line Go codebase effortless to navigate: **`cmd/api/main.go` is the ONLY file that knows about concrete implementations.** Every package under `internal/` accepts small interfaces via constructor functions (`NewTransferService(store, workers)`).
+
+## Brick 2 · The Idiomatic `run(ctx)` Composition Root
+
+Never put `os.Exit(1)` or `log.Fatal` scattered across `main()`—`os.Exit` skips every `defer`! Instead, professional Go backends keep `main()` to 6 lines and put all wiring inside a testable **`run(ctx context.Context) error`** function:
+
+```go
+// cmd/api/main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx); err != nil {
+		slog.Error("fatal startup error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context) error {
+	// 1. Load & validate 12-factor config + JSON slog logger
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	slog.SetDefault(logger)
+
+	// 2. Connect infrastructure (LIFO defers close them LAST, after HTTP & workers drain!)
+	pool, err := store.NewPool(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("connect postgres: %w", err)
+	}
+	defer pool.Close()
+
+	rdb := cache.NewRedis(cfg.RedisURL)
+	defer rdb.Close()
+
+	// 3. Build repositories, background workers, and services (dependency injection)
+	repo := store.NewPostgresRepo(pool)
+	emailPool := worker.NewEmailPool(4, 64)
+	transferSvc := service.NewTransferService(repo, emailPool)
+	authSvc := service.NewAuthService(repo, cfg.JWTSecret)
+
+	// 4. Register routes + health probes
+	var ready atomic.Bool
+	ready.Store(true)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", handler.Liveness)
+	mux.HandleFunc("GET /readyz", handler.Readiness(&ready, pool))
+	handler.RegisterAuthRoutes(mux, authSvc)
+	handler.RegisterTransferRoutes(mux, transferSvc, middleware.Auth(cfg.JWTSecret))
+
+	// 5. Wrap in the Middleware Onion (outermost runs first!)
+	var root http.Handler = mux
+	root = middleware.RateLimit(cfg.RateLimit)(root)
+	root = middleware.CORS(cfg.AllowedOrigin)(root)
+	root = middleware.Logger(logger)(root)
+	root = middleware.Recover(root)
+	root = middleware.RequestID(root)
+
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           root,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	// 6. Start HTTP server and wait for SIGTERM or crash
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("api listening", "addr", srv.Addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+	}
+
+	// 7. Ordered zero-drop shutdown: Unready -> Drain HTTP -> Drain Workers -> defers close Redis/Postgres
+	logger.Info("shutting down gracefully")
+	ready.Store(false)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("http shutdown: %w", err)
+	}
+	emailPool.Shutdown() // Safe: zero HTTP handlers can enqueue now!
+	logger.Info("shutdown complete")
+	return nil
+}
+```
+
+Look how clean that lifecycle is: **startup order** is `Postgres/Redis → Services → Workers → HTTP Server`, and **shutdown order** is the exact reverse (`Unready → HTTP Server → Workers → Redis/Postgres via defer`)!
+
+## Brick 3 · Zero-Downtime Database Migrations (Expand-and-Contract)
+
+In production, you run 2+ Go containers behind a load balancer. During a rolling deploy, **Version 1 (old binary)** and **Version 2 (new binary)** both talk to the **exact same PostgreSQL database at the same time**!
+
+If you deploy a migration that runs `ALTER TABLE users RENAME COLUMN name TO full_name`, every running Version 1 pod immediately crashes with `ERROR: column "name" does not exist`!
+
+Instead, production teams use the **Expand-and-Contract** pattern across 3 safe deploys:
+
+<Stepper
+  caption="Step through renaming a column with ZERO downtime across rolling deploys"
+  steps={[
+    {
+      title: 'Deploy 1 (Expand): Add new nullable column + dual-write',
+      art: `Migration 1: ALTER TABLE users ADD COLUMN full_name TEXT;
+Go v2 code:  Writes to BOTH name AND full_name; reads COALESCE(full_name, name).`,
+      note: 'Old v1 pods keep reading/writing "name" happily with zero errors!',
+    },
+    {
+      title: 'Backfill: Copy old rows in batches + add NOT NULL',
+      art: `UPDATE users SET full_name = name WHERE full_name IS NULL; (in small batches!)
+Go v3 code:  Reads/writes ONLY full_name.`,
+      note: 'Once every row is backfilled and all v1 pods are gone, no code reads "name" anymore.',
+    },
+    {
+      title: 'Deploy 3 (Contract): Drop the old column safely',
+      art: `Migration 2: ALTER TABLE users DROP COLUMN name;`,
+      note: 'Zero failed requests, zero maintenance window, and safe rollbacks at every step!',
+    },
+  ]}
+/>
+
+Also remember: when creating an index on a large live Postgres table, always use **`CREATE INDEX CONCURRENTLY`** so Postgres does not lock writes while building the index!
+
+## Brick 4 · Going Live on the Internet (HTTPS, Managed Postgres & Security Gate)
+
+Moving your Go container from `localhost:8080` to `https://api.yourdomain.com` takes four concrete pieces:
+
+```mermaid
+flowchart LR
+    Browser["React App (HTTPS)"] -->|"DNS A Record"| Proxy["Caddy / Nginx<br/>Automatic Let's Encrypt TLS (:443)"]
+    Proxy -->|"HTTP :8080 (internal)"| Go["Go API Container<br/>GOMEMLIMIT=400MiB"]
+    Go -->|"TLS sslmode=require"| PG[("Managed PostgreSQL<br/>Neon / Supabase / RDS")]
+    Go -->|"TLS rediss://"| Redis[("Managed Redis<br/>Upstash / ElastiCache")]
+```
+
+1. **Automatic HTTPS with Caddy (4-line `Caddyfile`):** Never serve plain HTTP on the public internet, and don't wrestle with manual SSL renewals. **Caddy** provisions and renews free Let's Encrypt TLS certificates automatically:
+   ```text
+   api.yourdomain.com {
+       reverse_proxy api:8080
+   }
+   ```
+2. **Managed Database & Secrets:** Host PostgreSQL on a managed provider (Neon, Supabase, Railway, or AWS RDS) with `sslmode=require`, inject `DATABASE_URL` and `JWT_SECRET` as platform environment secrets (never commit `.env` to Git!), and set **`GOMEMLIMIT`** to ~80% of your container RAM.
+3. **Final Pre-Deploy Gate (run locally & in GitHub Actions):**
+   ```powershell
+   go fmt ./...
+   go vet ./...
+   go test -race -cover ./...
+   go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+   ```
+
+## Hands-on: End-to-End Verification Toolkit (Try Every Layer Live!)
+
+Use this live verification checklist on your unified **TaskForge** or **Wallet API** capstone—every external sandbox below is free and requires zero extra installs:
+
+<Steps>
+
+1. **Verify SQL queries & `EXPLAIN ANALYZE` in [DB Fiddle (`dbfiddle.uk`)](https://dbfiddle.uk/):** Paste your `migrations/*.sql` schema and check that every `WHERE` and `ORDER BY` hits a B-tree index instead of a `Seq Scan`.
+
+2. **Test every REST endpoint visually in [Hoppscotch (`hoppscotch.io`)](https://hoppscotch.io/):** Verify `201 Created`, `422` RFC 9457 Problem Details, `401`/`403`/`404` BOLA protection, `Idempotency-Key` replay, and `429` rate limiting.
+
+3. **Decode your live access JWT on [jwt.io](https://jwt.io/):** Confirm only non-secret claims (`sub`, `role`, `exp`) are inside the payload and that the signature verifies with your secret.
+
+4. **Receive a real Outbox webhook on [webhook.site](https://webhook.site/):** Point your worker relay at your live `webhook.site` URL and verify the `X-Signature` HMAC-SHA256 header and `X-Event-ID` arrive cleanly.
+
+5. **Run the security & race gate:** Execute `go test -race -cover ./...` and `go run golang.org/x/vuln/cmd/govulncheck@latest ./...`, then build your ~15 MB non-root Docker image.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why should `cmd/api/main.go` delegate startup and shutdown to a `run(ctx context.Context) error` function instead of calling `log.Fatal` or `os.Exit(1)` mid-function?"
+  options={[
+    '`os.Exit(1)` immediately terminates the process WITHOUT running deferred cleanups like `pool.Close()` or `rdb.Close()`',
+    'Go forbids calling `http.ListenAndServe` directly inside `func main()`',
+    '`run(ctx)` automatically compiles a smaller binary',
+  ]}
+  answer={0}
+>
+Returning an `error` from `run(ctx)` lets every `defer` execute cleanly before `main()` logs the error and exits with status `1`.
+</Quiz>
+
+<Quiz
+  question="Why can running `ALTER TABLE users RENAME COLUMN name TO full_name` directly during a rolling deployment cause production downtime?"
+  options={[
+    'PostgreSQL does not support renaming columns',
+    'Old v1 containers still running during the rollout execute queries referencing `name` and crash immediately; use Expand-and-Contract across rolling deploys instead',
+    'Renaming a column deletes all B-tree indexes permanently',
+  ]}
+  answer={1}
+>
+Because old and new Go binaries share the database simultaneously during a deploy, schema changes must stay backwards-compatible with the currently running version.
+</Quiz>
+
+<Quiz
+  question="What does `go run golang.org/x/vuln/cmd/govulncheck@latest ./...` check that `go vet` does not?"
+  options={[
+    'Code formatting and unused variables',
+    'Whether your module actually calls functions in third-party dependencies or the Go stdlib that have known published security vulnerabilities (CVEs)',
+    'Whether your SQL queries use parameterized `$1` placeholders',
+  ]}
+  answer={1}
+>
+`govulncheck` analyzes your actual call graph against the official Go Vulnerability Database, alerting you to reachable CVEs with minimal false positives.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l16-teachback" prompt="You're deploying your Go backend to production for real users tomorrow. Summarize: (1) how `run(ctx)` orders startup vs shutdown, (2) how you safely rename a column with zero downtime, and (3) what sits in front of your Go container to terminate HTTPS." revealLabel="Compare with a model answer">
+*Model answer:* (1) `run(ctx)` opens Postgres/Redis first (deferring `.Close()`), builds services and workers, then starts `http.Server`; on `SIGTERM`, it marks `/readyz` unready, drains HTTP via `srv.Shutdown`, drains background workers, and only then lets deferred `rdb.Close()` and `pool.Close()` run. (2) To rename a column with zero downtime, I use Expand-and-Contract: add the new column and dual-write, backfill existing rows and switch reads to the new column, then drop the old column in a later deploy. (3) A reverse proxy like Caddy (or Nginx / a cloud load balancer) terminates HTTPS/TLS on port 443 with automatic Let's Encrypt certificates and forwards traffic to the Go container over the private network on `:8080`.
+</Think>
+
+**You did it!** From installing Go on Day 0 to wiring, debugging, testing, profiling, securing, and deploying production Go backends—you now have the complete zero-to-mastery blueprint. Pick up the **[Capstone Checklist in Module 12](../12-docker-cicd-deployment-and-capstone/)**, build your unified repo end-to-end, and connect it to **[React: from scratch](../../../react/)**!

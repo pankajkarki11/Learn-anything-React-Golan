@@ -451,11 +451,19 @@ Let's build a runnable Go program that exercises all three bricks locally (using
    Call 1 misses the cache, retries through the two `503` responses, succeeds on attempt 3, and caches the JSON. Call 2 hits the cache immediately with 0 extra HTTP requests. `fake.png` is blocked as `text/html; charset=utf-8`, while `real.png` is allowed as `image/png` with all 9 bytes preserved because `io.MultiReader(bytes.NewReader(head[:n]), r)` prepends the sniffed bytes back onto the remainder of `r`.
    </Think>
 
-4. **Run it.**
+4. **Run it—then test `getWithRetry` against real live internet endpoints!**
 
    ```powershell
    go run .
    ```
+
+   <Aside type="tip" title="Try live public test endpoints (real timeouts & retries!)">
+   Want to see your Go `*http.Client` handle real internet latency, `503` retries, and `404` non-retries? Swap `srv.URL` in `main.go` with any of these live public URLs:
+   - `https://jsonplaceholder.typicode.com/users/1` — live `200 OK` JSON response
+   - `https://httpbin.org/delay/3` — sleeps 3 seconds (triggers your `2 * time.Second` client timeout!)
+   - `https://httpbin.org/status/503` — returns `503` every time (watch `getWithRetry` back off and stop after 3 attempts)
+   - `https://httpbin.org/status/404` — returns `404` (watch `getWithRetry` fail fast on attempt 1 without wasting retries!)
+   </Aside>
 
 </Steps>
 
@@ -501,6 +509,24 @@ Filenames and HTTP headers are completely attacker-controlled. `http.DetectConte
 
 <Think id="goback-l09-teachback" prompt="Explain in your own words: (1) why you should never cache a wallet balance for authorization decisions, and (2) why presigned S3/MinIO URLs scale better than proxying large uploads through Go." revealLabel="Compare with a model answer">
 *Model answer:* (1) A cache can lag behind writes; reading a stale balance during a withdrawal or transfer lets two concurrent requests spend money that isn't there. Money checks must read inside an ACID database transaction (`SELECT ... FOR UPDATE`). (2) Presigned URLs let Go validate permissions and issue a short-lived signed upload URL, after which the browser streams the large payload straight to object storage—saving Go's memory, CPU, and network bandwidth.
+</Think>
+
+## Build it yourself (unguided challenge)
+
+<Think id="goback-l09-challenge" prompt="Extend `getWithRetry` so that if an external API returns `429 Too Many Requests` with a `Retry-After: 2` header (in seconds), your client waits that exact number of seconds (respecting `ctx.Done()`) before retrying instead of using the default backoff." revealLabel="Show reference solution">
+```go
+// Inside the retry loop after checking resp.StatusCode == http.StatusTooManyRequests:
+if ra := resp.Header.Get("Retry-After"); ra != "" {
+	if secs, err := strconv.Atoi(ra); err == nil && secs > 0 && secs <= 10 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(secs) * time.Second):
+		}
+		continue
+	}
+}
+```
 </Think>
 
 **Next:** [Lesson 10: Testing, `httptest`, Benchmarks, Fuzzing & Testcontainers](../10-testing-mocking-benchmarks-and-fuzzing/). Let's learn how Go proves caching, retries, SQL transactions, and parsers actually hold up under fire.

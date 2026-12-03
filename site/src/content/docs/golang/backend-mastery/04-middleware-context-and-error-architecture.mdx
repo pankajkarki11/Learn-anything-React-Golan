@@ -393,4 +393,4 @@ If you attach one request's context to a shared service struct, unrelated reques
 *Model answer:* `RequestID` assigns an `X-Request-ID` into `r.Context()` and the response header, `Recover` arms `defer recover()`, `Logger` records the start time, and `CORS` sets origin headers. The handler passes `r.Context()` to `TaskService`, which returns a wrapped `apperr.ErrNotFound`. The handler calls `WriteError(w, r, err)`, which unwraps the error with `errors.Is(err, apperr.ErrNotFound)` and calls `WriteProblem` to return `404 Not Found` (`application/problem+json`). Finally, `Logger` captures status `404` and logs the request duration and `request_id` with `slog`.
 </Think>
 
-**Next:** [Module 5: SQL & PostgreSQL from Zero](../05-sql-and-postgresql-from-zero/)—leave in-memory maps behind and persist tasks in real PostgreSQL with `pgx/v5`, `sqlc`, connection pooling, and schema migrations!
+**Next:** [Module 4b: SQL & Relational Data Modeling from Zero](../04b-sql-relational-modeling-fundamentals/)—practice joins, foreign keys, aggregations, and SQL `NULL`s live in your browser before connecting Go to PostgreSQL in [Module 5](../05-sql-and-postgresql-from-zero/)!

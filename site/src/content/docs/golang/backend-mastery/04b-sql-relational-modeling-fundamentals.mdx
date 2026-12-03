@@ -1,0 +1,274 @@
+---
+title: '4b · SQL & Relational Data Modeling from Zero'
+description: Learn PostgreSQL SQL from zero before touching Go database drivers—tables, foreign keys (RESTRICT vs CASCADE), INNER vs LEFT JOIN, GROUP BY, many-to-many join tables, SQL NULLs in Go, and N+1 query bugs, with live DB Fiddle exercises.
+sidebar:
+  label: '4b · SQL & Data Modeling (Zero)'
+  order: 4.5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈35 min · Zero SQL assumed">
+**Tables & Foreign Keys (`RESTRICT` vs `CASCADE`)** → **`INNER JOIN` vs `LEFT JOIN` & `GROUP BY`** → **Many-to-many modeling & N+1 query bugs** → **Handling SQL `NULL` safely in Go**. Win: you'll paste a real schema into a live browser PostgreSQL playground and run joins, aggregations, and anti-N+1 queries with zero installation.
+</Aside>
+
+<Aside type="note" title="Try every query live in your browser (no Docker needed yet!)">
+Open **[DB Fiddle (`dbfiddle.uk`)](https://dbfiddle.uk/)**, select **PostgreSQL 16** (or **17**) from the top-left dropdown, paste the **Schema SQL** on the left and the **Query SQL** on the right, and click **Run** to see real PostgreSQL results instantly!
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l04b-recall-1" prompt="In Module 4, why do `internal/service` and `internal/store` return domain errors like `apperr.ErrNotFound` instead of HTTP status codes like `404`?" revealLabel="Check">
+Because business logic and database layers should stay decoupled from HTTP—making them reusable from CLI tools, workers, or gRPC while a single `WriteError` mapper in `internal/handler` translates domain errors into RFC 9457 HTTP responses.
+</Think>
+
+## Brick 1 · Tables, Primary Keys & Foreign Keys (`RESTRICT` vs `CASCADE`)
+
+Before writing a single line of `pgx` Go code in Module 5, you need to think in **relations**. Instead of cramming every user's tasks inside one giant JSON blob (where updating a user's name means updating 10,000 copies!), relational databases normalize data into linked tables:
+
+```mermaid
+erDiagram
+    USERS ||--o{ TASKS : owns
+    TASKS }o--o{ TAGS : "tagged via task_tags"
+    USERS {
+        bigint id PK
+        text email UK
+        text name
+    }
+    TASKS {
+        bigint id PK
+        bigint user_id FK
+        text title
+        text status
+        timestamptz completed_at "nullable"
+    }
+    TAGS {
+        bigint id PK
+        text name UK
+    }
+```
+
+When `tasks.user_id` references `users.id` via a **Foreign Key**, Postgres guarantees no task can ever point to a non-existent user. You also choose what happens if someone tries to `DELETE` a user who still owns tasks:
+
+- **`ON DELETE RESTRICT`** (default, safest for money/ledgers!): Postgres **refuses** to delete a user who still has accounts or ledger entries—so financial history can never be accidentally wiped.
+- **`ON DELETE CASCADE`**: Deleting a user automatically deletes all their child rows (e.g., deleting a `task` cascades and deletes its `task_tags` links).
+- **`ON DELETE SET NULL`**: Keeps the child row and sets `assignee_id = NULL` when a teammate leaves the company.
+
+## Brick 2 · `INNER JOIN`, `LEFT JOIN`, and `GROUP BY`
+
+Once data lives in two tables (`users` and `tasks`), you combine them in one fast database query using **`JOIN`**:
+
+- **`INNER JOIN`**: Returns **only** rows that have a match in *both* tables (users with zero tasks disappear!).
+- **`LEFT JOIN`**: Returns **all** rows from the left table (`users`), filling in `NULL` for the right table (`tasks`) when a user has zero tasks.
+
+```sql
+-- Count how many tasks EACH user owns (including users with 0 tasks!)
+SELECT
+    u.id,
+    u.name,
+    COUNT(t.id) AS task_count
+FROM users u
+LEFT JOIN tasks t ON t.user_id = u.id
+GROUP BY u.id, u.name
+ORDER BY task_count DESC;
+```
+
+Notice why we wrote `COUNT(t.id)` instead of `COUNT(*)`! With `LEFT JOIN`, a user with zero tasks still produces 1 row where `t.id` is `NULL`: `COUNT(*)` would wrongly count `1`, whereas `COUNT(t.id)` ignores `NULL` and accurately returns `0`!
+
+Use **`WHERE`** to filter rows *before* grouping, and **`HAVING`** to filter groups *after* `GROUP BY` (for example, `HAVING COUNT(t.id) >= 2`).
+
+## Brick 3 · Many-to-Many Join Tables & the Classic N+1 Query Bug
+
+One task can have many tags (`backend`, `urgent`), and one tag belongs to many tasks. In SQL, model many-to-many with a tiny **join table** using a composite primary key:
+
+```sql
+CREATE TABLE task_tags (
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    tag_id  BIGINT NOT NULL REFERENCES tags(id)  ON DELETE CASCADE,
+    PRIMARY KEY (task_id, tag_id)
+);
+```
+
+### The #1 Backend Performance Mistake: The N+1 Query Bug
+
+Suppose your Go endpoint `GET /api/v1/users` returns 100 users along with their task counts. Beginners routinely write:
+
+```text
+1 query:   SELECT id, name FROM users LIMIT 100;           (returns 100 users)
+100 loops: for each user -> SELECT COUNT(*) FROM tasks WHERE user_id = $1;
+Total = 1 + 100 = 101 round trips to PostgreSQL! (Slow!)
+```
+
+Instead, replace 101 round trips with **1 SQL query** using `LEFT JOIN ... GROUP BY` (above) or `WHERE user_id = ANY($1)` (batching all 100 IDs into one array lookup)!
+
+## Brick 4 · Handling SQL `NULL` Safely in Go
+
+In SQL, `NULL` means **"unknown / absent"**—not `""` and not `0`! Two huge surprises hit beginners:
+
+1. **In SQL, `WHERE completed_at = NULL` is ALWAYS false!** You must write **`IS NULL`** or **`IS NOT NULL`**.
+2. **In Go, scanning a SQL `NULL` into a plain `string` or `time.Time` fails with an error!** Because Go's `string` cannot be `nil`, you have three clean choices:
+   - **Pointer fields (`*time.Time`, `*string`)**: `pgx` scans SQL `NULL` directly into Go `nil`, and JSON serializes `nil` as `null` (or omits it with `omitempty`)!
+   - **`COALESCE(col, '')` in SQL**: replaces `NULL` with a default value right in the query when you always want a non-null string.
+   - **`pgtype.Text` / `sql.NullString`**: explicit `{String, Valid}` structs generated by `sqlc` when needed.
+
+<Stepper
+  caption="How a nullable PostgreSQL column maps cleanly to Go and JSON"
+  steps={[
+    {
+      title: '1. Postgres row has completed_at = NULL',
+      art: `id: 1 | title: "Learn SQL" | completed_at: NULL`,
+      note: 'Task is not finished yet, so completed_at is SQL NULL.',
+    },
+    {
+      title: '2. Go struct uses pointer field *time.Time',
+      art: `type Task struct {
+    ID          int64      ` + "`json:\"id\"`" + `
+    Title       string     ` + "`json:\"title\"`" + `
+    CompletedAt *time.Time ` + "`json:\"completed_at,omitempty\"`" + `
+}`,
+      note: 'pgx.Row.Scan(&t.ID, &t.Title, &t.CompletedAt) succeeds cleanly with t.CompletedAt == nil!',
+    },
+    {
+      title: '3. JSON output is clean for React',
+      art: `If NULL:     {"id":1,"title":"Learn SQL"}
+If finished: {"id":1,"title":"Learn SQL","completed_at":"2026-12-03T10:00:00Z"}`,
+      note: 'Zero scan panics, zero fake "0001-01-01" zero-time bugs in React!',
+    },
+  ]}
+/>
+
+## Hands-on: run real PostgreSQL joins & aggregations live in your browser
+
+No Docker or local Postgres install required for this warm-up!
+
+<Steps>
+
+1. **Open [DB Fiddle (`dbfiddle.uk`)](https://dbfiddle.uk/) and choose `PostgreSQL 16` (or `17`) in the top-left menu.**
+
+2. **Copy-paste this Schema into the LEFT box:**
+
+   ```sql
+   CREATE TABLE users (
+     id    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+     email TEXT NOT NULL UNIQUE,
+     name  TEXT NOT NULL
+   );
+
+   CREATE TABLE tasks (
+     id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+     user_id      BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+     title        TEXT NOT NULL,
+     completed_at TIMESTAMPTZ
+   );
+
+   CREATE TABLE tags (
+     id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+     name TEXT NOT NULL UNIQUE
+   );
+
+   CREATE TABLE task_tags (
+     task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     tag_id  BIGINT NOT NULL REFERENCES tags(id)  ON DELETE CASCADE,
+     PRIMARY KEY (task_id, tag_id)
+   );
+
+   INSERT INTO users (email, name) VALUES
+     ('asha@example.com', 'Asha'),
+     ('sita@example.com', 'Sita'),
+     ('rohan@example.com', 'Rohan');
+
+   INSERT INTO tasks (user_id, title, completed_at) VALUES
+     (1, 'Set up Go module', now()),
+     (1, 'Write SQL migrations', NULL),
+     (2, 'Build React form', NULL);
+
+   INSERT INTO tags (name) VALUES ('backend'), ('urgent');
+   INSERT INTO task_tags (task_id, tag_id) VALUES (1, 1), (2, 1), (2, 2);
+   ```
+
+3. **Copy-paste these 3 queries into the RIGHT box and click Run:**
+
+   ```sql
+   -- 1. LEFT JOIN + GROUP BY: shows Rohan with 0 tasks (not dropped!)
+   SELECT u.name, COUNT(t.id) AS total_tasks, COUNT(t.completed_at) AS done_tasks
+   FROM users u
+   LEFT JOIN tasks t ON t.user_id = u.id
+   GROUP BY u.id, u.name
+   ORDER BY total_tasks DESC, u.name;
+
+   -- 2. Find all unfinished tasks (must use IS NULL, never = NULL!)
+   SELECT id, title FROM tasks WHERE completed_at IS NULL;
+
+   -- 3. Many-to-many join: list tasks with their tag names aggregated in 1 query
+   SELECT t.title, COALESCE(STRING_AGG(g.name, ', ' ORDER BY g.name), '') AS tags
+   FROM tasks t
+   LEFT JOIN task_tags tt ON tt.task_id = t.id
+   LEFT JOIN tags g ON g.id = tt.tag_id
+   GROUP BY t.id, t.title
+   ORDER BY t.id;
+   ```
+
+4. **Predict and experiment!**
+
+   <Think id="goback-l04b-hands-on" prompt="What happens in DB Fiddle if you change `LEFT JOIN` to `INNER JOIN` in Query 1, AND what happens if you run `DELETE FROM users WHERE id = 1;`?" revealLabel="Check prediction">
+   Changing `LEFT JOIN` to `INNER JOIN` makes **Rohan disappear** completely because he has no matching rows in `tasks`. Running `DELETE FROM users WHERE id = 1;` fails with a **foreign key violation** because `tasks.user_id` uses `ON DELETE RESTRICT` and Asha still owns 2 tasks!
+   </Think>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="In `SELECT u.name, COUNT(t.id) FROM users u LEFT JOIN tasks t ON t.user_id = u.id GROUP BY u.id, u.name`, why use `COUNT(t.id)` instead of `COUNT(*)`?"
+  options={[
+    '`COUNT(*)` is a syntax error with `LEFT JOIN`',
+    'For a user with zero tasks, `LEFT JOIN` emits one row with `t.id = NULL`; `COUNT(*)` wrongly returns `1`, while `COUNT(t.id)` ignores `NULL` and returns `0`',
+    '`COUNT(t.id)` automatically filters out completed tasks',
+  ]}
+  answer={1}
+>
+`COUNT(column)` only counts non-`NULL` values, which is essential whenever you count child rows after a `LEFT JOIN`.
+</Quiz>
+
+<Quiz
+  question="What is an N+1 query bug in a Go backend?"
+  options={[
+    'Running 1 query to fetch N parent rows and then executing N separate queries inside a Go `for` loop to fetch each parent\'s child rows',
+    'Creating N+1 B-tree indexes on one table',
+    'Returning N+1 JSON fields in an HTTP response',
+  ]}
+  answer={0}
+>
+Executing a database query inside a loop turns one endpoint into hundreds of network round trips. Fix it with a single `JOIN` or a batched `WHERE parent_id = ANY($1)` query.
+</Quiz>
+
+<Quiz
+  question="In PostgreSQL, a `tasks.completed_at` column allows `NULL`. What is the cleanest Go struct field type to scan it with `pgx` without scan errors?"
+  options={[
+    '`time.Time`',
+    '`*time.Time` (a pointer, which becomes `nil` when SQL returns `NULL`)',
+    '`string`',
+  ]}
+  answer={1}
+>
+Scanning SQL `NULL` into a plain `time.Time` fails. Using `*time.Time` (or `pgtype.Timestamptz`) maps SQL `NULL` directly to Go `nil`.
+</Quiz>
+
+## Build it yourself (unguided challenge)
+
+<Think id="goback-l04b-challenge" prompt="In DB Fiddle, write a single SQL query that returns only users who have at least 1 **unfinished** task (`completed_at IS NULL`), showing their `name` and `unfinished_count`." revealLabel="Show reference SQL">
+```sql
+SELECT u.name, COUNT(t.id) AS unfinished_count
+FROM users u
+INNER JOIN tasks t ON t.user_id = u.id
+WHERE t.completed_at IS NULL
+GROUP BY u.id, u.name
+HAVING COUNT(t.id) >= 1
+ORDER BY unfinished_count DESC;
+```
+</Think>
+
+**Next:** [Module 5: SQL & PostgreSQL (`database/sql`, `pgx` & `sqlc`)](../05-sql-and-postgresql-from-zero/). Now that you speak real SQL fluently, let's connect Go to PostgreSQL with `pgxpool`, B-tree indexes, `EXPLAIN ANALYZE`, migrations, and `sqlc`!

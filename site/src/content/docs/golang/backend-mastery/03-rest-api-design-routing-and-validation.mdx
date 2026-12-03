@@ -150,6 +150,21 @@ Never return an unbounded `SELECT * FROM tasks` list—100,000 rows will freeze 
 | **Offset** | `?page=3&limit=20` (`OFFSET 40 LIMIT 20`) | Easy jump to page 7 in admin tables | Slow on deep pages (`OFFSET 500000` scans & discards 500k rows); rows shift/duplicate if new items arrive |
 | **Cursor (Keyset)** | `?cursor=2026-12-01T10:00Z_tsk_99&limit=20` | Fast `O(log N)` index seek at any depth; stable in infinite-scroll feeds | Cannot jump directly to arbitrary "Page 42" |
 
+### Two Everyday Go API Gotchas: `PATCH` Pointer DTOs & `time` Formatting
+
+1. **Partial Updates (`PATCH`) with pointer fields:** Suppose a client sends `PATCH /api/v1/tasks/tsk_1` with `{"done": false}` vs `{"title": "Rename only"}`. If your request struct uses plain `Done bool`, both payloads produce `req.Done == false`—you can't tell whether the user explicitly sent `false` or omitted `"done"`! Use **pointer fields** for `PATCH` DTOs:
+   ```go
+   type UpdateTaskRequest struct {
+   	Title *string `json:"title"` // nil = omitted, non-nil = update to *req.Title
+   	Done  *bool   `json:"done"`  // nil = omitted, non-nil = update to *req.Done
+   }
+   ```
+2. **Go's `time` package layout & UTC rule:** Always store and serialize timestamps in **UTC** (`time.Now().UTC()`, which `encoding/json` formats as RFC 3339 automatically). When formatting custom dates, Go does **not** use `YYYY-MM-DD`—it uses one magic reference timestamp: **`Mon Jan 2 15:04:05 MST 2006`** (so `t.Format("2006-01-02")` formats a date as `2026-12-03`). Also always `defer ticker.Stop()` whenever you create a `time.NewTicker`!
+
+<Aside type="tip" title="Try live HTTP requests right now">
+Want to inspect real REST responses visually or test `PATCH`/`POST` headers in your browser? Open **[Hoppscotch (`hoppscotch.io`)](https://hoppscotch.io/)** and send requests to **[JSONPlaceholder (`https://jsonplaceholder.typicode.com/todos/1`)](https://jsonplaceholder.typicode.com/todos/1)** or **[httpbin.org (`https://httpbin.org/anything`)](https://httpbin.org/anything)** (which echoes back your exact method, headers, and JSON body!).
+</Aside>
+
 > 📖 **Primary source:** [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457).
 
 ## Hands-on: build a strict `POST /api/v1/tasks` endpoint
@@ -408,6 +423,60 @@ Deep `OFFSET` values get linearly slower as tables grow and can duplicate/skip i
 
 <Think id="goback-l03-teachback" prompt="Explain why Go 1.22+ `http.ServeMux` reduced the need for third-party routers for simple APIs, when Chi or Gin still helps, and how `DecodeJSON` + RFC 9457 Problem Details work together in a handler." revealLabel="Compare with a model answer">
 *Model answer:* Go 1.22+ added HTTP method matching (`"POST /api/v1/tasks"`) and path parameters (`r.PathValue("id")`) directly to `http.ServeMux`, which covers most standard REST APIs with zero dependencies. Chi adds clean route grouping and per-group stdlib middleware, while Gin offers a framework-centric `*gin.Context` API if a team prefers it. In handlers, `DecodeJSON` protects against oversized payloads (`MaxBytesReader`), misspelled fields (`DisallowUnknownFields`), and trailing JSON, while RFC 9457 `application/problem+json` returns consistent, machine-readable per-field error responses for React to display.
+</Think>
+
+## Build it yourself (unguided challenge)
+
+<Think id="goback-l03-challenge" prompt="Add `PATCH /api/v1/tasks/{id}` to `TaskHandler` using pointer fields (`Title *string`, `Priority *string`) so callers can update *only* `title` without overwriting `priority` (or vice versa). Return `404` if the task is missing and `422` if a provided field fails validation." revealLabel="Show reference solution">
+```go
+type PatchTaskRequest struct {
+	Title    *string `json:"title"`
+	Priority *string `json:"priority"`
+}
+
+func (h *TaskHandler) Patch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req PatchTaskRequest
+	if err := DecodeJSON(w, r, &req, 1<<20); err != nil {
+		WriteProblem(w, r, ProblemDetail{Title: "Bad Request", Status: http.StatusBadRequest, Detail: err.Error()})
+		return
+	}
+	errs := map[string]string{}
+	if req.Title != nil {
+		if t := strings.TrimSpace(*req.Title); len(t) < 3 || len(t) > 120 {
+			errs["title"] = "must be between 3 and 120 characters"
+		}
+	}
+	if req.Priority != nil {
+		switch *req.Priority {
+		case "low", "medium", "high":
+		default:
+			errs["priority"] = "must be one of: low, medium, high"
+		}
+	}
+	if len(errs) > 0 {
+		WriteProblem(w, r, ProblemDetail{Title: "Validation Failed", Status: http.StatusUnprocessableEntity, Detail: "Invalid fields", Errors: errs})
+		return
+	}
+	h.mu.Lock()
+	task, ok := h.tasks[id]
+	if ok {
+		if req.Title != nil {
+			task.Title = strings.TrimSpace(*req.Title)
+		}
+		if req.Priority != nil {
+			task.Priority = *req.Priority
+		}
+		h.tasks[id] = task
+	}
+	h.mu.Unlock()
+	if !ok {
+		WriteProblem(w, r, ProblemDetail{Title: "Not Found", Status: http.StatusNotFound, Detail: "Task not found"})
+		return
+	}
+	WriteJSON(w, http.StatusOK, task)
+}
+```
 </Think>
 
 **Next:** [Module 4: Middleware, Context & Error Architecture](../04-middleware-context-and-error-architecture/)—build an onion middleware stack (Request ID, panic recovery, structured logs, CORS, auth), master `context.Context` deadlines, and unify all handler errors through a central `writeError` mapper.

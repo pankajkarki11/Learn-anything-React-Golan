@@ -345,4 +345,40 @@ Go interfaces are satisfied implicitly by method sets. Neither `store` nor `Memo
 *Model answer:* (1) Because interfaces are implicit, a consumer like `playRound` can declare the exact small `DuelRepo` interface it needs without coupling `store` to it, making swapping in a fake test repo effortless. (2) Table-driven tests describe each scenario as data in a slice of structs and run one shared assertion loop via `t.Run(tc.name, ...)`, keeping test cases compact, readable, and individually runnable by subtest name.
 </Think>
 
+## Build it yourself (unguided challenge)
+
+<Think id="go-l3-challenge" prompt="Add `Delete(id string) error` to `MemoryStore` (returning `ErrNotFound` if the ID isn't in `m.duels`, otherwise deleting it and returning `nil`), then write a table-driven `TestMemoryStoreDelete` in `internal/store/memory_test.go` covering both existing and missing IDs." revealLabel="Show reference solution">
+```go
+// In internal/store/memory.go
+func (m *MemoryStore) Delete(id string) error {
+	if _, ok := m.duels[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.duels, id)
+	return nil
+}
+
+// In internal/store/memory_test.go
+func TestMemoryStoreDelete(t *testing.T) {
+	tests := []struct {
+		name    string
+		id      string
+		wantErr error
+	}{
+		{name: "deletes existing duel", id: "d1", wantErr: nil},
+		{name: "missing duel returns ErrNotFound", id: "d99", wantErr: store.ErrNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := store.NewMemoryStore()
+			_ = m.Save(domain.NewDuel("d1", 56))
+			if err := m.Delete(tc.id); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Delete(%q) = %v, want %v", tc.id, err, tc.wantErr)
+			}
+		})
+	}
+}
+```
+</Think>
+
 **Next:** [Lesson 4: building an HTTP JSON API with `net/http`](../0004-http-server-and-json-api/). Now let's turn our `DuelRepo` into a real HTTP server that React and `curl` can call.

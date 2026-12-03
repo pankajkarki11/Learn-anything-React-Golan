@@ -47,29 +47,32 @@ Go is the language that powers both the **Maths Duel** backend and the **digital
 
 | Lesson | You'll learn | You'll run |
 |---|---|---|
+| **0 · Setup & debugging** | Go install, VS Code `gopls`, Delve (`dlv`) breakpoints, `curl.exe`, live browser playgrounds | hit a live public API & step through a breakpoint |
 | **1 · Basics & types** | `package main`, `go mod init`, `:=`, zero values, `for`, slices, maps | a CLI round scorer with a map lookup |
 | **2 · Structs, pointers & errors** | multiple returns, `error` values, structs + JSON tags, `&`/`*`, `defer` | a `Duel` struct mutating safely via pointer receivers |
 | **3 · Interfaces & testing** | implicit interfaces, `io.Reader`/`Writer`, `cmd/` + `internal/`, `testing` | table-driven tests with `go test -v ./...` |
 | **4 · `net/http` JSON API** | `http.Handler`, Go 1.22+ `ServeMux`, `encoding/json`, middleware | an HTTP API tested live with `curl` |
 | **5 · Concurrency** | goroutines, data races, `sync.RWMutex`, channels, `context`, graceful shutdown | a race caught and fixed with `go test -race` |
 | **6 · Embedding React & shipping** | `//go:embed all:dist`, SPA fallback, cross-compiling, multi-stage Docker | a single binary serving both React and `/api/` |
-| **Go Backend Mastery (15 modules)** | REST design, middleware, `context`, PostgreSQL (`pgx`, `sqlc`, migrations), ACID, JWT/RBAC, worker pools, Redis, `httptest`/Testcontainers/fuzzing, `slog`/`pprof`, Docker/CI, SSE/WebSockets, Outbox/Webhooks, gRPC & Go runtime internals | complete **Basic → Production Mastery** Go Backend Developer track |
+| **Go Backend Mastery (17 modules)** | REST design, middleware, `context`, SQL from zero + PostgreSQL (`pgx`, `sqlc`, migrations), ACID, JWT/RBAC/CSRF, worker pools, Redis, `httptest`/Testcontainers/fuzzing, `slog`/`pprof`, Docker/CI, SSE/WebSockets, Outbox/Webhooks, gRPC & runtime internals, full wiring & HTTPS deploy | complete **Basic → Production Mastery** Go Backend Developer track |
 
 ## Lessons
 
 Every concept, what it rests on, and when it's taught: **[the knowledge map](./map/)**.
 
+0. [Setup, tooling, debugging & live playgrounds](./0000-setup-tooling-and-debugging/)
 1. [Packages, variables, types and loops](./0001-go-basics-keywords-and-types/)
 2. [Functions, structs, pointers and errors](./0002-functions-structs-pointers-errors/)
 3. [Interfaces, packages and testing](./0003-interfaces-packages-and-testing/)
 4. [Building an HTTP JSON API with `net/http`](./0004-http-server-and-json-api/)
 5. [Concurrency: goroutines, channels and mutexes](./0005-concurrency-goroutines-channels-mutex/)
 6. [Embedding React in Go and building binaries](./0006-embedding-react-and-shipping/)
-7. **[Go Backend Mastery: Zero to Pro (15-module track)](./backend-mastery/)** — everything you need to go from zero backend knowledge to Go backend mastery:
+7. **[Go Backend Mastery: Zero to Pro (17-module track)](./backend-mastery/)** — everything you need to go from zero backend knowledge to Go backend mastery:
    - [1 · How Backends Work & Go Project Setup](./backend-mastery/01-how-the-backend-works-and-project-setup/)
    - [2 · Generics, Embedding & Idiomatic Go](./backend-mastery/02-generics-composition-and-idiomatic-go/)
    - [3 · REST API Design, Routing & Validation](./backend-mastery/03-rest-api-design-routing-and-validation/)
    - [4 · Middleware, Context & Error Architecture](./backend-mastery/04-middleware-context-and-error-architecture/)
+   - [4b · SQL & Relational Data Modeling from Zero](./backend-mastery/04b-sql-relational-modeling-fundamentals/)
    - [5 · SQL & PostgreSQL (`database/sql`, `pgx` & `sqlc`)](./backend-mastery/05-sql-and-postgresql-from-zero/)
    - [6 · Transactions, ACID & Concurrency in Postgres](./backend-mastery/06-transactions-acid-and-data-integrity/)
    - [7 · Authentication, Passwords, JWT & RBAC](./backend-mastery/07-authentication-passwords-jwt-and-rbac/)
@@ -81,5 +84,6 @@ Every concept, what it rests on, and when it's taught: **[the knowledge map](./m
    - [13 · Real-Time Go: SSE, WebSockets & Live Hubs](./backend-mastery/13-realtime-sse-websockets-and-hubs/)
    - [14 · Async Architecture: Queues, Outbox & Webhooks](./backend-mastery/14-async-queues-outbox-and-webhooks/)
    - [15 · gRPC, Protocol Buffers & Go Runtime Internals](./backend-mastery/15-grpc-protobuf-and-go-runtime-internals/)
+   - [16 · Full Production Wiring, Zero-Downtime Migrations & Going Live](./backend-mastery/16-full-production-wiring-and-going-live/)
 
 **Ready to practice or go deeper?** Continue into **[Go Backend Mastery (Zero to Pro)](./backend-mastery/)** or build the live duel game in **[Maths Lesson 1: Why the game needs a server](../../maths/0001-what-is-a-server/)**.

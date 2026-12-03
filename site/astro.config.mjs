@@ -98,6 +98,7 @@ export default defineConfig({
           items: [
             { label: 'Start here', slug: 'golang' },
             { label: 'The knowledge map', slug: 'golang/map' },
+            { label: '0 · Setup, debugging & playgrounds', slug: 'golang/0000-setup-tooling-and-debugging' },
             { label: '1 · Basics, variables & loops', slug: 'golang/0001-go-basics-keywords-and-types' },
             { label: '2 · Functions, structs & errors', slug: 'golang/0002-functions-structs-pointers-errors' },
             { label: '3 · Interfaces, packages & tests', slug: 'golang/0003-interfaces-packages-and-testing' },

@@ -171,6 +171,8 @@ func recordAttempt(player string) {
 
 ## Hands-on: build a pointer-safe `Duel` with wrapped errors
 
+*(Tip: you can run this locally with `go run .` or paste it directly into **[Go Playground (`go.dev/play`)](https://go.dev/play/)** to see the exact JSON and `defer` output immediately.)*
+
 <Steps>
 
 1. **Create a new folder or replace `main.go`** with the complete `Duel` example below.
@@ -305,6 +307,27 @@ Go pushes `defer` calls onto a per-function stack, so they execute in Last-In, F
 
 <Think id="go-l2-teachback" prompt={'Explain in 3–4 sentences why Go passes *Duel to mutating methods instead of Duel, and why a struct field tagged json:"score" still won\'t serialize if the field name starts with a lowercase letter.'} revealLabel="Compare with a model answer">
 *Model answer:* Go passes values by copy, so a value receiver `(d Duel)` only edits a temporary copy that disappears when the method returns. A pointer receiver `(d *Duel)` passes the struct's address so changes apply to the original `Duel`. For JSON, `encoding/json` lives in another package, so Go's visibility rule blocks it from reading lowercase (unexported) struct fields regardless of their `json` tag—exported fields must start with an uppercase letter.
+</Think>
+
+## Build it yourself (unguided challenge)
+
+<Think id="go-l2-challenge" prompt="Extend `Duel` with: (1) a sentinel error `ErrPlayerNotFound`, (2) a method `(d *Duel) ScoreOf(player string) (int, error)` that uses comma-ok to return `ErrPlayerNotFound` if the player hasn't scored yet, and (3) a `(d *Duel) Reset()` method that resets `Round` to `1` and clears `Scores`." revealLabel="Show reference solution">
+```go
+var ErrPlayerNotFound = errors.New("player not found")
+
+func (d *Duel) ScoreOf(player string) (int, error) {
+	pts, ok := d.Scores[player]
+	if !ok {
+		return 0, fmt.Errorf("player %q: %w", player, ErrPlayerNotFound)
+	}
+	return pts, nil
+}
+
+func (d *Duel) Reset() {
+	d.Round = 1
+	d.Scores = make(map[string]int)
+}
+```
 </Think>
 
 **Next:** [Lesson 3: interfaces, packages and testing](../0003-interfaces-packages-and-testing/). Let's decouple our code with implicit interfaces, organize files into `cmd/` and `internal/`, and write table-driven tests.

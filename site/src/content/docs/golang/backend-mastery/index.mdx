@@ -9,7 +9,7 @@ sidebar:
 import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="Zero backend experience assumed">
-If you have only ever built React components—or only written small CLI scripts—and wondered *what actually happens on a server* after a browser clicks **Save**, this 15-module track explains every piece from scratch in plain Go—all the way from basic HTTP to production systems and Go runtime internals.
+If you have only ever built React components—or only written small CLI scripts—and wondered *what actually happens on a server* after a browser clicks **Save**, this 17-module track explains every piece from scratch in plain Go—all the way from basic HTTP and SQL joins to production wiring, automatic HTTPS, and Go runtime internals.
 </Aside>
 
 ## What does a backend server actually do?
@@ -76,26 +76,28 @@ Go's official documentation is famously concise and authoritative. Bookmark thes
 | [go.dev/doc/tutorial/web-service-gin](https://go.dev/doc/tutorial/web-service-gin) | Official REST service walkthrough (and when stdlib `ServeMux` is enough) | Module 3 |
 | [go.dev/doc/tutorial/database-access](https://go.dev/doc/tutorial/database-access) & [`pkg.go.dev/net/http`](https://pkg.go.dev/net/http) | SQL querying patterns and the full `net/http` standard library API | Modules 3–6 |
 
-## The 15-module curriculum
+## The 17-module curriculum
 
-Work through the modules in order. Modules 1–12 take you from zero backend knowledge to a job-ready Go Backend Developer; Modules 13–15 push you into true Go & distributed-systems mastery (real-time streaming, durable queues/outbox, gRPC, and Go runtime internals).
+Work through the modules in order. Modules 1–12 (including 4b for pure SQL foundations) take you from zero backend knowledge to a job-ready Go Backend Developer; Modules 13–16 push you into true Go & distributed-systems mastery (real-time streaming, durable queues/outbox, gRPC, Go runtime internals, and full production wiring/deployment).
 
 | # | Module | Core skills you master |
 |---|---|---|
 | 1 | [1 · How Backends Work & Go Project Setup](./01-how-the-backend-works-and-project-setup/) | Browser-to-Postgres request lifecycle, `go.mod`/`go.sum`, `cmd/` + `internal/` layout, `go vet`, `golangci-lint`, `Makefile` |
 | 2 | [2 · Generics, Embedding & Idiomatic Go](./02-generics-composition-and-idiomatic-go/) | `Page[T any]`, struct embedding, small interfaces, functional options, `io.Reader`/`Writer`, slice & typed-nil traps |
-| 3 | [3 · REST API Design, Routing & Validation](./03-rest-api-design-routing-and-validation/) | REST methods & status codes, Go 1.22+ `ServeMux` vs Chi/Gin, safe JSON decoding, RFC 9457 Problem Details, pagination |
+| 3 | [3 · REST API Design, Routing & Validation](./03-rest-api-design-routing-and-validation/) | REST methods & status codes, Go 1.22+ `ServeMux` vs Chi/Gin, safe JSON decoding, `PATCH` pointer DTOs, `time` rules, RFC 9457, pagination |
 | 4 | [4 · Middleware, Context & Error Architecture](./04-middleware-context-and-error-architecture/) | Onion middleware stack, `context.Context` timeouts & values, sentinel/wrapped errors, central `writeError` mapper |
-| 5 | [5 · SQL & PostgreSQL from Zero](./05-sql-and-postgresql-from-zero/) | Relational tables, joins, indexes, `database/sql` pooling, `pgx/v5`, `sqlc`, schema migrations |
+| 4b | [4b · SQL & Relational Data Modeling from Zero](./04b-sql-relational-modeling-fundamentals/) | Tables, foreign keys (`RESTRICT`/`CASCADE`), `INNER`/`LEFT JOIN`, `GROUP BY`, many-to-many, N+1 bugs, SQL `NULL` in Go (live DB Fiddle!) |
+| 5 | [5 · SQL & PostgreSQL from Zero](./05-sql-and-postgresql-from-zero/) | Constraints, B-tree indexes, `EXPLAIN ANALYZE`, `database/sql`, `pgx/v5`, `goose` migrations, `sqlc generate` |
 | 6 | [6 · Transactions, ACID & Concurrency in Postgres](./06-transactions-acid-and-data-integrity/) | `BEGIN`/`COMMIT`/`ROLLBACK`, isolation levels, `SELECT ... FOR UPDATE`, optimistic locking, idempotency keys |
-| 7 | [7 · Authentication, Passwords, JWT & RBAC](./07-authentication-passwords-jwt-and-rbac/) | Argon2id password hashing, access + refresh tokens, HMAC/RSA JWTs, RBAC middleware, security headers |
+| 7 | [7 · Authentication, Passwords, JWT & RBAC](./07-authentication-passwords-jwt-and-rbac/) | Argon2id password hashing, access + refresh tokens (`jwt.io`), RBAC/BOLA, cookie CSRF defense, `govulncheck` |
 | 8 | [8 · Concurrency Patterns & Background Workers](./08-concurrency-patterns-and-background-workers/) | Worker pools, `errgroup`, bounded semaphores, token-bucket rate limiting, graceful shutdown |
-| 9 | [9 · Caching (Redis), File Uploads & External APIs](./09-caching-redis-files-and-external-apis/) | Cache-aside with Redis, stampede prevention, streaming `multipart` uploads, resilient `http.Client` retries & circuit breakers |
+| 9 | [9 · Caching (Redis), File Uploads & External APIs](./09-caching-redis-files-and-external-apis/) | Cache-aside with Redis, stampede prevention, streaming `multipart` uploads, resilient `http.Client` retries (live `httpbin.org` tests!) |
 | 10 | [10 · Testing, Mocking, Benchmarks & Fuzzing](./10-testing-mocking-benchmarks-and-fuzzing/) | `httptest`, interface fakes, `go test -race`, `b.Loop()`/`testing.B` benchmarks, `go test -fuzz`, Testcontainers with real Postgres |
 | 11 | [11 · Logging, Metrics, Profiling & Production Ops](./11-logging-metrics-profiling-and-production-ops/) | Structured `log/slog`, Prometheus RED metrics, `net/http/pprof` CPU/heap profiles, `/healthz` vs `/readyz` |
 | 12 | [12 · Docker, CI/CD, Deployment & Capstone](./12-docker-cicd-deployment-and-capstone/) | Multi-stage scratch/distroless Dockerfiles, GitHub Actions CI, zero-downtime rollout, full **TaskForge API** capstone |
 | 13 | [13 · Real-Time Go: SSE, WebSockets & Live Hubs](./13-realtime-sse-websockets-and-hubs/) | Polling vs SSE vs WebSockets, `http.ResponseController`, `coder/websocket`, non-blocking Hubs, heartbeats, Redis Pub/Sub scaling |
-| 14 | [14 · Async Architecture: Queues, Outbox & Webhooks](./14-async-queues-outbox-and-webhooks/) | Durable queues (`FOR UPDATE SKIP LOCKED`, Redis Streams, RabbitMQ, Kafka), Transactional Outbox, DLQs, idempotent consumers, HMAC-SHA256 webhooks |
+| 14 | [14 · Async Architecture: Queues, Outbox & Webhooks](./14-async-queues-outbox-and-webhooks/) | Durable queues (`FOR UPDATE SKIP LOCKED`, Redis Streams, RabbitMQ, Kafka), Transactional Outbox, DLQs, idempotent consumers, HMAC-SHA256 webhooks (`webhook.site`) |
 | 15 | [15 · gRPC, Protocol Buffers & Go Runtime Internals](./15-grpc-protobuf-and-go-runtime-internals/) | OpenAPI vs gRPC/Protobuf, GMP goroutine scheduler, escape analysis (`-gcflags="-m"`), `GOGC`/`GOMEMLIMIT`, `strings.Builder` & `sync.Pool` |
+| 16 | [16 · Full Production Wiring, Zero-Downtime Migrations & Going Live](./16-full-production-wiring-and-going-live/) | Unified repo architecture, `run(ctx)` composition root, Expand-and-Contract zero-downtime migrations, Caddy automatic HTTPS, managed Postgres & `govulncheck` |
 
 **Ready to start?** Jump into [Module 1: How Backends Work & Go Project Setup](./01-how-the-backend-works-and-project-setup/).

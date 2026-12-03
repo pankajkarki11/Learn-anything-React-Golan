@@ -255,6 +255,10 @@ Let's run a self-contained Go demo that simulates an atomic Outbox relay (with a
    go run .
    ```
 
+4. **Try sending your signed webhook to a REAL live browser URL ([webhook.site](https://webhook.site/)).**
+
+   Open **[webhook.site](https://webhook.site/)**, copy your unique live URL (e.g. `https://webhook.site/xxxxxxxx-xxxx-...`), and replace `receiver.URL` with it in `deliver`. Re-run `go run .` and watch your browser tab update live with your Go server's exact `X-Event-ID`, `X-Timestamp`, `X-Signature` HMAC-SHA256 header, and JSON body!
+
 </Steps>
 
 ## Check yourself
@@ -299,6 +303,28 @@ HMAC signs the exact transmitted bytes; verifying on raw bytes plus a ±5 minute
 
 <Think id="goback-l14-teachback" prompt="Walk through how a wallet transfer safely triggers an external partner webhook without dual-write bugs, duplicate deliveries, or forged webhook calls." revealLabel="Compare with a model answer">
 *Model answer:* Inside one `WithTx` Postgres transaction, Go updates both account balances, inserts the transfer row, and inserts a row into `outbox_events`. A background relay polls uncommitted rows with `SELECT ... FOR UPDATE SKIP LOCKED`, signs `timestamp + "." + rawBody` with HMAC-SHA256, sends the webhook with bounded retries (moving poison pills to a DLQ after max attempts), and marks `published_at`. On the receiving side, the server verifies the raw-body HMAC with `crypto/subtle.ConstantTimeCompare`, rejects stale timestamps, and deduplicates by `X-Event-ID` so at-least-once retries never execute twice.
+</Think>
+
+## Build it yourself (unguided challenge)
+
+<Think id="goback-l14-challenge" prompt="Add a simple retry + Dead-Letter Queue (DLQ) loop around `deliver(ev, false)`: try up to 3 times if the receiver returns `5xx` or network error, increment `ev.Attempts`, mark `ev.Published = true` on `2xx`, and mark `ev.Dead = true` (DLQ) if all 3 attempts fail." revealLabel="Show reference solution">
+```go
+func deliverWithDLQ(ev *OutboxEvent, send func(*OutboxEvent) int) {
+	const maxAttempts = 3
+	for ev.Attempts < maxAttempts {
+		ev.Attempts++
+		code := send(ev)
+		if code >= 200 && code < 300 {
+			ev.Published = true
+			return
+		}
+		if code >= 400 && code < 500 {
+			break // Permanent client error: move straight to DLQ
+		}
+	}
+	ev.Dead = true
+}
+```
 </Think>
 
 **Next:** [Module 15: gRPC, Protocol Buffers & Go Runtime Internals](../15-grpc-protobuf-and-go-runtime-internals/). Complete your journey to Go mastery by learning service-to-service gRPC and how Go's GMP scheduler, escape analysis, and Garbage Collector actually work under the hood.
