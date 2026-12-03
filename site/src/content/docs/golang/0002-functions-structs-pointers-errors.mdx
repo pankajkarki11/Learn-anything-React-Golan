@@ -69,6 +69,17 @@ if errors.Is(err, ErrWrongAnswer) {
 }
 ```
 
+Two other function essentials you'll see across Go backends:
+
+- **Functions are values (closures).** You can pass a function as an argument or return a function that "remembers" variables from its outer scope—that's how Go HTTP middleware and functional options work:
+  ```go
+  makeAdder := func(bonus int) func(int) int {
+  	return func(score int) int { return score + bonus }
+  }
+  addFive := makeAdder(5) // addFive(10) == 15
+  ```
+- **Return `error`, don't `panic`.** Go does have a built-in `panic(v)` that immediately unwinds the stack and crashes the program (unless caught by `recover()`). Reserve `panic` only for truly impossible programmer bugs or broken startup invariants—never for invalid user input or network errors.
+
 > 📖 **Primary source:** [Go standard library: `errors`](https://pkg.go.dev/errors) and [Effective Go: Errors](https://go.dev/doc/effective_go#errors).
 
 ## Brick 2 · Structs and JSON tags
@@ -83,12 +94,13 @@ type AnswerRequest struct {
 
 type Duel struct {
 	ID      string         `json:"id"`
-	Answer  int            `json:"-"`      // "-" keeps the secret answer out of JSON!
-	Scores  map[string]int `json:"scores"` // exported so encoding/json can read it
+	Answer  int            `json:"-"`                // "-" keeps the secret answer out of JSON!
+	Winner  string         `json:"winner,omitempty"` // omitted from JSON while empty ("")
+	Scores  map[string]int `json:"scores"`           // exported so encoding/json can read it
 }
 ```
 
-Notice why `Scores` and `ID` start with uppercase letters: `encoding/json` lives in another package, so it can only inspect **exported** struct fields. The tag `` `json:"scores"` `` tells it to emit lowercase `"scores"` in the JSON payload. And `` `json:"-"` `` guarantees the server never leaks the answer key in an HTTP response!
+Notice why `Scores` and `ID` start with uppercase letters: `encoding/json` lives in another package, so it can only inspect **exported** struct fields. The tag `` `json:"scores"` `` tells it to emit lowercase `"scores"` in the JSON payload, `` `json:"winner,omitempty"` `` drops the field when it holds its zero value (`""`), and `` `json:"-"` `` guarantees the server never leaks the answer key in an HTTP response!
 
 ## Brick 3 · Pointers (`&`, `*`) and value vs pointer receivers
 
@@ -136,8 +148,8 @@ To mutate the original struct, you pass its memory address using a **pointer**:
   ]}
 />
 
-<Aside type="note" title="Rule of thumb for receivers">
-Use a **pointer receiver** `(d *Duel)` whenever a method modifies the struct, holds a mutex, or if the struct is large—and keep all methods on that type consistent (if one method needs `*Duel`, give all of them `*Duel`).
+<Aside type="note" title="Rule of thumb for receivers & nil pointers">
+Use a **pointer receiver** `(d *Duel)` whenever a method modifies the struct, holds a mutex, or if the struct is large—and keep all methods on that type consistent (if one method needs `*Duel`, give all of them `*Duel`). Always initialize pointers (e.g., via `NewDuel(...)`) or check `if d != nil`: dereferencing a `nil` pointer (`var d *Duel; d.Round`) causes a runtime panic!
 </Aside>
 
 ## Brick 4 · `defer`: guaranteed cleanup in LIFO order

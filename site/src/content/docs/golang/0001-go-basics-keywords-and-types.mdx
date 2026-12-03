@@ -34,7 +34,7 @@ func main() {
 }
 ```
 
-Three rules govern every Go program you'll ever run:
+Three rules govern every Go program you'll ever run (first verify Go 1.22+ is installed by running `go version` in your terminal):
 
 1. **`package main` + `func main()`** marks an executable program. Libraries use descriptive package names (like `fmt` or `domain`) and have no `main()`.
 2. **Every module starts with `go.mod`.** Running `go mod init example.com/duel` creates a `go.mod` file that names your project's module path and records the Go version and dependencies.
@@ -64,6 +64,11 @@ Two rules make Go look unusual at first and crystal clear later:
 
 - **Zero values instead of `undefined`.** If you declare `var count int`, `var name string`, or `var ready bool` without an initial value, Go initializes them predictably: `0`, `""`, and `false` (and `nil` for slices, maps, and pointers). Nothing is ever uninitialized garbage.
 - **Case controls visibility.** There are no `public` or `private` keywords in Go. An identifier starting with an **Uppercase** letter (like `fmt.Println` or `MaxRounds`) is **exported**—visible to other packages. Anything starting with a **lowercase** letter (like `maxRounds` or `score`) is **unexported**—private to its package.
+
+Two beginner traps to know right away when coming from JavaScript or Python:
+
+- **No implicit type conversions.** Go refuses to mix `int` and `float64` automatically—you must convert explicitly (`float64(score) / 10.0`). And to turn an integer into decimal text, use `strconv.Itoa(56)` (gives `"56"`), **not** `string(56)` (which treats `56` as a Unicode code point and gives `"8"`!).
+- **Strings are UTF-8 byte slices; characters are `rune`s.** `len("Go")` is `2`, but `len("नमस्ते")` counts UTF-8 **bytes**, not visual characters. Use `for _, r := range text` when iterating Unicode characters (`rune` is an alias for `int32`, and `byte` is an alias for `uint8`).
 
 <Think id="go-l1-visibility" prompt="In another package, you try to read `duel.roundLimit` and `duel.Winner`. Which one compiles, and why?">
 Only `duel.Winner` compiles. In Go, identifiers starting with an uppercase letter are exported across package boundaries, while lowercase identifiers stay package-private.
@@ -158,7 +163,13 @@ if !ok {
 } else {
 	fmt.Println("Sita's score:", score)
 }
+
+delete(scores, "Sita") // remove a key safely (no-op if missing)
 ```
+
+<Aside type="note" title="Map iteration order is intentionally random">
+If you loop over a map with `for k, v := range scores`, Go randomizes the order on every run so your code never accidentally depends on hash-table ordering. When you need deterministic output (like a leaderboard), collect the keys into a slice and sort them.
+</Aside>
 
 > 📖 **Primary source:** [Go by Example / Effective Go: Slices and Maps](https://go.dev/doc/effective_go#slices).
 

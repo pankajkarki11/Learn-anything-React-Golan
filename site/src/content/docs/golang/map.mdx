@@ -24,8 +24,9 @@ flowchart TB
     D["4 · HTTP APIs<br/>http.Handler · ServeMux method+path routing · encoding/json · middleware"]
     E["5 · Concurrent servers<br/>goroutines · race detector · sync.RWMutex · channels · context · shutdown"]
     F["6 · Packaging & shipping<br/>//go:embed · SPA fallback · cross-compilation · multi-stage Docker"]
-    G["7 · Go Backend Mastery (Zero to Pro)<br/>REST · middleware · PostgreSQL/pgx/sqlc · ACID · JWT · Redis · testing · slog/pprof · Docker/CI"]
-    A --> B --> C --> D --> E --> F --> G
+    G["7 · Go Backend Mastery (Modules 1–12)<br/>REST · middleware · PostgreSQL/pgx/sqlc · ACID · JWT · Redis · testing · slog/pprof · Docker/CI"]
+    H["8 · Senior & Runtime Mastery (Modules 13–15)<br/>SSE & WebSockets · Transactional Outbox & Webhooks · gRPC/Protobuf · GMP scheduler, escape analysis & GC"]
+    A --> B --> C --> D --> E --> F --> G --> H
 ```
 
 ## Every brick
@@ -57,5 +58,6 @@ flowchart TB
 | G21 | **Backend architecture, REST & Middleware**: `cmd/`/`internal/` layout, strict JSON, `context`, RFC 9457 errors | G10, G13, G18 | [Backend Mastery 1–4](./backend-mastery/) ✅ |
 | G22 | **PostgreSQL, ACID & Auth**: `pgx`/`sqlc`, migrations, `WithTx`, `SELECT FOR UPDATE`, `argon2`/JWT/RBAC | G5, G16, G21 | [Backend Mastery 5–7](./backend-mastery/) ✅ |
 | G23 | **Scale, Testing & Production Ops**: `errgroup`, Redis, `httptest`/Testcontainers/fuzzing, `slog`, `pprof`, Docker/CI | G11, G17, G20, G22 | [Backend Mastery 8–12](./backend-mastery/) ✅ |
+| G24 | **Real-Time, Async & Runtime Mastery**: SSE/WebSockets Hubs, Transactional Outbox & HMAC Webhooks, gRPC/Protobuf, GMP scheduler, escape analysis & `GOMEMLIMIT` | G17, G18, G22, G23 | [Backend Mastery 13–15](./backend-mastery/) ✅ |
 
 Next up after Lesson 6: **[Go Backend Mastery (Zero to Pro)](./backend-mastery/)** for complete Junior Go Backend Engineer readiness, or **[Maths: build a duel game](../../maths/0001-what-is-a-server/)**.

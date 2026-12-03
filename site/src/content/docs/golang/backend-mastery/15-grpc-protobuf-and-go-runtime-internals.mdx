@@ -1,0 +1,300 @@
+---
+title: '15 · gRPC, Protocol Buffers & Go Runtime Internals'
+description: Reach true Go mastery—REST vs gRPC/Protobuf for internal services, OpenAPI contracts, Go's GMP goroutine scheduler, stack vs heap escape analysis (-gcflags="-m"), tuning GOGC and GOMEMLIMIT in containers, and zero-allocation idioms.
+sidebar:
+  label: '15 · gRPC & Go Runtime Internals'
+  order: 15
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈45 min">
+**REST/OpenAPI vs gRPC/Protobuf** → **Go's GMP Scheduler** → **Stack vs Heap Escape Analysis (`-gcflags="-m"`)** → **GC (`GOGC`/`GOMEMLIMIT`) & Zero-Alloc Idioms**. Win: you'll inspect real compiler escape analysis output and benchmark a naive string builder against a preallocated `strings.Builder` to slash heap allocations to zero.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l15-recall-1" prompt="In Module 10, what do `0 B/op` and `0 allocs/op` mean in `go test -bench=. -benchmem` output?" revealLabel="Check">
+It means the benchmarked function performed zero heap memory allocations per call—every variable stayed on the fast goroutine stack, creating zero extra work for Go's Garbage Collector.
+</Think>
+
+<Think id="goback-l15-recall-2" prompt="Why do we run `go tool pprof` on a private localhost port instead of guessing which function is making a Go service slow?" revealLabel="Check">
+Engineers routinely guess the wrong bottleneck. `pprof` samples real CPU time, heap allocations, and goroutine stacks so you optimize the exact hot path that actually dominates latency or memory.
+</Think>
+
+## Brick 1 · API Contracts: OpenAPI (REST) vs gRPC & Protocol Buffers
+
+When your backend talks to **browsers (React)** or **public third-party developers**, **REST + JSON** (documented with an **OpenAPI 3.1** YAML spec so frontend teams can auto-generate TypeScript clients) is the gold standard.
+
+When **internal Go microservices** talk to each other thousands of times per second (e.g., `API Gateway → Ledger Service → Fraud Service`), **gRPC + Protocol Buffers** dominates the Go ecosystem:
+
+| Dimension | REST + JSON + OpenAPI | gRPC + Protocol Buffers |
+|---|---|---|
+| **Wire format** | Human-readable UTF-8 JSON | Compact binary Protobuf (often 3–10× smaller & faster to serialize) |
+| **Transport** | HTTP/1.1 or HTTP/2 | HTTP/2 multiplexed streams (unary, server-stream, client-stream, bidi) |
+| **Contract** | Optional OpenAPI YAML | Mandatory `.proto` schema generates strongly typed Go/Python/TS stubs |
+| **Best for** | Browser APIs, public REST APIs | High-throughput internal service-to-service RPCs |
+
+A `.proto` contract defines messages and RPC methods explicitly:
+
+```protobuf
+syntax = "proto3";
+package wallet.v1;
+
+service LedgerService {
+  rpc GetBalance(GetBalanceRequest) returns (GetBalanceResponse);
+}
+
+message GetBalanceRequest {
+  int64 account_id = 1;
+}
+
+message GetBalanceResponse {
+  int64 balance_cents = 1;
+}
+```
+
+Running `protoc` (or `buf generate`) outputs a Go `LedgerServiceServer` interface and a strongly typed `LedgerServiceClient`. Every RPC method takes `ctx context.Context` as its first parameter—so deadlines and cancellation propagate automatically across microservice hops!
+
+> 📖 **Primary source:** [gRPC Quick Start for Go](https://grpc.io/docs/languages/go/quickstart/).
+
+## Brick 2 · Inside Go's Runtime: The GMP Scheduler
+
+Why can a single Go server run **100,000 concurrent goroutines** smoothly on a 4-core VM while 100,000 OS threads would crash the kernel? Because Go ships its own **M:N user-space scheduler** built around three letters—**G**, **M**, and **P**:
+
+```mermaid
+flowchart TB
+    GQ["Global Run Queue"]
+    subgraph P1["P1 (Logical Processor)"]
+        LRQ1["Local Queue: G2, G3"]
+        M1["M1 (OS Thread)"] --> G1["Running: G1"]
+    end
+    subgraph P2["P2 (Logical Processor)"]
+        LRQ2["Local Queue: G5"]
+        M2["M2 (OS Thread)"] --> G4["Running: G4"]
+    end
+    P1 <-->|"Work Stealing<br/>(if a P runs empty)"| P2
+    GQ -.-> P1
+    GQ -.-> P2
+```
+
+- **G (Goroutine):** Lightweight unit of execution starting with a **2 KB** stack that grows and shrinks dynamically.
+- **M (Machine / OS Thread):** An actual OS kernel thread managed by Linux/Windows.
+- **P (Processor):** A logical execution context holding a local run queue of runnable goroutines. The number of `P`s defaults to `GOMAXPROCS` (your CPU core count).
+
+When a goroutine blocks on a **network socket (`net/http`, Postgres, Redis)**, Go's **netpoller** parks `G` off the OS thread—so `M` immediately runs the next `G` from `P`'s local queue with **zero OS thread-context switch**! And if `P2` finishes all its goroutines, it **steals half** of `P1`'s local queue (**work stealing**) so all CPU cores stay busy.
+
+<Aside type="note" title="Container gotcha: CPU limits & GOMAXPROCS">
+In Docker/Kubernetes, a 2-vCPU container running on a 64-core host can sometimes see 64 CPUs unless you set `GOMAXPROCS` (or use Uber's `automaxprocs` / Go 1.25+ container-aware defaults), which causes excessive thread contention. Always verify `GOMAXPROCS` matches your container CPU quota!
+</Aside>
+
+## Brick 3 · Stack vs Heap & Escape Analysis (`-gcflags="-m"`)
+
+Every variable in Go lives in one of two places:
+
+- **The Goroutine Stack:** Blazingly fast! Allocated by moving one CPU pointer and freed automatically the instant the function returns—**zero Garbage Collector work**.
+- **The Heap:** Shared across goroutines and managed by Go's **Garbage Collector (GC)**. Over-allocating on the heap in hot loops causes GC CPU spikes and higher p99 latency.
+
+Unlike C, you don't manually choose stack vs heap. The Go compiler runs **escape analysis** at compile time to prove whether a value can stay safely on the stack or must **escape to the heap** (for example, returning `&User{}` from a function, passing a value into an `interface{}`/`any` parameter like `fmt.Println(x)`, or capturing a variable in a goroutine that outlives the function).
+
+You can ask the Go compiler to show every single escape decision:
+
+```powershell
+go build -gcflags="-m" ./...
+```
+
+You'll see lines like:
+`./main.go:14:9: &User{...} escapes to heap`
+
+## Brick 4 · Garbage Collector (`GOGC`, `GOMEMLIMIT`) & High-Performance Idioms
+
+Go's Garbage Collector is a **concurrent, tri-color mark-and-sweep collector** designed for **sub-millisecond pause times**. Two environment variables control it in production:
+
+1. **`GOGC` (default `100`):** Triggers a GC cycle whenever the live heap doubles (`+100%`). Higher `GOGC` uses more RAM and less CPU; lower `GOGC` uses less RAM and more CPU.
+2. **`GOMEMLIMIT` (e.g., `GOMEMLIMIT=400MiB`):** Added in Go 1.19—**essential in Docker/Kubernetes!** Set `GOMEMLIMIT` to ~80–85% of your container's memory limit so Go runs GC aggressively *before* Linux's OOM killer terminates your container during a traffic spike!
+
+<Stepper
+  caption="Four everyday Go idioms that eliminate unnecessary heap allocations"
+  steps={[
+    {
+      title: '1. Preallocate slices & maps when size is known',
+      art: `// Slow: grows 1 -> 2 -> 4 -> 8 -> ... (multiple heap copies)
+var out []Task
+// Fast: single allocation up front!
+out := make([]Task, 0, len(rows))`,
+      note: 'One line eliminates repeated backing-array reallocations in list endpoints.',
+    },
+    {
+      title: '2. Use strings.Builder instead of += in loops',
+      art: `// O(N^2) allocations: strings are immutable!
+s := ""; for _, part := range parts { s += part }
+
+// O(N) single buffer:
+var b strings.Builder
+b.Grow(estimatedLen)
+for _, part := range parts { b.WriteString(part) }`,
+      note: 'Strings in Go are immutable; += copies the entire string on every iteration.',
+    },
+    {
+      title: '3. Reuse scratch buffers with sync.Pool',
+      art: `var bufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+buf := bufPool.Get().(*bytes.Buffer)
+buf.Reset()
+defer bufPool.Put(buf)`,
+      note: 'Great for hot JSON/template encoders—remember to Reset() before reuse!',
+    },
+    {
+      title: '4. Always measure with benchmarks (-benchmem)',
+      art: `go test -bench=. -benchmem ./...
+// Compare before & after statistically with:
+// benchstat old.txt new.txt`,
+      note: 'Never sacrifice readability for micro-optimizations unless pprof or benchmarks prove a real hot path!',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [A Guide to the Go Garbage Collector](https://go.dev/doc/gc-guide).
+
+## Hands-on: inspect escape analysis & benchmark allocations
+
+Let's watch Go's compiler escape analysis in action and measure the real difference between naive string concatenation and a preallocated `strings.Builder`.
+
+<Steps>
+
+1. **Create a fresh module.**
+
+   ```powershell
+   mkdir lesson15-internals
+   cd lesson15-internals
+   go mod init example.com/lesson15
+   ```
+
+2. **Create `perf.go` and `perf_test.go`.**
+
+   ```go
+   // perf.go
+   package perf
+
+   import "strings"
+
+   // Escapes to heap because pointer outlives the stack frame.
+   func NewUserHeap(name string) *string {
+   	s := name
+   	return &s
+   }
+
+   // Naive O(N^2) string concatenation in a loop.
+   func JoinNaive(parts []string) string {
+   	out := ""
+   	for i, p := range parts {
+   		if i > 0 {
+   			out += ","
+   		}
+   		out += p
+   	}
+   	return out
+   }
+
+   // Preallocated strings.Builder: 1 allocation total!
+   func JoinFast(parts []string) string {
+   	if len(parts) == 0 {
+   		return ""
+   	}
+   	total := len(parts) - 1
+   	for _, p := range parts {
+   		total += len(p)
+   	}
+   	var b strings.Builder
+   	b.Grow(total)
+   	for i, p := range parts {
+   		if i > 0 {
+   			b.WriteByte(',')
+   		}
+   		b.WriteString(p)
+   	}
+   	return b.String()
+   }
+   ```
+
+   ```go
+   // perf_test.go
+   package perf
+
+   import "testing"
+
+   var sample = []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+
+   func BenchmarkJoinNaive(b *testing.B) {
+   	for b.Loop() {
+   		_ = JoinNaive(sample)
+   	}
+   }
+
+   func BenchmarkJoinFast(b *testing.B) {
+   	for b.Loop() {
+   		_ = JoinFast(sample)
+   	}
+   }
+   ```
+
+3. **Run escape analysis and benchmarks!**
+
+   <Think id="goback-l15-hands-on" prompt="Before running `go build -gcflags='-m'` and `go test -bench=. -benchmem`, predict: how many heap allocations per op (`allocs/op`) will `JoinFast` make compared to `JoinNaive`?" revealLabel="Check prediction">
+   `JoinNaive` allocates a new string on *every* `+=` step (~14–15 `allocs/op`), whereas `JoinFast` precalculates the exact byte size with `b.Grow(total)` and makes just **1 `allocs/op`**—often 5–10× faster!
+   </Think>
+
+   ```powershell
+   go build -gcflags="-m" .
+   go test -bench=. -benchmem .
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="In Go's GMP scheduler, what happens when a goroutine blocks waiting for a PostgreSQL network response?"
+  options={[
+    'The entire OS thread freezes until PostgreSQL replies',
+    'Go parks the goroutine in the netpoller and immediately schedules another runnable goroutine on that OS thread',
+    'The Garbage Collector kills the goroutine',
+  ]}
+  answer={1}
+>
+Because network I/O uses Go's non-blocking netpoller, waiting goroutines do not tie up OS threads (`M`), allowing tens of thousands of concurrent requests to share a small thread pool.
+</Quiz>
+
+<Quiz
+  question="Why should you set `GOMEMLIMIT` (e.g. `400MiB`) on a Go container with a `512MiB` Docker/Kubernetes memory limit?"
+  options={[
+    'It tells Go to trigger GC more aggressively before hitting the container memory ceiling, preventing sudden Linux OOMKills',
+    'It compresses all PostgreSQL rows in memory',
+    'It disables the Garbage Collector completely',
+  ]}
+  answer={0}
+>
+`GOMEMLIMIT` gives the Go GC a soft memory ceiling so it works harder to reclaim memory during spikes instead of letting the container exceed 512 MiB and get killed by the OS.
+</Quiz>
+
+<Quiz
+  question="Why is `out += part` inside a loop much slower than `strings.Builder` with `b.Grow(total)`?"
+  options={[
+    '`+=` acquires a global mutex on every iteration',
+    'Go strings are immutable, so `+=` allocates and copies the entire growing string on every iteration (`O(N^2)`), whereas `strings.Builder` writes into one preallocated buffer (`O(N)`)',
+    '`strings.Builder` runs in a separate goroutine',
+  ]}
+  answer={1}
+>
+Repeatedly concatenating immutable strings creates quadratic allocations and GC churn. Preallocating with `strings.Builder` + `Grow` drops it to a single allocation.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l15-teachback" prompt="You're interviewing for a Go Backend Engineer role and asked: 'When would you choose gRPC over REST, and how do you diagnose and fix a Go service that is getting OOMKilled in Docker under high traffic?'" revealLabel="Compare with a model answer">
+*Model answer:* I use **REST + JSON + OpenAPI** for browser/public APIs and **gRPC + Protobuf** for high-throughput internal microservice-to-microservice calls that benefit from strict schemas, compact binary payloads, and HTTP/2 streaming with `context` deadline propagation. To fix a Go service getting OOMKilled in Docker, I first inspect live heap and goroutine profiles via private `net/http/pprof` (`heap` and `goroutine?debug=2`) to spot leaks or hot allocations, eliminate unnecessary heap churn (preallocating slices, `strings.Builder`, streaming with `io.Reader` instead of `io.ReadAll`, checking `-gcflags="-m"` + `-benchmem`), and set `GOMEMLIMIT` to ~80–85% of the container's memory limit so Go's GC reclaims memory before the kernel OOM-kills the pod.
+</Think>
+
+**Mastery complete!** You've progressed from `package main` all the way through production REST, PostgreSQL ACID transactions, auth, concurrency, Redis, testing, observability, Docker/CI, real-time SSE/WebSockets, durable outbox queues & webhooks, gRPC, and Go runtime internals. Revisit the **[Capstone Checklist in Module 12](../12-docker-cicd-deployment-and-capstone/)** to build your flagship portfolio project, or jump to **[React: from scratch](../../../react/)** to connect the frontend!

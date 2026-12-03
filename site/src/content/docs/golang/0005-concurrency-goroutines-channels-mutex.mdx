@@ -34,6 +34,8 @@ go broadcastScore(duelID, score)
 
 A goroutine is **not** a heavy OS thread. It starts with just ~2 KB of stack and is multiplexed onto a small pool of OS threads by the Go runtime scheduler. A single Go server can comfortably run tens of thousands of goroutines at once—and `net/http` already spawns one goroutine per incoming connection for you.
 
+When `main()` returns, the entire process exits immediately—even if background goroutines are still running! To wait for a group of goroutines to finish cleanly, use **`sync.WaitGroup`**: call `wg.Add(1)` *before* launching `go func()`, `defer wg.Done()` inside the goroutine, and `wg.Wait()` to block until the counter hits zero.
+
 The trap is shared mutable state. Go's built-in `map` is **not safe for concurrent writes**. When two goroutines mutate the same map or struct field simultaneously without coordination, you get a **data race**—lost updates at best, and a hard crash (`fatal error: concurrent map writes`) in production.
 
 Go ships a built-in **race detector** (`go test -race`) that instruments every memory read and write during tests and fails loudly the instant two goroutines touch the same memory unsafely.
@@ -86,6 +88,11 @@ events := make(chan string, 16) // buffered channel holding up to 16 strings
 events <- "You scored!"         // send (arrow points INTO channel)
 msg := <-events                 // receive (arrow pulls OUT of channel)
 ```
+
+Two channel rules prevent the #1 beginner error (`fatal error: all goroutines are asleep - deadlock!`):
+
+- **Unbuffered vs buffered:** `make(chan string)` (capacity `0`) is **unbuffered**—sending blocks until another goroutine is actively receiving at the exact same moment. A **buffered** channel (`make(chan string, 16)`) only blocks when the buffer is full.
+- **Closing channels:** Only the **sender** should call `close(events)` to signal "no more values coming", which lets a receiver cleanly loop with `for msg := range events`. Sending on a closed channel panics!
 
 Use **`select`** when a goroutine needs to wait on whichever channel is ready first—for example, waiting for a score event *or* a 3-second timeout:
 

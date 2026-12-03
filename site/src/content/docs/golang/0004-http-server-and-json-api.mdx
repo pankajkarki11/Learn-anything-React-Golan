@@ -62,10 +62,11 @@ mux.HandleFunc("POST /api/duels", createDuel)
 mux.HandleFunc("POST /api/duels/{id}/answer", submitAnswer)
 ```
 
-Inside `submitAnswer`, reading the `{id}` segment takes one call:
+Inside `submitAnswer`, reading the `{id}` segment takes one call, and reading URL query parameters like `?status=active` is just as direct:
 
 ```go
 id := r.PathValue("id")
+status := r.URL.Query().Get("status") // "" if not provided
 ```
 
 And if a client sends `GET /api/duels/d1/answer` when only `POST` is registered, `ServeMux` automatically replies **`405 Method Not Allowed`** with the right `Allow` header—zero boilerplate from you!
@@ -214,6 +215,10 @@ Let's stand up a runnable duel HTTP server (for now in one `main.go` so you can 
    curl -i -X POST http://localhost:8080/api/duels/d1/answer -H "Content-Type: application/json" -d '{"player":"You","value":56}'
    curl -i http://localhost:8080/api/duels/d1/answer
    ```
+
+   <Aside type="note" title="On Windows PowerShell">
+   In Windows PowerShell 5.1, `curl` is an alias for `Invoke-WebRequest` and rejects `-i` / `-X`. Use `curl.exe` instead (and escape quotes in JSON payloads, e.g. `-d '{\"player\":\"You\",\"value\":56}'`), or run the `curl` commands in Git Bash / WSL.
+   </Aside>
 
    Watch what the third `curl` returns: `405 Method Not Allowed` with `Allow: POST`, automatically handled by `ServeMux`. And watch Terminal 1 print structured `slog` entries for each call!
 

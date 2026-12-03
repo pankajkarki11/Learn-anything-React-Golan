@@ -52,6 +52,17 @@ Go's standard library is built out of tiny 1-method interfaces:
 
 Look at `io.Writer`: because `os.Stdout`, an `http.ResponseWriter`, and an in-memory `bytes.Buffer` all have `Write(p []byte) (int, error)`, `fmt.Fprintf(w, ...)` and `json.NewEncoder(w).Encode(...)` work identically on all three!
 
+### The empty interface (`any`) and type assertions
+
+An interface with **zero methods** (`interface{}`, aliased as **`any`** since Go 1.18) is satisfied by *every* type in Go. That's why `json.Marshal(v any)` and `fmt.Println(a ...any)` can accept any struct, slice, or map.
+
+When you hold an interface value and need to recover its concrete type (for example, reading a user ID stored in `context.Context`), use the **comma-ok type assertion** so a wrong type never panics:
+
+```go
+var raw any = "duel-1"
+id, ok := raw.(string) // ok == true, id == "duel-1"
+```
+
 > 📖 **Primary source:** [A Tour of Go: Interfaces](https://go.dev/tour/methods/9) and [Go standard library: `io`](https://pkg.go.dev/io).
 
 ## Brick 2 · Package layout: `cmd/` and `internal/`
@@ -113,7 +124,7 @@ func TestCheckAnswer(t *testing.T) {
 }
 ```
 
-Why `t.Run(tc.name, ...)`? Each row runs as a named subtest—if `"wrong answer"` fails, `go test -v ./...` prints `FAIL: TestCheckAnswer/wrong_answer` and lets you re-run just that subtest.
+Why `t.Run(tc.name, ...)`? Each row runs as a named subtest—if `"wrong answer"` fails, `go test -v ./...` prints `FAIL: TestCheckAnswer/wrong_answer` and lets you re-run just that subtest. Notice also the difference between **`t.Fatalf`** (fails and stops the current subtest immediately—use when continuing would panic or be meaningless) and **`t.Errorf`** (marks the subtest failed and keeps running remaining assertions).
 
 > 📖 **Primary source:** [Go standard library: `testing`](https://pkg.go.dev/testing).
 

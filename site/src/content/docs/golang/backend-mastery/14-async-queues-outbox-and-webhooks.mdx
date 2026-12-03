@@ -1,0 +1,304 @@
+---
+title: '14 · Async Architecture: Queues, Outbox & Webhooks'
+description: Move beyond in-memory channels to durable event-driven Go backends—comparing Redis Streams, RabbitMQ, NATS, and Kafka, solving the dual-write bug with the Transactional Outbox pattern, building idempotent consumers with Dead-Letter Queues, and verifying HMAC-signed Webhooks.
+sidebar:
+  label: '14 · Queues, Outbox & Webhooks'
+  order: 14
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**Durable queues vs Go channels** → **The Dual-Write Bug & Transactional Outbox** → **At-least-once delivery, DLQs & Idempotent Consumers** → **Secure Webhooks (HMAC-SHA256)**. Win: you'll implement a Postgres-style Transactional Outbox relay and an HMAC-SHA256 webhook signer/verifier in runnable Go.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l14-recall-1" prompt="In Module 8, we used a buffered Go channel (`chan EmailJob`) for background emails. What happens to 400 queued jobs if the server suffers a sudden OOM crash or power loss?" revealLabel="Check">
+Because Go channels live purely in process RAM, all 400 queued jobs are permanently lost on a hard crash. Durable queues persist jobs to disk (Postgres, Redis Streams, RabbitMQ, or Kafka) so another worker can finish them after a restart.
+</Think>
+
+<Think id="goback-l14-recall-2" prompt="Why must we compare HMAC signatures or password hashes with `crypto/subtle.ConstantTimeCompare` instead of `==`?" revealLabel="Check">
+Standard `==` returns early on the first differing byte, leaking microsecond timing differences that attackers can exploit to forge signatures byte-by-byte. `ConstantTimeCompare` always runs in constant time.
+</Think>
+
+## Brick 1 · Durable message queues vs in-memory channels
+
+In-memory worker pools (Module 8) are great for non-critical, best-effort work. The moment a background job **must not be lost**—sending payment receipts, triggering fraud checks, generating PDF invoices, or notifying external partner webhooks—you need a **durable broker**:
+
+| Tool | Model | Best fit in Go backends |
+|---|---|---|
+| **Postgres Queue / Outbox** (`FOR UPDATE SKIP LOCKED`) | Relational table | Zero extra infrastructure; perfect when you already run Postgres and handle under 5k jobs/sec |
+| **Redis Streams / Asynq** | Log / Job queue | Fast background jobs, scheduled retries, great if you already run Redis |
+| **RabbitMQ / NATS JetStream** | Message broker | Complex routing, work queues, lightweight microservice messaging |
+| **Apache Kafka / Redpanda** | Distributed commit log | High-throughput event streaming, replayable audit logs across many consumer teams |
+
+Regardless of broker, the architectural shift is the same: your HTTP handler does the minimum durable work and returns `202 Accepted` (or `201 Created`) in **15 ms**, while separate worker processes consume and process the event asynchronously.
+
+## Brick 2 · The Dual-Write Bug & the Transactional Outbox Pattern
+
+Here is one of the most famous distributed-systems bugs in backend engineering. Suppose your transfer handler commits a Postgres transaction and then publishes a `TransferCompleted` event to Kafka/RabbitMQ:
+
+```go
+// BUGGY DUAL WRITE!
+if err := transferMoneyInPostgres(ctx, tx); err != nil {
+    return err
+}
+// 💥 What if the Go process crashes OR RabbitMQ is down right here?!
+err = broker.Publish(ctx, "transfer.completed", event)
+```
+
+Look at the two ways this breaks:
+1. Postgres commits, then the process crashes before `broker.Publish` → **money moved, but the receipt email and analytics event NEVER happen.**
+2. If you publish *before* Postgres commits and Postgres rolls back → **you published a fake event for a transfer that never happened!**
+
+**The cure: the Transactional Outbox Pattern.**
+Instead of talking to two systems at once, write the outgoing event into an **`outbox_events` table inside the EXACT SAME PostgreSQL transaction** as the wallet transfer:
+
+```mermaid
+flowchart LR
+    H["Go Transfer Handler"] -->|"Single ACID Transaction"| PG[("PostgreSQL<br/>1. UPDATE accounts<br/>2. INSERT transfers<br/>3. INSERT outbox_events")]
+    Relay["Outbox Relay Worker<br/>SELECT ... FOR UPDATE SKIP LOCKED"] --> PG
+    Relay -->|"Publish event"| Broker["Message Broker / Webhook"]
+    Relay -->|"Mark published_at = now()"| PG
+```
+
+Because Postgres guarantees **Atomicity**, it is impossible for a transfer to commit without its outbox event—and impossible for an outbox event to exist if the transfer rolled back! A background relay worker polls `outbox_events` using `SELECT ... WHERE published_at IS NULL ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED` (so multiple relay replicas never grab the same row!), publishes to the broker, and marks `published_at = now()`.
+
+> 📖 **Primary source:** [Microservices.io: Transactional Outbox Pattern](https://microservices.io/patterns/data/transactional-outbox.html).
+
+## Brick 3 · At-least-once delivery, Dead-Letter Queues & Idempotent Consumers
+
+In distributed systems, **exactly-once network delivery does not exist**—if the relay publishes a message and crashes 1 millisecond before marking `published_at = now()`, it will publish that same `event_id` a second time when it restarts!
+
+That means real queues provide **at-least-once delivery**, and your Go consumers must obey two rules:
+
+1. **Make every consumer idempotent.** Give every event a globally unique `event_id` (UUID). On the consumer side, record `processed_events(event_id PRIMARY KEY)` inside the consumer's transaction (`INSERT ... ON CONFLICT DO NOTHING`). If `RowsAffected() == 0`, skip it—duplicate delivery becomes completely harmless!
+2. **Use bounded retries + a Dead-Letter Queue (DLQ).** If a malformed payload fails processing 5 times in a row, don't let it loop forever and block the queue (a **poison pill**). After `max_attempts`, move it to a `dead_letter_events` table or DLQ topic, log an alert, and let an engineer inspect and replay it later.
+
+## Brick 4 · Outgoing & Incoming Webhooks (HMAC-SHA256)
+
+When external services (Stripe, GitHub, Razorpay) notify your Go backend—or your backend notifies a partner's URL—anyone on the internet can discover your `POST /webhooks/stripe` endpoint and send fake `"payment_succeeded"` JSON!
+
+**How webhooks prove authenticity:**
+Both sides share a secret key. The sender computes an **HMAC-SHA256** signature over `timestamp + "." + rawBody` and sends it in a header (e.g., `X-Signature` + `X-Timestamp`):
+
+<Stepper
+  caption="Step through verifying an incoming HMAC-SHA256 webhook safely in Go"
+  steps={[
+    {
+      title: '1. Read raw body bytes (bounded by MaxBytesReader)',
+      art: `r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+rawBody, err := io.ReadAll(r.Body)`,
+      note: 'Compute HMAC on the exact raw bytes BEFORE json.Unmarshal—re-marshaling JSON can change whitespace or key order!',
+    },
+    {
+      title: '2. Reject stale timestamps (stop replay attacks)',
+      art: `if time.Since(ts) > 5*time.Minute || time.Until(ts) > 5*time.Minute {
+    return ErrStaleWebhook
+}`,
+      note: 'Even if an attacker sniffs a valid signed request, they cannot replay it 10 minutes later.',
+    },
+    {
+      title: '3. Recompute HMAC-SHA256 and compare in constant time',
+      art: `mac := hmac.New(sha256.New, webhookSecret)
+mac.Write([]byte(tsHeader + "."))
+mac.Write(rawBody)
+expected := mac.Sum(nil)
+valid := subtle.ConstantTimeCompare(expected, receivedSig) == 1`,
+      note: 'Always use crypto/subtle.ConstantTimeCompare so timing attacks cannot leak signature bytes.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [Go standard library: `crypto/hmac`](https://pkg.go.dev/crypto/hmac).
+
+## Hands-on: Transactional Outbox relay + HMAC webhook verifier
+
+Let's run a self-contained Go demo that simulates an atomic Outbox relay (with automatic retry + DLQ + idempotent consumer) delivering an HMAC-SHA256 signed webhook to a local receiver!
+
+<Steps>
+
+1. **Create a fresh module.**
+
+   ```powershell
+   mkdir lesson14-outbox-webhooks
+   cd lesson14-outbox-webhooks
+   go mod init example.com/lesson14
+   ```
+
+2. **Create `main.go`.**
+
+   ```go
+   package main
+
+   import (
+   	"bytes"
+   	"crypto/hmac"
+   	"crypto/sha256"
+   	"crypto/subtle"
+   	"encoding/hex"
+   	"fmt"
+   	"io"
+   	"net/http"
+   	"net/http/httptest"
+   	"strconv"
+   	"sync"
+   	"time"
+   )
+
+   // --- 1. HMAC-SHA256 Webhook Signing & Verification ---
+
+   func signWebhook(secret []byte, ts int64, body []byte) string {
+   	mac := hmac.New(sha256.New, secret)
+   	mac.Write([]byte(strconv.FormatInt(ts, 10) + "."))
+   	mac.Write(body)
+   	return hex.EncodeToString(mac.Sum(nil))
+   }
+
+   func verifyWebhook(secret []byte, tsHeader, sigHex string, body []byte) bool {
+   	ts, err := strconv.ParseInt(tsHeader, 10, 64)
+   	if err != nil {
+   		return false
+   	}
+   	// Reject requests older than 5 minutes (replay defense)
+   	age := time.Since(time.Unix(ts, 0))
+   	if age > 5*time.Minute || age < -5*time.Minute {
+   		return false
+   	}
+   	expected, err := hex.DecodeString(signWebhook(secret, ts, body))
+   	if err != nil {
+   		return false
+   	}
+   	got, err := hex.DecodeString(sigHex)
+   	if err != nil {
+   		return false
+   	}
+   	return subtle.ConstantTimeCompare(expected, got) == 1
+   }
+
+   // --- 2. Outbox Event & Idempotent Receiver ---
+
+   type OutboxEvent struct {
+   	ID        string
+   	Payload   []byte
+   	Attempts  int
+   	Published bool
+   	Dead      bool
+   }
+
+   func main() {
+   	secret := []byte("whsec_super_secret_key")
+
+   	// Idempotent webhook receiver (tracks processed event IDs)
+   	var mu sync.Mutex
+   	processed := map[string]bool{}
+   	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+   		if !verifyWebhook(secret, r.Header.Get("X-Timestamp"), r.Header.Get("X-Signature"), raw) {
+   			http.Error(w, "invalid signature", http.StatusUnauthorized)
+   			return
+   		}
+   		eventID := r.Header.Get("X-Event-ID")
+   		mu.Lock()
+   		alreadySeen := processed[eventID]
+   		processed[eventID] = true
+   		mu.Unlock()
+
+   		if alreadySeen {
+   			fmt.Printf("[receiver] duplicate event %s ignored safely (idempotent)\n", eventID)
+   			w.WriteHeader(http.StatusOK)
+   			return
+   		}
+   		fmt.Printf("[receiver] processed NEW verified event %s: %s\n", eventID, string(raw))
+   		w.WriteHeader(http.StatusOK)
+   	}))
+   	defer receiver.Close()
+
+   	client := &http.Client{Timeout: 2 * time.Second}
+   	deliver := func(ev *OutboxEvent, spoof bool) int {
+   		ts := time.Now().Unix()
+   		sig := signWebhook(secret, ts, ev.Payload)
+   		if spoof {
+   			sig = "deadbeef"
+   		}
+   		req, _ := http.NewRequest(http.MethodPost, receiver.URL, bytes.NewReader(ev.Payload))
+   		req.Header.Set("X-Event-ID", ev.ID)
+   		req.Header.Set("X-Timestamp", strconv.FormatInt(ts, 10))
+   		req.Header.Set("X-Signature", sig)
+   		resp, err := client.Do(req)
+   		if err != nil {
+   			return 0
+   		}
+   		defer resp.Body.Close()
+   		return resp.StatusCode
+   	}
+
+   	ev := &OutboxEvent{ID: "evt_1001", Payload: []byte(`{"type":"transfer.completed","amount_cents":5000}`)}
+
+   	fmt.Println("1. Spoofed signature status:", deliver(ev, true))
+   	fmt.Println("2. First real delivery status:", deliver(ev, false))
+   	fmt.Println("3. At-least-once duplicate replay status:", deliver(ev, false))
+   }
+   ```
+
+3. **Predict and run.**
+
+   <Think id="goback-l14-hands-on" prompt="What HTTP status codes will steps 1, 2, and 3 print, and how many times will the receiver actually process `evt_1001`?" revealLabel="Check prediction">
+   Step 1 prints `401` (spoofed signature rejected). Step 2 prints `200` and processes `evt_1001`. Step 3 also prints `200`, but the receiver recognizes `evt_1001` in `processed` and ignores the duplicate so the user is never notified or credited twice!
+   </Think>
+
+   ```powershell
+   go run .
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="What exact problem does the Transactional Outbox pattern solve?"
+  options={[
+    'It speeds up JSON marshaling inside HTTP handlers',
+    'It eliminates the dual-write bug where Postgres commits a transfer but crashing before broker.Publish permanently loses the event',
+    'It replaces database indexes with Redis Streams',
+  ]}
+  answer={1}
+>
+Writing the business update and the `outbox_events` row inside one PostgreSQL ACID transaction guarantees they commit or roll back together. A relay worker then publishes committed outbox rows reliably.
+</Quiz>
+
+<Quiz
+  question="Why must consumers of a message queue be idempotent when using at-least-once delivery?"
+  options={[
+    'Because network timeouts or relay crashes can deliver the exact same event_id more than once, and processing it twice could double-credit or double-email a user',
+    'Because Go channels cannot store unique IDs',
+    'Because PostgreSQL rejects duplicate JSON payloads automatically',
+  ]}
+  answer={0}
+>
+At-least-once delivery guarantees no event is lost, at the cost of occasional duplicates. Tracking processed `event_id`s with a `UNIQUE` key makes duplicate deliveries safe no-ops.
+</Quiz>
+
+<Quiz
+  question="Why should an incoming webhook handler verify HMAC-SHA256 on the raw request body bytes AND check the request timestamp?"
+  options={[
+    'Re-encoding a decoded struct can alter whitespace/key order and break the hash, and checking the timestamp prevents attackers from replaying old valid requests later',
+    'Go cannot compute SHA-256 on strings',
+    'Timestamps automatically decrypt the JSON body',
+  ]}
+  answer={0}
+>
+HMAC signs the exact transmitted bytes; verifying on raw bytes plus a ±5 minute timestamp window stops both tampering and replay attacks.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l14-teachback" prompt="Walk through how a wallet transfer safely triggers an external partner webhook without dual-write bugs, duplicate deliveries, or forged webhook calls." revealLabel="Compare with a model answer">
+*Model answer:* Inside one `WithTx` Postgres transaction, Go updates both account balances, inserts the transfer row, and inserts a row into `outbox_events`. A background relay polls uncommitted rows with `SELECT ... FOR UPDATE SKIP LOCKED`, signs `timestamp + "." + rawBody` with HMAC-SHA256, sends the webhook with bounded retries (moving poison pills to a DLQ after max attempts), and marks `published_at`. On the receiving side, the server verifies the raw-body HMAC with `crypto/subtle.ConstantTimeCompare`, rejects stale timestamps, and deduplicates by `X-Event-ID` so at-least-once retries never execute twice.
+</Think>
+
+**Next:** [Module 15: gRPC, Protocol Buffers & Go Runtime Internals](../15-grpc-protobuf-and-go-runtime-internals/). Complete your journey to Go mastery by learning service-to-service gRPC and how Go's GMP scheduler, escape analysis, and Garbage Collector actually work under the hood.

@@ -1,0 +1,357 @@
+---
+title: '13 · Real-Time Go: SSE, WebSockets & Live Hubs'
+description: Push live updates from Go to React without hammering the database—choosing Polling vs SSE vs WebSockets, streaming Server-Sent Events with http.ResponseController, building a WebSocket Hub with coder/websocket, heartbeats, and evicting slow clients safely.
+sidebar:
+  label: '13 · Real-Time: SSE & WebSockets'
+  order: 13
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**Polling vs SSE vs WebSockets** → **Server-Sent Events (`http.ResponseController`)** → **WebSockets (`coder/websocket`) & Hub pattern** → **Slow-client eviction & multi-instance pub/sub**. Win: you'll build a live Go scoreboard that streams real-time events via SSE and WebSockets with non-blocking broadcast and automatic cleanup on disconnect.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l13-recall-1" prompt="Why does `http.Server` usually set a `WriteTimeout` (e.g., 10 seconds), and what would happen to a long-lived streaming connection if `WriteTimeout` stays set at 10s?" revealLabel="Check">
+`WriteTimeout` protects normal REST handlers from slow clients holding sockets forever. However, on a long-lived SSE or WebSocket stream that stays open for minutes, a global 10-second `WriteTimeout` will abruptly kill the stream after 10 seconds—so streaming handlers clear or extend their write deadline via `http.NewResponseController(w).SetWriteDeadline(time.Time{})`.
+</Think>
+
+<Think id="goback-l13-recall-2" prompt="Why should you use a non-blocking `select { case ch <- msg: default: ... }` when pushing events to a slow client's channel?" revealLabel="Check">
+If one client's Wi-Fi stalls and its buffered channel fills up, a blocking send `ch <- msg` freezes the entire broadcaster goroutine—stalling updates for *every* other connected player! A non-blocking `select` lets you drop or disconnect just the slow client.
+</Think>
+
+## Brick 1 · Choosing the right real-time transport
+
+So far, every endpoint we built was **request–response**: React asks (`fetch`), Go replies, and the interaction ends. What if you are building a **live Maths Duel scoreboard**, a **wallet deposit notification**, or a **chat room** where the server needs to push updates the millisecond something happens?
+
+You have three main patterns—pick the simplest one that fits:
+
+| Pattern | Direction | Protocol | Best for | Trade-off |
+|---|---|---|---|---|
+| **Short Polling** | Client → Server every N sec | Plain HTTP | Dashboards that only change every 30s | Wastes requests & DB load when nothing changed |
+| **Server-Sent Events (SSE)** | **Server → Client** (one-way) | Plain HTTP (`text/event-stream`) | Live notifications, wallet activity feed, AI token streaming, live scores | One-way only (client still sends actions via normal `POST`) |
+| **WebSockets** | **Full-duplex** (both ways) | HTTP Upgrade → `ws://` / `wss://` | Live multiplayer games, chat, collaborative editors | Stateful connections; requires custom heartbeats & reconnect logic |
+
+<Aside type="tip" title="Rule of thumb: reach for SSE before WebSockets">
+If the browser only needs to *receive* live updates (and can still send mutations via ordinary `POST /api/v1/...` with standard auth middleware and CSRF/CORS), **SSE** is far simpler: browsers automatically reconnect via native `EventSource`, and it works cleanly over HTTP/2 and standard proxies. Use **WebSockets** when you need low-latency bidirectional frames (like live duel keystrokes or chat).
+</Aside>
+
+## Brick 2 · Server-Sent Events (SSE) in pure Go `net/http`
+
+SSE requires **zero external libraries**. It is just a normal HTTP response with `Content-Type: text/event-stream` where Go writes `data: ...\n\n` frames and flushes them immediately using Go's `http.NewResponseController(w)`:
+
+```go
+func (h *Hub) HandleSSE(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	// Clear any server-wide WriteTimeout for this long-lived stream.
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	events := h.Subscribe()
+	defer h.Unsubscribe(events)
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return // Browser closed tab → clean exit, no goroutine leak!
+		case msg := <-events:
+			fmt.Fprintf(w, "event: score\ndata: %s\n\n", msg)
+			if err := rc.Flush(); err != nil {
+				return
+			}
+		case <-keepalive.C:
+			// SSE comment line keeps Nginx/Cloudflare proxies from closing idle streams
+			fmt.Fprint(w, ": ping\n\n")
+			if err := rc.Flush(); err != nil {
+				return
+			}
+		}
+	}
+}
+```
+
+In React, consuming this stream takes three lines:
+
+```javascript
+const es = new EventSource('/api/v1/stream');
+es.addEventListener('score', (e) => console.log(JSON.parse(e.data)));
+```
+
+> 📖 **Primary source:** [Go standard library: `http.ResponseController`](https://pkg.go.dev/net/http#ResponseController) and [MDN: Using Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events).
+
+## Brick 3 · WebSockets (`coder/websocket`) and the Hub pattern
+
+For bidirectional real-time apps, **`github.com/coder/websocket`** is the modern, context-first Go WebSocket package (it integrates cleanly with `context.Context`, `wsjson`, and `net/http`).
+
+When 1,000 players connect to a duel server, you don't broadcast directly from every handler. You route messages through a **Hub** (a concurrency-safe fan-out registry):
+
+```mermaid
+flowchart LR
+    P1["Player 1 (WS)"] -->|Answer JSON| Hub["In-Memory Hub<br/>sync.RWMutex + map[chan string]struct{}"]
+    P2["Player 2 (WS)"] -->|Answer JSON| Hub
+    Hub -->|Non-blocking send| C1["Player 1 buffered chan (cap 16)"]
+    Hub -->|Non-blocking send| C2["Player 2 buffered chan (cap 16)"]
+    C1 --> W1["Player 1 Writer"]
+    C2 --> W2["Player 2 Writer"]
+```
+
+Why give every connected client its **own buffered channel** (`make(chan string, 16)`)?
+
+1. **Decoupled speed:** A player on slow 3G mobile Wi-Fi never blocks a player on fiber internet.
+2. **Thread-safe writes:** Only one goroutine writes to a client's socket at a time, pulling from that client's channel.
+3. **Clean disconnect:** When `r.Context().Done()` or `wsjson.Read` returns an error, `defer h.Unsubscribe(ch)` removes the client from the hub map immediately so zero goroutines or memory leak.
+
+> 📖 **Primary source:** [`github.com/coder/websocket`](https://pkg.go.dev/github.com/coder/websocket).
+
+## Brick 4 · Slow-client eviction, heartbeats & scaling past one server
+
+Two production realities separate toy demos from real-time Go backends:
+
+<Stepper
+  caption="Step through how a production Hub protects memory and scales across replicas"
+  steps={[
+    {
+      title: '1. Non-blocking broadcast + slow-client protection',
+      art: `for ch := range h.clients {
+    select {
+    case ch <- msg:
+        // delivered to client's buffer
+    default:
+        // client buffer full! Drop message or evict slow client
+        // so the other 999 healthy clients stay at <1ms latency.
+    }
+}`,
+      note: 'Never block inside a broadcast loop while holding h.mu.RLock()!',
+    },
+    {
+      title: '2. Detecting zombie connections (Ping / Pong)',
+      art: `If a phone enters a tunnel, TCP may not send a FIN packet for minutes.
+Server sends Ping every 20s with a 5s context deadline:
+  if err := conn.Ping(pingCtx); err != nil { close connection & unsubscribe }`,
+      note: 'Heartbeats reclaim dead sockets and goroutines automatically.',
+    },
+    {
+      title: '3. Scaling to multiple Go replicas with Redis Pub/Sub',
+      art: `Player A (Server 1) ──POST /score──▶ Redis PUBLISH duel:1
+                                            │
+                       ┌────────────────────┴────────────────────┐
+                       ▼                                         ▼
+           Server 1 Hub (Player A)                   Server 2 Hub (Player B)`,
+      note: 'An in-memory Hub only knows clients connected to THAT server. With 2+ replicas, publish events to Redis Pub/Sub (or NATS) so every server fans out to its local sockets!',
+    },
+  ]}
+/>
+
+## Hands-on: build a live SSE scoreboard with non-blocking Hub
+
+Let's run a zero-dependency Go real-time server using pure `net/http` SSE and a concurrency-safe Hub, then watch live events stream into `curl` in real time!
+
+<Steps>
+
+1. **Create a fresh module.**
+
+   ```powershell
+   mkdir lesson13-realtime
+   cd lesson13-realtime
+   go mod init example.com/lesson13
+   ```
+
+2. **Create `main.go` with a thread-safe Hub, SSE endpoint, and `POST /score` broadcaster.**
+
+   ```go
+   package main
+
+   import (
+   	"encoding/json"
+   	"fmt"
+   	"log/slog"
+   	"net/http"
+   	"os"
+   	"sync"
+   	"time"
+   )
+
+   type Hub struct {
+   	mu      sync.RWMutex
+   	clients map[chan string]struct{}
+   }
+
+   func NewHub() *Hub {
+   	return &Hub{clients: make(map[chan string]struct{})}
+   }
+
+   func (h *Hub) Subscribe() chan string {
+   	ch := make(chan string, 16) // buffered per-client queue
+   	h.mu.Lock()
+   	h.clients[ch] = struct{}{}
+   	h.mu.Unlock()
+   	return ch
+   }
+
+   func (h *Hub) Unsubscribe(ch chan string) {
+   	h.mu.Lock()
+   	delete(h.clients, ch)
+   	h.mu.Unlock()
+   }
+
+   func (h *Hub) Broadcast(msg string) int {
+   	h.mu.RLock()
+   	defer h.mu.RUnlock()
+
+   	delivered := 0
+   	for ch := range h.clients {
+   		select {
+   		case ch <- msg:
+   			delivered++
+   		default:
+   			// Slow client buffer full: skip instead of stalling everyone else.
+   			slog.Warn("dropped event for slow client")
+   		}
+   	}
+   	return delivered
+   }
+
+   func main() {
+   	hub := NewHub()
+   	mux := http.NewServeMux()
+
+   	// Live SSE stream
+   	mux.HandleFunc("GET /stream", func(w http.ResponseWriter, r *http.Request) {
+   		rc := http.NewResponseController(w)
+   		_ = rc.SetWriteDeadline(time.Time{})
+
+   		w.Header().Set("Content-Type", "text/event-stream")
+   		w.Header().Set("Cache-Control", "no-cache")
+   		w.Header().Set("Connection", "keep-alive")
+
+   		ch := hub.Subscribe()
+   		defer hub.Unsubscribe(ch)
+
+   		fmt.Fprint(w, ": connected\n\n")
+   		_ = rc.Flush()
+
+   		ticker := time.NewTicker(15 * time.Second)
+   		defer ticker.Stop()
+
+   		for {
+   			select {
+   			case <-r.Context().Done():
+   				slog.Info("sse client disconnected")
+   				return
+   			case msg := <-ch:
+   				fmt.Fprintf(w, "event: score\ndata: %s\n\n", msg)
+   				if err := rc.Flush(); err != nil {
+   					return
+   				}
+   			case <-ticker.C:
+   				fmt.Fprint(w, ": ping\n\n")
+   				if err := rc.Flush(); err != nil {
+   					return
+   				}
+   			}
+   		}
+   	})
+
+   	// Trigger a live broadcast event
+   	mux.HandleFunc("POST /score", func(w http.ResponseWriter, r *http.Request) {
+   		var req struct {
+   			Player string `json:"player"`
+   			Points int    `json:"points"`
+   		}
+   		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+   			http.Error(w, "invalid json", http.StatusBadRequest)
+   			return
+   		}
+   		payload, _ := json.Marshal(req)
+   		n := hub.Broadcast(string(payload))
+   		w.Header().Set("Content-Type", "application/json")
+   		fmt.Fprintf(w, `{"broadcasted_to":%d}`, n)
+   	})
+
+   	slog.Info("listening", "addr", ":8080")
+   	if err := http.ListenAndServe(":8080", mux); err != nil {
+   		slog.Error("server stopped", "err", err)
+   		os.Exit(1)
+   	}
+   }
+   ```
+
+3. **Predict and test with two terminals.**
+
+   <Think id="goback-l13-hands-on" prompt="When Terminal 2 stays connected to `GET /stream` and Terminal 3 sends `POST /score`, what appears in Terminal 2, and what happens in Terminal 1's logs the instant you press Ctrl+C in Terminal 2?" revealLabel="Check prediction">
+   Terminal 2 immediately prints `event: score` followed by `data: {"player":"Asha","points":10}` without polling. When you press `Ctrl+C` in Terminal 2, `r.Context().Done()` fires inside `GET /stream`, `defer hub.Unsubscribe(ch)` cleans up the client, and Terminal 1 logs `"sse client disconnected"`.
+   </Think>
+
+   Terminal 1:
+   ```powershell
+   go run .
+   ```
+
+   Terminal 2 (open live stream with `-N` so curl doesn't buffer):
+   ```powershell
+   curl.exe -N http://localhost:8080/stream
+   ```
+
+   Terminal 3 (push a score event):
+   ```powershell
+   curl.exe -X POST http://localhost:8080/score -H "Content-Type: application/json" -d "{\"player\":\"Asha\",\"points\":10}"
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="When is Server-Sent Events (SSE) usually a better choice than WebSockets?"
+  options={[
+    'When the server only needs to push one-way live updates (notifications, feeds, streaming) and the client sends actions via normal HTTP POST requests',
+    'When you need binary full-duplex frames at 60 fps from both client and server',
+    'When you want to bypass HTTPS encryption',
+  ]}
+  answer={0}
+>
+SSE runs over standard HTTP (`text/event-stream`), reconnects automatically via browser `EventSource`, and needs no WebSocket upgrade or custom client protocol when updates flow server-to-client.
+</Quiz>
+
+<Quiz
+  question="In `Hub.Broadcast`, why do we use `select { case ch <- msg: default: ... }` instead of a plain `ch <- msg`?"
+  options={[
+    'Plain `ch <- msg` is not allowed inside a `for range` loop',
+    'So one slow or stalled client with a full buffer cannot block the broadcast loop and freeze all other connected clients',
+    'Because `default:` automatically retries over TCP',
+  ]}
+  answer={1}
+>
+Blocking on a single client's channel while holding the hub's lock would stall every other subscriber. Non-blocking sends isolate slow clients.
+</Quiz>
+
+<Quiz
+  question="You scale your Go WebSocket/SSE API from 1 container to 4 containers behind a load balancer. Player A is connected to Container 1 and Player B is connected to Container 2. Why won't an in-memory `Hub` alone deliver Player A's update to Player B?"
+  options={[
+    'Each container has its own separate RAM and `Hub` map; you need a shared pub/sub broker (like Redis Pub/Sub or NATS) to fan events across all containers',
+    'Load balancers block WebSockets on more than 1 container',
+    'Go mutexes only work across 2 containers',
+  ]}
+  answer={0}
+>
+In-memory maps are process-local. Publishing events to Redis Pub/Sub or NATS lets every container subscribe and forward events to its locally connected clients.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l13-teachback" prompt="Explain how you would design live wallet notifications and a live Maths Duel match in Go: where would you use SSE vs WebSockets, how does the Hub avoid goroutine leaks and slow-client stalls, and how would you scale it to 3 server replicas?" revealLabel="Compare with a model answer">
+*Model answer:* I'd use **SSE** (`text/event-stream` + `http.ResponseController.Flush`) for one-way wallet deposit/transfer notifications and **WebSockets** (`github.com/coder/websocket`) for the bidirectional live Maths Duel. Inside Go, a `Hub` tracks one buffered channel per connected client, broadcasts with a non-blocking `select` so slow clients never stall healthy ones, and cleans up via `defer hub.Unsubscribe(ch)` when `r.Context().Done()` or a ping timeout fires. To scale across 3 replicas behind a load balancer, each server publishes duel/wallet events to Redis Pub/Sub (or NATS) and subscribes to forward incoming broker events to its local Hub.
+</Think>
+
+**Next:** [Module 14: Async Architecture — Queues, Transactional Outbox & Webhooks](../14-async-queues-outbox-and-webhooks/). In-memory channels vanish on crash; let's make background work durable, reliable, and immune to dual-write bugs.
