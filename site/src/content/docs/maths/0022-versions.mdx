@@ -1,6 +1,6 @@
 ---
 title: '22 · Versions: which response is newer?'
-description: Responses don't arrive in the order they were sent. Watch Sita's phone show Hari's score going backwards, then give every duel a version number that goes up by one on every change, so the phone keeps the newest and ignores the rest.
+description: Responses don't arrive in the order they were sent. Watch Sita's browser show Hari's score going backwards, then give every duel a Version number bumped atomically inside DuelStore.Update, so React keeps only the newest version and ignores the rest.
 sidebar:
   label: '22 · Versions'
   order: 22
@@ -10,28 +10,28 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="3 steps · ≈40 min · in your Spring app">
-**Step 1:** watch responses arrive out of order, and a score go backwards. **Step 2:** a `version` on every duel, bumped in one place. **Step 3:** the phone's rule: show a response only if it's newer. Win: the same run as Step 1, and the phone ignores every stale response.
+<Aside type="tip" title="3 steps · ≈40 min · in your Go server + React">
+**Step 1:** watch responses arrive out of order, and a score go backwards. **Step 2:** a `Version` on every duel, bumped in one place (`DuelStore.Update`). **Step 3:** React's rule: show a response only if its `version` is newer. Win: the same run as Step 1, and the React UI ignores every stale response.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l22-recall-1" prompt="Lesson 21: Sita's answer to question 0 is saved, the response is lost, and her phone sends the same answer again. What does the server answer, and what changes in the duel?" revealLabel="Check">
-200, with `correct` worked out from the saved answer, and **nothing changes**: the lambda hands the duel back as it was (`return@update duel`). That "nothing changed" matters today. A version number should only go up when something really did change.
+<Think id="maths-l22-recall-1" prompt="Lesson 21: Sita's answer to question 0 is saved, the response is lost, and her browser sends the same answer again. What does the server answer, and what changes in the duel?" revealLabel="Check">
+200, with `correct` worked out from the saved answer, and **nothing changes**: `Duel.Answer` hands `d` back untouched. That "nothing changed" matters today. A version number should only go up when something really did change.
 </Think>
 
-<Think id="maths-l22-recall-2" prompt="Lesson 20: what does repository.update guarantee when two threads change the same duel at the same instant?" revealLabel="Check">
-`compute` runs read → change → write as one step for that duel. The second thread waits, then starts from the first thread's result. Neither change is lost. Today you'll rely on this: two changes can never both become "version 5".
+<Think id="maths-l22-recall-2" prompt="Lesson 20: what does DuelStore.Update guarantee when two goroutines change the same duel at the same instant?" revealLabel="Check">
+`entry.mu.Lock()` runs read → change → write as one step for that duel. The second goroutine waits, then starts from the first goroutine's result. Neither change is lost. Today you'll rely on this: two changes can never both become "version 5".
 </Think>
 
 ## Sent in order, not received in order
 
-Every request is its own trip. A response can be held up anywhere on the way: a busy server thread, a weak Wi-Fi signal, a phone handing over from Wi-Fi to mobile data. Send A, then B, and B's response can arrive first.
+Every request is its own trip. A response can be held up anywhere on the way: a busy goroutine, weak Wi-Fi, or a phone handing over from Wi-Fi to mobile data. Send A, then B, and B's response can arrive first.
 
 ```mermaid
 sequenceDiagram
-    participant P as Sita's phone
-    participant S as server
+    participant P as Sita's browser (React)
+    participant S as Go server
     P->>S: GET #6 (sent at 1.5 s)
     S-->>S: reads Hari 1
     Note over S,P: #6's response is slow
@@ -42,24 +42,28 @@ sequenceDiagram
     Note over P: shows the last one to arrive: Hari 1 ✗
 ```
 
-Each response was true **when the server made it**. The problem is only the order: the phone shows whatever arrived last, and that isn't always the newest.
+Each response was true **when the server made it**. The problem is only the order: React shows whatever `fetch` resolved last, and that isn't always the newest.
 
 ## Step 1 · See it happen
 
-On your laptop every response is fast, so make the network slow and uneven, on purpose. In the controller's `GET /duels/{code}`, after the service call:
+On localhost every response is fast, so make the network slow and uneven on purpose. In `handlers.go`'s `getDuel`, after calling `h.service.Get(code)`:
 
-```kotlin {3}
-    fun duel(@PathVariable("code") code: String): DuelResponse {
-        val duel = duelService.get(code)
-        Thread.sleep(kotlin.random.Random.nextLong(0, 1500)) // demo only: a slow, uneven network
-        return duel.toResponse()
-    }
+```go {6}
+func (h *DuelHandler) getDuel(w http.ResponseWriter, r *http.Request) {
+	duel, err := h.service.Get(r.PathValue("code"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	time.Sleep(time.Duration(rand.IntN(1500)) * time.Millisecond) // demo only: slow, uneven network
+	writeJSON(w, http.StatusOK, toDuelResponse(duel, h.clock()))
+}
 ```
 
-Each response now waits somewhere between 0 and 1.5 s, like a phone on a bad connection. Then a small script plays Sita's phone. It asks for the duel every 0.3 s, each request on its own thread (the way a phone's HTTP client sends requests side by side), while Hari answers one question a second. It prints each response **in the order it arrives**:
+Each response now waits somewhere between 0 and 1.5 s, like a client on a bad connection. Then a small script plays Sita's browser. It polls `GET /duels/{code}` every 0.3 s concurrently (just like `setInterval(() => fetch(...), 300)` in React), while Hari answers one question a second. It prints each response **in the order it arrives**:
 
 ```text
-## duel QIGJ: Sita's phone asks every 0.3 s, Hari answers one question a second
+## duel QIGJ: Sita's browser asks every 0.3 s, Hari answers one question a second
 request #1  sent at  0.0s, arrived at  0.5s: Hari 0
 request #2  sent at  0.3s, arrived at  1.1s: Hari 0
 request #3  sent at  0.6s, arrived at  1.7s: Hari 0
@@ -75,66 +79,90 @@ request #15 sent at  4.3s, arrived at  4.5s: Hari 4
 
 Request #8 overtook #6 and #7. Sita's screen showed Hari 2, then **Hari 1** for a moment, then 2 again. In a 60-second duel where the opponent's score is the whole point, the number jumps around.
 
-<Think id="maths-l22-predict" prompt="Could the phone fix this alone, without any change to the server? For example by comparing scores (higher is newer), or by the time each request was sent." revealLabel="Check">
+<Think id="maths-l22-predict" prompt="Could React fix this alone, without any change to the Go server? For example by comparing scores (higher is newer), or by the time each fetch was sent." revealLabel="Check">
 Not reliably.
 
-- **Higher score = newer** works for Hari's score, which only goes up. But a response carries a whole duel: status, winner, Sita's own score. WAITING → PLAYING → FINISHED has no "higher", and it won't hold for every field you add later.
-- **Sent later = newer** is close, but the order the requests were sent isn't the order the server **read** the duel. Two requests sent 0.3 s apart can both read the same duel, and one sent first can be read after one sent later.
+- **Higher score = newer** works for Hari's score, which only goes up. But a response carries a whole duel: status, winner, Sita's own score. `WAITING` → `PLAYING` → `FINISHED` has no "higher", and it won't hold for every field you add later.
+- **Sent later = newer** is close, but the order `fetch` calls were sent isn't the order the server **locked and read** the duel. Two requests sent 0.3 s apart can arrive out of order at the server too, so one sent first can be processed after one sent later.
 
-The only one who knows which state came after which is the server, inside the lock. So the server has to say so.
+The only one who knows which state came after which is the server, inside `entry.mu`. So the server has to say so.
 </Think>
 
-## Step 2 · A version on every duel
+## Step 2 · A `Version` on every duel
 
-The idea: a number on the duel that goes up by one **every time the duel changes**. Version 4 is the duel after its fourth change, whatever that was. The phone doesn't need to know what changed, only "is this number bigger than the one I'm showing?".
+The idea: a number on the duel that goes up by one **every time the duel changes**. Version 4 is the duel after its fourth change, whatever that was. React doesn't need to know what changed, only `"is this number bigger than the one I'm showing?"`.
 
 ### `Duel`
 
-```kotlin {3-4}
-    val startedAt: Instant? = null,
+In `duel.go`, add `Version int64` and initialize it to `1` in `NewDuel`:
 
-    // Goes up by one every time the duel changes
-    val version: Long = 1,
-)
+```go {3-4,12}
+	// StartedAt is when the duel started PLAYING, by the server's clock.
+	StartedAt *time.Time
+	// Version goes up by one every time the duel changes.
+	Version   int64
+}
+
+func NewDuel(code, playerName string, seed uint64, now time.Time) Duel {
+	return Duel{
+		Code:       code,
+		PlayerName: playerName,
+		Seed:       seed,
+		Status:     StatusWaiting,
+		Answers:    map[string][]int{playerName: {}},
+		CreatedAt:  now,
+		Version:    1,
+	}
+}
 ```
 
 A new duel starts at version 1.
 
-### `DuelRepository`
+### `DuelStore`
 
-Where should the `+ 1` go? You could add `version = duel.version + 1` to every `copy` in `join`, `answer`, `finish`… and forget it in the next one you write. But every change already goes through **one** function: `update`. Since Lesson 20 there's no other way to write a duel. So the bump goes there, once:
+Where should the `+ 1` go? You could add `d.Version++` inside `Join`, `Answer`, `Finish`… and forget it in the next transition you write. But every change already goes through **one** method: `DuelStore.Update`. Since Lesson 20 there's no other way to mutate a duel. So the bump goes there, once (import `"reflect"` in `store.go`):
 
-```kotlin {3-6}
-    fun update(code: String, change: (Duel) -> Duel): Duel {
-        return duels.compute(code) { _, current ->
-            val duel = current ?: throw DuelNotFoundException(code)
-            val next = change(duel)
-            // A real change gets the next version; a duel handed back unchanged keeps its own
-            if (next == duel) duel else next.copy(version = duel.version + 1)
-        }!!
-    }
+```go {12-16}
+func (s *DuelStore) Update(code string, change func(Duel) (Duel, error)) (Duel, error) {
+	s.mu.RLock()
+	entry, ok := s.duels[code]
+	s.mu.RUnlock()
+	if !ok {
+		return Duel{}, &DuelNotFoundError{Code: code}
+	}
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	next, err := change(entry.duel)
+	if err != nil {
+		return Duel{}, err
+	}
+	// A real change gets the next version; a duel returned unchanged keeps its own.
+	if !reflect.DeepEqual(next, entry.duel) {
+		next.Version = entry.duel.Version + 1
+	}
+	entry.duel = next
+	return next, nil
+}
 ```
 
-- `next == duel` uses the `equals` that Kotlin writes for every data class: it compares [all the properties in the primary constructor](https://kotlinlang.org/docs/data-classes.html). If `change` handed back an equal duel (a plain `get`, a retry from Lesson 21), nothing changed, and the version stays.
-- It runs **inside** `compute`, so two threads can't both read version 4 and both write version 5. Lesson 20's lock is what makes the number trustworthy.
-- `questions` and `endsAt` aren't in the constructor, so they're not compared. They're worked out from `seed` and `startedAt`, which are.
+- **Why `reflect.DeepEqual` instead of `next != entry.duel`?** Because `Duel` contains `Answers map[string][]int`, Go won't let you compare two `Duel` values with `==` (maps aren't comparable with `==`). `reflect.DeepEqual(next, entry.duel)` compares every field recursively—and because `Duel.Join` and `Duel.Answer` always clone `Answers` before modifying it, any real change makes `DeepEqual` return `false`, while an unchanged `Get` or Lesson 21 retry returns `true` and keeps the version as-is.
+- **It runs inside `entry.mu.Lock()`**, so two goroutines can't both read version 4 and both write version 5. Lesson 20's mutex is what makes the number trustworthy.
+- Derived values (`Questions()`, `EndsAt()`, `Score()`) aren't fields on `Duel`, so they aren't compared; they come from `Seed`, `StartedAt`, and `Answers`, which are.
 
 ### `DuelResponse`
 
-```kotlin {3}
-    val scores: Map<String, Int>,
-    val secondsLeft: Long?,
-    val version: Long,
-)
+In `handlers.go`:
+
+```go {4}
+	Scores      map[string]int `json:"scores"`
+	SecondsLeft *int64         `json:"secondsLeft"`
+	Version     int64          `json:"version"`
+}
 ```
 
-And in `toResponse()`, after `secondsLeft`:
-
-```kotlin
-    } else null,
-    version = version,
-)
-```
+And in `toDuelResponse(d Duel, now time.Time)`, set `Version: d.Version`.
 
 Remove the demo sleep for a moment, and follow one duel through a game:
 
@@ -170,28 +198,30 @@ And a duel left alone for 61 seconds, where Lesson 18's lazy finish is the chang
 | a GET, nothing changed | same |
 | join, answer, time up → FINISHED | + 1 |
 | a retry (Lesson 21) | same |
-| a 409 or 403 (the lambda threw) | same |
+| a 409 or 403 (`change` returned error) | same |
 
-Notice `secondsLeft` changes on every response while the version doesn't. `secondsLeft` isn't stored in the duel. `toResponse()` works it out from the clock each time, so it isn't a change to the duel.
+Notice `secondsLeft` changes on every response while `version` doesn't. `secondsLeft` isn't stored in the duel: `toDuelResponse` computes it from the clock each time, so it isn't a change to the duel.
 
 **Commit:** `feat: every duel change gets a version number`
 
-## Step 3 · The phone keeps the newest
+## Step 3 · React keeps the newest
 
-The server's part is done. The rule lives on the phone: **show a response only if its version is bigger than the one on screen**. On Android that's a few lines where the response lands (the one Android example today):
+The server's part is done. The rule lives in the React client: **update state only if the incoming `version` is bigger than the one currently shown**. Using `setDuel`'s functional updater ensures React always compares against the latest state, even when multiple `fetch` responses resolve in rapid succession:
 
-```kotlin
-val shown = _duel.value
-if (shown == null || response.version > shown.version) {
-    _duel.value = response
-}
-// else: an older (or the same) duel arrived late. Drop it.
+```jsx
+setDuel((shown) => {
+  if (!shown || response.version > shown.version) {
+    return response;
+  }
+  // An older (or the same) version arrived late. Drop it.
+  return shown;
+});
 ```
 
-Equal versions are the same duel (only `secondsLeft` differs), so `>` and not `>=`. The script from Step 1 got the same rule. Put the demo sleep back and run it again:
+Equal versions represent the same duel state (only `secondsLeft` differs), so `>` and not `>=`. Put the demo sleep back in `getDuel` and rerun Step 1's polling script with that same rule:
 
 ```text
-## duel CNTX: Sita's phone asks every 0.3 s, Hari answers one question a second
+## duel CNTX: Sita's browser asks every 0.3 s, Hari answers one question a second
 request #3  sent at  0.6s, arrived at  0.8s: Hari 0 (version 2)  → shown
 request #1  sent at  0.0s, arrived at  1.0s: Hari 0 (version 2)  → same version, nothing new
 request #2  sent at  0.3s, arrived at  1.1s: Hari 0 (version 2)  → same version, nothing new
@@ -221,7 +251,7 @@ flowchart LR
 **Remove the demo sleep** before you commit.
 
 <Aside type="note" title="The thing to remember">
-Responses arrive in any order, so "the last one to arrive" isn't "the newest". The server gives every duel a **version** that goes up by one on each real change. It's bumped in one place, `update`, inside the lock, so no two changes share a number, and a change that changes nothing (a GET, a retry, a 409) doesn't bump it. The phone shows a response only if its version is **bigger** than the one on screen, and drops the rest.
+Responses arrive in any order, so "the last one to arrive" isn't "the newest". The server gives every duel a **`Version`** that goes up by one on each real change. It's bumped in one place, `DuelStore.Update`, inside `entry.mu.Lock()`, so no two changes share a number, and a change that changes nothing (a GET, a retry, a 409) doesn't bump it. React's `setDuel((shown) => ...)` renders a response only if `response.version > shown.version`, and drops the rest.
 </Aside>
 
 ## Check yourself
@@ -235,11 +265,11 @@ Responses arrive in any order, so "the last one to arrive" isn't "the newest". T
   ]}
   answer={1}
 >
-The retry hands the duel back unchanged, `next == duel` is true, and `update` keeps the version. Nothing about the duel changed.
+The retry hands `d` back unchanged, `reflect.DeepEqual(next, entry.duel)` is `true`, and `Update` keeps the version. Nothing about the duel changed.
 </Quiz>
 
 <Quiz
-  question="The phone shows version 5. A response with version 4 arrives. What should it do?"
+  question="React is currently showing version 5. A response with version 4 arrives. What should it do?"
   options={[
     'Show it, it arrived last',
     'Ask the server to explain',
@@ -247,71 +277,73 @@ The retry hands the duel back unchanged, `next == duel` is true, and `update` ke
   ]}
   answer={2}
 >
-Version 4 is the duel before its fifth change. It was true once, but the phone already shows something newer.
+Version 4 is the duel before its fifth change. It was true once, but the UI already shows something newer.
 </Quiz>
 
 <Quiz
-  question="Why does update bump the version, not each service function?"
+  question="Why does DuelStore.Update bump the version, not each DuelService method?"
   options={[
-    'Every change passes through update',
-    'Services cannot change data classes',
-    'Spring requires repositories to version',
+    'Every change passes through Update inside the mutex',
+    'Services cannot change struct fields',
+    'Go requires stores to manage versions',
   ]}
   answer={0}
 >
-Since Lesson 20 every write goes through `update`. One `+ 1` there covers `join`, `answer`, the time-up finish, and whatever you add next. And it's inside the lock.
+Since Lesson 20 every write goes through `Update`. One `+ 1` there covers `Join`, `Answer`, the time-up finish, and whatever you add next—and runs safely inside `entry.mu.Lock()`.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l22-time" prompt="Why not an updatedAt: Instant instead, set to Instant.now() on every change, with the phone keeping the latest time? Give one reason the counter is better." revealLabel="Check">
+<Think id="maths-l22-time" prompt="Why not an updatedAt: time.Time instead, set to clock() on every change, with React keeping the latest timestamp? Give one reason the counter is better." revealLabel="Check">
 Any one of these:
 
-- **Ties.** Two changes in the same clock tick get the same `updatedAt`, and the phone can't order them. Two versions can never tie: each one is the previous one + 1, inside the lock.
-- **Clocks move.** Lesson 18: the server's clock is the trusted one, but it still gets corrected now and then (it syncs with time servers), and a correction can move it backwards. A counter only moves forward.
-- **It says more.** Version 6 means "the sixth state of this duel". If the phone has 4 and gets 6, it even knows it missed one.
+- **Ties.** Two changes in the same clock tick get the same `updatedAt`, and React can't order them. Two versions can never tie: each one is the previous one + 1, inside the mutex.
+- **Clocks move.** Lesson 18: the server's clock is the trusted one, but it still gets corrected now and then (via NTP), and a correction can move it backwards. A counter only moves forward.
+- **It says more.** Version 6 means "the sixth state of this duel". If React has 4 and gets 6, it even knows it missed one.
 
 Times are still useful to *show* people (Lesson 18's `secondsLeft`). For ordering, count.
 </Think>
 
-<Think id="maths-l22-answer-version" prompt="Sita's phone refreshes the duel, then she answers question 0 straight away. The answer's response comes back first (score 1), then the slow refresh (score 0). The phone shows 0. What's missing from the server, and what's the fix?" revealLabel="Check">
+<Think id="maths-l22-answer-version" prompt="Sita's React app polls GET /duels/{code}, then she answers question 0 straight away. The answer's POST response comes back first (score 1), then the slow GET (score 0). React shows 0. What's missing from the server, and what's the fix?" revealLabel="Check">
 I ran it, with `version` added to `DuelResponse` only:
 
 ```text
-## CALM: Sita's phone refreshes, then answers question 0 right away
+## CALM: Sita's browser polls, then answers question 0 right away
 answer arrived: Sita 1
 GET    arrived: Sita 0, version 2
 ```
 
-The refresh read the duel **before** her answer, and arrived after. The phone can't drop it: the answer's response has no version to compare with. **Every response that carries a duel's state needs its version**, so `AnswerResponse` gets one too:
+The `GET` read the duel **before** her answer, and arrived after. React can't drop it: the `AnswerResponse` has no `version` to compare with. **Every response that carries a duel's state needs its version**, so `AnswerResponse` in `handlers.go` gets one too:
 
-```kotlin
-    val score: Int,
-    val version: Long,
-)
+```go
+	Score   int        `json:"score"`
+	Status  DuelStatus `json:"status"`
+	Winner  *string    `json:"winner"`
+	Version int64      `json:"version"`
 ```
 
-and in the controller's `answer`, `version = outcome.duel.version`. Rerun:
+and in `answer`, set `Version: outcome.Duel.Version`. Rerun:
 
 ```text
-## HDQT: Sita's phone refreshes, then answers question 0 right away
+## HDQT: Sita's browser polls, then answers question 0 right away
 answer arrived: Sita 1, version 3
 GET    arrived: Sita 0, version 2
 ```
 
-Now the phone shows version 3 and drops version 2.
+Now React shows version 3 and drops version 2.
 
 **Commit:** `feat: answers carry the duel's version too`
 </Think>
 
-<Think id="maths-l22-teachback" prompt="Explain to another Android developer, in 3–4 sentences: why the phone can't just show the last response that arrived, what a version number is and where the server bumps it, and the phone's rule." revealLabel="Compare with a model answer">
-Requests travel separately, so a response sent later can arrive earlier, and showing the last arrival can move the screen backwards (Hari 2, then Hari 1). The server gives each duel a version that goes up by one every time the duel really changes. It's bumped in one place, inside the per-duel lock in `update`, so no two changes share a number, and a GET, a retry or a 409 doesn't bump it. Every response that carries the duel carries its version, and the phone shows a response only if its version is bigger than the one it's showing.
+<Think id="maths-l22-teachback" prompt="Explain to another React developer, in 3–4 sentences: why React can't just show the last fetch response that resolved, what a version number is and where the Go server bumps it, and React's update rule." revealLabel="Compare with a model answer">
+HTTP requests travel independently, so an older `fetch` response can resolve after a newer one and move the UI backwards (Hari 2, then Hari 1). The Go server gives every duel a `Version` integer that increments by 1 whenever the duel truly changes—bumped in one place inside `DuelStore.Update` under the duel's mutex, so no two changes share a number and no-ops like `GET` or retries don't bump it. Every response carrying duel state includes `version`, and React uses `setDuel((shown) => !shown || next.version > shown.version ? next : shown)` to ignore stale responses.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Kotlin docs: Data classes](https://kotlinlang.org/docs/data-classes.html), the part on the generated `equals()` and which properties it compares (10 min). It's what `next == duel` relies on.
+- 📖 **Primary:** [React docs: Queueing a Series of State Updates](https://react.dev/learn/queueing-a-series-of-state-updates), why functional updaters `setDuel(prev => ...)` are essential when multiple async responses arrive.
+- [Go docs: `reflect.DeepEqual`](https://pkg.go.dev/reflect#DeepEqual), and why structs with `map` or slice fields can't use `==` in Go.
 - [RFC 9110 §8.8.3, ETag](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3): HTTP's own header for "which version of this resource is this?". Same idea, made for caches.
 
-🙋 Ask me: "what's an ETag, and could the version be one?", "what if the phone misses version 5 completely?", "does a database have versions too?", "what's optimistic locking?"
+🙋 Ask me: "what's an ETag, and could `version` be one?", "what if React misses version 5 completely?", "does a SQL database have version columns too?", "what's optimistic locking?"
 
-**Next:** [Lesson 23: why HTTP can't push](../0023-polling/). Sita's phone asked for the duel every 0.3 s to see Hari's score. Count what that costs, and why the server can't just tell her when it changes.
+**Next:** [Lesson 23: why HTTP can't push](../0023-polling/). Sita's React app polled for the duel every 0.3 s to see Hari's score. Count what that costs, and why the server can't just tell her when it changes.

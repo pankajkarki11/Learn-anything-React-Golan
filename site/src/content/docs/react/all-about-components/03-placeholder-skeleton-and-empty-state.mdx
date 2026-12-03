@@ -1,0 +1,523 @@
+---
+title: '3 · Placeholder, Skeleton & Empty State'
+description: Eliminate Cumulative Layout Shift, fast-response skeleton flicker, and dead-end screens with Skeleton, Avatar fallbacks, 200ms useDelayedLoading, Suspense, prefers-reduced-motion, and AsyncBoundary.
+sidebar:
+  label: '3 · Placeholder, Skeleton & Empty State'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Component 3 of 10 · 4 levels · ≈35 min">
+**Level 1:** `"Loading..."` & Cumulative Layout Shift (CLS) → **Level 2:** `Skeleton` (`text` / `circle` / `rect`), `EmptyState`, `Avatar` fallback → **Level 3:** shape-matching `DuelCardSkeleton`, `aria-busy`, 200ms `useDelayedLoading` anti-flash → **Level 4:** `<Suspense>`, `prefers-reduced-motion`, progressive blur-up image, and `AsyncBoundary` state machine.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-skel-recall-1" prompt="When fetching duel data inside useEffect, why should you cancel or ignore stale requests in the cleanup function?" revealLabel="Check">
+If the user navigates away or starts a new duel before the earlier `fetch()` finishes, the stale response could arrive late and overwrite newer state (a race condition) or update an unmounted flow. Using `AbortController` in the cleanup aborts in-flight requests cleanly.
+</Think>
+
+<Think id="comp-skel-recall-2" prompt="Why does a good Level 3/4 Form Field use aria-describedby instead of putting hints inside the placeholder?" revealLabel="Check">
+Placeholders vanish once the user starts typing, whereas `aria-describedby` keeps hints and error messages persistently visible in the DOM and programmatically announced by screen readers right after the field label.
+</Think>
+
+## Level 1 · Basic (`"Loading..."` & Cumulative Layout Shift)
+
+At Level 1, everyone renders a plain text string while waiting on Go (`GET /api/duels`):
+
+```jsx
+// ❌ Level 1: Layout shift + dead-end empty screen
+function DuelLobby() {
+  const [duels, setDuels] = useState(null);
+
+  useEffect(() => {
+    fetch('/api/duels').then((r) => r.json()).then(setDuels);
+  }, []);
+
+  if (!duels) return <p>Loading...</p>; // 20px tall!
+
+  return (
+    <section>
+      {duels.map((d) => <DuelCard key={d.id} duel={d} />)}
+      <button type="button">Create New Duel</button>
+    </section>
+  );
+}
+```
+
+Watch what happens in the browser:
+1. `<p>Loading...</p>` is only **20px** tall. The **"Create New Duel"** button (or footer below it) sits near the top of the screen.
+2. 120ms later, your Go server replies with 3 duel cards (**360px** tall).
+3. The entire page violently **jumps downward** 340px right as the user's finger taps the screen — they accidentally click the wrong duel! Google measures this exact bug as **Cumulative Layout Shift (CLS)**, one of the Core Web Vitals.
+4. And if Go returns `[]` (zero active duels), the screen shows a blank white void instead of guiding the user with a helpful empty state.
+
+## Level 2 · Intermediate (`Skeleton`, `EmptyState`, `Avatar` fallback)
+
+At Level 2, we reserve the exact layout geometry before data arrives, handle broken/missing profile images gracefully, and give zero-data screens a clear next action.
+
+### 1. Primitive `Skeleton` (`text`, `circle`, `rect`)
+```jsx
+// components/ui/Skeleton.jsx — Level 2
+import './Skeleton.css';
+
+export function Skeleton({
+  variant = 'rect', // 'text' | 'circle' | 'rect'
+  width,
+  height,
+  lines = 1,
+  className = '',
+}) {
+  if (variant === 'text' && lines > 1) {
+    return (
+      <div className="skel-stack" aria-hidden="true">
+        {Array.from({ length: lines }, (_, i) => (
+          <span
+            key={i}
+            className={`skel skel-text ${className}`}
+            style={{
+              width: i === lines - 1 ? '65%' : width ?? '100%',
+              height: height ?? '0.9em',
+            }}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <span
+      aria-hidden="true"
+      className={`skel skel-${variant} ${className}`}
+      style={{
+        width: width ?? (variant === 'circle' ? 40 : '100%'),
+        height: height ?? (variant === 'circle' ? 40 : variant === 'text' ? '0.9em' : 96),
+      }}
+    />
+  );
+}
+```
+
+### 2. `EmptyState` with CTA slot
+```jsx
+// components/ui/EmptyState.jsx — Level 2
+export function EmptyState({ icon, title, description, action = null }) {
+  return (
+    <div className="empty-state" role="status">
+      {icon && <div className="empty-icon" aria-hidden="true">{icon}</div>}
+      <h3 className="empty-title">{title}</h3>
+      {description && <p className="empty-desc">{description}</p>}
+      {action && <div className="empty-action">{action}</div>}
+    </div>
+  );
+}
+```
+
+### 3. `Avatar` with `onError` + initials fallback
+If a player's avatar URL 404s or is empty, never leave a broken image icon! Fall back to their initials — and **reset `hasError` whenever `src` changes** (a classic React bug when switching users!):
+
+```jsx
+// components/ui/Avatar.jsx — Level 2
+import { useEffect, useState } from 'react';
+
+function getInitials(name = '') {
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() ?? '')
+    .join('') || '?';
+}
+
+export function Avatar({ src, name, size = 40 }) {
+  const [hasError, setHasError] = useState(false);
+
+  // Reset error flag if caller passes a new image URL
+  useEffect(() => {
+    setHasError(false);
+  }, [src]);
+
+  const showImage = Boolean(src) && !hasError;
+
+  return (
+    <span
+      className="avatar"
+      style={{ width: size, height: size, borderRadius: '50%' }}
+    >
+      {showImage ? (
+        <img
+          src={src}
+          alt={name}
+          width={size}
+          height={size}
+          onError={() => setHasError(true)}
+          style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }}
+        />
+      ) : (
+        <span aria-label={name} className="avatar-initials">
+          {getInitials(name)}
+        </span>
+      )}
+    </span>
+  );
+}
+```
+
+## Level 3 · Production (`DuelCardSkeleton`, `aria-busy`, 200ms `useDelayedLoading`)
+
+Now meet a surprising real-world problem with **fast Go backends**:
+
+Your Go server on localhost (or a fast edge region) answers `GET /api/duels` in **35ms**. If you show a skeleton immediately on frame 0 and replace it 35ms later, the user sees a harsh **white-gray strobe flash** that actually feels *slower* than showing nothing for 150ms!
+
+Research at Google, Meta, and Nielsen Norman Group converges on the **200ms rule**:
+- If data arrives in **under 200ms**, don't flash a skeleton at all!
+- Only if loading crosses **200ms** (`useDelayedLoading`) should the skeleton appear — and optionally hold long enough to feel smooth.
+
+```jsx
+// hooks/useDelayedLoading.js — Level 3 (Anti-flash hook)
+import { useEffect, useState } from 'react';
+
+export function useDelayedLoading(isLoading, delayMs = 200) {
+  const [showLoader, setShowLoader] = useState(false);
+
+  useEffect(() => {
+    if (!isLoading) {
+      setShowLoader(false);
+      return;
+    }
+
+    const timerId = window.setTimeout(() => {
+      setShowLoader(true);
+    }, delayMs);
+
+    return () => window.clearTimeout(timerId);
+  }, [isLoading, delayMs]);
+
+  return showLoader;
+}
+```
+
+Now pair `useDelayedLoading` with a **shape-matching composite `DuelCardSkeleton`** (exact same height, padding, avatar circle, and two text lines as a real `DuelCard` so CLS = `0.00`) and proper **`aria-busy="true"`** accessibility:
+
+```jsx
+// components/duel/DuelCardSkeleton.jsx — Level 3
+import { Skeleton } from '../ui/Skeleton';
+
+export function DuelCardSkeleton() {
+  return (
+    <div className="duel-card" aria-hidden="true">
+      <div className="duel-card-row">
+        <Skeleton variant="circle" width={40} height={40} />
+        <div style={{ flex: 1 }}>
+          <Skeleton variant="text" lines={2} />
+        </div>
+      </div>
+      <Skeleton variant="rect" height={36} />
+    </div>
+  );
+}
+
+export function DuelListContainer({ isLoading, children }) {
+  const showSkeleton = useDelayedLoading(isLoading, 200);
+
+  return (
+    <section aria-busy={isLoading || undefined}>
+      {isLoading && <span className="sr-only">Loading active duels…</span>}
+      {showSkeleton ? (
+        <div className="duel-grid">
+          <DuelCardSkeleton />
+          <DuelCardSkeleton />
+          <DuelCardSkeleton />
+        </div>
+      ) : !isLoading ? (
+        children
+      ) : null}
+    </section>
+  );
+}
+```
+
+Look at why **both** `aria-busy="true"` (on `<section>`) and `aria-hidden="true"` (on each visual `<Skeleton>`) matter:
+- Screen readers won't painfully read out `"blank gray rectangle, blank gray circle"` — they skip `aria-hidden="true"` shapes.
+- Instead, `aria-busy="true"` + `.sr-only` politely tells assistive tech `"Loading active duels…"`.
+
+<Stepper
+  caption="Comparing a fast (40ms) Go response vs. a slow (900ms) network with useDelayedLoading(200)"
+  steps={[
+    {
+      title: 'Fast Go response (40ms): t = 0ms',
+      art: `isLoading = true -> timer(200ms) starts\nshowLoader = false (no skeleton flashed yet)`,
+      note: 'User sees clean layout without a distracting gray flash.',
+    },
+    {
+      title: 'Fast Go response (40ms): t = 40ms',
+      art: `Go replies 200 OK -> isLoading = false\nclearTimeout(timerId) -> DuelCards render immediately!`,
+      note: 'Zero skeleton flicker! Felt instantaneous.',
+    },
+    {
+      title: 'Slow 3G network (900ms): t = 200ms',
+      art: `Timer fires! -> showLoader = true\n3x <DuelCardSkeleton /> reserves exact 360px height`,
+      note: 'User gets immediate visual feedback while preventing layout shift when data lands at 900ms.',
+    },
+  ]}
+/>
+
+## Level 4 · Expert / Staff (`prefers-reduced-motion`, `<Suspense>`, `ProgressiveImage`, `AsyncBoundary`)
+
+At Staff level, loading & empty states become **composable infrastructure** across your entire app:
+
+### 1. Respect `prefers-reduced-motion` in CSS
+Shimmering gradients moving across a screen can trigger nausea or migraines for users with vestibular disorders. Always provide a calm static pulse or no-animation fallback when `prefers-reduced-motion: reduce` is enabled:
+
+```css
+/* components/ui/Skeleton.css — Level 4 */
+.skel {
+  display: block;
+  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background-size: 200% 100%;
+  border-radius: 6px;
+  animation: skel-shimmer 1.4s ease-in-out infinite;
+}
+
+.skel-circle {
+  border-radius: 50%;
+}
+
+@keyframes skel-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skel {
+    animation: none;
+    background: #e2e8f0;
+  }
+}
+```
+
+### 2. Progressive image blur-up (`ProgressiveImage`)
+For large banners or player profile headers, render a tiny inline blurred thumbnail first and smoothly fade in the full-resolution image on `onLoad` while reserving `aspectRatio` so CLS stays `0`:
+
+```jsx
+// components/ui/ProgressiveImage.jsx — Level 4
+import { useState } from 'react';
+
+export function ProgressiveImage({ src, placeholderSrc, alt, aspectRatio = '16 / 9' }) {
+  const [loaded, setLoaded] = useState(false);
+
+  return (
+    <div
+      style={{
+        position: 'relative',
+        overflow: 'hidden',
+        aspectRatio,
+        backgroundColor: '#e2e8f0',
+      }}
+    >
+      {placeholderSrc && (
+        <img
+          src={placeholderSrc}
+          alt=""
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
+            filter: 'blur(16px)',
+            transform: 'scale(1.08)',
+            opacity: loaded ? 0 : 1,
+            transition: 'opacity 250ms ease',
+          }}
+        />
+      )}
+      <img
+        src={src}
+        alt={alt}
+        onLoad={() => setLoaded(true)}
+        style={{
+          position: 'relative',
+          width: '100%',
+          height: '100%',
+          objectFit: 'cover',
+          opacity: loaded ? 1 : 0,
+          transition: 'opacity 250ms ease',
+        }}
+      />
+    </div>
+  );
+}
+```
+
+### 3. Unified `AsyncBoundary` state machine + React `<Suspense>`
+Instead of scattering buggy combinations like `if (loading && error)` across 20 components, model async UI as an **explicit 4-state machine** (`loading | error | empty | ready`) and pair it cleanly with React `<Suspense>` for code-split or streaming children:
+
+```mermaid
+stateDiagram-v2
+    [*] --> loading
+    loading --> error: Request fails
+    loading --> empty: Data length === 0
+    loading --> ready: Data present
+    error --> loading: User clicks Retry
+    empty --> loading: User refreshes / creates item
+```
+
+```jsx
+// components/ui/AsyncBoundary.jsx — Level 4
+import { Suspense } from 'react';
+import { useDelayedLoading } from '../../hooks/useDelayedLoading';
+import { EmptyState } from './EmptyState';
+import { Button } from './Button';
+
+function deriveStatus({ isLoading, error, data, isEmpty }) {
+  if (isLoading) return 'loading';
+  if (error) return 'error';
+  const empty = isEmpty ? isEmpty(data) : Array.isArray(data) ? data.length === 0 : !data;
+  if (empty) return 'empty';
+  return 'ready';
+}
+
+export function AsyncBoundary({
+  isLoading,
+  error,
+  data,
+  isEmpty,
+  onRetry,
+  skeleton,
+  emptyState,
+  delayMs = 200,
+  children,
+}) {
+  const status = deriveStatus({ isLoading, error, data, isEmpty });
+  const showSkeleton = useDelayedLoading(status === 'loading', delayMs);
+
+  if (status === 'loading') {
+    return (
+      <div aria-busy="true">
+        <span className="sr-only">Loading content…</span>
+        {showSkeleton ? skeleton : null}
+      </div>
+    );
+  }
+
+  if (status === 'error') {
+    return (
+      <EmptyState
+        icon="⚠️"
+        title="Could not load data"
+        description={error.message || 'Please check your connection and try again.'}
+        action={onRetry && <Button onClick={onRetry}>Retry</Button>}
+      />
+    );
+  }
+
+  if (status === 'empty') {
+    return emptyState;
+  }
+
+  return (
+    <Suspense fallback={skeleton}>
+      {typeof children === 'function' ? children(data) : children}
+    </Suspense>
+  );
+}
+```
+
+Look how expressive `DuelLobby` becomes with `<AsyncBoundary>`:
+
+```jsx
+<AsyncBoundary
+  isLoading={isLoading}
+  error={error}
+  data={duels}
+  onRetry={refetchDuels}
+  skeleton={<DuelCardSkeleton />}
+  emptyState={
+    <EmptyState
+      icon="🧮"
+      title="No active duels yet"
+      description="Create a Maths Duel room and invite an opponent."
+      action={<Button onClick={handleCreateDuel}>Create Duel</Button>}
+    />
+  }
+>
+  {(items) => items.map((d) => <DuelCard key={d.id} duel={d} />)}
+</AsyncBoundary>
+```
+
+Zero forgotten error states, zero empty-array blanks, zero layout jumps, zero 40ms skeleton strobes, and full `<Suspense>` support if `DuelCard` lazy-loads a chart!
+
+## Hands-on: wire `AsyncBoundary` & `useDelayedLoading`
+
+<Steps>
+
+1. **Create `src/hooks/useDelayedLoading.js`**, `src/components/ui/Skeleton.jsx`, `src/components/ui/Skeleton.css`, `src/components/ui/EmptyState.jsx`, and `src/components/ui/AsyncBoundary.jsx`.
+
+2. **Build `DuelCardSkeleton`** matching your `DuelCard` height and avatar circle.
+
+3. **Test all 4 states** by mocking your Go `/api/duels` fetch:
+   - `delay(50ms)` → confirm **no skeleton flicker** appears.
+   - `delay(1200ms)` → confirm `DuelCardSkeleton` appears at 200ms with `aria-busy="true"`.
+   - `[]` response → confirm `EmptyState` renders with your CTA button.
+   - Rejected promise → confirm error state renders with a working **Retry** button.
+
+</Steps>
+
+<Think id="comp-skel-hands-on" prompt="Before testing: in your browser's Performance or Rendering tab, if you enable 'Emulate CSS media feature prefers-reduced-motion: reduce' while the 1200ms skeleton is visible, what changes visually?" revealLabel="Reveal">
+The moving gradient shimmer stops immediately and becomes a solid calm `#e2e8f0` placeholder block — keeping layout geometry intact without triggering motion sensitivity.
+</Think>
+
+## Check yourself
+
+<Quiz
+  question="Why does replacing <p>Loading...</p> with a shape-matching <DuelCardSkeleton /> prevent Cumulative Layout Shift (CLS)?"
+  options={[
+    'Because Skeleton disables CSS transitions',
+    'Because the skeleton reserves the exact height and layout space of the incoming content before data arrives',
+    'Because Skeleton caches Go API responses in localStorage',
+  ]}
+  answer={1}
+>
+CLS happens when content pushes existing elements down after async data loads. Matching the incoming card's dimensions during loading keeps surrounding buttons and headings locked in place.
+</Quiz>
+
+<Quiz
+  question="What problem does the 200ms useDelayedLoading hook solve?"
+  options={[
+    'It speeds up slow Go database queries by 200ms',
+    'It prevents a jarring skeleton strobe flash when fast Go endpoints respond in under 200ms',
+    'It automatically retries failed network requests',
+  ]}
+  answer={1}
+>
+Showing a skeleton for 30–80ms and immediately tearing it down looks glitchy and feels slower than waiting briefly. Waiting 200ms skips the skeleton on fast responses while still giving feedback on slow ones.
+</Quiz>
+
+<Quiz
+  question="Which ARIA pairing is recommended for a loading skeleton container?"
+  options={[
+    'aria-busy="true" on the container with a screen-reader status message, and aria-hidden="true" on each visual skeleton shape',
+    'role="button" on every skeleton rectangle',
+    'aria-invalid="true" on the skeleton wrapper',
+  ]}
+  answer={0}
+>
+`aria-hidden="true"` prevents screen readers from reading meaningless decorative boxes, while `aria-busy="true"` (plus an `.sr-only` status message) clearly communicates that the region is loading.
+</Quiz>
+
+## Your turn
+
+<Think id="comp-skel-teachback" prompt="Explain in 3–4 sentences how a Staff-level loading architecture handles both 40ms fast Go responses and 2-second slow mobile networks without layout shift or jarring flashes." revealLabel="Compare with a model answer">
+*Model answer:* `useDelayedLoading(200)` suppresses the skeleton during the first 200ms, so fast 40ms Go responses transition cleanly straight to content with zero flicker. If the request takes longer than 200ms, a shape-matching `DuelCardSkeleton` reserves the exact incoming layout dimensions (preventing CLS), respects `prefers-reduced-motion`, and exposes `aria-busy="true"` while hiding decorative shapes with `aria-hidden="true"`. Wrapping it all in an `AsyncBoundary` state machine guarantees `loading`, `error`, `empty`, and `ready` states can never conflict.
+</Think>
+
+> 📖 **Primary sources:** [React docs: `<Suspense>`](https://react.dev/reference/react/Suspense), [web.dev: Cumulative Layout Shift (CLS)](https://web.dev/articles/cls), [MDN: `prefers-reduced-motion`](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion), and [MDN: `aria-busy`](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Attributes/aria-busy).
+
+---
+
+**Next:** [4 · Modal & Dialog](./04-modal-and-dialog/) — portals, native `<dialog>`, focus traps, `Escape` dismissal, and restoring focus back to the trigger button.

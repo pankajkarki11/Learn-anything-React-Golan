@@ -1,0 +1,268 @@
+---
+title: '6 · Connecting React to Go (HTTP & WebSocket)'
+description: Replace local fake questions with real HTTP fetch calls and live WebSocket updates from a Go server, handle loading/error/duel states cleanly, and configure Vite server.proxy so /api and /ws reach localhost:8080.
+sidebar:
+  label: '6 · Talking to Go'
+  order: 6
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 2 bricks · ≈40 min · wiring maths-web to Go">
+**async UI states & `fetch`** → **Vite `server.proxy` & `WebSocket`**. Win: you'll configure `vite.config.js` so `/api` and `/ws` route cleanly to Go on `:8080`, handle `res.ok` and `AbortController` properly, and guard live WebSocket updates by `version`.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="react-l6-recall-1" prompt="Lesson 5: why shouldn't the real Maths Duel keep the answer key inside App.jsx?" revealLabel="Check">
+Anything running in the user's browser can be read or edited in DevTools. The Go server must be the **source of truth** — holding the answer key, checking answers, and keeping scores.
+</Think>
+
+<Think id="react-l6-recall-2" prompt="Lesson 3: what two things do you put in useEffect cleanup when managing a network request or socket?" revealLabel="Check">
+Call `controller.abort()` for an in-flight `fetch`, and `ws.close()` for an open `WebSocket`, so stale responses or old connections shut down cleanly when props change or the component unmounts.
+</Think>
+
+## Brick 1 · Async UI states and `fetch`
+
+Talking over a network is never instant and can always fail. Before calling `fetch`, model the three states any async screen can be in:
+
+1. **`loading`** (`true` / `false`): request is in flight — disable buttons or show `"Connecting..."` so the player doesn't double-submit.
+2. **`error`** (`string | null`): something failed — show a clear message and let the user retry.
+3. **`duel`** (`object | null`): the latest duel snapshot returned by the Go server.
+
+### Three `fetch` gotchas every React developer hits
+
+```js
+async function postJSON(url, body, signal) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!res.ok) {
+    // ⚠️ fetch does NOT reject on HTTP 400 / 404 / 409 / 500!
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.message || `Request failed (${res.status})`);
+  }
+
+  return res.json();
+}
+```
+
+Watch the three rules baked into that helper:
+1. **Check `res.ok`.** `fetch` only rejects if the network is completely unreachable. If Go replies `409 Conflict` or `500 Internal Server Error`, `fetch` *resolves* normally with `res.ok === false` — so you must check `if (!res.ok) throw ...`.
+2. **Send `Content-Type: application/json`** whenever sending a JSON body, so Go's `json.NewDecoder(r.Body)` knows what format arrived.
+3. **Pass `signal` (`AbortController`)** when fetching inside a `useEffect`, and ignore `AbortError` in `catch` so cancelling an obsolete request isn't shown as a user-facing error.
+
+> 📖 **Primary source:** [MDN: Using the Fetch API](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch) and [React docs: Fetching Data with Effects](https://react.dev/learn/synchronizing-with-effects#fetching-data).
+
+## Brick 2 · Vite `server.proxy` and `WebSocket` inside `useEffect`
+
+Your Vite dev server runs on `http://localhost:5173`. Your Go server runs on `http://localhost:8080`. Those are **different origins** (different ports!). If React calls `fetch('http://localhost:8080/duels')` directly, the browser blocks it with a **CORS** error unless Go configures CORS headers on every response.
+
+Even better during development: tell **Vite** to forward `/api` and `/ws` directly to Go on `:8080`! Then React simply calls `fetch('/api/duels')` and `new WebSocket('/ws/duels/' + code)` on the *same* origin (`:5173`), and Vite proxies the bytes straight to `:8080`.
+
+```mermaid
+flowchart LR
+    B["Browser (:5173)<br/>fetch('/api/duels')<br/>WebSocket('/ws/duels/JHVE')"]
+    V["Vite dev server (:5173)<br/>server.proxy"]
+    G["Go server (:8080)<br/>net/http + WebSocket"]
+    B -- "same-origin HTTP & WS" --> V
+    V -- "proxied to localhost:8080" --> G
+```
+
+In `maths-web/vite.config.js`:
+
+```js
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    proxy: {
+      '/api': {
+        target: 'http://localhost:8080',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api/, ''),
+      },
+      '/ws': {
+        target: 'http://localhost:8080',
+        ws: true,
+        rewrite: (path) => path.replace(/^\/ws/, ''),
+      },
+    },
+  },
+});
+```
+
+- `fetch('/api/duels')` arrives at Vite and reaches Go as `POST /duels`.
+- ``new WebSocket(`${proto}//${location.host}/ws/duels/${code}/live`)`` (`ws: true`) upgrades through Vite and reaches Go as `/duels/${code}/live`.
+- If your Go server itself mounts routes under `/api/...` and `/ws/...`, simply omit the `rewrite` line!
+
+> 📖 **Primary source:** [Vite docs: `server.proxy`](https://vite.dev/config/server-options.html#server-proxy).
+
+### Opening a `WebSocket` in `useEffect` with cleanup & version guard
+
+HTTP `fetch` sends actions (`POST /api/duels`, `POST /api/duels/{id}/answer`). A **`WebSocket`** stays open so Go can **push** live score updates the instant your opponent answers:
+
+```jsx
+useEffect(() => {
+  if (!duelCode) return;
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws/duels/${duelCode}/live`);
+
+  ws.onopen = () => setConnected(true);
+  ws.onclose = () => setConnected(false);
+
+  ws.onmessage = (event) => {
+    const incoming = JSON.parse(event.data);
+    // Version guard: never let an older push overwrite a newer snapshot
+    setDuel((prev) => (!prev || incoming.version > prev.version ? incoming : prev));
+  };
+
+  return () => {
+    ws.close();
+  };
+}, [duelCode]);
+```
+
+Notice two critical details:
+1. **Cleanup `ws.close()`**: in dev `<StrictMode>` (or if `duelCode` changes), React closes the first socket before opening the new one — zero leaked connections!
+2. **Functional updater + `version` guard**: `setDuel((prev) => ...)` reads the latest state safely without putting `duel` in the `[duelCode]` dependency array (which would needlessly reconnect the socket on every score update!).
+
+<Stepper
+  caption="Step through how React combines HTTP POST and live WebSocket pushes"
+  steps={[
+    {
+      title: '1. Player clicks Start -> POST /api/duels',
+      art: `setLoading(true)\nfetch('/api/duels', { method: 'POST', ... })\nGo replies 201: { code: "JHVE", status: "WAITING", version: 1 }`,
+      note: 'App saves duel (version 1) and sets duelCode = "JHVE".',
+    },
+    {
+      title: '2. duelCode triggers WebSocket useEffect',
+      art: `useEffect([duelCode]) opens:\n  ws://localhost:5173/ws/duels/JHVE/live -> proxied to :8080`,
+      note: 'One long-lived socket stays open for the whole duel.',
+    },
+    {
+      title: '3. Player submits an answer -> POST /api/duels/JHVE/answer',
+      art: `POST { playerName, questionIndex: 0, answer: 56 }\nGo checks answer key + clock, increments score, broadcasts v3`,
+      note: 'React does NOT decide if 56 was right — Go does.',
+    },
+    {
+      title: '4. Both browsers receive WebSocket push (version 3)',
+      art: `ws.onmessage -> incoming.version (3) > prev.version (2)\n  -> setDuel(incoming) -> React re-renders ScoreBoard live!`,
+      note: 'If a stale v2 arrives late, incoming.version > prev.version ignores it.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [MDN: WebSocket](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket).
+
+## Hands-on: wire `vite.config.js` and `useDuelSocket`
+
+<Steps>
+
+1. **Add `server.proxy` to `maths-web/vite.config.js`.** Update your `vite.config.js` with the `/api` and `/ws` proxy configuration shown above, then restart `npm run dev` so Vite picks up the new config.
+
+2. **Add an async `createDuel` handler and `AbortController` `GET` effect.** Practice writing the state + `fetch` wiring cleanly in a `src/api/duels.js` helper (or inside `App.jsx`):
+
+   ```js
+   export async function createDuel(playerName) {
+     const res = await fetch('/api/duels', {
+       method: 'POST',
+       headers: { 'Content-Type': 'application/json' },
+       body: JSON.stringify({ playerName }),
+     });
+     if (!res.ok) {
+       const body = await res.json().catch(() => ({}));
+       throw new Error(body.message || `Server returned ${res.status}`);
+     }
+     return res.json();
+   }
+
+   export async function fetchDuel(code, signal) {
+     const res = await fetch(`/api/duels/${code}`, { signal });
+     if (!res.ok) {
+       throw new Error(`Could not load duel (${res.status})`);
+     }
+     return res.json();
+   }
+   ```
+
+3. **Trace what happens when Go is NOT running yet.** Call `createDuel('Hari')` while nothing listens on `:8080`. Vite's proxy logs `ECONNREFUSED`, returns `500`, `res.ok` is `false`, `createDuel` throws, and your `try / catch` sets `error` so the UI displays a readable message instead of crashing!
+
+   ```jsx
+   async function handleStart(name) {
+     setLoading(true);
+     setError(null);
+     try {
+       const created = await createDuel(name);
+       setDuel(created);
+     } catch (err) {
+       setError(err.message);
+     } finally {
+       setLoading(false);
+     }
+   }
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why must you check if (!res.ok) after await fetch(...)?"
+  options={[
+    'fetch converts JSON to text automatically unless res.ok is checked',
+    'fetch resolves normally on HTTP 4xx and 5xx responses; it only rejects on network failures',
+    'Vite proxy deletes error bodies unless res.ok is read',
+  ]}
+  answer={1}
+>
+An HTTP `404` or `409` is still a valid HTTP response from the server, so `fetch` does not throw an exception. Checking `if (!res.ok)` turns server errors into clean caught errors for your UI.
+</Quiz>
+
+<Quiz
+  question="What problem does Vite's server.proxy solve during local development?"
+  options={[
+    'It compiles Go code inside the browser',
+    'It forwards /api and /ws requests from :5173 to :8080 so the browser sees one origin and avoids CORS errors',
+    'It caches all POST answers in localStorage',
+  ]}
+  answer={1}
+>
+Because the browser talks only to `localhost:5173`, every `/api` and `/ws` call is same-origin, while Vite quietly tunnels HTTP and WebSocket traffic to your Go server on `:8080`.
+</Quiz>
+
+<Quiz
+  question="In the WebSocket useEffect, why should the dependency array be [duelCode] instead of [duelCode, duel]?"
+  options={[
+    'useEffect only accepts one dependency',
+    'Putting duel in dependencies would close and reopen the WebSocket on every single score update; setDuel(prev => ...) avoids needing duel there',
+    'WebSockets cannot read objects inside useEffect',
+  ]}
+  answer={1}
+>
+Every pushed message updates `duel`. If `duel` were in `[deps]`, React would tear down and reconnect the WebSocket after every message! Using `setDuel((prev) => ...)` lets you compare `incoming.version > prev.version` while depending only on `[duelCode]`.
+</Quiz>
+
+## Your turn
+
+<Think id="react-l6-teachback" prompt="Draw (in words or arrows) the full request & live update loop when Hari submits answer 56 in React until Sita's browser sees the new score. Mention fetch, Vite proxy, Go server, WebSocket, and version." revealLabel="Compare with a model answer">
+*Model answer:* Hari submits `56` in `<QuestionCard />`, which calls `onAnswer(56)` in `App`. `App` sends `fetch('/api/duels/JHVE/answer', { method: 'POST', ... })` to `:5173`, and Vite's `server.proxy` forwards it to Go on `:8080`. Go verifies `56` against its answer key, updates the score and bumps `version`, and pushes the new duel JSON over the open `/ws` WebSocket to both Hari's and Sita's browsers. Each React client's `ws.onmessage` checks `incoming.version > prev.version`, updates `duel` via `setDuel`, and re-renders `<ScoreBoard />` live.
+</Think>
+
+## Where to go next
+
+Ready to build a full reusable component kit — from basic tags up to Google/Meta-grade primitives (`Button`, `TextField`, `Skeleton`, `Modal`, `Autocomplete`, `DropdownMenu`, `Tabs`, `Toast`, `Card`, `VirtualTable`)? Continue to:
+
+- **[All about components (10-part deep dive)](../all-about-components/)** — learn every UI component type from Level 1 (Basic) to Level 4 (Staff/Expert).
+- **[Go (Golang): from scratch](../../golang/)** — learn the Go language fundamentals so you can build the backend half with equal confidence.
+- **[Maths: build a duel game](../../maths/)** — build the Go HTTP + WebSocket server from bytes up, design the API contract, and play a real two-browser Maths Duel!

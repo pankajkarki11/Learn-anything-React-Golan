@@ -29,7 +29,7 @@ A user taps **Send Rs 5,000** to Ram. The server commits the transfer, but the c
       art: ` Phone                                   Server                        DB
    │  POST /transfers {to: Ram, 5000}      │                             │
    │──────────────────────────────────────▶│                             │`,
-      note: 'Exactly what your Retrofit call does every day.',
+      note: 'Exactly what your React fetch() call does every day.',
     },
     {
       title: 'The server commits, atomically and completely',
@@ -119,19 +119,23 @@ The value is an **idempotency key**: a random unique ID (e.g. a UUID) that names
  Send screen opens   ──▶  too early: the user may change the amount, or send twice
                           from the same screen on purpose
  user taps "Send" ✅ ──▶  ONE intent = ONE key. Create it here (after MPIN confirm),
-   (confirms intent)       SAVE it (Room/DataStore, so it survives an app kill),
+   (confirms intent)       SAVE it (localStorage / IndexedDB, so it survives a tab close),
                            and REUSE it on every retry of this intent
  every HTTP attempt  ──▶  ❌ each retry looks like a new intent, so a double debit
 ```
 
-```kotlin
-// Client side: one intent → one key, persisted, reused across retries
-val key = pendingTransferDao.findOrCreate(draftId) { UUID.randomUUID().toString() }
+```javascript
+// React client side: one intent → one key, persisted, reused across retries
+const key = getOrCreatePendingKey(draftId, () => crypto.randomUUID());
 
-api.createTransfer(
-    idempotencyKey = key,             // header: Idempotency-Key: 6f1c…
-    body = TransferRequest(to = "ram", amount = 5_000_00) // paisa, never Double
-)
+await fetch('/api/transfers', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    'Idempotency-Key': key, // header: Idempotency-Key: 6f1c…
+  },
+  body: JSON.stringify({ to: 'ram', amountPaisa: 5000_00 }), // integer paisa, never float
+});
 ```
 
 #### R3.3: the retry arrives with a key the server has already seen. Error or success?
@@ -174,10 +178,10 @@ sequenceDiagram
 ```
 
 <CardGrid>
-  <Card title="Client's job" icon="seti:kotlin">
+  <Card title="Client's job (React)" icon="laptop">
     Create one key per intent, persist it, and reuse it on every retry.
   </Card>
-  <Card title="Server's job" icon="seti:db">
+  <Card title="Server's job (Go)" icon="seti:db">
     Store key + result atomically with the money movement, and replay the result on a repeat.
   </Card>
 </CardGrid>
@@ -206,7 +210,7 @@ A key only protects you if it's **stable across retries of one intent**. New key
 Replay the original response so the client reaches the **true** final state. 409 is for a request that's *still in progress*; 422 is for the same key with a *different* body.
 </Quiz>
 
-<Think id="s0-teachback" prompt="Teach-back: in 3–4 sentences, explain to a junior Android dev why retrying a payment is dangerous and what both sides must do." revealLabel="Compare with a model answer">
+<Think id="s0-teachback" prompt="Teach-back: in 3–4 sentences, explain to a junior frontend dev why retrying a payment is dangerous and what both React and Go must do." revealLabel="Compare with a model answer">
 *Model answer:* After a timeout, the phone can't know whether the server processed the payment, so a blind retry can charge twice, and ACID won't stop it because each transaction is valid on its own. The client creates one idempotency key per user intent, saves it, and sends the same key on every retry. The server stores that key and the result in the same transaction as the money movement. When it sees the key again, it returns the original result instead of moving money again.
 </Think>
 

@@ -1,0 +1,270 @@
+---
+title: '5 · Concurrency: goroutines, channels and mutexes'
+description: Spawn goroutines with go, catch map data races with go test -race, guard shared state with sync.RWMutex, coordinate via channels and select, and shut down HTTP servers gracefully with context.
+sidebar:
+  label: '5 · Concurrency'
+  order: 5
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈35 min">
+**goroutines & data races** → **`sync.RWMutex`** → **channels & `select`** → **`context` & graceful shutdown**. Win: you'll write a concurrent duel test, watch `go test -race` expose an unsynchronized map bug, lock it down with `sync.RWMutex`, and wire `signal.NotifyContext` + `srv.Shutdown`.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="go-l5-recall-1" prompt="In Lesson 4's HTTP server, why is `duels[id].Scores[req.Player]++` dangerous when two players submit answers at the same time?" revealLabel="Check">
+Go's `net/http` server handles each incoming HTTP request in its own concurrent goroutine. Two goroutines reading and writing the same Go `map` without synchronization cause a **data race** (and Go crashes with `fatal error: concurrent map read and map write`).
+</Think>
+
+<Think id="go-l5-recall-2" prompt="How do you write middleware that wraps an `http.ServeMux` using only `net/http`?" revealLabel="Check">
+Write a function `func(next http.Handler) http.Handler` that returns `http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { ... next.ServeHTTP(w, r) ... })`.
+</Think>
+
+## Brick 1 · Goroutines (`go fn()`) and data races
+
+Prefixing any function call with `go` runs it concurrently in a new **goroutine**:
+
+```go
+go broadcastScore(duelID, score)
+```
+
+A goroutine is **not** a heavy OS thread. It starts with just ~2 KB of stack and is multiplexed onto a small pool of OS threads by the Go runtime scheduler. A single Go server can comfortably run tens of thousands of goroutines at once—and `net/http` already spawns one goroutine per incoming connection for you.
+
+The trap is shared mutable state. Go's built-in `map` is **not safe for concurrent writes**. When two goroutines mutate the same map or struct field simultaneously without coordination, you get a **data race**—lost updates at best, and a hard crash (`fatal error: concurrent map writes`) in production.
+
+Go ships a built-in **race detector** (`go test -race`) that instruments every memory read and write during tests and fails loudly the instant two goroutines touch the same memory unsafely.
+
+> 📖 **Primary source:** [Go Docs: Data Race Detector](https://go.dev/doc/articles/race_detector).
+
+## Brick 2 · `sync.RWMutex`: guarding shared state
+
+When multiple goroutines share a struct or `map`, protect it with a **`sync.RWMutex`** (read-write mutex):
+
+- **`mu.RLock()` / `mu.RUnlock()`** allows **many concurrent readers** when nobody is writing.
+- **`mu.Lock()` / `mu.Unlock()`** gives **one writer exclusive access**—no readers or other writers can enter until `Unlock()` runs.
+- Always pair locks with **`defer mu.Unlock()`** on the very next line so panics or early `return`s never leave a duel permanently locked!
+
+```go
+type SafeDuel struct {
+	mu     sync.RWMutex
+	Scores map[string]int
+}
+
+func (d *SafeDuel) AddPoint(player string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Scores[player]++
+}
+
+func (d *SafeDuel) Snapshot() map[string]int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	copyMap := make(map[string]int, len(d.Scores))
+	for k, v := range d.Scores {
+		copyMap[k] = v
+	}
+	return copyMap
+}
+```
+
+Notice `Snapshot()` returns a *copy* of the map—if it returned `d.Scores` directly, callers reading that map after `RUnlock()` would still race with future writers!
+
+> 📖 **Primary source:** [Go standard library: `sync`](https://pkg.go.dev/sync).
+
+## Brick 3 · Channels (`<-`) and `select`
+
+Go's famous proverb says: *"Do not communicate by sharing memory; instead, share memory by communicating."* When you want goroutines to pass events or work items to one another (like notifying a WebSocket hub when a player scores), use a **channel**:
+
+```go
+events := make(chan string, 16) // buffered channel holding up to 16 strings
+
+events <- "You scored!"         // send (arrow points INTO channel)
+msg := <-events                 // receive (arrow pulls OUT of channel)
+```
+
+Use **`select`** when a goroutine needs to wait on whichever channel is ready first—for example, waiting for a score event *or* a 3-second timeout:
+
+```go
+select {
+case msg := <-events:
+	fmt.Println("Received:", msg)
+case <-time.After(3 * time.Second):
+	fmt.Println("Timed out waiting for event")
+}
+```
+
+If multiple `select` cases are ready simultaneously, Go picks one at random.
+
+> 📖 **Primary source:** [Effective Go: Concurrency & Channels](https://go.dev/doc/effective_go#concurrency).
+
+## Brick 4 · `context.Context` and graceful shutdown
+
+What happens when a player closes their browser tab mid-request, or when you deploy a new version of your Go server and send `SIGTERM` / `Ctrl+C`?
+
+1. **`context.Context`** carries deadlines and cancellation signals across function boundaries (`r.Context()` on every HTTP request cancels automatically if the client disconnects).
+2. **`signal.NotifyContext`** cancels a root context when the OS sends `SIGINT` (`Ctrl+C`) or `SIGTERM`.
+3. **`srv.Shutdown(shutdownCtx)`** stops accepting *new* connections, waits up to a deadline (say, 5 seconds) for in-flight HTTP requests to finish writing their responses, and then exits cleanly!
+
+```go
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+
+srv := &http.Server{Addr: ":8080", Handler: mux}
+
+go func() {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("listen error", "err", err)
+	}
+}()
+
+<-ctx.Done() // block here until Ctrl+C or SIGTERM
+slog.Info("shutting down gracefully...")
+
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+defer cancel()
+_ = srv.Shutdown(shutdownCtx)
+```
+
+Look how cleanly Bricks 1, 3, and 4 click together: `ListenAndServe` runs in a `go` goroutine, `main` blocks receiving from the channel `<-ctx.Done()`, and `context.WithTimeout` bounds `srv.Shutdown` so a stuck client can't hang your deploy forever.
+
+> 📖 **Primary source:** [Go standard library: `context`](https://pkg.go.dev/context) and [`os/signal`](https://pkg.go.dev/os/signal).
+
+## Hands-on: catch a race with `-race`, fix it, and shut down cleanly
+
+<Steps>
+
+1. **Create a new module with a concurrency test.**
+
+   ```powershell
+   mkdir maths-concurrency
+   cd maths-concurrency
+   go mod init example.com/maths-race
+   ```
+
+   Create `duel.go`:
+
+   ```go
+   package duel
+
+   import "sync"
+
+   type SafeDuel struct {
+   	mu     sync.RWMutex
+   	scores map[string]int
+   }
+
+   func NewSafeDuel() *SafeDuel {
+   	return &SafeDuel{scores: make(map[string]int)}
+   }
+
+   // Deliberately buggy version first: remove the lock lines if you want to trigger -race!
+   func (d *SafeDuel) AddPointUnsafe(player string) {
+   	d.scores[player]++
+   }
+
+   func (d *SafeDuel) AddPoint(player string) {
+   	d.mu.Lock()
+   	defer d.mu.Unlock()
+   	d.scores[player]++
+   }
+
+   func (d *SafeDuel) Score(player string) int {
+   	d.mu.RLock()
+   	defer d.mu.RUnlock()
+   	return d.scores[player]
+   }
+   ```
+
+2. **Write `duel_test.go` hammering the duel from 50 goroutines at once.**
+
+   ```go
+   package duel
+
+   import (
+   	"sync"
+   	"testing"
+   )
+
+   func TestConcurrentScoring(t *testing.T) {
+   	d := NewSafeDuel()
+   	var wg sync.WaitGroup
+
+   	for i := 0; i < 50; i++ {
+   		wg.Add(1)
+   		go func() {
+   			defer wg.Done()
+   			d.AddPoint("You") // try changing to AddPointUnsafe("You")!
+   		}()
+   	}
+   	wg.Wait()
+
+   	if got := d.Score("You"); got != 50 {
+   		t.Fatalf("got score %d, want 50", got)
+   	}
+   }
+   ```
+
+3. **Run the race detector.**
+
+   ```powershell
+   go test -race -v ./...
+   ```
+
+   <Aside type="note" title="On Windows">
+   The Go race detector requires `CGO_ENABLED=1` and a C compiler (such as `gcc` from MSYS2/WinLibs) on Windows; on Linux and macOS it works out of the box. If you don't have `gcc` installed locally, you can still run `go test -v ./...` and observe `AddPointUnsafe` lose updates or panic under load!
+   </Aside>
+
+   First run with `AddPoint("You")` — it passes `50/50`. Then swap `AddPoint` to `AddPointUnsafe` and re-run: `-race` immediately prints `WARNING: DATA RACE` and shows the exact two goroutine lines colliding on `d.scores[player]++`. Swap back to `AddPoint` so your tests stay green!
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why should `defer d.mu.Unlock()` appear on the line immediately after `d.mu.Lock()`?"
+  options={[
+    'It makes the lock run faster across CPU cores',
+    'It guarantees the mutex is unlocked even if the function returns early or panics',
+    'Go forbids calling `Unlock()` without `defer`',
+  ]}
+  answer={1}
+>
+If a function has multiple `return` paths or panics mid-way, a deferred `Unlock()` still runs when the function exits, preventing deadlocks where every future goroutine blocks forever.
+</Quiz>
+
+<Quiz
+  question="Why does `Snapshot()` copy `d.Scores` into a fresh map before returning, instead of returning `d.Scores` directly under `RLock()`?"
+  options={[
+    'Once `Snapshot()` returns and `RUnlock()` runs, a caller reading the returned map would race with future `Lock()` writers',
+    'Go cannot return maps from methods with pointer receivers',
+    '`RLock()` automatically clears maps when `RUnlock()` runs',
+  ]}
+  answer={0}
+>
+A mutex only protects memory *while the lock is held*. Returning a reference to the internal map lets callers read it outside the lock, creating a data race with later writes.
+</Quiz>
+
+<Quiz
+  question="In graceful shutdown, what does `<-ctx.Done()` do right before `srv.Shutdown(shutdownCtx)`?"
+  options={[
+    'It sends an HTTP 503 response to every connected client',
+    'It blocks the main goroutine until the OS signal cancels `ctx`, then begins draining in-flight requests',
+    'It kills all running goroutines immediately without waiting',
+  ]}
+  answer={1}
+>
+`ctx.Done()` returns a channel that closes when `signal.NotifyContext` receives `SIGINT` or `SIGTERM`. Receiving from `<-ctx.Done()` pauses `main` until shutdown is requested, then `srv.Shutdown` lets active requests finish cleanly within `shutdownCtx`'s timeout.
+</Quiz>
+
+## Your turn
+
+<Think id="go-l5-teachback" prompt="Compare when you'd use `sync.RWMutex` versus a channel (`chan T`), and explain why `go test -race` is critical even when `go test` passes." revealLabel="Compare with a model answer">
+*Model answer:* Use `sync.RWMutex` to guard shared in-memory state (like a `map` of duels) that multiple goroutines read and mutate in place. Use channels (`chan T`) to pass ownership of events or signals between goroutines (like broadcasting score updates or waiting on `<-ctx.Done()` with `select`). Plain `go test` can pass 99 times out of 100 on a data race depending on thread scheduling, whereas `go test -race` instruments every memory access and catches unsynchronized concurrent reads/writes deterministically.
+</Think>
+
+**Next:** [Lesson 6: embedding React in Go and building binaries](../0006-embedding-react-and-shipping/). You have the language, HTTP APIs, and concurrency—now let's bundle a compiled React app straight inside one Go binary.

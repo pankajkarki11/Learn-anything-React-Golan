@@ -1,0 +1,337 @@
+---
+title: '3 · Interfaces, packages and testing'
+description: Satisfy interfaces implicitly without an implements keyword, read standard interfaces like io.Writer, structure cmd/ and internal/ packages, and write table-driven tests.
+sidebar:
+  label: '3 · Interfaces & testing'
+  order: 3
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈25 min">
+**implicit interfaces** → **`cmd/` & `internal/` package layout** → **table-driven tests**. Win: you'll organize a multi-package Go module with an in-memory `DuelStore` behind an interface and verify every branch using `go test -v ./...`.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="go-l3-recall-1" prompt={'If func (d *Duel) Submit(...) error returns fmt.Errorf("bad: %w", ErrWrongAnswer), how should the caller check whether ErrWrongAnswer caused it?'} revealLabel="Check">
+Use `errors.Is(err, ErrWrongAnswer)` instead of `err == ErrWrongAnswer`, because `%w` wraps the sentinel error inside a new error value.
+</Think>
+
+<Think id="go-l3-recall-2" prompt={'Why does json:"answer" fail to serialize a field named answer int?'} revealLabel="Check">
+Because `answer` starts with a lowercase letter, so it is unexported (package-private). `encoding/json` can only read exported fields starting with an uppercase letter (`Answer int`).
+</Think>
+
+## Brick 1 · Implicit interfaces (no `implements` keyword)
+
+In Go, an **interface** lists a set of method signatures. Any type that has all of those methods **automatically satisfies** the interface—there is no `implements` keyword anywhere in Go.
+
+```go
+type DuelRepository interface {
+	Save(d *Duel) error
+	Find(id string) (*Duel, error)
+}
+```
+
+If `MemoryStore` defines `Save(d *Duel) error` and `Find(id string) (*Duel, error)`, then `*MemoryStore` satisfies `DuelRepository` *even if `MemoryStore` never imported the package that declared `DuelRepository`*.
+
+That reversal unlocks clean Go architecture:
+- **Define interfaces where they are *used*** (the consumer), not where they are implemented.
+- **Accept interfaces, return concrete structs.** A service function accepts `DuelRepository` so tests can pass a fake or in-memory store, while `NewMemoryStore()` returns `*MemoryStore`.
+
+Go's standard library is built out of tiny 1-method interfaces:
+
+| Interface | Signature | Why it's everywhere |
+|---|---|---|
+| `error` | `Error() string` | Any custom struct with `Error() string` works as an `error` |
+| `io.Reader` | `Read(p []byte) (int, error)` | Files, TCP connections, HTTP request bodies, byte buffers |
+| `io.Writer` | `Write(p []byte) (int, error)` | Files, `os.Stdout`, HTTP response writers, JSON encoders |
+| `http.Handler` | `ServeHTTP(w http.ResponseWriter, r *http.Request)` | Every HTTP router, endpoint, and middleware in Go |
+
+Look at `io.Writer`: because `os.Stdout`, an `http.ResponseWriter`, and an in-memory `bytes.Buffer` all have `Write(p []byte) (int, error)`, `fmt.Fprintf(w, ...)` and `json.NewEncoder(w).Encode(...)` work identically on all three!
+
+> 📖 **Primary source:** [A Tour of Go: Interfaces](https://go.dev/tour/methods/9) and [Go standard library: `io`](https://pkg.go.dev/io).
+
+## Brick 2 · Package layout: `cmd/` and `internal/`
+
+As soon as a Go project outgrows one `main.go`, you split it into packages by folder:
+
+```text
+maths/
+├── go.mod
+├── cmd/
+│   └── maths/
+│       └── main.go          ← package main: wires dependencies & starts server
+└── internal/
+    ├── domain/
+    │   ├── duel.go          ← package domain: pure Duel rules & errors
+    │   └── duel_test.go     ← tests right beside the code
+    └── store/
+        └── memory.go        ← package store: in-memory Duel map
+```
+
+Two rules make this layout special:
+
+1. **One folder = one package.** All `.go` files inside `internal/domain/` share `package domain`. Other packages import it using `<module-name>/internal/domain` (for example, `"example.com/maths/internal/domain"`).
+2. **`internal/` is enforced by the compiler.** Any package under `internal/` can *only* be imported by code inside the same module root (`maths/`). External projects cannot accidentally depend on your internal types.
+3. **Never create circular imports.** `domain` knows nothing about `store` or `cmd/maths`. `cmd/maths` imports `domain` and `store` and plugs them together.
+
+> 📖 **Primary source:** [Go Docs: Organizing a Go module](https://go.dev/doc/modules/layout).
+
+## Brick 3 · Table-driven tests with `testing`
+
+Go includes its test runner (`go test`) and assertion library (`testing`) in the standard toolchain—no third-party test framework needed.
+
+Test files end in `_test.go` and live right next to the code they verify. Each test function starts with `Test` and takes `t *testing.T`. Instead of copy-pasting five separate test functions for five inputs, Go developers write **table-driven tests**: a slice of test-case structs looped over with `t.Run`:
+
+```go
+func TestCheckAnswer(t *testing.T) {
+	tests := []struct {
+		name    string
+		guess   int
+		wantPts int
+		wantErr error
+	}{
+		{name: "correct answer", guess: 56, wantPts: 10, wantErr: nil},
+		{name: "wrong answer", guess: 65, wantPts: 0, wantErr: ErrWrongAnswer},
+		{name: "negative guess", guess: -1, wantPts: 0, wantErr: ErrInvalidGuess},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pts, err := CheckAnswer(tc.guess, 56)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			}
+			if pts != tc.wantPts {
+				t.Errorf("got pts %d, want %d", pts, tc.wantPts)
+			}
+		})
+	}
+}
+```
+
+Why `t.Run(tc.name, ...)`? Each row runs as a named subtest—if `"wrong answer"` fails, `go test -v ./...` prints `FAIL: TestCheckAnswer/wrong_answer` and lets you re-run just that subtest.
+
+> 📖 **Primary source:** [Go standard library: `testing`](https://pkg.go.dev/testing).
+
+## Hands-on: build a multi-package duel + table-driven test suite
+
+<Steps>
+
+1. **Create the project layout.**
+
+   ```powershell
+   mkdir maths-packages
+   cd maths-packages
+   go mod init example.com/maths
+   mkdir cmd\maths, internal\domain, internal\store
+   ```
+
+2. **Write the pure domain package (`internal/domain/duel.go`).**
+
+   ```go
+   package domain
+
+   import (
+   	"errors"
+   	"fmt"
+   )
+
+   var (
+   	ErrWrongAnswer  = errors.New("wrong answer")
+   	ErrInvalidGuess = errors.New("invalid guess")
+   )
+
+   type Duel struct {
+   	ID     string
+   	Answer int
+   	Scores map[string]int
+   }
+
+   func NewDuel(id string, answer int) *Duel {
+   	return &Duel{
+   		ID:     id,
+   		Answer: answer,
+   		Scores: make(map[string]int),
+   	}
+   }
+
+   func (d *Duel) Submit(player string, guess int) error {
+   	if guess < 0 {
+   		return fmt.Errorf("guess %d: %w", guess, ErrInvalidGuess)
+   	}
+   	if guess != d.Answer {
+   		return fmt.Errorf("guess %d: %w", guess, ErrWrongAnswer)
+   	}
+   	d.Scores[player]++
+   	return nil
+   }
+   ```
+
+3. **Write a table-driven test (`internal/domain/duel_test.go`).**
+
+   ```go
+   package domain_test
+
+   import (
+   	"errors"
+   	"testing"
+
+   	"example.com/maths/internal/domain"
+   )
+
+   func TestDuelSubmit(t *testing.T) {
+   	tests := []struct {
+   		name      string
+   		guess     int
+   		wantScore int
+   		wantErr   error
+   	}{
+   		{name: "correct answer scores 1", guess: 56, wantScore: 1, wantErr: nil},
+   		{name: "wrong answer scores 0", guess: 42, wantScore: 0, wantErr: domain.ErrWrongAnswer},
+   		{name: "negative guess rejected", guess: -5, wantScore: 0, wantErr: domain.ErrInvalidGuess},
+   	}
+
+   	for _, tc := range tests {
+   		t.Run(tc.name, func(t *testing.T) {
+   			d := domain.NewDuel("d1", 56)
+   			err := d.Submit("You", tc.guess)
+   			if !errors.Is(err, tc.wantErr) {
+   				t.Fatalf("Submit() error = %v, want %v", err, tc.wantErr)
+   			}
+   			if got := d.Scores["You"]; got != tc.wantScore {
+   				t.Errorf("Scores[You] = %d, want %d", got, tc.wantScore)
+   			}
+   		})
+   	}
+   }
+   ```
+
+   Notice `package domain_test`: testing from `_test` enforces that your tests only call exported symbols, just like real callers!
+
+4. **Add an in-memory store (`internal/store/memory.go`) and wire it in `cmd/maths/main.go`.**
+
+   ```go
+   // internal/store/memory.go
+   package store
+
+   import (
+   	"errors"
+
+   	"example.com/maths/internal/domain"
+   )
+
+   var ErrNotFound = errors.New("duel not found")
+
+   type MemoryStore struct {
+   	duels map[string]*domain.Duel
+   }
+
+   func NewMemoryStore() *MemoryStore {
+   	return &MemoryStore{duels: make(map[string]*domain.Duel)}
+   }
+
+   func (m *MemoryStore) Save(d *domain.Duel) error {
+   	m.duels[d.ID] = d
+   	return nil
+   }
+
+   func (m *MemoryStore) Find(id string) (*domain.Duel, error) {
+   	d, ok := m.duels[id]
+   	if !ok {
+   		return nil, ErrNotFound
+   	}
+   	return d, nil
+   }
+   ```
+
+   ```go
+   // cmd/maths/main.go
+   package main
+
+   import (
+   	"fmt"
+
+   	"example.com/maths/internal/domain"
+   	"example.com/maths/internal/store"
+   )
+
+   type DuelRepo interface {
+   	Save(d *domain.Duel) error
+   	Find(id string) (*domain.Duel, error)
+   }
+
+   func playRound(repo DuelRepo, id, player string, guess int) error {
+   	d, err := repo.Find(id)
+   	if err != nil {
+   		return err
+   	}
+   	return d.Submit(player, guess)
+   }
+
+   func main() {
+   	repo := store.NewMemoryStore()
+   	_ = repo.Save(domain.NewDuel("d1", 56))
+   	fmt.Println("Submit result:", playRound(repo, "d1", "You", 56))
+   }
+   ```
+
+5. **Run both the tests and the program.**
+
+   ```powershell
+   go test -v ./...
+   go run ./cmd/maths
+   ```
+
+   Look at `MemoryStore`: it never mentions `DuelRepo`, yet `playRound(repo, ...)` accepts it cleanly because `*store.MemoryStore` has `Save` and `Find` with matching signatures!
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="What happens if `store.MemoryStore` defines `Save(*domain.Duel) error` and `Find(string) (*domain.Duel, error)`, without referencing `DuelRepo`?"
+  options={[
+    'Compile error until you add `implements DuelRepo`',
+    '`*MemoryStore` automatically satisfies `DuelRepo` because Go interfaces are implicit',
+    'It only works if `DuelRepo` is in the `store` package',
+  ]}
+  answer={1}
+>
+Go interfaces are satisfied implicitly by method sets. Neither `store` nor `MemoryStore` needs to import the package that defines `DuelRepo`.
+</Quiz>
+
+<Quiz
+  question="Why do Go projects put domain and storage packages under `internal/`?"
+  options={[
+    'Code in `internal/` runs faster at runtime',
+    'The Go compiler blocks any module outside the parent root from importing `internal/` packages',
+    '`go test` only runs files inside `internal/`',
+  ]}
+  answer={1}
+>
+`internal/` is a compiler-enforced visibility boundary: code inside `example.com/maths` can import `internal/domain`, while external modules cannot.
+</Quiz>
+
+<Quiz
+  question="Why does `json.NewEncoder(w).Encode(v)` work for `os.Stdout`, `bytes.Buffer`, and `http.ResponseWriter` alike?"
+  options={[
+    'All three implement the single-method `io.Writer` interface',
+    'All three inherit from a shared `Stream` base struct',
+    'The encoder inspects the type name at runtime with reflection only',
+  ]}
+  answer={0}
+>
+`NewEncoder` accepts an `io.Writer` (`Write(p []byte) (int, error)`). Any type implementing that one method works seamlessly as a destination.
+</Quiz>
+
+## Your turn
+
+<Think id="go-l3-teachback" prompt="Explain in your own words: (1) why Go defines interfaces on the consumer side instead of with `implements` on the struct, and (2) why table-driven tests with `t.Run` scale better than writing separate `Test...` functions for every input case." revealLabel="Compare with a model answer">
+*Model answer:* (1) Because interfaces are implicit, a consumer like `playRound` can declare the exact small `DuelRepo` interface it needs without coupling `store` to it, making swapping in a fake test repo effortless. (2) Table-driven tests describe each scenario as data in a slice of structs and run one shared assertion loop via `t.Run(tc.name, ...)`, keeping test cases compact, readable, and individually runnable by subtest name.
+</Think>
+
+**Next:** [Lesson 4: building an HTTP JSON API with `net/http`](../0004-http-server-and-json-api/). Now let's turn our `DuelRepo` into a real HTTP server that React and `curl` can call.

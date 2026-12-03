@@ -1,0 +1,62 @@
+---
+title: 'The knowledge map'
+description: Every React concept in this track, what each brick rests on, and the lesson that teaches it.
+sidebar:
+  label: 'The knowledge map'
+  order: 0.5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="The rule this track follows">
+**No lesson uses a React concept before it is taught.** Each concept is a **brick** that rests only on earlier bricks (plus basic JavaScript: variables, functions, arrays, and objects). If a lesson breaks this rule, that's a bug in the course.
+</Aside>
+
+## The layers
+
+Each layer builds directly on the layer above it.
+
+```mermaid
+flowchart TB
+    A["1 · Describing UI<br/>components · JSX · props · lists & keys · conditionals"]
+    B["2 · Interactivity<br/>useState · snapshots · events · controlled inputs · immutability"]
+    C["3 · Escape hatches<br/>side effects · useEffect · cleanup · StrictMode · useRef"]
+    D["4 · Tooling<br/>Vite · JSX transform · createRoot · HMR · production build"]
+    E["5 · Architecture<br/>component tree · lifting state up · callbacks · children · derived state"]
+    F["6 · Talking to Go<br/>async states · fetch · AbortController · Vite proxy · WebSocket"]
+    G["7 · All about components<br/>variants · ...rest · useId forms · skeletons · portals · modals · UI kit"]
+    A --> B --> C --> D --> E --> F --> G
+```
+
+## Every brick
+
+**Built on** lists the bricks that must come first. ✅ = taught.
+
+| # | Brick | Built on | Lesson |
+|---|---|---|---|
+| R1 | **Component function**: a PascalCase JS function that returns UI | (basic JS) | [1](./0001-components-jsx-and-props/) ✅ |
+| R2 | **JSX**: HTML-like syntax compiled to JS (`className`, `{expr}`, fragments `<>...</>`) | R1 | [1](./0001-components-jsx-and-props/) ✅ |
+| R3 | **Props**: read-only inputs passed from parent to child | R1, R2 | [1](./0001-components-jsx-and-props/) ✅ |
+| R4 | **Lists & conditionals**: `.map()` with stable `key`, `? :`, `&&` | R2, R3 | [1](./0001-components-jsx-and-props/) ✅ |
+| R5 | **Render & state**: why local `let` resets; `useState` triggers re-renders | R1 | [2](./0002-state-and-events-usestate/) ✅ |
+| R6 | **State as a snapshot**: reading state in a render; functional updater `prev => ...` | R5 | [2](./0002-state-and-events-usestate/) ✅ |
+| R7 | **Events & controlled inputs**: `onClick`, `onChange`, `onSubmit`, `value` bound to state | R5, R6 | [2](./0002-state-and-events-usestate/) ✅ |
+| R8 | **Immutable updates & Rules of Hooks**: new objects/arrays; top-level-only hooks | R5, R6 | [2](./0002-state-and-events-usestate/) ✅ |
+| R9 | **Pure render vs side effect**: rendering computes UI; effects talk to the outside world | R5 | [3](./0003-effects-and-hooks-useeffect/) ✅ |
+| R10 | **`useEffect` dependency modes**: `[]` (mount), `[dep]` (when dep changes), omitted | R9 | [3](./0003-effects-and-hooks-useeffect/) ✅ |
+| R11 | **Effect cleanup & `StrictMode`**: `clearInterval`, `AbortController`, why dev runs twice | R10 | [3](./0003-effects-and-hooks-useeffect/) ✅ |
+| R12 | **When NOT to use an effect**: compute derived values during render | R9, R10 | [3](./0003-effects-and-hooks-useeffect/) ✅ |
+| R13 | **`useRef`**: mutable box across renders + DOM focus without re-rendering | R5, R9 | [3](./0003-effects-and-hooks-useeffect/) ✅ |
+| R14 | **Vite & project entry**: JSX transform, `index.html`, `createRoot`, `npm run dev` vs `build` | R1, R2 | [4](./0004-starting-the-react-project/) ✅ |
+| R15 | **Lifting state up**: moving shared state to the closest common parent | R3, R5, R7 | [5](./0005-building-components/) ✅ |
+| R16 | **Callback props & `children`**: child notifies parent; wrapper components | R3, R15 | [5](./0005-building-components/) ✅ |
+| R17 | **Derived state in components**: computing question, finish state, and leader on render | R12, R15 | [5](./0005-building-components/) ✅ |
+| R18 | **Async UI states & `fetch`**: `loading`/`error`/`duel`, `res.ok`, JSON, `AbortController` | R11, R15 | [6](./0006-talking-to-the-go-server/) ✅ |
+| R19 | **Vite proxy & `WebSocket`**: `/api` + `/ws` to `:8080`, live pushes with version guard | R11, R14, R18 | [6](./0006-talking-to-the-go-server/) ✅ |
+| R20 | **Variants, `...rest` & polymorphic `asChild`**: predictable style maps + native prop forwarding + `Slot` merging (`Button`) | R3, R16 | [Button](./all-about-components/01-button/) ✅ |
+| R21 | **Accessible inputs, `useId` & `useControllableState`**: bound `<label>`, inline validation, compound `<Field>` | R7, R20 | [Input & Forms](./all-about-components/02-input-and-forms/) ✅ |
+| R22 | **Placeholders, `Skeleton`, `EmptyState` & `Suspense`**: shape-preserving loaders, anti-flash delay, reduced motion | R4, R18 | [Skeletons](./all-about-components/03-placeholder-skeleton-and-empty-state/) ✅ |
+| R23 | **Portals, focus trap & nested `Modal` stack**: `createPortal`, `Escape` cleanup, `<dialog>` & `inert` | R11, R16 | [Modal & Dialog](./all-about-components/04-modal-and-dialog/) ✅ |
+| R24 | **Async `Combobox`, menus, `Tabs`, `Toast`, `Card` & virtualized `Table`**: `aria-activedescendant`, roving `tabIndex`, `useSyncExternalStore`, windowing | R20–R23 | [All about components](./all-about-components/) ✅ |
+
+**Next:** [Lesson 1 · Components, JSX and props](../0001-components-jsx-and-props/).

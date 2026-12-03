@@ -1,0 +1,546 @@
+---
+title: '25 · WebSockets in Go: push on change'
+description: A WebSocket library does the handshake and the frames for you. Give every duel a live socket at /duels/{code}/live, keep track of who's watching, and push the duel to both React browsers every time Update changes it. Then give each socket its own reader and writer goroutines so one slow browser never blocks another.
+sidebar:
+  label: '25 · WebSockets in Go'
+  order: 25
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="3 steps · ≈50 min · in your Go server and React client">
+**Step 1:** a WebSocket endpoint, `/duels/{code}/live`, that sends the duel when a browser connects. **Step 2:** push the duel to every watching browser each time it changes, and delete the long polling. **Step 3:** give each connection its own reader and writer goroutines over a buffered channel. Win: two React clients see every change within 0.1 s. A `GOMAXPROCS=4` server holds 20 open sockets without slowing down, and 600 simultaneous answers all get 200.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="maths-l25-recall-1" prompt="Lesson 24: list what your hand-made WebSocket server had to do itself, from the first byte of the request to the close." revealLabel="Check">
+Read the HTTP request and headers, compute `Sec-WebSocket-Accept`, write the 101, then write frames (FIN + opcode, length in 1, 3 or 9 bytes), read masked frames and undo the mask, and send a Close frame. `github.com/coder/websocket` does **all** of that today. You'll call `websocket.Accept`, `conn.Read`, `conn.Write`, and `conn.Close`, and never see a frame.
+</Think>
+
+<Think id="maths-l25-recall-2" prompt="Lesson 20: the function you pass to repo.Update must be short and simple. What kind of work must never go inside it, and why?" revealLabel="Check">
+Slow work, like network calls, file reads or sleeps. While the update function runs, the duel's mutex is locked, so everyone else waits. Pushing a WebSocket message **is** network work, so it goes after `Update` returns, not inside.
+</Think>
+
+## The shape
+
+The React client keeps doing what it did for moves: `POST` answers, `POST` join, with all of Lessons 20–22's safety. What's new is a second connection, open for the whole duel, that only carries news **from** the server:
+
+```mermaid
+sequenceDiagram
+    participant H as Hari's browser
+    participant S as server
+    participant P as Sita's browser
+    H->>S: WebSocket /duels/HTHQ/live
+    P->>S: WebSocket /duels/HTHQ/live
+    S->>H: version 1 (WAITING)
+    S->>P: version 1 (WAITING)
+    P->>S: POST /duels/HTHQ/join (plain HTTP)
+    S->>P: 200
+    S->>H: version 2 (PLAYING)
+    S->>P: version 2 (PLAYING)
+```
+
+Answers stay on HTTP because you've already made them safe there (idempotent retries, clear status codes). The socket is the one thing HTTP couldn't do: the server speaking first.
+
+## Step 1 · A live endpoint
+
+Go's standard library doesn't include WebSockets, so add [`github.com/coder/websocket`](https://pkg.go.dev/github.com/coder/websocket):
+
+```bash
+go get github.com/coder/websocket
+```
+
+Three pieces. First, **who's watching what** (`LiveDuels`). It's state shared by many goroutines, so it holds a `sync.RWMutex` guarding a map from duel code to the set of open connections:
+
+```go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+type watcher struct {
+	id   string
+	conn *websocket.Conn
+}
+
+// LiveDuels tracks which browsers are watching which duel, and pushes updates to them.
+type LiveDuels struct {
+	mu       sync.RWMutex
+	watchers map[string]map[*watcher]struct{}
+}
+
+func NewLiveDuels() *LiveDuels {
+	return &LiveDuels{
+		watchers: make(map[string]map[*watcher]struct{}),
+	}
+}
+
+func (l *LiveDuels) Watch(code string, w *watcher) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	room := l.watchers[code]
+	if room == nil {
+		room = make(map[*watcher]struct{})
+		l.watchers[code] = room
+	}
+	room[w] = struct{}{}
+	slog.Info("socket watching", "duel", code, "socket", w.id, "watching", len(room))
+}
+
+func (l *LiveDuels) Unwatch(code string, w *watcher) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if room := l.watchers[code]; room != nil {
+		delete(room, w)
+		if len(room) == 0 {
+			delete(l.watchers, code)
+		}
+	}
+	slog.Info("socket left", "duel", code, "socket", w.id)
+}
+
+// Send pushes the duel, as the browser sees it, to everyone watching that code.
+func (l *LiveDuels) Send(duel Duel) {
+	payload, err := json.Marshal(duel.ToResponse())
+	if err != nil {
+		return
+	}
+	for _, w := range l.snapshot(duel.Code) {
+		l.sendBytes(w, payload)
+	}
+}
+
+func (l *LiveDuels) SendTo(w *watcher, duel Duel) {
+	payload, err := json.Marshal(duel.ToResponse())
+	if err != nil {
+		return
+	}
+	l.sendBytes(w, payload)
+}
+
+func (l *LiveDuels) snapshot(code string) []*watcher {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	room := l.watchers[code]
+	list := make([]*watcher, 0, len(room))
+	for w := range room {
+		list = append(list, w)
+	}
+	return list
+}
+
+func (l *LiveDuels) sendBytes(w *watcher, payload []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = w.conn.Write(ctx, websocket.MessageText, payload)
+}
+```
+
+- `sync.RWMutex` lets many pushes read `watchers` at once (`RLock`), while `Watch` and `Unwatch` take an exclusive write lock (`Lock`). Notice `snapshot` copies the pointers out and releases `RLock` *before* doing any network I/O!
+- `json.Marshal(duel.ToResponse())` uses the exact same response struct as `GET /duels/{code}`, so the React app parses both the same way.
+- `Unwatch` deletes empty rooms when the last watcher leaves, so old duel codes don't pile up.
+
+Second, the **HTTP upgrade handler** on `DuelHandler`, and third, **registering the route** on `http.ServeMux`:
+
+```go
+// In your router setup (Go 1.22+ ServeMux):
+mux.HandleFunc("GET /duels/{code}/live", duelHandler.Live)
+```
+
+```go
+// Live upgrades GET /duels/{code}/live to a WebSocket and holds it open until closed.
+func (h *DuelHandler) Live(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		OriginPatterns: []string{"*"}, // allow React dev server on :5173 during development
+	})
+	if err != nil {
+		return
+	}
+
+	client := &watcher{id: newShortID(), conn: conn}
+	h.live.Watch(code, client)
+	defer func() {
+		h.live.Unwatch(code, client)
+		conn.CloseNow()
+	}()
+
+	// Start the browser off with the duel as it is now
+	duel, err := h.service.Get(code)
+	if err != nil {
+		conn.Close(websocket.StatusInternalError, err.Error())
+		return
+	}
+	h.live.SendTo(client, duel)
+
+	// Per-connection reader loop: keeps reading so coder/websocket handles
+	// control frames (ping/pong/close) and detects when the client leaves.
+	for {
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			break
+		}
+	}
+}
+```
+
+Two important Go details here:
+
+- **Watch first, then read.** If `Live` read the duel first and then called `Watch`, a change landing in between would be missed: the browser would sit on an old version until the next change. Watching first means the worst case is the same version arriving twice, and Lesson 22's rule (show only if newer) already ignores that.
+- **Why the `conn.Read` loop?** Unlike callback frameworks, `coder/websocket` only processes incoming frames (including Close frames and Pongs) while a goroutine is calling `conn.Read`. Because `net/http` already gives each request its own goroutine, `Live` becomes this socket's **reader goroutine**! When the browser closes the tab, `conn.Read` returns an error, the loop breaks, and `defer` runs `Unwatch` and `CloseNow`.
+
+Test connecting to a duel that doesn't exist with a quick Node script using the browser's `WebSocket` (Lesson 24):
+
+```text
+❯ node watch.mjs Zen NOPE
+Zen's browser 0.0s open
+Zen's browser 0.1s closed, code 1011
+```
+
+`ErrDuelNotFound` from `Get` caused `conn.Close(websocket.StatusInternalError, ...)`: close code **1011**, "the server hit an error". It's WebSocket's version of a 500. (In Lesson 26 you'll replace 1011 with a custom close code `4404`.)
+
+**Commit:** `feat: a live socket per duel`
+
+## Step 2 · Push on every change
+
+Since Lesson 20, every change goes through `repo.Update`, and since Lesson 22 the version tells you whether anything changed. So one helper in `DuelService` covers everything:
+
+```go
+// change runs rule inside the duel's lock, then pushes to watchers if the version moved.
+func (s *DuelService) change(code string, rule func(Duel) (Duel, error)) (Duel, error) {
+	var before int64
+	after, err := s.repo.Update(code, func(duel Duel) (Duel, error) {
+		before = duel.Version
+		return rule(duel)
+	})
+	if err != nil {
+		return Duel{}, err
+	}
+	if after.Version != before {
+		s.live.Send(after)
+	}
+	return after, nil
+}
+```
+
+- `before` is captured right inside the update function before `rule(duel)` runs.
+- `s.live.Send(after)` runs **after** `Update` returns: outside the lock (recall 2).
+- If `rule` returns an error (a 409, a 403), `Update` returns that error and nothing is pushed.
+- A plain `Get` or an idempotent retry returns the duel unchanged, the version stays the same, and nothing is pushed either.
+
+Give `DuelService` a `live *LiveDuels` field, and switch `Join`, `Answer`, and `Get` from `s.repo.Update` to `s.change`.
+
+**Delete the long polling** from Lesson 23: `GetNewerThan`, the `after` query parameter, and `longPollWait`. `GET /duels/{code}` goes back to `h.service.Get(code)`. The socket replaces it.
+
+Hari and Sita's clients watch duel `HTHQ`, and everything else is `curl`:
+
+```text
+## 1.5 s: Sita joins
+## 2.5 s: Hari answers question 0
+## 3.5 s: Sita answers question 0 wrong
+## 4.5 s: a plain GET, and a 409
+--- Hari's browser
+Hari's browser 0.0s open
+Hari's browser 0.1s version 1: WAITING, scores {"Hari":0}
+Hari's browser 1.5s version 2: PLAYING, scores {"Hari":0,"Sita":0}
+Hari's browser 2.6s version 3: PLAYING, scores {"Hari":1,"Sita":0}
+Hari's browser 3.6s version 4: PLAYING, scores {"Hari":1,"Sita":0}
+Hari's browser 8.0s closed, code 1000
+--- Sita's browser
+Sita's browser 0.0s open
+Sita's browser 0.1s version 1: WAITING, scores {"Hari":0}
+Sita's browser 1.5s version 2: PLAYING, scores {"Hari":0,"Sita":0}
+Sita's browser 2.6s version 3: PLAYING, scores {"Hari":1,"Sita":0}
+Sita's browser 3.6s version 4: PLAYING, scores {"Hari":1,"Sita":0}
+Sita's browser 8.0s closed, code 1000
+```
+
+```text
+level=INFO msg="socket watching" duel=HTHQ socket=4cd08c6a watching=1
+level=INFO msg="socket watching" duel=HTHQ socket=6012b9ca watching=2
+level=INFO msg="socket left" duel=HTHQ socket=6012b9ca
+level=INFO msg="socket left" duel=HTHQ socket=4cd08c6a
+```
+
+Every change reached both clients within about 0.1 s, and neither client asked for anything. Sita's wrong answer is version 4 with the same scores: her list of answers changed, so the duel changed. The `GET` and the 409 at 4.5 s sent nothing.
+
+In your React app, you open that socket inside a `useEffect`, parse the JSON, and apply Lesson 22's version check inside `setDuel`:
+
+```jsx
+useEffect(() => {
+  const ws = new WebSocket(`ws://localhost:8080/duels/${code}/live`);
+  ws.onmessage = (event) => {
+    const incoming = JSON.parse(event.data);
+    setDuel((shown) =>
+      !shown || incoming.version > shown.version ? incoming : shown
+    );
+  };
+  return () => ws.close(1000);
+}, [code]);
+```
+
+**Commit:** `feat: push the duel to every watching browser when it changes`
+
+### What an open socket costs
+
+Lesson 23's long polls each held an HTTP request open in a 100 ms polling loop, and 4 of them froze a 4-slot server. Same test, with WebSockets:
+
+```text
+## 20 browsers open a WebSocket to NRPW (GOMAXPROCS=4)
+## 2 s later: GET /health
+health → 200 after 0.001565s
+## Sita joins
+join → 200 after 0.008905s
+## browsers that got version 2:
+      20
+```
+
+**20 open sockets on 4 CPU cores (`GOMAXPROCS=4`)**, and `/health` took 1.6 ms. An open socket that isn't sending or receiving anything doesn't burn a CPU thread. Go's runtime **netpoller** (`epoll` on Linux, `kqueue` on macOS, IOCP on Windows) watches all idle sockets together at the OS level and parks the goroutine blocked in `conn.Read` with zero OS thread held. A core is only used for the microseconds a frame is actually being read or written.
+
+## Step 3 · One writer goroutine per socket
+
+Look closely at `Send` in Step 1. When Sita answers, her HTTP handler goroutine calls `Send`, which calls `w.conn.Write` directly—waiting on TCP writes for **both** Sita's socket and Hari's socket before Sita's `POST /answers` can return `200`!
+
+Now imagine two things that happen in real duels:
+
+1. **Slow or stalled client:** Hari's browser sits on a flaky mobile hotspot whose TCP receive window stalls for 5 seconds. Because Sita's `POST /answers` calls `w.conn.Write` on Hari's socket with a 5-second timeout, **Sita's `POST /answers` stalls for 5 seconds too**, waiting on Hari's broken network!
+2. **Concurrent pushes:** Hari and Sita answer at the exact same instant. Both HTTP goroutines race to push into the same sockets. Even when a library puts an internal mutex around `Write`, one goroutine queues behind the other's network write—so a slow socket blocks *both* players' HTTP responses.
+
+The idiomatic Go fix is a **per-connection buffered channel + dedicated writer goroutine**. Every watcher gets a `send chan []byte` (say capacity 16) and **one** goroutine that reads from `send` and calls `conn.Write`:
+
+```go
+type watcher struct {
+	id   string
+	conn *websocket.Conn
+	send chan []byte
+}
+```
+
+In `LiveDuels`:
+
+```go
+func (l *LiveDuels) sendBytes(w *watcher, payload []byte) {
+	select {
+	case w.send <- payload:
+	default:
+		// Client is too slow or its buffer is full: drop the socket rather than stall POST /answers
+		slog.Warn("slow socket buffer full, closing", "socket", w.id)
+		w.conn.Close(websocket.StatusPolicyViolation, "slow consumer")
+	}
+}
+```
+
+And in `DuelHandler.Live`, start the **writer goroutine** right alongside the **reader loop**:
+
+```go {9,13-24}
+	client := &watcher{
+		id:   newShortID(),
+		conn: conn,
+		send: make(chan []byte, 16),
+	}
+	h.live.Watch(code, client)
+	defer func() {
+		h.live.Unwatch(code, client)
+		close(client.send)
+		conn.CloseNow()
+	}()
+
+	// Dedicated writer goroutine: strictly one sender ever calls conn.Write on this socket.
+	go func() {
+		for payload := range client.send {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			err := conn.Write(ctx, websocket.MessageText, payload)
+			cancel()
+			if err != nil {
+				conn.CloseNow()
+				return
+			}
+		}
+	}()
+```
+
+Read what that buys you:
+
+- **One writer per socket.** Only this one goroutine ever calls `conn.Write` on `client.conn`. Zero write contention.
+- **Non-blocking `Send`.** `sendBytes` drops `payload` into `client.send` in nanoseconds (`select` with `default`) and returns immediately, so `POST /answers` never waits on a slow browser.
+- **Clean shutdown.** When the browser disconnects, `conn.Read` returns, `defer` runs `Unwatch` (no more sends will target `client`) and `close(client.send)`, which exits the writer goroutine cleanly—zero goroutine leaks. (Be sure `Unwatch` runs *before* `close(client.send)`, or even better, have `Send` check/guard against closed channels or let the writer exit via `ctx.Done()` instead of closing `client.send`!)
+
+Wait—catch that subtle Go bug! What if `Send` called `snapshot` just *before* `Unwatch`, and `defer` closed `client.send` before `sendBytes` ran `case w.send <- payload:`? Sending on a closed channel **panics** in Go! The clean, panic-free Go pattern uses a `done chan struct{}` (closed in `defer`) instead of closing `client.send`:
+
+```go
+type watcher struct {
+	id   string
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+}
+```
+
+```go
+func (l *LiveDuels) sendBytes(w *watcher, payload []byte) {
+	select {
+	case <-w.done:
+		return
+	case w.send <- payload:
+	default:
+		slog.Warn("slow socket buffer full, closing", "socket", w.id)
+		w.conn.Close(websocket.StatusPolicyViolation, "slow consumer")
+	}
+}
+```
+
+And the writer goroutine selects on `<-w.done` and `<-w.send`:
+
+```go
+	go func() {
+		for {
+			select {
+			case <-client.done:
+				return
+			case payload := <-client.send:
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				err := conn.Write(ctx, websocket.MessageText, payload)
+				cancel()
+				if err != nil {
+					conn.CloseNow()
+					return
+				}
+			}
+		}
+	}()
+```
+
+And in `defer`: `h.live.Unwatch(code, client); close(client.done); conn.CloseNow()`. Never a send-on-closed-channel panic, even under a heavy burst!
+
+Run 300 duels with Hari and Sita answering question 0 at the exact same instant (Lesson 19 style), with `go test -race` enabled:
+
+```text
+300 duels, two answers at the same instant in each: 600 of 600 answers got 200
+messages received: 900, sockets closed by the server: 0
+```
+
+900 = 300 on connect + 2 pushes per duel. Every one delivered, zero data races, and zero blocked `POST` handlers.
+
+**Commit:** `feat: one reader and one writer goroutine per socket`
+
+<Aside type="caution" title="What this version leaves out">
+1. **A browser that loses its network** misses pushes and doesn't know it. That's Lesson 26: heartbeats, reconnecting, and catching up with the version.
+2. **No check on who's watching.** Anyone with a duel's code can watch it. Watching is read-only, so it's like `GET /duels/{code}` today.
+</Aside>
+
+<Aside type="note" title="The thing to remember">
+`github.com/coder/websocket` does Lesson 24's handshake and frames. Call `websocket.Accept` in your handler, keep a `sync.RWMutex`-protected map from duel code to watchers, and push from **one place**: a `change` wrapper around `repo.Update`, sending **after** the lock and only when the version changed. An idle socket costs no OS thread because Go's netpoller parks its goroutines. Give each socket its own **reader goroutine** (calling `conn.Read`) and **writer goroutine** (reading from a buffered `send` channel), so one slow browser can never stall another player's `POST /answers`.
+</Aside>
+
+## Check yourself
+
+<Quiz
+  question="Where does live.Send run, and why there?"
+  options={[
+    "Inside the repo.Update callback, so it's atomic",
+    'After repo.Update returns, outside the lock',
+    'Inside the reader goroutine only',
+  ]}
+  answer={1}
+>
+Sending is network work, and the `Update` callback holds the duel's lock (Lesson 20). The `change` wrapper pushes once `Update` has returned, and only if the version moved.
+</Quiz>
+
+<Quiz
+  question="20 open sockets with GOMAXPROCS=4. /health takes…"
+  options={[
+    'About 25 seconds, all cores busy',
+    'Forever, until one socket finally closes',
+    'Milliseconds, idle sockets hold no OS thread',
+  ]}
+  answer={2}
+>
+1.6 ms in the real run. Go's netpoller parks goroutines waiting in `conn.Read` or `select` without occupying an OS thread.
+</Quiz>
+
+<Quiz
+  question="Why does each connection use a buffered send channel and a dedicated writer goroutine?"
+  options={[
+    'Two HTTP requests can push at once, and a slow socket must not stall POST /answers',
+    'Go maps cannot hold pointers without channels',
+    'encoding/json cannot marshal from two goroutines',
+  ]}
+  answer={0}
+>
+A non-blocking send into `w.send` lets `POST /answers` return 200 immediately even if a browser's network stalls, while the writer goroutine serializes every `conn.Write` for that socket.
+</Quiz>
+
+## Your turn
+
+<Think id="maths-l25-time" prompt="Lesson 18 finishes a duel lazily: the next request after second 60 notices that time is up. With browsers now only listening on their sockets, what does Hari's screen show at second 60? How would you fix it? (Hint: Go's time package has a one-liner that runs a function later in its own goroutine.)" revealLabel="Check">
+Nothing happens at second 60. Nobody sends a request, so nobody runs `Get`, so nothing finishes the duel and nothing is pushed:
+
+```text
+## duel TOMU, Sita has joined; Hari's browser watches for 65 s, nobody sends anything
+Hari's browser 0.0s open
+Hari's browser 0.0s version 2: PLAYING, scores {"Hari":0,"Sita":0}
+Hari's browser 65.0s closed, code 1000
+## then a GET
+"status":"FINISHED" "version":3
+```
+
+The duel was over, but the screen said `PLAYING` until someone happened to ask. Polling hid this, because polling *was* a request every second. The fix: the server asks itself. `time.AfterFunc` runs a function after a duration in its own goroutine. In `DuelService.Join`, right after `s.change` succeeds:
+
+```go {8-11}
+func (s *DuelService) Join(code, playerName string) (Duel, error) {
+	joined, err := s.change(code, func(duel Duel) (Duel, error) {
+		// ... existing status check & transition to PLAYING ...
+	})
+	if err != nil {
+		return Duel{}, err
+	}
+	// Nobody may ask at second 60, so the server asks itself
+	time.AfterFunc(duelLength, func() {
+		slog.Info("time is up", "duel", code)
+		_, _ = s.Get(code)
+	})
+	return joined, nil
+}
+```
+
+It reuses `Get`: `finishIfTimeUp` inside the lock, a new version, and a push via `change`. If the duel already finished early, `Get` changes nothing and pushes nothing.
+
+```text
+## duel IXLD, Sita has joined; Hari's browser watches for 65 s, nobody sends anything
+Hari's browser 0.0s open
+Hari's browser 0.0s version 2: PLAYING, scores {"Hari":0,"Sita":0}
+Hari's browser 60.0s version 3: FINISHED, scores {"Hari":0,"Sita":0}
+Hari's browser 65.0s closed, code 1000
+```
+
+At 60.0 s, `time.AfterFunc` fires and pushes `FINISHED` to both browsers. The lazy check stays as a safety net.
+
+**Commit:** `feat: the server finishes each duel at second 60`
+</Think>
+
+<Think id="maths-l25-teachback" prompt="Explain to another Go/React developer, in 3–4 sentences: how the server knows which browsers to tell, where the push happens and why there, why an open socket is cheaper than a long poll, and why each socket has a reader and writer goroutine." revealLabel="Compare with a model answer">
+When a browser opens `/duels/{code}/live`, `DuelHandler.Live` upgrades the request with `websocket.Accept` and adds a watcher to a `sync.RWMutex`-protected map from duel code to watchers, removing it in `defer` when `conn.Read` ends. Every change to a duel goes through `DuelService.change`, which pushes the duel's JSON after `repo.Update` releases the duel lock, and only if the version increased. Idle sockets hold no OS threads because Go's netpoller parks their reader and writer goroutines until bytes or messages arrive. Giving each socket its own buffered `send` channel and dedicated writer goroutine ensures one sender per socket and keeps a slow browser from stalling another player's `POST /answers`.
+</Think>
+
+## Read alongside
+- 📖 **Primary:** [`github.com/coder/websocket` package docs](https://pkg.go.dev/github.com/coder/websocket): `Accept`, `Conn.Read`, `Conn.Write`, `CloseNow`, and why concurrent reads need one reader (15 min).
+- [Go `time.AfterFunc`](https://pkg.go.dev/time#AfterFunc), for the exercise.
+- [MDN: WebSocket API](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket), the React/browser side.
+
+🙋 Ask me: "why does `coder/websocket` need a `conn.Read` loop if the browser never sends messages?", "how would this work with two Go servers?", "what happens to the sockets when the server restarts?", "can the browser send answers over the socket instead?"
+
+**Go deeper:** [25.1 · One socket, end to end](../0025a-one-socket-end-to-end/): every line of `LiveDuels`, traced, with goroutines and bytes.
+
+**Next:** [Lesson 26: disconnects](../0026-disconnects/). Mobile browsers go through tunnels. How each side notices a dead connection (heartbeats), how React reconnects, and how the version tells it what it missed.

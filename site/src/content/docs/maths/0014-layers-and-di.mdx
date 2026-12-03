@@ -1,6 +1,6 @@
 ---
 title: '14 · Layers and dependency injection'
-description: DuelController does HTTP and makes the game's decisions. You split it into a controller, a service and a store, the server's version of ViewModel and Repository, and let Spring build them and hand them to each other, the way Hilt does.
+description: Your handler speaks HTTP and makes the game's decisions. You split it into a handler, a service, and a store behind a Go interface, and wire them explicitly in main() with constructor functions—getting compile-time safety without framework magic.
 sidebar:
   label: '14 · Layers & DI'
   order: 14
@@ -10,83 +10,92 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="4 steps · ≈45 min · in your Spring app">
-**Step 1:** a domain class, `Duel`, and why it must never go out as JSON. **Step 2:** split the decisions into `DuelService` and `DuelStore`. **Step 3:** let Spring build them and pass them in. **Step 4:** break the wiring and read the error. Win: the same four curls give the same answers, but `DuelController` only speaks HTTP, and one `DuelService` serves every thread.
+<Aside type="tip" title="4 steps · ≈45 min · in your Go net/http app">
+**Step 1:** a domain struct, `Duel`, and why it must never go out as JSON. **Step 2:** split the decisions into `DuelService` and `MemoryDuelStore` behind a `DuelStore` interface. **Step 3:** wire them once in `main.go` with explicit constructors. **Step 4:** break the wiring and watch the Go compiler catch it before the server even builds. Win: the same four `curl`s give the same answers, `DuelHandler` only speaks HTTP, and one `DuelService` serves every goroutine.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l14-recall-1" prompt="In a stack trace, which line tells you what went wrong, and which line tells you where in your code?" revealLabel="Check">
-**What:** the first trace line, the exception's class and message (`RuntimeException: No duel with code ZZZZ`). **Where:** the first `at dev.hari.maths…` line, as `File.kt:line`. The log line above it tells you the thread.
+<Think id="maths-l14-recall-1" prompt="In a Go panic stack trace, which line tells you what went wrong, and which line tells you where in your code?" revealLabel="Check">
+**What:** the top `http: panic serving ...` line. **Where:** the first `main.*` (or your module package) line below `panic(...)`, as `file.go:line`.
 </Think>
 
-<Think id="maths-l14-recall-2" prompt="Your answer() throws DuelNotFoundException. Name the class and the function that turn it into a 404, and what that function returns." revealLabel="Check">
-`ErrorHandler`, marked `@RestControllerAdvice`. Its `@ExceptionHandler(DuelNotFoundException::class)` function `duelNotFound` returns a `ResponseEntity<ErrorResponse>`: status 404 plus the `{"error":"DUEL_NOT_FOUND",…}` body.
+<Think id="maths-l14-recall-2" prompt="Your handler returns &amp;DuelNotFoundError{Code: code}. Name the function that turns it into a 404, and how it recognizes that error type." revealLabel="Check">
+`writeError` (called by `appHandler.ServeHTTP`). It uses `errors.As(err, &notFound)` to unwrap the error chain, match `*DuelNotFoundError`, set status `404`, and encode `ErrorResponse{Error: "DUEL_NOT_FOUND", ...}` as JSON.
 </Think>
 
-## The problem: one class, two jobs
+## The problem: one handler, two jobs
 
-Read your `DuelController` again and list what it decides:
+Read your handler code again and list what it decides:
 
-```kotlin
-    fun answer(...): AnswerResponse {
-        if (code != "K7QM") {                         // ← which duels exist
-            throw DuelNotFoundException(code)
-        }
-        return AnswerResponse(
-            code = code,
-            answer = request.answer,
-            correct = request.answer == 56            // ← what the right answer is
-        )
-    }
+```go
+func handleAnswer(w http.ResponseWriter, r *http.Request) error {
+	// ... decode AnswerRequest ...
+	if code != "K7QM" {                              // ← which duels exist
+		return &DuelNotFoundError{Code: code}
+	}
+	return writeJSON(w, http.StatusOK, AnswerResult{
+		Code:    code,
+		Answer:  *req.Answer,
+		Correct: *req.Answer == 56,                   // ← what the right answer is
+	})
+}
 
-    fun duel(...): DuelResponse {
-        return DuelResponse(code = "K7QM", ...)       // ← how a duel is created
-    }
+func handleCreateDuel(w http.ResponseWriter, r *http.Request) error {
+	// ... decode DuelRequest ...
+	return writeJSON(w, http.StatusCreated, DuelResponse{
+		Code: "K7QM", ...                             // ← how a duel is created
+	})
+}
 ```
 
-Mixed in with `@PostMapping`, `@PathVariable`, `@RequestBody` and `@ResponseStatus`, which are all **HTTP**, are three **game rules**. And the rules are about to grow: lesson 15 stores real duels, 16 gives them states (waiting, playing, finished), and 18 adds deadlines. In lesson 25, a WebSocket handler needs *the same rules*, but it doesn't speak HTTP, so it can't call `answer()` with an `AnswerRequest`.
+Mixed in with `r.PathValue`, `json.NewDecoder`, and `http.StatusCreated`—which are all **HTTP**—are three **game rules**. And the rules are about to grow: lesson 15 stores real duels, 16 gives them states (waiting, playing, finished), and 18 adds deadlines. In lesson 25, a WebSocket handler needs *the same rules*, but it doesn't speak HTTP `POST` bodies, so it can't call `handleAnswer` directly.
 
-You've had this problem on Android, and you know the fix. You don't put Retrofit calls, Room queries and business rules inside an Activity. The [Android architecture guide](https://developer.android.com/topic/architecture) splits them into layers: UI, then ViewModel, then Repository, with Hilt handing each one the next. A server splits the same way:
+You've seen this separation on the **React** side too. You don't cram `fetch()`, business logic, and JSX rendering into one giant component—you separate UI components, state/domain logic, and API client functions. A Go server splits the same way:
 
 ```mermaid
 flowchart LR
-    subgraph android["📱 Android (you know this)"]
+    subgraph react["🌐 React (you know this)"]
       direction TB
-      A1["Activity / Composable<br/>shows things, takes taps"] --> A2["ViewModel<br/>decides what to show"]
-      A2 --> A3["Repository<br/>where the data lives"]
+      A1["Component (JSX)<br/>renders UI, takes clicks"] --> A2["Custom hook / state logic<br/>decides what to show"]
+      A2 --> A3["API client (fetch)<br/>talks to the network"]
     end
-    subgraph server["💻 server (today)"]
+    subgraph server["💻 Go server (today)"]
       direction TB
-      S1["DuelController<br/>speaks HTTP: paths, DTOs, status"] --> S2["DuelService<br/>the game's rules"]
+      S1["DuelHandler<br/>speaks HTTP: paths, DTOs, status"] --> S2["DuelService<br/>the game's rules"]
       S2 --> S3["DuelStore<br/>where duels live"]
     end
 ```
 
-- **Controller:** the server's UI. Its "screen" is HTTP. It turns a request into a function call, and the result back into a response. No game rules.
-- **Service:** the rules. Which duel, is it correct, can you join. No HTTP: no annotations from `org.springframework.web`, no DTOs, no status codes.
-- **Store:** where duels are kept. Today that's one hard-coded duel. In lesson 15 it's a map in memory, and later a database. No rules.
-- **Domain classes** (like `Duel`) are the nouns all three share.
+- **Handler:** the server's transport edge. Its "UI" is HTTP. It turns a request into a Go method call, and the result back into a JSON response. No game rules.
+- **Service:** the rules. Which duel, is it correct, can you join. No HTTP: no `import "net/http"`, no DTOs, no status codes.
+- **Store:** where duels are kept. Today that's one hard-coded duel. In lesson 15 it's a `map[string]Duel` in memory, and later a database. No rules.
+- **Domain structs** (like `Duel`) are the nouns all three share.
 
-Calls only go **down**. A store never calls a service, and a service never calls a controller. (Martin Fowler calls this [presentation / domain / data layering](https://martinfowler.com/bliki/PresentationDomainDataLayering.html).)
+Calls only go **down**. A store never calls a service, and a service never calls a handler. (Martin Fowler calls this [presentation / domain / data layering](https://martinfowler.com/bliki/PresentationDomainDataLayering.html).)
 
-## Step 1 · A domain class, `Duel`
+## Step 1 · A domain struct, `Duel`
 
-The rules need something to work on. A duel has a code, a player, and (for now, while there's one question) the answer key. New file `Duel.kt`:
+The rules need something to work on. A duel has a code, a player, and (for now, while there's one question) the answer key. New file `app/duel.go`:
 
-```kotlin
-package dev.hari.maths
+```go
+package main
 
-// A duel, as the game sees it. No Spring, no JSON, no HTTP.
-data class Duel(val code: String, val playerName: String, val correctAnswer: Int)
+// A duel, as the game sees it. No HTTP, no JSON DTO tags.
+type Duel struct {
+	Code          string
+	PlayerName    string
+	CorrectAnswer int
+}
 ```
 
-It looks a lot like `DuelResponse`. So why not skip the DTO and return a `Duel` straight from `POST /duels`? Try it, just to see:
+It looks a lot like `DuelResponse`. So why not skip the DTO and encode a `Duel` straight from `POST /duels`? Try it, just to see:
 
-```kotlin
-    fun duel(@RequestBody request: DuelRequest): Duel {
-        return Duel(code = "K7QM", playerName = request.playerName, correctAnswer = 56)
-    }
+```go
+	duel := Duel{Code: "K7QM", PlayerName: req.PlayerName, CorrectAnswer: 56}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(duel)
 ```
 
 <Think id="maths-l14-leak" prompt="Predict the JSON that POST /duels returns now. What's wrong with it?" />
@@ -94,107 +103,209 @@ It looks a lot like `DuelResponse`. So why not skip the DTO and return a `Duel` 
 ```text
 ❯ curl -i -X POST localhost:8080/duels \
     -H 'Content-Type: application/json' -d '{"playerName":"Sita"}'
-HTTP/1.1 201
+HTTP/1.1 201 Created
 Content-Type: application/json
-Content-Length: 54
+Content-Length: 55
 
-{"code":"K7QM","playerName":"Sita","correctAnswer":56}
+{"Code":"K7QM","PlayerName":"Sita","CorrectAnswer":56}
 ```
 
-**The server just sent the answer key to the phone.** Jackson writes every property of whatever you return. It has no idea that `correctAnswer` is a secret. Lesson 1's whole point, that the phone never gets a say in correctness, is gone the moment a cheater reads the response.
+**The server just sent the answer key to the browser.** `encoding/json` writes every exported (capitalized) field of whatever struct you pass it. It has no idea that `CorrectAnswer` is a secret. Lesson 1's whole point, that the client never gets a say in correctness, is gone the moment a player opens DevTools → Network tab.
 
-That's the second half of what a DTO is for. In lesson 12, `AnswerRequest` was a filter on the way **in**: unknown fields like `"cheat"` were dropped. `DuelResponse` is a filter on the way **out**: only the fields you chose to put in it leave the server.
+That's the second half of what a DTO is for. In lesson 12, `AnswerRequest` was a filter on the way **in**: unknown fields like `"cheat"` were ignored. `DuelResponse` is a filter on the way **out**: only the fields you chose to put in it leave the server.
 
 ```mermaid
 flowchart LR
-    P1["📱 JSON in"] -- "AnswerRequest<br/>(only declared fields get in)" --> C["controller"]
-    C <--> D["Duel<br/>(code, playerName, correctAnswer)"]
-    C -- "DuelResponse<br/>(only chosen fields get out)" --> P2["📱 JSON out"]
+    P1["🌐 JSON in"] -- "AnswerRequest<br/>(only declared fields get in)" --> C["handler"]
+    C <--> D["Duel<br/>(Code, PlayerName, CorrectAnswer)"]
+    C -- "DuelResponse<br/>(only chosen fields get out)" --> P2["🌐 JSON out"]
 ```
 
-**The rule: domain classes never cross the wire. The controller converts at the edge.** Put `DuelResponse` back as the return type before you go on.
+**The rule: domain structs never cross the wire. The handler converts at the edge.** Put `DuelResponse` back as what `handleCreateDuel` encodes before you go on.
 
 ## Step 2 · Move the decisions into a service and a store
 
-New file `DuelStore.kt`. It holds the "only K7QM exists" stand-in from lesson 13, because *which duels exist* is a question about storage:
+New file `app/store.go`. Notice two things: an **interface** (`DuelStore`) describing *what* the service needs, and a **struct** (`MemoryDuelStore`) holding the "only K7QM exists" stand-in from lesson 13:
 
-```kotlin
-package dev.hari.maths
+```go
+package main
 
-// Where duels live. Stand-in until lesson 15: exactly one duel exists.
-class DuelStore {
+import "log"
 
-    init {
-        println("[${Thread.currentThread().name}] DuelStore created: $this")
-    }
+// DuelStore is what DuelService needs—any storage that can look up a duel.
+type DuelStore interface {
+	Find(code string) (Duel, bool)
+}
 
-    private val onlyDuel = Duel(code = "K7QM", playerName = "Sita", correctAnswer = 56)
+// MemoryDuelStore is where duels live. Stand-in until lesson 15: one duel exists.
+type MemoryDuelStore struct {
+	onlyDuel Duel
+}
 
-    fun find(code: String): Duel? {
-        return if (code == onlyDuel.code) onlyDuel else null
-    }
+func NewMemoryDuelStore() *MemoryDuelStore {
+	s := &MemoryDuelStore{
+		onlyDuel: Duel{Code: "K7QM", PlayerName: "Sita", CorrectAnswer: 56},
+	}
+	log.Printf("MemoryDuelStore created: %p", s)
+	return s
+}
+
+func (s *MemoryDuelStore) Find(code string) (Duel, bool) {
+	if code == s.onlyDuel.Code {
+		return s.onlyDuel, true
+	}
+	return Duel{}, false
 }
 ```
 
-New file `DuelService.kt`, which holds the rules:
+New file `app/service.go`, which holds the rules:
 
-```kotlin
-package dev.hari.maths
+```go
+package main
 
-// The game's rules. Knows nothing about HTTP.
-class DuelService(private val store: DuelStore) {
+import (
+	"fmt"
+	"log"
+)
 
-    init {
-        println("[${Thread.currentThread().name}] DuelService created: $this")
-    }
+// DuelService holds the game's rules. Knows nothing about HTTP.
+type DuelService struct {
+	store DuelStore
+}
 
-    fun create(playerName: String): Duel {
-        // Lesson 15: make up a new code and save the duel in the store
-        return Duel(code = "K7QM", playerName = playerName, correctAnswer = 56)
-    }
+func NewDuelService(store DuelStore) *DuelService {
+	svc := &DuelService{store: store}
+	log.Printf("DuelService created: %p", svc)
+	return svc
+}
 
-    fun checkAnswer(code: String, answer: Int): Boolean {
-        println("[${Thread.currentThread().name}] $this checking duel $code")
-        val duel = store.find(code) ?: throw DuelNotFoundException(code)
-        return answer == duel.correctAnswer
-    }
+func (svc *DuelService) Create(playerName string) Duel {
+	// Lesson 15: make up a new code and save the duel in the store
+	return Duel{Code: "K7QM", PlayerName: playerName, CorrectAnswer: 56}
+}
+
+func (svc *DuelService) CheckAnswer(code string, answer int) (bool, error) {
+	log.Printf("%p checking duel %s", svc, code)
+	duel, ok := svc.store.Find(code)
+	if !ok {
+		return false, fmt.Errorf("checking duel: %w", &DuelNotFoundError{Code: code})
+	}
+	return answer == duel.CorrectAnswer, nil
 }
 ```
 
-- **`init { … }`** runs when the object is constructed. The `println` is there so you can *see* when each object is created, and on which thread.
-- **`$this`** prints the object as `ClassName@hex`. Kotlin uses Java's default `toString` for a regular (non-data) class, and the hex part is different for every object. It lets you tell objects apart in the log.
-- **`store.find(code) ?: throw …`** means "the duel, or if there's none, throw". The 404 now comes from the service, and your `ErrorHandler` still catches it unchanged, because a `@ExceptionHandler` catches whatever escapes the controller call, however deep it was thrown.
-- `checkAnswer` returns a plain `Boolean`. It doesn't know that an `AnswerResponse` exists.
+Look closely at those pieces:
 
-The controller shrinks to pure translation. For now, it builds its own service:
+- **`NewMemoryDuelStore()` and `NewDuelService(store)`** are Go's **constructor functions**. There is no `init { }` magic—just a plain function returning a pointer (`*DuelService`). Logging `%p` prints the exact memory address (like `0x14000112020`) so you can *see* which instance is running.
+- **`store DuelStore` is an interface.** `DuelService` doesn't care *how* `Find` works—today it's a single hard-coded `Duel`, in lesson 15 it's an in-memory map, later it's Postgres, and in unit tests it can be a tiny fake. Because `*MemoryDuelStore` has a `Find(code string) (Duel, bool)` method, Go knows automatically that it implements `DuelStore`—no `implements` keyword required!
+- **`(Duel, bool)`** is Go's idiom for "maybe found" (instead of `null`). If `!ok`, `CheckAnswer` returns `&DuelNotFoundError{Code: code}`, which `writeError` still maps to `404`.
+- **`CheckAnswer` returns `(bool, error)`.** It has zero idea that `AnswerResult` or HTTP status codes even exist.
 
-```kotlin
-@RestController
-class DuelController {
+Now `DuelHandler` in `app/duel_handler.go` shrinks to pure HTTP translation:
 
-    private val duelService = DuelService(DuelStore())
+```go
+type DuelHandler struct {
+	service *DuelService
+}
 
-    @PostMapping("/duels/{code}/answers")
-    fun answer(
-        @PathVariable("code") code: String,
-        @RequestBody request: AnswerRequest
-    ): AnswerResponse {
-        val correct = duelService.checkAnswer(code, request.answer)
-        return AnswerResponse(code = code, answer = request.answer, correct = correct)
-    }
+func NewDuelHandler(service *DuelService) *DuelHandler {
+	return &DuelHandler{service: service}
+}
 
-    @PostMapping("/duels")
-    @ResponseStatus(HttpStatus.CREATED)
-    fun duel(
-        @RequestBody request: DuelRequest
-    ): DuelResponse {
-        val duel = duelService.create(request.playerName)
-        return DuelResponse(code = duel.code, playerName = duel.playerName)
-    }
+func (h *DuelHandler) Answer(w http.ResponseWriter, r *http.Request) error {
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		return ErrNotJSON
+	}
+
+	code := r.PathValue("code")
+
+	var req AnswerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return fmt.Errorf("%w: %v", ErrBadBody, err)
+	}
+	if req.Answer == nil {
+		return fmt.Errorf("%w: missing answer field", ErrBadBody)
+	}
+
+	correct, err := h.service.CheckAnswer(code, *req.Answer)
+	if err != nil {
+		return err
+	}
+
+	return writeJSON(w, http.StatusOK, AnswerResult{
+		Code:    code,
+		Answer:  *req.Answer,
+		Correct: correct,
+	})
+}
+
+func (h *DuelHandler) Create(w http.ResponseWriter, r *http.Request) error {
+	var req CreateDuelRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return fmt.Errorf("%w: %v", ErrBadBody, err)
+	}
+
+	duel := h.service.Create(req.PlayerName)
+	return writeJSON(w, http.StatusCreated, DuelResponse{
+		Code:       duel.Code,
+		PlayerName: duel.PlayerName,
+	})
 }
 ```
 
-Each function now has the same three beats: **DTO in → service call → DTO out.** Run your four curls. The answers don't change:
+Each method has the exact same three beats: **DTO in → service call → DTO out.**
+
+## Step 3 · Explicit dependency injection in `main.go`
+
+Suppose for a second that `NewDuelHandler` created its own store (`NewDuelService(NewMemoryDuelStore())`), and later you added a `LobbyHandler` that *also* created its own `NewDuelService(NewMemoryDuelStore())`.
+
+<Think id="maths-l14-two" prompt="With two handlers that each call NewDuelService(NewMemoryDuelStore()), how many &quot;MemoryDuelStore created&quot; lines print at startup? Why will that be a bug in lesson 15, when the store holds a map of duels?" revealLabel="Check">
+Two of each, at two different memory addresses (`0x14000112020` and `0x14000112060`). Two stores mean two separate maps of duels. In lesson 15, Sita creates a duel through one handler's store, you look it up through the other's, and get a 404 for a duel that exists. The game needs **one** store that everybody shares.
+</Think>
+
+The fix is **dependency injection (DI)**: a component asks for what it needs as a parameter instead of constructing it itself.
+
+Some ecosystems use reflection frameworks or annotation processors to wire constructors behind the scenes. **Go does DI explicitly in `main.go`**, with ordinary function calls:
+
+```go
+func main() {
+	// 1. Build each layer once, bottom-up
+	store := NewMemoryDuelStore()
+	service := NewDuelService(store)
+	duelHandler := NewDuelHandler(service)
+
+	// 2. Wire HTTP routes to handler methods
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", handleHealth)
+	mux.Handle("POST /duels", appHandler(duelHandler.Create))
+	mux.Handle("POST /duels/{code}/answers", appHandler(duelHandler.Answer))
+
+	log.Println("Listening on port 8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+Look at the order in `main()`:
+
+```mermaid
+sequenceDiagram
+    participant M as main() (startup)
+    participant S as MemoryDuelStore
+    participant V as DuelService
+    participant H as DuelHandler
+    participant G as request goroutines
+    M->>S: store := NewMemoryDuelStore()
+    M->>V: service := NewDuelService(store)
+    M->>H: handler := NewDuelHandler(service)
+    M->>G: http.ListenAndServe(":8080", mux)
+    G->>H: request 1 (goroutine A) → handler.Answer(…)
+    G->>H: request 2 (goroutine B) → the same handler, the same service
+```
+
+- **No magic.** You can read `main()` from top to bottom in 5 seconds and see the entire dependency graph of your server.
+- **Shared by design.** If you add a `LobbyHandler` tomorrow, you write `lobbyHandler := NewLobbyHandler(service)` right in `main()`—both handlers receive the **exact same** `*DuelService` and `*MemoryDuelStore`.
+
+Run it (`go run .`) and send your four `curl` requests:
 
 ```text
 {"code":"K7QM","answer":56,"correct":true}
@@ -203,198 +314,103 @@ HTTP/1.1 404   {"error":"DUEL_NOT_FOUND","message":"No duel with code ZZZZ"}
 HTTP/1.1 201   {"code":"K7QM","playerName":"Sita"}
 ```
 
-The log is where it gets interesting:
+And read your server log:
 
 ```text
-[main] DuelStore created: dev.hari.maths.DuelStore@1668919e
-[main] DuelService created: dev.hari.maths.DuelService@22c53d82
-… Started AppApplicationKt in 0.797 seconds
-[http-nio-8080-exec-2] dev.hari.maths.DuelService@22c53d82 checking duel K7QM
-[http-nio-8080-exec-4] dev.hari.maths.DuelService@22c53d82 checking duel K7QM
-[http-nio-8080-exec-6] dev.hari.maths.DuelService@22c53d82 checking duel ZZZZ
-[http-nio-8080-exec-6] duel not found: ZZZZ
+2026/11/16 12:15:01 MemoryDuelStore created: 0x14000112020
+2026/11/16 12:15:01 DuelService created: 0x14000110040
+2026/11/16 12:15:01 Listening on port 8080
+2026/11/16 12:15:05 0x14000110040 checking duel K7QM
+2026/11/16 12:15:07 0x14000110040 checking duel K7QM
+2026/11/16 12:15:09 0x14000110040 checking duel ZZZZ
+2026/11/16 12:15:09 [[::1]:50942] duel not found: ZZZZ
 ```
 
-- **The objects were created on `[main]`, before `Started`.** No request had arrived yet. Spring created `DuelController` while starting up, and constructing the controller ran `DuelService(DuelStore())`.
-- **Three requests on three different threads used the same `DuelService@22c53d82`.** Spring creates **one** controller, and every Tomcat thread calls into that one object. Remember this. It matters a lot in lesson 19.
+- **Created once at startup, before port 8080 opened.**
+- **Every request goroutine hit the exact same `0x14000110040` `DuelService`.** Remember that address. It matters a lot in lesson 19.
 
-**Commit:** `refactor: split DuelController into service and store`
-
-## Step 3 · Let Spring build them, like Hilt
-
-`DuelService(DuelStore())` works, until a second class needs the service. Say you add a `LobbyController` that also writes `private val duelService = DuelService(DuelStore())`.
-
-<Think id="maths-l14-two" prompt="With two controllers that each write DuelService(DuelStore()), how many &quot;DuelStore created&quot; lines print at startup? Why will that be a bug in lesson 15, when the store holds a map of duels?" revealLabel="Check">
-I tried it. Two of each:
-```text
-[main] DuelStore created: dev.hari.maths.DuelStore@36b9cb99
-[main] DuelService created: dev.hari.maths.DuelService@2bfaba70
-[main] DuelStore created: dev.hari.maths.DuelStore@68f6e55d
-[main] DuelService created: dev.hari.maths.DuelService@6fff46bf
-```
-Two stores means two separate sets of duels. In lesson 15, Sita creates a duel through one controller's store, you look it up through the other's, and get a 404 for a duel that exists. The game needs **one** store that everybody shares.
-</Think>
-
-On Android you'd never write `DuelRepository()` inside each ViewModel, for exactly this reason. You'd mark it `@Singleton`, give the ViewModel an `@Inject constructor(repo: DuelRepository)`, and let Hilt build one and hand it to everyone ([Android docs: Hilt](https://developer.android.com/training/dependency-injection/hilt-android)). Spring does the same job, and it's called **dependency injection** (DI): a class says what it needs in its constructor, and the framework provides it.
-
-Three small edits. Mark the store and the service so Spring knows to create them:
-
-```kotlin
-import org.springframework.stereotype.Repository
-
-@Repository
-class DuelStore {
-```
-
-```kotlin
-import org.springframework.stereotype.Service
-
-@Service
-class DuelService(private val store: DuelStore) {
-```
-
-Then the controller **asks** for the service instead of building it:
-
-```kotlin
-@RestController
-class DuelController(private val duelService: DuelService) {
-```
-
-That's all the wiring there is. Here's what Spring does with it at startup ([Spring Boot: Spring Beans and Dependency Injection](https://docs.spring.io/spring-boot/reference/using/spring-beans-and-dependency-injection.html)):
-
-```mermaid
-sequenceDiagram
-    participant M as main
-    participant SP as Spring (startup)
-    participant T as Tomcat threads
-    M->>SP: runApplication<AppApplication>()
-    SP->>SP: scan dev.hari.maths for @Repository, @Service, @RestController…
-    SP->>SP: DuelController needs a DuelService, which needs a DuelStore
-    SP->>SP: store = DuelStore()
-    SP->>SP: service = DuelService(store)
-    SP->>SP: controller = DuelController(service)
-    SP->>T: start Tomcat on 8080
-    T->>SP: request 1 (exec-3) → controller.answer(…)
-    T->>SP: request 2 (exec-2) → the same controller, the same service
-```
-
-- **Scanning.** `@SpringBootApplication` sits in `dev.hari.maths`, so Spring looks through that package (and the ones below it) for classes with these annotations ([Spring docs: classpath scanning](https://docs.spring.io/spring-framework/reference/core/beans/classpath-scanning.html)). `@RestController`, `@Service` and `@Repository` are all variants of one annotation, `@Component`. The different names just say which layer the class is in.
-- **Order from constructors.** Spring reads each constructor's parameters to work out what to build first. A class with one constructor needs no `@Inject`: Spring uses that constructor.
-- **One of each.** The objects Spring creates and manages are called **beans**. By default there's exactly one of each bean, which Spring calls a *singleton* ([Spring docs: bean scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html)). That's Hilt's `@Singleton`, as the default.
-
-| Hilt (Android) | Spring |
-|---|---|
-| `@HiltAndroidApp` on the Application | `@SpringBootApplication` on the main class |
-| `@Inject constructor(...)` | just a constructor (if there's only one) |
-| `@Singleton` | the default for every bean |
-| `@AndroidEntryPoint` on an Activity | `@RestController`: Spring creates it, so it can be injected |
-
-Run it. Three requests at once:
-
-```text
-[main] DuelStore created: dev.hari.maths.DuelStore@64c781a9
-[main] DuelService created: dev.hari.maths.DuelService@124dac75
-… Started AppApplicationKt in 0.747 seconds
-[http-nio-8080-exec-3] dev.hari.maths.DuelService@124dac75 checking duel K7QM
-[http-nio-8080-exec-2] dev.hari.maths.DuelService@124dac75 checking duel K7QM
-[http-nio-8080-exec-4] dev.hari.maths.DuelService@124dac75 checking duel K7QM
-```
-
-One store and one service, created once on `main`, and shared by every request thread. With the two-controller experiment and DI, there's still just **one** of each: both controllers get the same service.
-
-<Aside type="caution" title="One object, many threads">
-Every request thread calls into the same `DuelService` at the same time. Today that's harmless, because nothing inside it ever changes. In lesson 15, `DuelStore` gets a map that requests *write to*. Many threads writing one map at once is lesson 19's race condition. Keep this log in mind.
+<Aside type="caution" title="One struct, many goroutines">
+Every request goroutine calls into the same `DuelService` and `MemoryDuelStore` at the same time. Today that's harmless, because nothing inside them ever changes. In lesson 15, `MemoryDuelStore` gets a `map` that requests *write to*. Many goroutines writing one map at once crashes Go with a fatal race error—which is lesson 19's race condition. Keep this log in mind.
 </Aside>
 
-**Commit:** `refactor: inject DuelService and DuelStore with Spring`
+**Commit:** `refactor: split handler into service and store with explicit DI`
 
 ## Step 4 · Break the wiring
 
-Comment out `@Service` on `DuelService` and start the app.
+In `main.go`, try passing something that isn't a `DuelStore` into `NewDuelService`—for example, `service := NewDuelService("not a store")`—or omit `store` (`NewDuelService()`), and run `go run .`.
 
-<Think id="maths-l14-break" prompt="Predict: does the app start? If it does, what does POST /duels/K7QM/answers answer? If it doesn't, what should the error say?" />
+<Think id="maths-l14-break" prompt="Predict: does the server start? If it does, what does POST /duels/K7QM/answers answer? If it doesn't, when and what does the error say?" />
 
 ```text
-***************************
-APPLICATION FAILED TO START
-***************************
-
-Description:
-
-Parameter 0 of constructor in dev.hari.maths.DuelController required a bean of type 'dev.hari.maths.DuelService' that could not be found.
-
-
-Action:
-
-Consider defining a bean of type 'dev.hari.maths.DuelService' in your configuration.
+# maths
+./main.go:10:28: cannot use "not a store" (untyped string constant) as DuelStore value in argument to NewDuelService: string does not implement DuelStore (missing method Find)
 ```
 
 Read it like a sentence:
-- **"Parameter 0 of constructor in DuelController"** is *who* was asking: the first constructor parameter, `duelService`.
-- **"required a bean of type DuelService that could not be found"** is *what's* missing. Without `@Service`, scanning skipped the class, so Spring never created one.
-- **"Action"** is Spring's suggestion. Here it means "make Spring create a `DuelService`", which is what `@Service` did.
+- **`./main.go:10:28`** is the exact file, line, and column where the wiring broke.
+- **`cannot use ... as DuelStore value in argument to NewDuelService`** is *what* went wrong.
+- **`missing method Find`** tells you *why* it doesn't fit the `DuelStore` interface.
 
-The useful part is *when* it failed: **at startup, before Tomcat opened the port.** A wiring mistake never reaches a player as a 500. Hilt does the same thing even earlier, failing the *build* with "cannot be provided without an @Inject constructor".
+The best part is *when* it failed: **at compile time, before a binary could even be built.** Unlike reflection-based DI frameworks that crash at runtime or startup, Go checks every dependency wire as part of compiling your code. A wiring mistake never reaches a player as a 500.
 
-Put `@Service` back.
+Put `NewDuelService(store)` back.
 
 <Aside type="note" title="The thing to remember">
-A **controller** speaks HTTP and converts DTOs; a **service** holds the rules; a **store** holds the data; **domain classes** like `Duel` are what they share, and they **never go out as JSON**, because Jackson sends every property. Calls only go down. **Dependency injection:** mark classes `@Service` / `@Repository`, ask for what you need in the constructor, and Spring creates **one** of each at startup and passes them in, like Hilt with `@Singleton`. That one object is shared by every request thread.
+A **handler** speaks HTTP and converts DTOs; a **service** holds the rules; a **store** holds the data (behind a Go interface like `DuelStore`); **domain structs** like `Duel` are what they share, and they **never go out as JSON**, because `encoding/json` serializes every exported field. Calls only go down. **Dependency injection in Go:** constructors accept interfaces/dependencies as parameters, and `main()` creates **one** of each at startup and passes them in—giving you one shared instance across goroutines and compile-time wiring checks with zero magic.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question="Your controller returns a Duel directly. What does the phone receive?"
+  question="Your handler encodes a Duel domain struct directly instead of DuelResponse. What does the browser receive?"
   options={[
-    'Only code and playerName, as before',
-    'Every property, the answer key included',
-    'An error, Duel is not a DTO',
+    'Only Code and PlayerName, as before',
+    'Every exported field, CorrectAnswer included',
+    'A compile error because Duel has no json tags',
   ]}
   answer={1}
 >
-Jackson serializes every property of whatever you return. It doesn't know `correctAnswer` is a secret. Only a DTO with chosen fields keeps it on the server.
+`encoding/json` serializes every exported (capitalized) field of whatever struct you pass, even without `json:` tags. It doesn't know `CorrectAnswer` is a secret. Only a DTO with chosen fields keeps it on the server.
 </Quiz>
 
 <Quiz
-  question="With @Service on DuelService, how many DuelService objects exist while the server runs?"
+  question="With store := NewMemoryDuelStore() and service := NewDuelService(store) in main(), how many DuelService structs exist while the server runs?"
   options={[
-    'A new one for every request',
-    'One for each Tomcat pool thread',
-    'Exactly one, shared by every thread',
+    'A new one for every HTTP request',
+    'One for each client goroutine',
+    'Exactly one, shared by every goroutine',
   ]}
   answer={2}
 >
-Beans are singletons by default: Spring creates one at startup, and every request thread calls into that same object. Your log proves it: the same `@124dac75` on exec-2, 3 and 4.
+`main()` calls `NewDuelService` once at startup and hands that `*DuelService` pointer to `NewDuelHandler`. Every request goroutine calls into that same `0x14000110040` instance.
 </Quiz>
 
 <Quiz
-  question="You forget @Repository on DuelStore. When do you find out?"
+  question="You rename MemoryDuelStore.Find to Lookup without updating DuelStore. When do you find out?"
   options={[
-    'At startup, the app refuses to start',
+    'At compile time, before the server even builds',
     'On the first request, with a 500',
-    'Never, Spring builds it some other way',
+    'Only when a user sends ZZZZ',
   ]}
   answer={0}
 >
-`DuelService` needs a `DuelStore` and Spring can't find one, so startup fails with "required a bean of type 'dev.hari.maths.DuelStore' that could not be found". Wiring errors happen before the port opens.
+Because `NewDuelService(store)` requires a `DuelStore` interface (which demands `Find`), the Go compiler immediately refuses to build `main.go` with `missing method Find`.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l14-place" prompt="Which layer does each of these belong in, and why? (a) @GetMapping(&quot;/duels/{code}&quot;) (b) &quot;a duel can't start until two players have joined&quot; (c) the map that holds every duel (d) turning a Duel into a DuelResponse (e) throwing DuelNotFoundException" revealLabel="Check">
-(a) **Controller**: it's HTTP. (b) **Service**: it's a game rule. (c) **Store**: it's where data lives. (d) **Controller**: converting at the edge is its job, and the service never sees DTOs. (e) **Service**: deciding that "no such duel" is an error is a rule. The store just returns `null`, and the controller doesn't check.
+<Think id="maths-l14-place" prompt="Which layer does each of these belong in, and why? (a) mux.HandleFunc(&quot;GET /duels/{code}&quot;, ...) (b) &quot;a duel can't start until two players have joined&quot; (c) the map that holds every duel (d) turning a Duel into a DuelResponse (e) returning &amp;DuelNotFoundError{Code: code}" revealLabel="Check">
+(a) **Handler**: it's HTTP routing. (b) **Service**: it's a game rule. (c) **Store**: it's where data lives. (d) **Handler**: converting at the edge is its job, and the service never sees DTOs. (e) **Service**: deciding that "no such duel" is an error is a rule. The store just returns `(Duel{}, false)`, and the handler doesn't check business rules.
 </Think>
 
-<Think id="maths-l14-teachback" prompt="Explain to another Android developer, in 3–4 sentences, how a Spring server's controller / service / store maps onto their Activity / ViewModel / Repository, and what Spring does with @Service and a constructor parameter." revealLabel="Compare with a model answer">
-The controller is the server's UI layer: its screen is HTTP, so it only maps paths, reads DTOs and picks statuses, like an Activity that only displays and forwards taps. The service is the ViewModel's decision-making (the game rules), and the store is the Repository (where duels live). `@Service` and `@Repository` tell Spring to create one instance of each at startup. Any class that lists one as a constructor parameter gets that same instance passed in: Hilt's `@Inject constructor` and `@Singleton`, without the annotations.
+<Think id="maths-l14-teachback" prompt="Explain to another React developer, in 3–4 sentences, how a Go server's handler / service / store layers separate responsibilities, and how Go does dependency injection without a DI framework." revealLabel="Compare with a model answer">
+The handler is the server's transport edge: it reads URL params and JSON DTOs and writes HTTP statuses, never containing game rules. The service holds the game rules (`Create`, `CheckAnswer`), and the store holds the data behind a Go interface (`DuelStore`). Instead of a framework scanning annotations, `main()` simply constructs one store, passes it into `NewDuelService(store)`, and passes that service into `NewDuelHandler(service)`. Every goroutine shares that one instance, and the Go compiler verifies every dependency at compile time.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Spring Boot: Spring Beans and Dependency Injection](https://docs.spring.io/spring-boot/reference/using/spring-beans-and-dependency-injection.html) (5 min, one page).
-- [Android: Guide to app architecture](https://developer.android.com/topic/architecture), the "Recommended app architecture" section, to see the same layering on the side you know.
+- 📖 **Primary:** [Effective Go: Interfaces and other types](https://go.dev/doc/effective_go#interfaces) (10 min) — why Go interfaces are satisfied implicitly and keep dependencies decoupled.
 - [Martin Fowler: Presentation Domain Data Layering](https://martinfowler.com/bliki/PresentationDomainDataLayering.html) (short essay).
 
-🙋 Ask me: "why `@Repository` and not `@Component`?", "can a bean have more than one constructor?", "what's `@Autowired` and why don't we need it?", "should the service return DTOs instead?"
+🙋 Ask me: "why put `DuelStore` interface in the service/consumer package?", "can a Go struct implement multiple interfaces?", "how do unit tests pass a fake `DuelStore` into `NewDuelService`?"
 
-**Next:** [Lesson 15: state in memory](../0015-state-in-memory/). `DuelStore` gets a real map, and `POST /duels` makes a new code every time. Notice how few files change: that's what the layers bought you.
+**Next:** [Lesson 15: state in memory](../0015-state-in-memory/). `MemoryDuelStore` gets a real `map[string]Duel`, and `POST /duels` makes a new code every time. Notice how few files change: that's what the layers bought you.

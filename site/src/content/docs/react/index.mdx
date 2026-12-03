@@ -1,0 +1,76 @@
+---
+title: 'React: from scratch'
+description: Learn React from zero by building the browser UI for the Maths Duel game — components, JSX, props, state, effects, Vite, and live HTTP + WebSocket updates from Go.
+sidebar:
+  label: Start here
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="The mission">
+Build the browser frontend for **maths** — the two-player speed-maths duel — **from zero**, one small brick at a time. By the end of these 6 lessons you'll understand how React turns data into DOM, how state drives re-renders, how Vite bundles your app, and how your browser talks to a **Go** server over HTTP and WebSockets.
+</Aside>
+
+## What you're building
+
+<CardGrid>
+  <Card title="The Maths Duel UI" icon="laptop">
+    A fast, live React app in your browser: join or create a duel, type answers to `7 × 8` as fast as you can, and watch both scores update in real time while the Go server keeps the truth.
+  </Card>
+</CardGrid>
+
+```text
+ ┌──────────────────────────────────┐         HTTP + WebSocket         ┌────────────────────┐
+ │  React in your browser (:5173)   │ ───────────────────────────────▶ │  Go server (:8080) │
+ │                                  │                                  │                    │
+ │  <LobbyForm />                   │   POST /api/duels                │  creates duel      │
+ │  <QuestionCard />  "7 × 8 = ▢"   │   POST /api/duels/{id}/answer    │  checks answer     │
+ │  <ScoreBoard />    you 5 · Sita 4│ ◀─────────────────────────────── │  pushes live state │
+ └──────────────────────────────────┘       ws://.../ws/duels/{id}     └────────────────────┘
+```
+
+## How the lessons work
+
+- **Short and focused.** Seven lessons, 20–45 minutes each. Every lesson builds on the one before it and ends with something concrete you traced, built, or ran yourself.
+- **No magic skipped.** You learn *why* JSX exists, *why* local variables fail to update the screen, *why* effects need cleanup, and *why* Vite runs a dev server — before assembling the full duel UI.
+- **Recall before new material.** Lessons 2–6 open with quick memory checks from the previous lesson. Trying to answer before revealing is what builds real understanding.
+- **Every claim links to a primary source** on [react.dev](https://react.dev), [vite.dev](https://vite.dev), or [MDN](https://developer.mozilla.org).
+
+## The road
+
+| Lesson | You'll learn | You'll have |
+|---|---|---|
+| **1 · Components & JSX** | functions returning UI, JSX syntax rules, read-only `props`, `.map()` + `key`, conditionals | the ability to trace any component tree on paper |
+| **2 · State & `useState`** | why local `let` fails, state snapshots, functional updates, controlled inputs, immutable updates | an interactive counter & form model with zero bugs |
+| **3 · `useEffect` & `useRef`** | pure render vs side effects, 3 dependency modes, cleanup (`AbortController`, timers), DOM refs | safe timers, input focus, and clean async habits |
+| **4 · Starting with Vite** | why browsers need a build tool, `create-vite`, `createRoot`, HMR vs production `dist/` | a live React app running locally on `:5173` |
+| **5 · Duel UI components** | thinking in components, lifting state up, callback props, `children`, derived state | a playable local Maths Duel UI in React |
+| **6 · Talking to Go** | `loading`/`error`/`duel` states, `fetch`, Vite `server.proxy`, `WebSocket` + cleanup | a React client wired to Go over HTTP and WebSocket |
+| **7 · All about components** | 10 deep-dive guides from Level 1 (Basic) → Level 4 (Staff/Google/Meta/Radix): Button, Inputs, Skeletons, Modal, Autocomplete, Menus, Tabs, Toast, Card, Virtual Table | a production-ready React UI component library |
+
+## Lessons
+
+Every concept, what it rests on, and when it's taught: **[the knowledge map](./map/)**.
+
+1. [Components, JSX and props](./0001-components-jsx-and-props/)
+2. [State, events and `useState`](./0002-state-and-events-usestate/)
+3. [Side effects, `useEffect` and `useRef`](./0003-effects-and-hooks-useeffect/)
+4. [Starting a React project with Vite](./0004-starting-the-react-project/)
+5. [Building the duel UI components](./0005-building-components/)
+6. [Connecting React to Go (HTTP & WebSocket)](./0006-talking-to-the-go-server/)
+7. **[All about components (10-part deep dive)](./all-about-components/)** — progressive Basic → Intermediate → Production → Staff-level guides:
+   - [Button](./all-about-components/01-button/)
+   - [Input & Form Controls](./all-about-components/02-input-and-forms/)
+   - [Placeholder, Skeleton & Empty State](./all-about-components/03-placeholder-skeleton-and-empty-state/)
+   - [Modal & Dialog](./all-about-components/04-modal-and-dialog/)
+   - [Autocomplete & Combobox](./all-about-components/05-autocomplete-and-combobox/)
+   - [Dropdown Menu, Popover & Tooltip](./all-about-components/06-dropdown-menu-and-popover/)
+   - [Tabs & Accordion](./all-about-components/07-tabs-and-accordion/)
+   - [Toast & Notifications](./all-about-components/08-toast-and-notifications/)
+   - [Card & Layout Composition](./all-about-components/09-card-and-layout-composition/)
+   - [Data Table & Virtualized List](./all-about-components/10-data-table-and-virtual-list/)
+
+---
+
+Ready for the backend half too? Pair this track with **[Go (Golang): from scratch](../../golang/)** and then build the full two-player game in **[Maths: build a duel game](../../maths/)**.

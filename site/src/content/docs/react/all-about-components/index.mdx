@@ -1,0 +1,94 @@
+---
+title: 'All about components'
+description: A 10-part deep dive into production React UI engineering — climbing from Level 1 (Basic) to Level 4 (Staff/Radix/React Aria) across buttons, forms, skeletons, dialogs, comboboxes, menus, tabs, toasts, cards, and virtualized tables.
+sidebar:
+  label: 'Overview & 4-level ladder'
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="From prototype JSX to Staff-level UI engineering">
+Lessons 1–6 taught you how React renders, manages state, runs effects, and talks to a **Go** server. Now we zoom in on the **anatomy of real-world UI components** — the exact patterns behind design systems at Google (Material), Meta (StyleX / Comet), Radix UI, and Adobe React Aria.
+</Aside>
+
+Most tutorials show you how to write a `<button>` or `<input>` that works for a 10-line demo — and stop right there. The moment real users arrive with keyboard navigation, screen readers, slow networks, 10,000-row tables, and double-clicks on a "Submit" button, that demo breaks.
+
+Every one of the **10 deep-dives** in this track climbs the exact same **4-level engineering ladder**.
+
+## The 4-level engineering ladder
+
+| Level | Mindset | What changes in the code |
+|---|---|---|
+| **Level 1 · Basic** | "It renders on my screen" | Raw HTML tags (`<button>`, `<input>`, `"Loading..."`), hardcoded styles, accidental form submits, layout jumps, zero accessibility. |
+| **Level 2 · Intermediate** | "Reusable across our app" | Variant & size lookup maps, `{...rest}` attribute forwarding, `className` merging, `useId()` label binding, fallback avatars, empty states. |
+| **Level 3 · Production** | "Survives real users & Go APIs" | WCAG keyboard & ARIA contracts (`aria-busy`, `aria-invalid`, `role="switch"`), React 19 `ref` forwarding, double-click guards, `useControllableState`, 200ms anti-flash loading, focus traps. |
+| **Level 4 · Expert / Staff** | "Design-system grade (Google / Meta / Radix / React Aria)" | Polymorphic `as` & Radix `asChild` `<Slot>` composition, compound components sharing Context, state machines (`AsyncBoundary`), `prefers-reduced-motion`, CSS design tokens, and virtualized rendering. |
+
+## How the architecture fits together
+
+In a well-structured React app (like our **Maths Duel** client talking to **Go**), components live in three clean layers so business rules never leak into generic UI primitives:
+
+```mermaid
+flowchart TB
+    subgraph Feature["Feature Components (components/duel/)"]
+        Lobby["LobbyForm.jsx"]
+        QCard["QuestionCard.jsx"]
+        Board["ScoreBoard.jsx"]
+        History["MatchHistoryTable.jsx"]
+    end
+
+    subgraph Hooks["Headless Hooks (hooks/)"]
+        Ctrl["useControllableState"]
+        Delay["useDelayedLoading"]
+        Focus["useFocusTrap / useRovingTabIndex"]
+        Virt["useVirtualList"]
+    end
+
+    subgraph Primitives["UI Primitives (components/ui/)"]
+        Btn["Button & Slot"]
+        Field["Field.Root / Control / Error"]
+        Skel["Skeleton & AsyncBoundary"]
+        Dlg["Dialog & Combobox & Tabs"]
+    end
+
+    Lobby --> Field
+    Lobby --> Btn
+    QCard --> Btn
+    QCard --> Skel
+    Board --> Skel
+    History --> Dlg
+    Primitives --> Hooks
+```
+
+- **`components/ui/` (UI Primitives):** Know *nothing* about Maths Duel, wallets, or Go endpoints. They handle variants, focus management, ARIA attributes, and layout composition.
+- **`hooks/` (Headless Hooks):** Pure behavioral state machines with zero JSX — controllable state, delayed loading, keyboard roving tabindex, virtual window math.
+- **`components/duel/` (Feature Components):** Compose UI primitives + Go API calls (`fetch`, `WebSocket`) into your actual product screens.
+
+## The 10 component deep-dives
+
+<CardGrid>
+  <Card title="Start with Level 1 → Level 4" icon="rocket">
+    Each guide gives you complete, runnable React 19 code at every level, an interactive stepper or architecture diagram, a hands-on build task, and comprehension checks.
+  </Card>
+  <Card title="React 19 + Go ready" icon="laptop">
+    Examples use React 19 (passing `ref` directly as a prop, `<Suspense>`, clean hooks) and address real backend realities like fast vs. slow Go responses and idempotent submits.
+  </Card>
+</CardGrid>
+
+| # | Component guide | Key Level 3–4 techniques you'll master |
+|---|---|---|
+| **1** | **[Button](./01-button/)** | `type="button"` trap, `variant`/`size` maps, `IconButton` `aria-label`, React 19 `ref`, double-click guard, polymorphic `as` & Radix `asChild` `<Slot>` |
+| **2** | **[Input & Form Controls](./02-input-and-forms/)** | `useId()` binding, `Switch` (`role="switch"`), `useControllableState`, blur-then-change validation, `inputMode`, compound `<Field>` via Context |
+| **3** | **[Placeholder, Skeleton & Empty State](./03-placeholder-skeleton-and-empty-state/)** | CLS prevention, `Avatar` fallback, `DuelCardSkeleton`, 200ms `useDelayedLoading` anti-flash, `prefers-reduced-motion`, `<Suspense>`, `AsyncBoundary` |
+| **4** | **[Modal & Dialog](./04-modal-and-dialog/)** | Portals, native `<dialog>` vs custom ARIA dialog, focus trap & return focus, `Escape` & backdrop dismiss, scroll lock |
+| **5** | **[Autocomplete & Combobox](./05-autocomplete-and-combobox/)** | WAI-ARIA combobox (`role="combobox"`, `aria-activedescendant`), debounced Go search + `AbortController`, keyboard highlight, async race guards |
+| **6** | **[Dropdown Menu, Popover & Tooltip](./06-dropdown-menu-and-popover/)** | Trigger-to-surface anchoring, collision flipping, roving `tabIndex`, `aria-expanded` & `aria-controls`, hover/focus delay timing |
+| **7** | **[Tabs & Accordion](./07-tabs-and-accordion/)** | `role="tablist"` / `role="tab"` / `role="tabpanel"`, arrow-key roving focus, lazy vs mounted panels, URL-synced & controllable tabs |
+| **8** | **[Toast & Notifications](./08-toast-and-notifications/)** | `aria-live="polite"` vs `"assertive"`, imperative `toast()` store outside React, auto-dismiss pause on hover/focus, stacking limits |
+| **9** | **[Card & Layout Composition](./09-card-and-layout-composition/)** | Slots vs compound subcomponents, responsive CSS container queries, clickable card accessibility trap, layout primitives (`Stack`, `Cluster`) |
+| **10** | **[Data Table & Virtualized List](./10-data-table-and-virtual-list/)** | Sortable accessible `<table>`, sticky headers, pagination vs windowing, fixed & variable-height virtualization math (`overscan`), keyboard grid nav |
+
+---
+
+**Ready?** Open **[1 · Button](./01-button/)** — the most deceptively simple component in all of frontend engineering.

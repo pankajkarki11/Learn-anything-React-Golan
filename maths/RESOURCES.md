@@ -16,25 +16,24 @@
   The official curl book. Use for: every hands-on HTTP exercise.
 - [Sriniously: Backend from First Principles notes](https://backend-from-first-principle.vercel.app/)
   Companion notes to the YouTube series. Use for: ch. 1 (HTTP), 2 (routing), 3 (serialization), 6 (controllers/services), 20 (concurrency), 24 (WebSockets).
-- [Kotlin + Spring Boot getting started (JetBrains)](https://kotlinlang.org/docs/jvm-get-started-spring-boot.html)
-  Official Kotlin-flavoured Spring Boot tutorial. Use for: project creation, first controller.
-- [Spring guide: Building a RESTful Web Service](https://spring.io/guides/gs/rest-service)
-  The canonical first Spring endpoint. Use for: controllers, JSON responses.
-- [Spring Boot reference docs](https://docs.spring.io/spring-boot/index.html)
-  Use for: configuration, starters, anything Spring Boot does automatically.
-- [Spring Framework: WebSockets](https://docs.spring.io/spring-framework/reference/web/websocket.html)
-  Use for: the push lessons.
-- [MDN: WebSockets API](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API) and [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455)
-  Use for: what a WebSocket is, the handshake, ping/pong.
-- [Kotlin stdlib: Random](https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.random/-random/)
+- [React: Learn React](https://react.dev/learn)
+  Official React documentation (components, JSX, `useState`, `useEffect`, thinking in React). Use for: React from scratch track & duel client.
+- [Vite: Getting Started](https://vite.dev/guide/)
+  Fast React dev server, `/api` proxy, and production `dist/` bundles. Use for: React project setup.
+- [Go: A Tour of Go](https://go.dev/tour/) and [Effective Go](https://go.dev/doc/effective_go)
+  Official Go language guide and idioms. Use for: Go from scratch track.
+- [Go standard library: `net/http`](https://pkg.go.dev/net/http) and [`encoding/json`](https://pkg.go.dev/encoding/json)
+  HTTP servers, Go 1.22+ `ServeMux` routing, handlers, JSON encoding/decoding. Use for: Go HTTP lessons.
+- [Go standard library: `math/rand/v2`](https://pkg.go.dev/math/rand/v2)
   Use for: seeded question generation (same seed → same questions).
+- [`coder/websocket`](https://pkg.go.dev/github.com/coder/websocket)
+  Clean, context-aware WebSocket library for Go. Use for: the live push lessons.
+- [MDN: WebSockets API](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API) and [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455)
+  Use for: what a WebSocket is, the handshake, ping/pong, and React `WebSocket` clients.
 
 ## Wisdom (Communities)
 
-- [Kotlin community (official Slack and forums)](https://kotlinlang.org/community/)
-  Active, moderated. Use for: Kotlin and Spring-with-Kotlin questions.
-- [r/SpringBoot](https://www.reddit.com/r/SpringBoot/) and [r/Kotlin](https://www.reddit.com/r/Kotlin/)
-  Use for: design critique, "is this how people do it?" questions.
-
-## Gaps
-- A high-trust, beginner-level source on game-server design (authoritative server, clocks) for this small scale.
+- [Go Forum](https://forum.golangbridge.org/) and [Gophers Slack](https://gophers.slack.com/)
+  Active Go communities for idiomatic Go and concurrency questions.
+- [r/golang](https://www.reddit.com/r/golang/) and [r/reactjs](https://www.reddit.com/r/reactjs/)
+  Use for: design critique, "is this how people do it in Go / React?" questions.

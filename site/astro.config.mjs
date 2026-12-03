@@ -5,8 +5,8 @@ import { unified } from '@astrojs/markdown-remark';
 import remarkMermaid from './src/plugins/remark-mermaid.mjs';
 
 // GitHub Pages project site: https://<user>.github.io/<repo>/
-const GITHUB_USER = 'harijoshi07';
-const REPO = 'backend-engineering';
+const GITHUB_USER = 'pankajkarki11';
+const REPO = 'Learn-anything-React-Golan';
 
 const mermaidScript = `
 import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs';
@@ -35,7 +35,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'Backend from First Principles',
-      description: 'A 100-session, Socratic backend engineering course in Kotlin + Spring Boot, built around a fintech wallet.',
+      description: 'A 100-session, Socratic backend & full-stack engineering course in Go (Golang) + React, built around a fintech wallet and a live duel game.',
       logo: { src: './src/assets/icon.svg', replacesTitle: false },
       favicon: '/favicon.svg',
       social: [{ icon: 'github', label: 'GitHub', href: `https://github.com/${GITHUB_USER}/${REPO}` }],
@@ -76,6 +76,24 @@ export default defineConfig({
             { label: 'The flagship: a digital wallet', slug: 'start/flagship' },
           ],
         },
+        {
+          label: 'React: from scratch',
+          items: [
+            { label: 'Start here', slug: 'react' },
+            { label: 'The knowledge map', slug: 'react/map' },
+            { label: '1 · Components, JSX and props', slug: 'react/0001-components-jsx-and-props' },
+            { label: '2 · State, events and useState', slug: 'react/0002-state-and-events-usestate' },
+            { label: '3 · Side effects, useEffect and useRef', slug: 'react/0003-effects-and-hooks-useeffect' },
+            { label: '4 · Starting a React project with Vite', slug: 'react/0004-starting-the-react-project' },
+            { label: '5 · Building the duel UI components', slug: 'react/0005-building-components' },
+            { label: '6 · Talking to Go', slug: 'react/0006-talking-to-the-go-server' },
+            {
+              label: 'All about components',
+              items: [{ autogenerate: { directory: 'react/all-about-components' } }],
+            },
+          ],
+        },
+        { label: 'Go (Golang): from scratch', items: [{ autogenerate: { directory: 'golang' } }] },
         { label: 'Maths: build a duel game', items: [{ autogenerate: { directory: 'maths' } }] },
         { label: 'Roadmap (100 sessions)', slug: 'roadmap' },
         { label: 'My progress', slug: 'progress' },

@@ -1,6 +1,6 @@
 ---
 title: '1 · Why the game needs a server'
-description: Who decides who answered first? The one idea everything else rests on, the source of truth, shown in 25 lines of Kotlin you run yourself.
+description: Who decides who answered first? The one idea everything else rests on, the source of truth, shown in a short Go program you run yourself.
 sidebar:
   label: '1 · Why a server?'
   order: 1
@@ -11,36 +11,36 @@ import Think from '../../../components/Think.astro';
 import { Aside, Steps } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="Today: 2 bricks · ≈20 min">
-**source of truth** → **client and server**. Win: you'll run a small Kotlin program that shows phones picking the wrong winner, and a server picking the right one, then break it on purpose.
+**source of truth** → **client and server**. Win: you'll run a small Go program that shows players' browsers picking the wrong winner, and a server picking the right one, then break it on purpose.
 </Aside>
 
 ## The problem
 
-In a maths duel, `7 × 8` appears on your phone and on Sita's. You answer `56` first. Sita answers `56` 0.3 seconds later. **Who decides that you were first?**
+In a maths duel, `7 × 8` appears in your browser and in Sita's. You answer `56` first. Sita answers `56` 0.3 seconds later. **Who decides that you were first?**
 
-The obvious idea: each phone records *when* its player answered, and the earlier time wins. That fails for two real reasons:
+The obvious idea: each browser records *when* its player answered, and the earlier time wins. That fails for two real reasons:
 
-1. **Phone clocks disagree.** A phone's wall clock "can be set by the user or the phone network" ([Android docs: SystemClock](https://developer.android.com/reference/android/os/SystemClock)), so two phones can be seconds apart. If Sita's clock runs 2 seconds slow, her late answer *looks* earlier.
-2. **The app can't be trusted.** The app runs on the player's device. Anyone can modify it to report "answered at time 0" or "my answer was correct". Whatever the phone *says* is a claim, not a fact.
+1. **Device clocks disagree.** In the browser, `Date.now()` reads the device's system clock ([MDN: Date.now()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date/now)), which the user or OS can change, so two devices can be seconds apart. If Sita's clock runs 2 seconds slow, her late answer *looks* earlier.
+2. **The client can't be trusted.** The React app runs on the player's machine. Anyone can open DevTools or tamper with a request to report "answered at time 0" or "my answer was correct". Whatever the browser *says* is a claim, not a fact.
 
 ## Brick 1 · Source of truth
 
 The fix is to let **one program, which the players don't control,** decide everything that matters:
-- it holds **the answer key** (so a phone can't claim a wrong answer was right),
-- it decides **the order** using **its own clock** (so phone clocks don't matter),
-- it keeps **the score**, and phones just display what it says.
+- it holds **the answer key** (so a browser can't claim a wrong answer was right),
+- it decides **the order** using **its own clock** (so device clocks don't matter),
+- it keeps **the score**, and browsers just display what it says.
 
-That program is the game's **source of truth**: the one place whose data is correct *by definition*. If a phone and the source of truth disagree, the phone is wrong.
+That program is the game's **source of truth**: the one place whose data is correct *by definition*. If a browser and the source of truth disagree, the browser is wrong.
 
-You already work with one. In your banking app, the balance on screen is just a copy. The bank's backend holds the real balance. If the app shows Rs 5,000 and the backend says Rs 3,000, nobody argues: the app is wrong and refreshes. The maths server is the same thing for duels.
+You already work with one. In your banking app, the balance on screen is just a copy. The bank's backend holds the real balance. If the UI shows Rs 5,000 and the backend says Rs 3,000, nobody argues: the UI is wrong and refreshes. The maths server is the same thing for duels.
 
 ## Brick 2 · Client and server
 
 The program that holds the truth is the **server**. The apps that talk to it are **clients**. They have fixed roles:
 
 ```text
-   📱 client (your phone)                        server (holds the truth)
-   ─────────────────────                         ──────────────────────────
+   🌐 client (React in browser)                  server (holds the truth)
+   ────────────────────────────                  ──────────────────────────
    asks:    "next question?"         ────────▶   decides what it is
             ◀────────   answers:  "7 × 8"
    asks:    "my answer is 56"        ────────▶   checks it with ITS key + ITS clock
@@ -48,46 +48,75 @@ The program that holds the truth is the **server**. The apps that talk to it are
 ```
 
 - The client's message is a **request**; the server's reply is a **response**. One request, one response.
-- **The client always speaks first.** This is exactly your Retrofit code: `api.getBalance()` is a request, and the returned value is the response. Until now you've always written the left column. In this project you write the right one.
+- **The client always speaks first.** This is exactly how `fetch()` works in React: `fetch('/api/balance')` sends a request, and the resolved response is the reply. Until now you've mostly thought about the left column. In this project you build the Go server in the right one — and wire React up to it.
 
-Hold on to one question for later: if the client always speaks first, how does *your* phone find out that *Sita* just scored? (Lesson 23 answers it.)
+Hold on to one question for later: if the client always speaks first, how does *your* browser find out that *Sita* just scored? (Lesson 23 answers it.)
 
 > 📖 **Primary source:** [MDN: Client-Server overview](https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Server-side/First_steps/Client-Server_overview), first two sections (10 min).
 
-## Hands-on: see the difference in Kotlin
+## Hands-on: see the difference in Go
 
-The program below models both designs, with no networking: the phones and the server are just objects. That's enough to see the idea.
+The program below models both designs, with no networking: the players' devices and the server are just structs and functions. That's enough to see the idea.
 
-```kotlin
-data class Answer(val player: String, val value: Int, val phoneClock: Long)
+```go
+package main
 
-// Version 1: the phones' own timestamps decide
-fun winnerByPhoneClocks(answers: List<Answer>): String =
-    answers.filter { it.value == 56 }.minBy { it.phoneClock }.player
+import "fmt"
 
-// Version 2: the server decides, using its own answer key and the order answers reach it
-class Server(private val correctAnswer: Int) {
-    private val arrived = mutableListOf<Answer>()
-
-    fun receive(answer: Answer) {
-        arrived += answer
-    }
-
-    fun winner(): String? = arrived.firstOrNull { it.value == correctAnswer }?.player
+type Answer struct {
+	Player      string
+	Value       int
+	DeviceClock int64
 }
 
-fun main() {
-    // What really happened: you answered at 10:00:03.100, Sita at 10:00:03.400.
-    // Sita's phone clock is 2 seconds slow, so her phone stamps 10:00:01.400.
-    val you = Answer("You", 56, phoneClock = 3_100)
-    val sita = Answer("Sita", 56, phoneClock = 1_400)
+// Version 1: the devices' own timestamps decide
+func winnerByDeviceClocks(answers []Answer) string {
+	var best *Answer
+	for i := range answers {
+		if answers[i].Value != 56 {
+			continue
+		}
+		if best == nil || answers[i].DeviceClock < best.DeviceClock {
+			best = &answers[i]
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.Player
+}
 
-    println("Phones decide: " + winnerByPhoneClocks(listOf(you, sita)))
+// Version 2: the server decides, using its own answer key and the order answers reach it
+type Server struct {
+	correctAnswer int
+	arrived       []Answer
+}
 
-    val server = Server(correctAnswer = 56)
-    server.receive(you)  // yours reached the server first
-    server.receive(sita)
-    println("Server decides: " + server.winner())
+func (s *Server) Receive(a Answer) {
+	s.arrived = append(s.arrived, a)
+}
+
+func (s *Server) Winner() string {
+	for _, a := range s.arrived {
+		if a.Value == s.correctAnswer {
+			return a.Player
+		}
+	}
+	return ""
+}
+
+func main() {
+	// What really happened: you answered at 10:00:03.100, Sita at 10:00:03.400.
+	// Sita's device clock is 2 seconds slow, so her browser stamps 10:00:01.400.
+	you := Answer{Player: "You", Value: 56, DeviceClock: 3_100}
+	sita := Answer{Player: "Sita", Value: 56, DeviceClock: 1_400}
+
+	fmt.Println("Devices decide:", winnerByDeviceClocks([]Answer{you, sita}))
+
+	server := Server{correctAnswer: 56}
+	server.Receive(you) // yours reached the server first
+	server.Receive(sita)
+	fmt.Println("Server decides:", server.Winner())
 }
 ```
 
@@ -98,36 +127,36 @@ fun main() {
    <Think id="maths-l1-predict" prompt="What will the two lines print?" />
 
 2. **Run it.** Use whichever is easiest:
-   - paste it into [play.kotlinlang.org](https://play.kotlinlang.org) and press Run, or
-   - in IntelliJ: *File → New → Scratch File → Kotlin*, paste, and run.
+   - paste it into [go.dev/play](https://go.dev/play/) and press **Run**, or
+   - save it as `main.go` and run `go run main.go` in your terminal.
 
    I ran it, and it prints:
 
    ```text
-   Phones decide: Sita
+   Devices decide: Sita
    Server decides: You
    ```
 
-   The phones crowned the wrong player. Nobody cheated; one clock was simply off.
+   The devices crowned the wrong player. Nobody cheated; one clock was simply off.
 
-3. **Now cheat.** Pretend Sita's app is modified: change her `phoneClock` to `0` and run it again. Version 1 now gives Sita every round she plays, whatever really happened. Version 2 still says `You`, because the server never reads `phoneClock` at all.
+3. **Now cheat.** Pretend Sita's React app is tampered with: change her `DeviceClock` to `0` and run it again. Version 1 now gives Sita every round she plays, whatever really happened. Version 2 still says `You`, because the server never reads `DeviceClock` at all.
 
-4. **Cheat differently.** Change Sita's `value` to `65` (wrong) and imagine her modified app *claims* it was correct. Which version could be fooled by a claim like that, and why can't the server be?
+4. **Cheat differently.** Change Sita's `Value` to `65` (wrong) and imagine her modified client *claims* it was correct. Which version could be fooled by a claim like that, and why can't the server be?
 
    <Think id="maths-l1-cheat" prompt="Which version is fooled by the claim, and why can't the server be?" revealLabel="Check">
-   Version 1, if it believed the phone's claim. The server never takes the phone's word for correctness: it compares `value` against its own `correctAnswer`, so `65` simply doesn't count.
+   Version 1, if it believed the client's claim. The server never takes the browser's word for correctness: it compares `Value` against its own `correctAnswer`, so `65` simply doesn't count.
    </Think>
 
 </Steps>
 
 <Aside type="note" title="Two simplifications, both fixed later">
-The server here uses *arrival order*; the real one will stamp answers with its own clock (lesson 18). And `receive()` is called directly; in the real game the answer has to travel from the phone to the server over a network. That's lessons 2–6.
+The server here uses *arrival order*; the real one will stamp answers with its own clock (lesson 18). And `Receive()` is called directly; in the real game the answer has to travel from the browser to the server over a network. That's lessons 2–6.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question="Your app shows a score of 5. The server says 4. Which one is correct?"
+  question="Your React app shows a score of 5. The server says 4. Which one is correct?"
   options={[
     'The app, it saw your answers',
     'Neither, the two must agree first',
@@ -139,15 +168,15 @@ The server is the source of truth, so its 4 is correct *by definition*. The app'
 </Quiz>
 
 <Quiz
-  question="Why does Version 2 ignore the phoneClock field completely?"
+  question="Why does Version 2 ignore the DeviceClock field completely?"
   options={[
-    'Phones cannot be trusted for it',
+    'Client devices cannot be trusted for it',
     'Reading clocks is far too slow',
-    'Kotlin cannot compare two Long values',
+    'Go cannot compare two int64 values',
   ]}
   answer={0}
 >
-Any value a phone sends is a claim that can be wrong (a drifting clock) or forged (a modified app). The server only trusts what it can check itself.
+Any value a client sends is a claim that can be wrong (a drifting clock) or forged (a tampered request). The server only trusts what it can check itself.
 </Quiz>
 
 <Quiz
@@ -159,13 +188,13 @@ Any value a phone sends is a claim that can be wrong (a drifting clock) or forge
   ]}
   answer={1}
 >
-The client asks, and the server answers. That's the request → response pattern, the same as every Retrofit call you've written.
+The client asks, and the server answers. That's the request → response pattern, the same as every `fetch()` call you write in React.
 </Quiz>
 
 ## Your turn (reply in the chat)
 
-<Think id="maths-l1-teachback-v2" prompt="In 3–4 sentences, explain to another Android developer why the duel's winner must be decided on the server, using the two failure reasons from this lesson. Then list three things the maths server must own (not the phone)." revealLabel="Compare with a model answer">
-*Model answer:* Phone clocks can be set by the user or the network, so timestamps from two phones can't be compared fairly. And the app runs on the player's device, so anything it reports can be forged. So a server, which no player controls, is the source of truth: it checks answers with its own key and orders them by its own clock. Things it must own: **the answer key (the questions' answers)**, **the order/time of answers**, and **the score**.
+<Think id="maths-l1-teachback-v2" prompt="In 3–4 sentences, explain to another React developer why the duel's winner must be decided on the server, using the two failure reasons from this lesson. Then list three things the maths server must own (not the browser)." revealLabel="Compare with a model answer">
+*Model answer:* Device clocks can be changed by the user or OS, so timestamps from two browsers can't be compared fairly. And the React app runs on the player's machine, so anything it reports can be forged. So a server, which no player controls, is the source of truth: it checks answers with its own key and orders them by its own clock. Things it must own: **the answer key (the questions' answers)**, **the order/time of answers**, and **the score**.
 </Think>
 
-**Next:** [Lesson 2: processes, IP addresses, ports](../0002-processes-ips-ports/). Before the answer can travel from your phone to the server, it needs an address.
+**Next:** [Lesson 2: processes, IP addresses, ports](../0002-processes-ips-ports/). Before the answer can travel from your browser to the server, it needs an address.

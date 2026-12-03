@@ -1,6 +1,6 @@
 ---
 title: '2 · Processes, IP addresses, ports'
-description: Before an answer can travel from a phone to the server, it needs an address. Three bricks, all visible in 192.168.1.88:8080.
+description: Before an answer can travel from a browser to the server, it needs an address. Three bricks, all visible in 192.168.1.88:8080.
 sidebar:
   label: '2 · Processes, IPs, ports'
   order: 2
@@ -15,17 +15,17 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 </Aside>
 
 ## Recall (from memory)
-<Think id="maths-l2-recall-1" prompt="Give the two reasons the phones can't decide who answered first." revealLabel="Check">
-Phone clocks disagree (the user or the network can set them), and the app can't be trusted: it runs on the player's device, so anything it reports can be forged.
+<Think id="maths-l2-recall-1" prompt="Give the two reasons players' browsers can't decide who answered first." revealLabel="Check">
+Device clocks disagree (the user or OS can change them), and the React app can't be trusted: it runs on the player's machine, so anything it reports can be forged.
 </Think>
 
-<Think id="maths-l2-recall-2" prompt="In a Retrofit call, which side is the client, and which message comes first?" revealLabel="Check">
-Your app is the client, and its request comes first. The server only ever replies with a response.
+<Think id="maths-l2-recall-2" prompt="In a React fetch() call, which side is the client, and which message comes first?" revealLabel="Check">
+Your React app (in the browser) is the client, and its request comes first. The server only ever replies with a response.
 </Think>
 
 ## The example we'll take apart
 
-In your Wordle app, to play on a real phone you typed the laptop's address into the server dialog. Something like:
+To play maths from another device on the same Wi-Fi — say your phone's browser talking to the Go server on your laptop — you point the client at the laptop's address. Something like:
 
 ```text
 http://192.168.1.88:8080
@@ -39,7 +39,7 @@ The **IP address** picks *which machine*. The **port** picks *which program on t
 
 A **program** is a file on disk, e.g. `/usr/bin/nc`. A **process** is that program **while it's running**. The operating system (macOS here) loads it into memory, gives it a number called a **PID** (process ID), and lets it run.
 
-You've seen this already. Logcat has a PID column, and every Android app runs as its own process. When Android kills your app in the background, that's the process ending ([Android docs: Logcat](https://developer.android.com/studio/debug/logcat)).
+You've seen this already in Activity Monitor, Task Manager, or `ps`: every running program — your terminal, your browser, your editor — has its own PID. When you quit or kill an app, that's the process ending.
 
 Two facts about processes that we'll build on:
 - **One program can run as many processes.** Run the same command in two Terminal windows: same file, two processes, two PIDs.
@@ -83,7 +83,7 @@ Two rules follow from this, and each one has an error message you'll see constan
 | **Nobody listens** on that port and a client tries to connect (opens a conversation with it; lesson 3 shows what that really is) | the connection is **refused**: `curl: (7) Failed to connect … Couldn't connect to server` |
 | **Two programs try to listen** on the same port | the second one fails: `Address already in use` |
 
-Some ports have conventional owners ([IANA's registry](https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml)): `80` for HTTP, `443` for HTTPS, `5432` for Postgres. `8080` is just a popular choice for development servers, and it's where your Spring app will listen by default.
+Some ports have conventional owners ([IANA's registry](https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml)): `80` for HTTP, `443` for HTTPS, `5432` for Postgres. `8080` is just a popular choice for development servers, and it's where our Go server will listen.
 
 ## Hands-on
 
@@ -193,9 +193,9 @@ On the phone, `127.0.0.1` means *the phone itself*. It has to use the laptop's n
 </Quiz>
 
 <Quiz
-  question="You start your Spring app and get Address already in use. What happened?"
+  question="You start your Go server and get address already in use. What happened?"
   options={[
-    'The app code has a bug',
+    'The Go code has a syntax error',
     'The laptop ran out of ports',
     'Another process already holds that port',
   ]}
@@ -206,9 +206,9 @@ Usually an old copy of your own server is still running. Find it with `lsof -nP 
 
 ## Your turn (reply in the chat)
 
-<Think id="maths-l2-ports" prompt="Your friend opens maths on their phone and gets &quot;can't connect&quot;. Using only today's three bricks, list three different reasons it could be, and the command you'd run on the laptop to check each one." revealLabel="Compare with a model answer">
+<Think id="maths-l2-ports" prompt="Your friend opens maths in their phone's browser and gets &quot;can't connect&quot;. Using only today's three bricks, list three different reasons it could be, and the command you'd run on the laptop to check each one." revealLabel="Compare with a model answer">
 1. **The server process isn't running.** Check with `lsof -nP -iTCP:8080 -sTCP:LISTEN`; empty output means start it.
-2. **Wrong IP.** The phone has an old or wrong address. Check with `ipconfig getifaddr en0`, since the laptop's address can change when it rejoins the Wi-Fi.
+2. **Wrong IP.** The browser has an old or wrong address. Check with `ipconfig getifaddr en0`, since the laptop's address can change when it rejoins the Wi-Fi.
 3. **Wrong port.** The server is listening on a different port than the app uses. Same `lsof` command, without `:8080`: `lsof -nP -iTCP -sTCP:LISTEN`.
 
 (There's a fourth reason, the server listening only on `127.0.0.1`. That brick comes in lesson 30.)

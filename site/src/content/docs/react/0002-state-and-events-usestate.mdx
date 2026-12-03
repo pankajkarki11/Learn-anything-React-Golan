@@ -1,0 +1,299 @@
+---
+title: '2 · State, events and useState'
+description: Understand why local variables fail in React, how useState snapshots work, how controlled inputs handle typing, and how to update arrays and objects immutably.
+sidebar:
+  label: '2 · State & useState'
+  order: 2
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈30 min">
+**render & `useState`** → **state as a snapshot** → **events & controlled inputs** → **immutable updates & Rules of Hooks**. Win: you'll predict the exact value printed after three `setScore` calls in one click, and write clean, bug-free form and list updates.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="react-l2-recall-1" prompt="Lesson 1: write the JSX rule for (a) returning two sibling elements, (b) CSS classes, and (c) rendering a list of questions." revealLabel="Check">
+(a) Wrap siblings in one parent or a fragment `<>...</>`. (b) Use `className="..."` instead of `class`. (c) Use `questions.map((q) => <li key={q.id}>...</li>)` with a stable unique `key`.
+</Think>
+
+<Think id="react-l2-recall-2" prompt="Lesson 1: why shouldn't a child component assign props.score = 10?" revealLabel="Check">
+Props are **read-only** inputs from the parent. Mutating them breaks one-way data flow and doesn't tell React to re-render the screen anyway.
+</Think>
+
+## Brick 1 · Why local `let` variables fail (and how `useState` fixes it)
+
+Suppose you try to count correct answers inside a component using a normal JavaScript variable:
+
+```jsx
+function AnswerCounter() {
+  let score = 0; // ❌ Broken!
+
+  function handleClick() {
+    score = score + 1;
+    console.log(score); // prints 1, 2, 3...
+  }
+
+  return <button onClick={handleClick}>Score: {score}</button>;
+}
+```
+
+Click the button three times. The console logs `1`, `2`, `3`, yet the button on screen stays stuck at **`Score: 0`**. Why?
+
+1. **React doesn't know you mutated `score`.** Changing a local variable doesn't trigger a re-render.
+2. **Even if React *did* re-render**, calling `AnswerCounter()` again runs `let score = 0` from scratch, wiping out your number.
+
+To give a component memory across renders *and* tell React to redraw when it changes, call **`useState`**:
+
+```jsx
+import { useState } from 'react';
+
+function AnswerCounter() {
+  const [score, setScore] = useState(0);
+
+  function handleClick() {
+    setScore(score + 1);
+  }
+
+  return <button onClick={handleClick}>Score: {score}</button>;
+}
+```
+
+`useState(0)` returns a two-item array `[value, setter]`:
+- `score` holds the remembered value for this render (`0` on the first render).
+- `setScore(nextValue)` does two jobs: **stores** `nextValue` for the next render, and **queues a re-render** of `AnswerCounter`.
+
+> 📖 **Primary source:** [React docs: State: A Component's Memory](https://react.dev/learn/state-a-components-memory).
+
+## Brick 2 · State is a snapshot (and `prev => ...`)
+
+Here is the trap that trips up almost every React beginner:
+
+```jsx
+function StreakButton() {
+  const [score, setScore] = useState(0);
+
+  function handleDoubleBonus() {
+    setScore(score + 1);
+    setScore(score + 1);
+    setScore(score + 1);
+    console.log('Inside handler:', score);
+  }
+
+  return <button onClick={handleDoubleBonus}>Score: {score}</button>;
+}
+```
+
+When `score` is `0` and you click once, what does the button show after the re-render? **`Score: 1`** — not `3`! And `console.log` prints `0`!
+
+Why? **State behaves like a snapshot for one render.** During this render, `score` is the constant `0`, frozen for the entire run of `handleDoubleBonus`:
+- `setScore(0 + 1)` schedules `1`
+- `setScore(0 + 1)` schedules `1`
+- `setScore(0 + 1)` schedules `1`
+
+<Stepper
+  caption="Step through why setScore(score + 1) three times yields 1, while prev => prev + 1 yields 3"
+  steps={[
+    {
+      title: 'Render #1: snapshot has score = 0',
+      art: `const score = 0; // frozen for this entire render\nhandleClick closes over score = 0`,
+      note: 'Calling setScore does NOT mutate the local constant score.',
+    },
+    {
+      title: 'Direct value: setScore(score + 1) × 3',
+      art: `Queue: [ replace(1), replace(1), replace(1) ]\nNext render score === 1`,
+      note: 'Every line reads the same snapshot (0), so all three queue 1.',
+    },
+    {
+      title: 'Updater function: setScore(prev => prev + 1) × 3',
+      art: `Queue: [ prev => prev+1, prev => prev+1, prev => prev+1 ]\n  0 -> 1 -> 2 -> 3\nNext render score === 3`,
+      note: 'React runs updater functions in order, passing the latest queued value.',
+    },
+  ]}
+/>
+
+Whenever the next state depends on the previous state, pass an **updater function**:
+
+```jsx
+setScore((prev) => prev + 1);
+```
+
+> 📖 **Primary source:** [React docs: State as a Snapshot](https://react.dev/learn/state-as-a-snapshot) and [Queueing a Series of State Updates](https://react.dev/learn/queueing-a-series-of-state-updates).
+
+## Brick 3 · Events and controlled inputs
+
+In React, event handlers are camelCase props (`onClick`, `onChange`, `onSubmit`), and you pass a **function**, not a function call:
+
+```jsx
+// ✅ Pass the function reference (runs when clicked)
+<button onClick={handleClick}>Submit</button>
+
+// ✅ Or wrap with an arrow function to pass an argument
+<button onClick={() => onPickAnswer(56)}>56</button>
+
+// ❌ BUG: calls handleClick immediately during render!
+<button onClick={handleClick()}>Submit</button>
+```
+
+For text boxes (`<input />`), React uses **controlled inputs**: React state is the single source of truth for what's in the box.
+
+```jsx
+import { useState } from 'react';
+
+function AnswerForm({ onSubmitAnswer }) {
+  const [answerText, setAnswerText] = useState('');
+
+  function handleSubmit(e) {
+    e.preventDefault(); // stop the browser from reloading the page!
+    if (!answerText.trim()) return;
+    onSubmitAnswer(Number(answerText));
+    setAnswerText(''); // clear the box after submitting
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input
+        type="number"
+        value={answerText}
+        onChange={(e) => setAnswerText(e.target.value)}
+        placeholder="Type your answer..."
+      />
+      <button type="submit">Send</button>
+    </form>
+  );
+}
+```
+
+Look at the loop:
+1. User types `5` → `onChange` fires with `e.target.value === "5"`.
+2. `setAnswerText("5")` triggers a re-render.
+3. `<input value={answerText} />` displays `"5"`.
+4. On submit, `e.preventDefault()` stops the browser's default full-page reload, and `setAnswerText('')` clears the input cleanly.
+
+> 📖 **Primary source:** [React docs: Responding to Events](https://react.dev/learn/responding-to-events) and [Sharing State / Controlled Inputs](https://react.dev/learn/reacting-to-input-with-state).
+
+## Brick 4 · Immutable updates & Rules of Hooks
+
+React checks whether state changed using `Object.is` (essentially `===` reference equality). If you mutate an object or array in place — like `scores.Hari = 5` or `history.push(item)` — the reference stays the same, and **React may skip re-rendering**.
+
+Always create a **new copy** with spread (`...`), `.map()`, or `.filter()`:
+
+| Action | Mutating (❌ broken) | Immutable (✅ React way) |
+|---|---|---|
+| Update object field | `duel.status = 'PLAYING'` | `setDuel({ ...duel, status: 'PLAYING' })` |
+| Update nested map | `duel.scores.Hari = 5` | `setDuel({ ...duel, scores: { ...duel.scores, Hari: 5 } })` |
+| Append to array | `log.push(entry)` | `setLog((prev) => [...prev, entry])` |
+| Remove from array | `log.splice(i, 1)` | `setLog((prev) => prev.filter((x) => x.id !== id))` |
+| Update one item | `items[i].done = true` | `setItems((prev) => prev.map((x) => x.id === id ? { ...x, done: true } : x))` |
+
+### The two Rules of Hooks
+
+Functions starting with `use` (`useState`, `useEffect`, `useRef`) are **Hooks**. React tracks them by the *order* they are called on every render, so you must follow two rules:
+
+1. **Only call Hooks at the top level** of your component — never inside `if`, `for`, or nested callbacks.
+2. **Only call Hooks from React component functions** (or custom hooks like `useDuel`), never from regular helper functions.
+
+```jsx
+// ❌ BREAKS Rules of Hooks: conditional hook shifts call order!
+if (isPlaying) {
+  const [answer, setAnswer] = useState('');
+}
+```
+
+> 📖 **Primary source:** [React docs: Updating Objects in State](https://react.dev/learn/updating-objects-in-state), [Updating Arrays in State](https://react.dev/learn/updating-arrays-in-state), and [Rules of Hooks](https://react.dev/reference/rules/rules-of-hooks).
+
+## Hands-on: trace before you run
+
+<Steps>
+
+1. **Predict the snapshot.** Suppose `round` starts at `1`. When the user clicks **Next**, what does `console.log` print, and what does `<h2>` display after the click?
+
+   ```jsx
+   function RoundTracker() {
+     const [round, setRound] = useState(1);
+
+     function handleNext() {
+       setRound(round + 1);
+       setRound((prev) => prev + 1);
+       console.log('round is', round);
+     }
+
+     return (
+       <div>
+         <h2>Round {round}</h2>
+         <button onClick={handleNext}>Next</button>
+       </div>
+     );
+   }
+   ```
+
+   <Think id="react-l2-trace-updater" prompt="What does console.log print, and what does <h2> show after one click?" revealLabel="Check">
+   `console.log` prints **`round is 1`** (the current render's snapshot). Then React processes the queue: `setRound(1 + 1)` puts `2` in the queue, and `setRound(prev => prev + 1)` receives `2` and returns `3`. So `<h2>` shows **`Round 3`**.
+   </Think>
+
+2. **Fix the broken score update.** What is wrong with `addPoint` below, and how do you rewrite it immutably?
+
+   ```jsx
+   const [scores, setScores] = useState({ Hari: 0, Sita: 0 });
+
+   function addPoint(player) {
+     scores[player] += 1;
+     setScores(scores);
+   }
+   ```
+
+   <Think id="react-l2-fix-immutable" prompt="Why does addPoint fail to re-render, and how do you write it immutably?" revealLabel="Check">
+   `scores[player] += 1` mutates the existing object, so `setScores(scores)` passes the exact same object reference (`Object.is(prev, next)` is `true`). Fix with a functional updater and object spread: `setScores((prev) => ({ ...prev, [player]: prev[player] + 1 }))`.
+   </Think>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why does writing <button onClick={handleAnswer()}>Send</button> break a component?"
+  options={[
+    'handleAnswer must return JSX',
+    'The parentheses call handleAnswer immediately during every render instead of waiting for a click',
+    'onClick only works with arrow functions',
+  ]}
+  answer={1}
+>
+Passing `handleAnswer()` calls the function right while React is rendering JSX (and if it calls `setState`, it triggers an infinite render loop!). Pass `handleAnswer` without `()`, or wrap it as `() => handleAnswer(arg)`.
+</Quiz>
+
+<Quiz
+  question="What makes an <input /> a 'controlled component' in React?"
+  options={[
+    'It has a placeholder and type attribute',
+    'Its value prop is driven by React state and updated via onChange',
+    'It is wrapped inside a <form> element',
+  ]}
+  answer={1}
+>
+When `<input value={text} onChange={(e) => setText(e.target.value)} />` is wired both ways, React state controls what the input displays at every moment.
+</Quiz>
+
+<Quiz
+  question="Why can't you call useState inside an if block?"
+  options={[
+    'JavaScript forbids hooks inside blocks',
+    'React identifies each hook by its call order across renders; skipping one shifts every later hook',
+    'useState is asynchronous and cannot run conditionally',
+  ]}
+  answer={1}
+>
+React stores hooks in an internal array per component instance and pairs each `useState` call by index (1st, 2nd, 3rd...). If an `if` skips one on a re-render, the remaining hooks read the wrong state slots.
+</Quiz>
+
+## Your turn
+
+<Think id="react-l2-teachback" prompt="Explain in your own words: (1) why a local let counter resets on re-render, (2) what 'state as a snapshot' means when calling setCount twice, and (3) why we spread objects/arrays instead of mutating them." revealLabel="Compare with a model answer">
+*Model answer:* (1) A component is a function that React re-invokes on every render, so local `let` variables get re-initialized each time and changing them doesn't schedule a redraw; `useState` preserves the value across renders and triggers re-renders on updates. (2) State inside a single render is a frozen snapshot, so `setCount(count + 1)` twice adds 1 to the same old number; passing `prev => prev + 1` chains updates cleanly. (3) React compares state by reference (`Object.is`), so mutating an object or array in place hides the change; returning a fresh copy via spread, `.map()`, or `.filter()` gives React a new reference and reliable re-renders.
+</Think>
+
+**Next:** [Lesson 3 · Side effects, `useEffect` and `useRef`](../0003-effects-and-hooks-useeffect/). Some things — timers, DOM focus, and network calls — live outside pure rendering.

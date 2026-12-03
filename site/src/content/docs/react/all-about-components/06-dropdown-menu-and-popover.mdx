@@ -1,0 +1,847 @@
+---
+title: '6 · Dropdown Menu, Popover & Tooltip'
+description: Master overlay menus, interactive popovers, and accessible tooltips — from clipped absolute divs to pointerdown outside-click, roving tabIndex with typeahead, viewport collision flipping, safe-triangle submenus, and compound Menu APIs.
+sidebar:
+  label: '6 · Dropdown Menu, Popover & Tooltip'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · from clipped menus to safe-triangle <Menu>">
+**Clipped absolute `<div>`** → **`pointerdown` + Portal + Menu vs Popover vs Tooltip** → **Roving `tabIndex`, typeahead & Tooltip delay** → **Viewport collision flip, safe-triangle submenus & compound `<Menu>`**. Win: you'll stop table row menus from getting clipped and build keyboard-driven overlays like Floating UI / Radix.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-drop-recall-1" prompt="From Lesson 4: why does createPortal(..., document.body) rescue an overlay from an overflow: hidden table container, and what new layout problem does it create?" revealLabel="Check">
+Moving the overlay into `document.body` escapes the table wrapper's `overflow: hidden` / `overflow: auto` and `transform` boundaries so it is never clipped. However, because it is no longer a DOM child of the trigger button's `position: relative` wrapper, `top: 100%; left: 0` no longer aligns it—you must measure the trigger's coordinates with `getBoundingClientRect()` (or CSS Anchor Positioning).
+</Think>
+
+<Think id="comp-drop-recall-2" prompt="From Lesson 5: why is pointerdown on document better than blur or click for closing overlays on outside interaction?" revealLabel="Check">
+`pointerdown` handles mouse, touch, and pen uniformly and fires immediately at press-down—and checking `!triggerRef.current?.contains(e.target) && !panelRef.current?.contains(e.target)` avoids `blur` race conditions when clicking inside a portaled panel.
+</Think>
+
+---
+
+## Level 1 · Basic: Boolean `open` + `position: absolute` inside a table
+
+Drop a quick `⋮` actions button into a scrollable transactions table:
+
+```jsx
+import { useState } from 'react';
+
+function NaiveRowActions({ txId, onAction }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div style={{ position: 'relative', display: 'inline-block' }}>
+      <button type="button" onClick={() => setOpen((o) => !o)}>
+        Actions ▾
+      </button>
+
+      {open && (
+        <div
+          style={{
+            position: 'absolute',
+            top: '100%',
+            right: 0,
+            background: '#fff',
+            border: '1px solid #cbd5e1',
+            borderRadius: 8,
+            padding: 4,
+            zIndex: 20,
+            minWidth: 140,
+          }}
+        >
+          <button type="button" onClick={() => { onAction('view', txId); setOpen(false); }}>
+            View receipt
+          </button>
+          <button type="button" onClick={() => { onAction('refund', txId); setOpen(false); }}>
+            Refund
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function TransactionsTable() {
+  return (
+    <div style={{ overflowX: 'auto', border: '1px solid #e2e8f0', maxHeight: 160, overflowY: 'auto' }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <tbody>
+          <tr><td>TX-101</td><td>NPR 500</td><td><NaiveRowActions txId="101" onAction={console.log} /></td></tr>
+          <tr><td>TX-102</td><td>NPR 1,200</td><td><NaiveRowActions txId="102" onAction={console.log} /></td></tr>
+        </tbody>
+      </table>
+    </div>
+  );
+}
+```
+
+Two bugs ruin this immediately:
+1. **Table clipping:** Because the table wrapper has `overflowX: 'auto'` / `overflowY: 'auto'` (essential for responsive data tables), the menu on the bottom row gets sliced in half inside the scroll box!
+2. **Zombie open menus:** Click row 1's `Actions ▾`, then click row 2's `Actions ▾` or anywhere else on the page—row 1's menu stays open forever!
+
+---
+
+## Level 2 · Intermediate: `pointerdown` outside-click, `Escape`, portal positioning, and Menu vs Popover vs Tooltip
+
+Before writing code, pick the **right pattern**—because screen readers and keyboard users expect very different rules for each:
+
+```mermaid
+flowchart TD
+    Q1{"Does the overlay contain interactive controls or only a short hint?"}
+    Q2{"Are the controls a list of commands/actions, or rich UI like inputs/filters/date-picker?"}
+    Tooltip["Tooltip: role='tooltip' + aria-describedby (hover/focus only, no buttons/links)"]
+    Menu["Dropdown Menu: role='menu' + role='menuitem' (arrows move focus, closes on select)"]
+    Popover["Popover: role='dialog' non-modal (Tab moves between inputs/buttons inside)"]
+
+    Q1 -- "Short non-interactive label" --> Tooltip
+    Q1 -- "Interactive controls" --> Q2
+    Q2 -- "Command actions (Edit, Delete)" --> Menu
+    Q2 -- "Forms, filters, rich cards" --> Popover
+```
+
+| Pattern | ARIA Role | Trigger | Keyboard Model | Closes on Action? |
+| :--- | :--- | :--- | :--- | :--- |
+| **Menu** | `role="menu"` + `role="menuitem"` | Click / `Enter` / `Space` / `ArrowDown` | `ArrowUp` / `ArrowDown` / `Home` / `End`; `Tab` exits | Yes |
+| **Popover** | `role="dialog"` (non-modal) | Click | `Tab` moves normally across inputs/buttons inside | Usually explicit Save/Close or outside click |
+| **Tooltip** | `role="tooltip"` + `aria-describedby` | Hover + Focus (with delay) | Never steals focus; `Escape` dismisses | On `mouseleave` / `blur` |
+
+Now let's fix Level 1 with **portal positioning** + **dual-ref `pointerdown` outside-click** + **`Escape` cleanup**. Notice the critical portal detail: once the menu renders inside `document.body`, it is **no longer inside the trigger's DOM subtree**—so your `pointerdown` check *must* test `!triggerRef.current?.contains(e.target) && !overlayRef.current?.contains(e.target)`!
+
+```jsx
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+
+export function PortaledPopover({ triggerLabel, children }) {
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState({ top: 0, left: 0 });
+  const triggerRef = useRef(null);
+  const overlayRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+
+    function syncPosition() {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setCoords({ top: rect.bottom + 6, left: rect.left });
+    }
+
+    syncPosition();
+
+    function handlePointerDown(e) {
+      const clickedTrigger = triggerRef.current?.contains(e.target);
+      const clickedOverlay = overlayRef.current?.contains(e.target);
+      if (!clickedTrigger && !clickedOverlay) {
+        setOpen(false);
+      }
+    }
+
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    }
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', syncPosition, true);
+    window.addEventListener('resize', syncPosition);
+
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', syncPosition, true);
+      window.removeEventListener('resize', syncPosition);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        {triggerLabel}
+      </button>
+
+      {open &&
+        createPortal(
+          <div
+            ref={overlayRef}
+            role="dialog"
+            style={{
+              position: 'fixed',
+              top: coords.top,
+              left: coords.left,
+              background: '#fff',
+              color: '#111',
+              border: '1px solid #cbd5e1',
+              borderRadius: 10,
+              padding: 12,
+              boxShadow: '0 12px 30px rgba(0, 0, 0, 0.15)',
+              zIndex: 1000,
+            }}
+          >
+            {children(() => setOpen(false))}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+```
+
+> 📖 **Primary source:** [React docs: `createPortal`](https://react.dev/reference/react-dom/createPortal) and [MDN: `Element.getBoundingClientRect()`](https://developer.mozilla.org/en-US/docs/Web/API/Element/getBoundingClientRect).
+
+---
+
+## Level 3 · Production: Roving `tabIndex`, typeahead jump, and delayed Tooltip
+
+When building an **action menu** (`role="menu"`) instead of a rich popover, WAI-ARIA specifies **roving `tabIndex`**:
+- Only **one** `role="menuitem"` holds `tabIndex={0}` at a time (`activeIndex`); all others hold `tabIndex={-1}`.
+- Pressing `ArrowDown`, `ArrowUp`, `Home`, or `End` moves `activeIndex` (skipping disabled items) and calls `.focus()` on that menu item.
+- Pressing **`Tab`** does *not* walk item-by-item—it closes the menu cleanly and lets the browser move focus to the next page control!
+- **Typeahead character jump:** Typing `"d"` jumps focus to `"Duplicate"` (or `"Delete"`), and typing `"de"` within 500ms refines straight to `"Delete"`. Typing the same letter repeatedly (`"d"`, `"d"`) cycles through matching items!
+
+And for **Tooltips**, never pop a tooltip open the instant a mouse grazes across a toolbar:
+- Start a `400ms` `setTimeout` on `onMouseEnter` / `onFocus`; clear it immediately on `onMouseLeave` / `onBlur` / `Escape`.
+- Connect trigger and tooltip via **`aria-describedby={tooltipId}`** on the trigger and `id={tooltipId} role="tooltip"` on the portaled hint.
+
+```jsx
+import { useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+
+export function AccessibleMenu({ label, items }) {
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [pos, setPos] = useState({ top: 0, left: 0 });
+
+  const menuId = useId();
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+  const itemRefs = useRef([]);
+  const typeaheadRef = useRef({ buffer: '', timer: null });
+
+  const nextEnabledIndex = (start, step) => {
+    const len = items.length;
+    for (let offset = 0; offset < len; offset++) {
+      const idx = (start + offset * step + len) % len;
+      if (!items[idx].disabled) return idx;
+    }
+    return 0;
+  };
+
+  useEffect(() => {
+    if (!open) return;
+
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (rect) setPos({ top: rect.bottom + 6, left: rect.left });
+
+    itemRefs.current[activeIndex]?.focus();
+
+    function onPointerDown(e) {
+      if (!triggerRef.current?.contains(e.target) && !menuRef.current?.contains(e.target)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [open]);
+
+  useEffect(() => {
+    if (open) {
+      itemRefs.current[activeIndex]?.focus();
+    }
+  }, [open, activeIndex]);
+
+  function handleMenuKeyDown(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpen(false);
+      triggerRef.current?.focus();
+    } else if (e.key === 'Tab') {
+      setOpen(false);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((i) => nextEnabledIndex(i + 1, 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((i) => nextEnabledIndex(i - 1, -1));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setActiveIndex(nextEnabledIndex(0, 1));
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setActiveIndex(nextEnabledIndex(items.length - 1, -1));
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const ta = typeaheadRef.current;
+      clearTimeout(ta.timer);
+      ta.buffer = (ta.buffer + e.key.toLowerCase()).slice(0, 12);
+      ta.timer = setTimeout(() => {
+        ta.buffer = '';
+      }, 500);
+
+      // Search starting after current index so repeated single-letter presses cycle
+      const searchFrom = ta.buffer.length === 1 ? activeIndex + 1 : activeIndex;
+      for (let offset = 0; offset < items.length; offset++) {
+        const idx = (searchFrom + offset) % items.length;
+        const item = items[idx];
+        if (!item.disabled && item.label.toLowerCase().startsWith(ta.buffer)) {
+          setActiveIndex(idx);
+          break;
+        }
+      }
+    }
+  }
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        onClick={() => {
+          setActiveIndex(nextEnabledIndex(0, 1));
+          setOpen((o) => !o);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            setActiveIndex(
+              e.key === 'ArrowDown'
+                ? nextEnabledIndex(0, 1)
+                : nextEnabledIndex(items.length - 1, -1),
+            );
+            setOpen(true);
+          }
+        }}
+      >
+        {label}
+      </button>
+
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            id={menuId}
+            role="menu"
+            onKeyDown={handleMenuKeyDown}
+            style={{
+              position: 'fixed',
+              top: pos.top,
+              left: pos.left,
+              minWidth: 180,
+              background: '#fff',
+              color: '#111',
+              border: '1px solid #cbd5e1',
+              borderRadius: 8,
+              padding: 4,
+              boxShadow: '0 10px 25px rgba(0, 0, 0, 0.14)',
+              zIndex: 1000,
+            }}
+          >
+            {items.map((item, idx) => (
+              <button
+                key={item.id}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
+                type="button"
+                role="menuitem"
+                disabled={item.disabled}
+                tabIndex={idx === activeIndex ? 0 : -1}
+                onMouseEnter={() => !item.disabled && setActiveIndex(idx)}
+                onClick={() => {
+                  item.onSelect();
+                  setOpen(false);
+                  triggerRef.current?.focus();
+                }}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: 6,
+                  background: idx === activeIndex ? '#e0f2fe' : 'transparent',
+                  opacity: item.disabled ? 0.45 : 1,
+                  cursor: item.disabled ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
+export function Tooltip({ text, delay = 400, children }) {
+  const [visible, setVisible] = useState(false);
+  const [coords, setCoords] = useState({ top: 0, left: 0 });
+  const triggerRef = useRef(null);
+  const timerRef = useRef(null);
+  const tooltipId = useId();
+
+  const show = () => {
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (rect) {
+        setCoords({ top: rect.top - 8, left: rect.left + rect.width / 2 });
+      }
+      setVisible(true);
+    }, delay);
+  };
+
+  const hide = () => {
+    clearTimeout(timerRef.current);
+    setVisible(false);
+  };
+
+  useEffect(() => () => clearTimeout(timerRef.current), []);
+
+  return (
+    <span
+      ref={triggerRef}
+      aria-describedby={visible ? tooltipId : undefined}
+      onMouseEnter={show}
+      onMouseLeave={hide}
+      onFocus={show}
+      onBlur={hide}
+      onKeyDown={(e) => e.key === 'Escape' && hide()}
+      style={{ display: 'inline-block' }}
+    >
+      {children}
+      {visible &&
+        createPortal(
+          <div
+            id={tooltipId}
+            role="tooltip"
+            style={{
+              position: 'fixed',
+              top: coords.top,
+              left: coords.left,
+              transform: 'translate(-50%, -100%)',
+              background: '#0f172a',
+              color: '#f8fafc',
+              padding: '4px 8px',
+              borderRadius: 6,
+              fontSize: 12,
+              pointerEvents: 'none',
+              zIndex: 1100,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {text}
+          </div>,
+          document.body,
+        )}
+    </span>
+  );
+}
+```
+
+> 📖 **Primary source:** [WAI-ARIA APG: Menu Button Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/) and [WAI-ARIA APG: Tooltip Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/tooltip/).
+
+---
+
+## Level 4 · Expert / Staff: Viewport collision flipping, safe-triangle submenus, and compound `<Menu>`
+
+### 1. Viewport collision detection & dynamic placement flipping (`useLayoutEffect`)
+
+What happens when a `⋮` menu button sits at the bottom-right corner of the screen? `top: rect.bottom + 6` pushes the menu off-screen!
+
+Just like **Floating UI** computes coordinates before paint, we measure **both** `triggerRect` and `floatingRect` inside **`useLayoutEffect`** (which runs synchronously before the browser paints, preventing a visible 1-frame jump):
+- **Flip vertical:** If `bottom + floatingRect.height + gap > window.innerHeight` and `top - floatingRect.height - gap >= 8`, place the menu **above** the trigger (`top - floatingRect.height - gap`).
+- **Shift horizontal:** Clamp `left` into `[8, window.innerWidth - floatingRect.width - 8]` so it never clips past the right or left edge.
+
+*(Modern note: CSS Anchor Positioning—`anchor-name`, `position-anchor`, and `@position-try`—is bringing this collision logic natively into CSS, while JS measurement remains the universal cross-browser baseline.)*
+
+### 2. Safe-triangle submenu tolerance
+
+Ever hovered `"Export ▸"` in a menu, moved your mouse diagonally toward `"Export as CSV"`, and watched the submenu slam shut the millisecond your cursor grazed `"Delete"` one pixel below `"Export"`?
+
+The classic staff solution (used by Amazon mega-menus and Radix/Floating UI) is a **safe triangle**: record the pointer's entry point `A`, and form a triangle to the submenu's top-left corner `B` and bottom-left corner `C`. As long as the user's pointer stays inside triangle `ABC`, ignore hover events on sibling items!
+
+<Stepper
+  caption="How the safe triangle protects diagonal cursor movement into a submenu"
+  steps={[
+    {
+      title: '1. Cursor rests on "Export ▸" and submenu opens',
+      art: `[ Edit          ]\n[ Export   ▸    ]  +-----------------+\n[ Delete        ]  | CSV   (B)       |\n                   | PDF   (C)       |\n                   +-----------------+`,
+      note: 'Record cursor point A on "Export ▸", plus submenu corners B (top-left) and C (bottom-left).',
+    },
+    {
+      title: '2. Cursor moves diagonally down-right across "Delete"',
+      art: `Point A (on Export) ---> P (briefly over Delete)\n                             \\-> heading toward C`,
+      note: 'Normally hovering "Delete" would close Export\'s submenu immediately.',
+    },
+    {
+      title: '3. isPointInTriangle(P, A, B, C) returns true',
+      art: `Cross-product sign test:\n  P is inside triangle ABC -> keep Export submenu open!`,
+      note: 'A short timeout (e.g. 250ms) still closes the submenu if the cursor stops moving inside the triangle.',
+    },
+  ]}
+/>
+
+### 3. Compound `<Menu>` API (`Menu.Root`, `Menu.Trigger`, `Menu.List`, `Menu.Item`)
+
+Let's assemble **collision-aware `useLayoutEffect` positioning**, **safe-triangle geometry**, and **roving `tabIndex` + typeahead** into a clean compound `<Menu>` API:
+
+```jsx
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
+
+// 2D cross-product test: is point P inside triangle ABC?
+function sign(p1, p2, p3) {
+  return (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+}
+
+export function isPointInTriangle(p, a, b, c) {
+  const d1 = sign(p, a, b);
+  const d2 = sign(p, b, c);
+  const d3 = sign(p, c, a);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+const MenuContext = createContext(null);
+
+function useMenuContext(part) {
+  const ctx = useContext(MenuContext);
+  if (!ctx) throw new Error(`${part} must be rendered inside <Menu.Root>`);
+  return ctx;
+}
+
+function Root({ children }) {
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const menuId = useId();
+  const triggerRef = useRef(null);
+  const listRef = useRef(null);
+  const itemsRef = useRef([]);
+
+  const registerItem = useCallback((index, el, label, disabled) => {
+    itemsRef.current[index] = { el, label, disabled };
+  }, []);
+
+  return (
+    <MenuContext.Provider
+      value={{
+        menuId,
+        open,
+        setOpen,
+        activeIndex,
+        setActiveIndex,
+        triggerRef,
+        listRef,
+        itemsRef,
+        registerItem,
+      }}
+    >
+      {children}
+    </MenuContext.Provider>
+  );
+}
+
+function Trigger({ children }) {
+  const { menuId, open, setOpen, setActiveIndex, triggerRef } = useMenuContext('Menu.Trigger');
+  return (
+    <button
+      ref={triggerRef}
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded={open}
+      aria-controls={open ? menuId : undefined}
+      onClick={() => {
+        setActiveIndex(0);
+        setOpen((o) => !o);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setActiveIndex(0);
+          setOpen(true);
+        }
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function List({ children }) {
+  const {
+    menuId,
+    open,
+    setOpen,
+    activeIndex,
+    setActiveIndex,
+    triggerRef,
+    listRef,
+    itemsRef,
+  } = useMenuContext('Menu.List');
+
+  const [stylePos, setStylePos] = useState({ top: 0, left: 0, placement: 'bottom' });
+  const typeaheadRef = useRef({ buffer: '', timer: null });
+
+  // Measure before paint so collision flip never flickers
+  useLayoutEffect(() => {
+    if (!open) return;
+
+    function computePosition() {
+      const trigger = triggerRef.current;
+      const list = listRef.current;
+      if (!trigger || !list) return;
+
+      const t = trigger.getBoundingClientRect();
+      const l = list.getBoundingClientRect();
+      const gap = 6;
+      const pad = 8;
+
+      const fitsBelow = t.bottom + gap + l.height <= window.innerHeight - pad;
+      const fitsAbove = t.top - gap - l.height >= pad;
+      const placement = !fitsBelow && fitsAbove ? 'top' : 'bottom';
+      const top = placement === 'top' ? t.top - gap - l.height : t.bottom + gap;
+
+      const maxLeft = Math.max(pad, window.innerWidth - l.width - pad);
+      const left = Math.min(Math.max(pad, t.left), maxLeft);
+
+      setStylePos({ top, left, placement });
+    }
+
+    computePosition();
+    window.addEventListener('resize', computePosition);
+    window.addEventListener('scroll', computePosition, true);
+    return () => {
+      window.removeEventListener('resize', computePosition);
+      window.removeEventListener('scroll', computePosition, true);
+    };
+  }, [open, triggerRef, listRef]);
+
+  useEffect(() => {
+    if (!open) return;
+    itemsRef.current[activeIndex]?.el?.focus();
+  }, [open, activeIndex, itemsRef]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(e) {
+      if (!triggerRef.current?.contains(e.target) && !listRef.current?.contains(e.target)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [open, setOpen, triggerRef, listRef]);
+
+  if (!open) return null;
+
+  const move = (start, step) => {
+    const items = itemsRef.current;
+    for (let offset = 0; offset < items.length; offset++) {
+      const idx = (start + offset * step + items.length) % items.length;
+      if (items[idx] && !items[idx].disabled) {
+        setActiveIndex(idx);
+        return;
+      }
+    }
+  };
+
+  return createPortal(
+    <div
+      ref={listRef}
+      id={menuId}
+      role="menu"
+      data-placement={stylePos.placement}
+      onKeyDown={(e) => {
+        const items = itemsRef.current;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setOpen(false);
+          triggerRef.current?.focus();
+        } else if (e.key === 'Tab') {
+          setOpen(false);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          move(activeIndex + 1, 1);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          move(activeIndex - 1, -1);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          move(0, 1);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          move(items.length - 1, -1);
+        } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+          const ta = typeaheadRef.current;
+          clearTimeout(ta.timer);
+          ta.buffer = (ta.buffer + e.key.toLowerCase()).slice(0, 12);
+          ta.timer = setTimeout(() => {
+            ta.buffer = '';
+          }, 500);
+
+          const start = ta.buffer.length === 1 ? activeIndex + 1 : activeIndex;
+          for (let i = 0; i < items.length; i++) {
+            const idx = (start + i) % items.length;
+            const entry = items[idx];
+            if (entry && !entry.disabled && entry.label.toLowerCase().startsWith(ta.buffer)) {
+              setActiveIndex(idx);
+              break;
+            }
+          }
+        }
+      }}
+      style={{
+        position: 'fixed',
+        top: stylePos.top,
+        left: stylePos.left,
+        minWidth: 180,
+        background: '#fff',
+        color: '#111',
+        border: '1px solid #cbd5e1',
+        borderRadius: 8,
+        padding: 4,
+        boxShadow: '0 12px 30px rgba(0, 0, 0, 0.16)',
+        zIndex: 1000,
+      }}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
+function Item({ index, label, disabled = false, onSelect }) {
+  const { setOpen, activeIndex, setActiveIndex, triggerRef, registerItem } =
+    useMenuContext('Menu.Item');
+
+  return (
+    <button
+      ref={(el) => registerItem(index, el, label, disabled)}
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      tabIndex={index === activeIndex ? 0 : -1}
+      onMouseEnter={() => !disabled && setActiveIndex(index)}
+      onClick={() => {
+        onSelect?.();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }}
+      style={{
+        display: 'block',
+        width: '100%',
+        textAlign: 'left',
+        padding: '8px 10px',
+        border: 'none',
+        borderRadius: 6,
+        background: index === activeIndex ? '#e0f2fe' : 'transparent',
+        opacity: disabled ? 0.45 : 1,
+        cursor: disabled ? 'not-allowed' : 'pointer',
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
+export const Menu = { Root, Trigger, List, Item };
+```
+
+> 📖 **Primary source:** [React docs: `useLayoutEffect`](https://react.dev/reference/react/useLayoutEffect) and [MDN: CSS Anchor Positioning](https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_anchor_positioning).
+
+---
+
+## Hands-on: test viewport flip & typeahead inside a clipped table
+
+<Steps>
+
+1. **Create `src/components/Menu.jsx`** using the compound `<Menu>` implementation above.
+
+2. **Place `<Menu.Root>` in the bottom-right corner of a scrollable table** (`overflow: 'auto'`, `maxHeight: 160`) in `src/App.jsx`, with items `Edit`, `Duplicate`, `Delete`, and `Archive`.
+
+3. **Verify collision flipping:** Scroll near the bottom of the viewport and click the trigger—check `data-placement="top"` in DevTools Elements as the menu automatically flips upward instead of clipping off-screen!
+
+4. **Test roving `tabIndex` + typeahead:** Open the menu with `ArrowDown`, press `d` twice to jump from `Duplicate` to `Delete`, then press `Tab` to verify the menu closes cleanly.
+
+</Steps>
+
+<Think id="comp-drop-hands-on" prompt="Predict before testing: why did Menu.List use useLayoutEffect instead of useEffect to call computePosition()?" revealLabel="Check">
+`useEffect` runs *after* the browser has painted `{ top: 0, left: 0 }` onto the screen, causing a visible 1-frame flash at the top-left corner before jumping to the trigger button. `useLayoutEffect` runs synchronously after DOM mutations and *before* paint, so the browser only ever paints the final flipped/clamped coordinates.
+</Think>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="When a dropdown menu is rendered via createPortal(..., document.body), why must the outside-click pointerdown handler check BOTH triggerRef and listRef?"
+  options={[
+    'Because createPortal removes the menu from triggerRef\'s DOM subtree, so clicking a menu item would look like an outside click if you only checked the trigger container',
+    'Because document.body cannot receive pointerdown events',
+    'Because React ignores useRef inside portals unless two refs are used',
+  ]}
+  answer={0}
+>
+Inside `document.body`, the portaled menu is a sibling of `#root`, not a child of the trigger wrapper. Checking `!triggerRef.current?.contains(e.target) && !listRef.current?.contains(e.target)` guarantees clicking inside the menu doesn't accidentally dismiss it before `onClick` runs.
+</Quiz>
+
+<Quiz
+  question="How should keyboard focus behave inside a WAI-ARIA role='menu' compared to a non-modal popover dialog?"
+  options={[
+    'Both trap Tab infinitely inside their borders',
+    'A menu uses ArrowUp/ArrowDown with roving tabIndex and exits cleanly on Tab, whereas a popover lets Tab move across its interactive inputs/buttons',
+    'A tooltip should steal focus on hover so Tab can read it',
+  ]}
+  answer={1}
+>
+Menus (`role="menu"`) are single composite widgets navigated via arrow keys and typeahead, while popovers (`role="dialog"`) hold full interactive forms or controls navigated via `Tab`.
+</Quiz>
+
+<Quiz
+  question="What problem does a 'safe triangle' solve in nested hover submenus?"
+  options={[
+    'It prevents z-index clashes with <dialog> elements',
+    'It stops diagonal cursor movement from the parent item toward the submenu from briefly hovering a sibling item and slamming the submenu shut',
+    'It computes scroll lock reference counts automatically',
+  ]}
+  answer={1}
+>
+Testing whether the pointer lies inside the triangle formed by the cursor's anchor point and the submenu's near corners gives users natural diagonal travel tolerance without closing the submenu prematurely.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="comp-drop-teachback" prompt="In 3–4 sentences, explain how you decide between a Menu, a Popover, and a Tooltip—and what three techniques make a portaled Menu feel rock-solid in production." revealLabel="Compare with a model answer">
+*Model answer:* Use a **Menu** for a list of immediate command actions (`role="menu"`), a **Popover** for rich interactive content like filters or forms (`role="dialog"`), and a **Tooltip** (`role="tooltip"` + `aria-describedby`) strictly for short non-interactive hints with a hover/focus delay. For a production portaled Menu, pair `pointerdown` outside-click detection across both trigger and list refs, roving `tabIndex` with arrow keys + typeahead, and `useLayoutEffect` viewport collision detection so menus flip cleanly above or inward before paint.
+</Think>

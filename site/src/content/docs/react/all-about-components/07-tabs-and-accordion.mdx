@@ -1,0 +1,806 @@
+---
+title: '7 · Tabs & Accordion'
+description: Build Tabs and Accordion components from basic div swapping to controllable state, lazy vs keep-mounted panels, full WAI-ARIA roving tabIndex keyboard navigation, compound Context APIs, URL query sync, and sliding indicators.
+sidebar:
+  label: '7 · Tabs & Accordion'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · Tabs & Accordion from scratch">
+**`activeTab` swap** → **`useControllableState` & `hidden`** → **WAI-ARIA roving `tabIndex`** → **Compound `Tabs` + URL sync + `Accordion`**. Win: you'll build a keyboard-accessible, URL-synced `<Tabs>` with a sliding indicator and an `<Accordion>` ready for the Maths Duel lobby.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-tabs-recall-1" prompt="In React, why does unmounting a child component reset its internal useState, and how does keeping it mounted in the DOM affect that state?" revealLabel="Check">
+React stores `useState` on the component's fiber node in the tree. When conditional rendering (`cond && <Panel />`) removes `<Panel />` from the tree, React destroys that fiber and throws away its state. If `<Panel />` stays mounted (for example with the HTML `hidden` attribute), the fiber survives and its state stays intact.
+</Think>
+
+<Think id="comp-tabs-recall-2" prompt="What is the difference between a 'controlled' component (value + onChange) and an 'uncontrolled' component (defaultValue)?" revealLabel="Check">
+An uncontrolled component owns its own `useState` initialized from `defaultValue`. A controlled component does not own the truth — it reads `value` from props and notifies its parent via `onChange` (or `onValueChange`) whenever the user interacts.
+</Think>
+
+---
+
+## Level 1 · Basic: swapping JSX divs with `activeTab`
+
+When you just need two or three views in a prototype (like switching between **Live Duels**, **Leaderboard**, and **Rules**), you reach for a single `useState`:
+
+```jsx
+import { useState } from 'react';
+
+export function BasicLobbyTabs() {
+  const [activeTab, setActiveTab] = useState('live');
+
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+        <button type="button" onClick={() => setActiveTab('live')}>
+          Live Duels
+        </button>
+        <button type="button" onClick={() => setActiveTab('leaderboard')}>
+          Leaderboard
+        </button>
+        <button type="button" onClick={() => setActiveTab('rules')}>
+          Rules
+        </button>
+      </div>
+
+      {activeTab === 'live' && <div>Active duel rooms will appear here.</div>}
+      {activeTab === 'leaderboard' && <div>Top scorers from Go API.</div>}
+      {activeTab === 'rules' && <div>5 questions. Fastest accurate player wins.</div>}
+    </div>
+  );
+}
+```
+
+### Why Level 1 breaks in real apps
+
+1. **Zero semantics for assistive tech.** A screen reader hears `"Live Duels, button"` — it has no idea these buttons belong to a tab strip or which panel is currently active.
+2. **Broken `Tab` key ergonomics.** If you have 6 tabs, a keyboard user must press `Tab` 6 times just to reach the content inside the first panel.
+3. **Form drafts vanish.** Switching from `"Live Duels"` (where you started typing a room filter) to `"Rules"` unmounts the first `<div>` and wipes its local state.
+4. **Hardcoded markup.** The parent cannot control the active tab from a URL query string (`?tab=leaderboard`), and tabs + panels are locked into one rigid layout.
+
+---
+
+## Level 2 · Intermediate: `useControllableState` & lazy vs keep-mounted panels
+
+### 1. Supporting both controlled and uncontrolled usage
+
+Sometimes a caller just wants `<Tabs defaultValue="live">` and doesn't care about tracking state. Other times, a parent (or router) owns `tab` and passes `value={tab}` + `onValueChange={setTab}`. A small `useControllableState` hook supports both cleanly:
+
+```jsx
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+export function useControllableState({ value, defaultValue, onChange }) {
+  const [internal, setInternal] = useState(defaultValue);
+  const isControlled = value !== undefined;
+  const current = isControlled ? value : internal;
+
+  // Catch accidental switching between controlled and uncontrolled during development
+  const wasControlled = useRef(isControlled);
+  useEffect(() => {
+    if (wasControlled.current !== isControlled) {
+      console.warn(
+        'useControllableState: component switched between controlled and uncontrolled mode.'
+      );
+    }
+    wasControlled.current = isControlled;
+  }, [isControlled]);
+
+  const setValue = useCallback(
+    (next) => {
+      const resolved = typeof next === 'function' ? next(current) : next;
+      if (!isControlled) {
+        setInternal(resolved);
+      }
+      onChange?.(resolved);
+    },
+    [isControlled, current, onChange]
+  );
+
+  return [current, setValue];
+}
+```
+
+### 2. Lazy mounting vs keep-mounted (`hidden`)
+
+When a user switches tabs, you have three mounting strategies:
+
+| Strategy | When mounted? | Keeps form state? | Best for |
+|---|---|---|---|
+| **Unmount inactive** (`active && <Panel />`) | Only while active | No | Lightweight read-only panels |
+| **Keep mounted** (`<div hidden={!active}>`) | Immediately on mount | Yes | Panels with unsaved inputs or scroll position |
+| **Lazy + keep mounted** (`visited` Set + `hidden`) | First time selected, then kept | Yes | Heavy charts or panels that fetch from Go on first open |
+
+Here is **lazy + keep-mounted** in 6 lines:
+
+```jsx
+const [visited, setVisited] = useState(() => new Set([activeTab]));
+
+function selectTab(id) {
+  setActiveTab(id);
+  setVisited((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+}
+
+// Inside render:
+{visited.has('chat') && (
+  <div hidden={activeTab !== 'chat'}>
+    <DuelChatDraft />
+  </div>
+)}
+```
+
+The native HTML `hidden` attribute sets `display: none` in browsers, keeps the DOM and React state alive, and hides inactive content from screen readers too.
+
+---
+
+## Level 3 · Production: full WAI-ARIA Tabs & roving `tabIndex`
+
+The [WAI-ARIA Authoring Practices Guide (APG) Tabs Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/tabs/) defines exact roles, attributes, and keyboard rules so tabs behave like native OS tabs:
+
+1. **Roles & ID wiring:**
+   - The button row has `role="tablist"`.
+   - Each trigger has `role="tab"`, `id={tabId}`, `aria-selected={isSelected}`, and `aria-controls={panelId}`.
+   - Each panel has `role="tabpanel"`, `id={panelId}`, `aria-labelledby={tabId}`, and `hidden={!isSelected}`.
+2. **Roving `tabIndex`:**
+   - Only the **active** tab has `tabIndex={0}`. Every other tab has `tabIndex={-1}`.
+   - Pressing `Tab` focuses the active tab; pressing `Tab` *again* jumps **straight into the active `tabpanel`** (which gets `tabIndex={0}` when it has no focusable children, or lets focus flow to its first button/input).
+   - Inside the `tablist`, `ArrowLeft`, `ArrowRight`, `Home`, and `End` move focus (and in automatic-activation tabs, also select the newly focused tab).
+
+```mermaid
+flowchart LR
+    T1["Tab 1: Live Duels<br/>tabIndex = 0<br/>aria-selected = true"]
+    T2["Tab 2: Leaderboard<br/>tabIndex = -1<br/>aria-selected = false"]
+    T3["Tab 3: Rules<br/>tabIndex = -1<br/>aria-selected = false"]
+    P1["Panel 1: Live Duels<br/>role = tabpanel<br/>tabIndex = 0"]
+
+    T1 -- "ArrowRight" --> T2
+    T2 -- "ArrowRight" --> T3
+    T3 -- "Home" --> T1
+    T1 -- "Tab key (skips Tab 2 & 3!)" --> P1
+```
+
+Let's build a production-grade `AriaTabs` with `useId()` and roving `tabIndex`:
+
+```jsx
+import { useId, useRef } from 'react';
+import { useControllableState } from './useControllableState';
+
+export function AriaTabs({ items, value, defaultValue, onValueChange, label = 'Sections' }) {
+  const baseId = useId();
+  const [activeId, setActiveId] = useControllableState({
+    value,
+    defaultValue: defaultValue ?? items[0]?.id,
+    onChange: onValueChange,
+  });
+
+  const tabRefs = useRef(new Map());
+
+  function focusAndSelect(index) {
+    const enabled = items.filter((item) => !item.disabled);
+    if (enabled.length === 0) return;
+    const target = enabled[((index % enabled.length) + enabled.length) % enabled.length];
+    setActiveId(target.id);
+    tabRefs.current.get(target.id)?.focus();
+  }
+
+  function handleKeyDown(e, currentItem) {
+    const enabled = items.filter((item) => !item.disabled);
+    const currentIndex = enabled.findIndex((item) => item.id === currentItem.id);
+    if (currentIndex === -1) return;
+
+    switch (e.key) {
+      case 'ArrowRight':
+        e.preventDefault();
+        focusAndSelect(currentIndex + 1);
+        break;
+      case 'ArrowLeft':
+        e.preventDefault();
+        focusAndSelect(currentIndex - 1);
+        break;
+      case 'Home':
+        e.preventDefault();
+        focusAndSelect(0);
+        break;
+      case 'End':
+        e.preventDefault();
+        focusAndSelect(enabled.length - 1);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return (
+    <div>
+      <div role="tablist" aria-label={label} style={{ display: 'flex', gap: 4 }}>
+        {items.map((item) => {
+          const isSelected = item.id === activeId;
+          const tabId = `${baseId}-tab-${item.id}`;
+          const panelId = `${baseId}-panel-${item.id}`;
+
+          return (
+            <button
+              key={item.id}
+              ref={(el) => {
+                if (el) tabRefs.current.set(item.id, el);
+                else tabRefs.current.delete(item.id);
+              }}
+              id={tabId}
+              type="button"
+              role="tab"
+              disabled={item.disabled}
+              aria-selected={isSelected}
+              aria-controls={panelId}
+              tabIndex={isSelected ? 0 : -1}
+              onClick={() => !item.disabled && setActiveId(item.id)}
+              onKeyDown={(e) => handleKeyDown(e, item)}
+              style={{
+                padding: '8px 14px',
+                fontWeight: isSelected ? 700 : 400,
+                borderBottom: isSelected ? '2px solid currentColor' : '2px solid transparent',
+              }}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {items.map((item) => {
+        const isSelected = item.id === activeId;
+        const tabId = `${baseId}-tab-${item.id}`;
+        const panelId = `${baseId}-panel-${item.id}`;
+
+        return (
+          <div
+            key={item.id}
+            id={panelId}
+            role="tabpanel"
+            aria-labelledby={tabId}
+            tabIndex={isSelected ? 0 : -1}
+            hidden={!isSelected}
+            style={{ padding: '16px 0' }}
+          >
+            {item.content}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+```
+
+> 📖 **Primary source:** [WAI-ARIA APG: Tabs Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/tabs/) and [React docs: `useId`](https://react.dev/reference/react/useId).
+
+---
+
+## Level 4 · Expert / Staff: Compound `<Tabs>`, URL sync, sliding indicator & accessible `<Accordion>`
+
+### 1. Compound `<Tabs>` with Context, URL query-param sync, and sliding indicator
+
+Passing an `items={[{ id, label, content }]}` array breaks down the moment a designer wants a badge inside one tab label, a `"New Duel"` button beside the tab list, or panels placed in a completely different grid column.
+
+The Staff-level solution is **Compound Components** (`Tabs.Root`, `Tabs.List`, `Tabs.Tab`, `Tabs.Panel`) sharing state through React Context:
+- **`urlParam`** (e.g. `urlParam="tab"`): initializes from `new URLSearchParams(location.search).get('tab')`, updates the URL with `history.replaceState`, and listens to `popstate` so browser Back/Forward works.
+- **Animated sliding indicator**: `Tabs.List` measures the active `Tabs.Tab` element via `offsetLeft` / `offsetWidth` (and `ResizeObserver` in case fonts load or the window resizes) inside `useLayoutEffect`, positioning an `aria-hidden="true"` underline bar with `transform: translateX(...)` for smooth 60fps GPU animation.
+
+<Stepper
+  caption="How Compound Tabs wire Context, roving focus, URL sync, and the sliding indicator"
+  steps={[
+    {
+      title: '1. Tabs.Root reads URLSearchParams once',
+      art: 'URL: /lobby?tab=leaderboard\n  -> Tabs.Root initializes activeValue = "leaderboard"\n  -> Provides { activeValue, setActiveValue, baseId, registerTab } via Context',
+      note: 'If value prop is passed, controlled mode wins over URL/defaultValue.',
+    },
+    {
+      title: '2. Tabs.Tab registers its DOM node',
+      art: 'Tabs.Tab(value="leaderboard")\n  -> ref callback adds button to tabElements Map\n  -> sets tabIndex={0} only when activeValue === "leaderboard"',
+      note: 'Disabled tabs are skipped during ArrowLeft/ArrowRight roving focus.',
+    },
+    {
+      title: '3. Tabs.List measures active button geometry',
+      art: 'useLayoutEffect + ResizeObserver:\n  x = activeEl.offsetLeft\n  w = activeEl.offsetWidth\n  indicator.style.transform = translateX(x px)',
+      note: 'useLayoutEffect runs before browser paint so there is zero indicator flicker.',
+    },
+    {
+      title: '4. User presses ArrowRight or clicks a tab',
+      art: 'setActiveValue("rules")\n  -> history.replaceState(null, "", "?tab=rules")\n  -> Tabs.Panel("rules") removes hidden attribute',
+      note: 'Shareable URL + instant accessible panel swap.',
+    },
+  ]}
+/>
+
+Here is the complete compound `<Tabs>` implementation (`src/components/Tabs.jsx`):
+
+```jsx
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useControllableState } from '../hooks/useControllableState';
+
+const TabsContext = createContext(null);
+
+function useTabsContext(componentName) {
+  const ctx = useContext(TabsContext);
+  if (!ctx) {
+    throw new Error(`<${componentName}> must be rendered inside <Tabs.Root>.`);
+  }
+  return ctx;
+}
+
+function readUrlTab(urlParam) {
+  if (!urlParam || typeof window === 'undefined') return undefined;
+  return new URLSearchParams(window.location.search).get(urlParam) ?? undefined;
+}
+
+function Root({ value, defaultValue, onValueChange, urlParam, children }) {
+  const baseId = useId();
+  const initialFromUrl = useMemo(() => readUrlTab(urlParam), [urlParam]);
+
+  const [activeValue, setActiveValue] = useControllableState({
+    value,
+    defaultValue: initialFromUrl ?? defaultValue,
+    onChange: onValueChange,
+  });
+
+  // Sync changes to URL query string without adding noisy history entries
+  useEffect(() => {
+    if (!urlParam || !activeValue || typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get(urlParam) !== activeValue) {
+      url.searchParams.set(urlParam, activeValue);
+      window.history.replaceState(null, '', url.toString());
+    }
+  }, [urlParam, activeValue]);
+
+  // Listen to browser Back/Forward if another navigation changed the URL
+  useEffect(() => {
+    if (!urlParam || typeof window === 'undefined') return;
+    function onPopState() {
+      const next = readUrlTab(urlParam);
+      if (next) setActiveValue(next);
+    }
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [urlParam, setActiveValue]);
+
+  // Ordered registry of tab DOM nodes for roving focus & indicator geometry
+  const tabNodesRef = useRef(new Map());
+  const registerTab = useCallback((tabValue, el) => {
+    if (el) tabNodesRef.current.set(tabValue, el);
+    else tabNodesRef.current.delete(tabValue);
+  }, []);
+
+  const ctx = useMemo(
+    () => ({ activeValue, setActiveValue, baseId, tabNodesRef, registerTab }),
+    [activeValue, setActiveValue, baseId, registerTab]
+  );
+
+  return <TabsContext.Provider value={ctx}>{children}</TabsContext.Provider>;
+}
+
+function List({ label = 'Tabs', children, style }) {
+  const { activeValue, tabNodesRef } = useTabsContext('Tabs.List');
+  const listRef = useRef(null);
+  const [indicator, setIndicator] = useState({ left: 0, width: 0, ready: false });
+
+  const measure = useCallback(() => {
+    const activeEl = tabNodesRef.current.get(activeValue);
+    const listEl = listRef.current;
+    if (!activeEl || !listEl) return;
+
+    // Using getBoundingClientRect keeps measurement accurate even with nested wrappers
+    const listRect = listEl.getBoundingClientRect();
+    const tabRect = activeEl.getBoundingClientRect();
+    setIndicator({
+      left: tabRect.left - listRect.left + listEl.scrollLeft,
+      width: tabRect.width,
+      ready: true,
+    });
+  }, [activeValue, tabNodesRef]);
+
+  useLayoutEffect(() => {
+    measure();
+    const listEl = listRef.current;
+    if (!listEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(listEl);
+    return () => ro.disconnect();
+  }, [measure]);
+
+  return (
+    <div
+      ref={listRef}
+      role="tablist"
+      aria-label={label}
+      style={{
+        position: 'relative',
+        display: 'flex',
+        gap: 4,
+        borderBottom: '1px solid #d4d4d8',
+        ...style,
+      }}
+    >
+      {children}
+      <span
+        aria-hidden="true"
+        style={{
+          position: 'absolute',
+          bottom: -1,
+          left: 0,
+          height: 2,
+          width: indicator.width,
+          backgroundColor: '#ea580c',
+          transform: `translateX(${indicator.left}px)`,
+          transition: indicator.ready ? 'transform 200ms ease, width 200ms ease' : 'none',
+          pointerEvents: 'none',
+        }}
+      />
+    </div>
+  );
+}
+
+function Tab({ value, disabled = false, children }) {
+  const { activeValue, setActiveValue, baseId, tabNodesRef, registerTab } =
+    useTabsContext('Tabs.Tab');
+  const isSelected = activeValue === value;
+
+  function handleKeyDown(e) {
+    const listEl = e.currentTarget.closest('[role="tablist"]');
+    if (!listEl) return;
+    const enabledTabs = [...listEl.querySelectorAll('[role="tab"]:not([disabled])')];
+    const index = enabledTabs.indexOf(e.currentTarget);
+    if (index === -1) return;
+
+    let nextIndex = null;
+    if (e.key === 'ArrowRight') nextIndex = (index + 1) % enabledTabs.length;
+    else if (e.key === 'ArrowLeft') nextIndex = (index - 1 + enabledTabs.length) % enabledTabs.length;
+    else if (e.key === 'Home') nextIndex = 0;
+    else if (e.key === 'End') nextIndex = enabledTabs.length - 1;
+
+    if (nextIndex !== null) {
+      e.preventDefault();
+      const targetEl = enabledTabs[nextIndex];
+      targetEl.focus();
+      for (const [val, el] of tabNodesRef.current.entries()) {
+        if (el === targetEl) {
+          setActiveValue(val);
+          break;
+        }
+      }
+    }
+  }
+
+  return (
+    <button
+      ref={(el) => registerTab(value, el)}
+      id={`${baseId}-tab-${value}`}
+      type="button"
+      role="tab"
+      disabled={disabled}
+      aria-selected={isSelected}
+      aria-controls={`${baseId}-panel-${value}`}
+      tabIndex={isSelected ? 0 : -1}
+      onClick={() => !disabled && setActiveValue(value)}
+      onKeyDown={handleKeyDown}
+      style={{
+        padding: '10px 14px',
+        border: 'none',
+        background: 'transparent',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.45 : 1,
+        fontWeight: isSelected ? 600 : 400,
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Panel({ value, keepMounted = false, children }) {
+  const { activeValue, baseId } = useTabsContext('Tabs.Panel');
+  const isSelected = activeValue === value;
+
+  if (!keepMounted && !isSelected) {
+    return null;
+  }
+
+  return (
+    <div
+      id={`${baseId}-panel-${value}`}
+      role="tabpanel"
+      aria-labelledby={`${baseId}-tab-${value}`}
+      tabIndex={isSelected ? 0 : -1}
+      hidden={!isSelected}
+      style={{ paddingTop: 16 }}
+    >
+      {children}
+    </div>
+  );
+}
+
+export const Tabs = { Root, List, Tab, Panel };
+```
+
+### 2. Accessible `<Accordion>` (single vs multi-open)
+
+An **Accordion** looks visually similar to tabs, but its ARIA contract is different:
+- Each header is a `<button>` wrapped inside a semantic heading (`<h3>`, `<h4>`, etc.) — **never** put `onClick` on a bare `<h3>` or `<div>`.
+- The button toggles `aria-expanded={isOpen}` and points to the panel via `aria-controls={panelId}`.
+- The panel uses `role="region"` and `aria-labelledby={triggerId}`.
+- Support **`type="single"`** (at most one item open, with optional `collapsible` to allow closing all) and **`type="multiple"`** (array of open item IDs).
+
+```jsx
+import { createContext, useContext, useId } from 'react';
+import { useControllableState } from '../hooks/useControllableState';
+
+const AccordionContext = createContext(null);
+const ItemContext = createContext(null);
+
+export function AccordionRoot({
+  type = 'single',
+  collapsible = true,
+  value,
+  defaultValue,
+  onValueChange,
+  children,
+}) {
+  const baseId = useId();
+  const initialDefault = defaultValue ?? (type === 'multiple' ? [] : '');
+
+  const [openValue, setOpenValue] = useControllableState({
+    value,
+    defaultValue: initialDefault,
+    onChange: onValueChange,
+  });
+
+  function toggleItem(itemValue) {
+    if (type === 'multiple') {
+      const list = Array.isArray(openValue) ? openValue : [];
+      const exists = list.includes(itemValue);
+      setOpenValue(exists ? list.filter((v) => v !== itemValue) : [...list, itemValue]);
+    } else {
+      const isOpen = openValue === itemValue;
+      if (isOpen && !collapsible) return;
+      setOpenValue(isOpen ? '' : itemValue);
+    }
+  }
+
+  function isItemOpen(itemValue) {
+    return type === 'multiple'
+      ? Array.isArray(openValue) && openValue.includes(itemValue)
+      : openValue === itemValue;
+  }
+
+  return (
+    <AccordionContext.Provider value={{ baseId, toggleItem, isItemOpen }}>
+      <div style={{ borderTop: '1px solid #d4d4d8' }}>{children}</div>
+    </AccordionContext.Provider>
+  );
+}
+
+export function AccordionItem({ value, children }) {
+  const { baseId, isItemOpen, toggleItem } = useContext(AccordionContext);
+  const open = isItemOpen(value);
+  return (
+    <ItemContext.Provider
+      value={{
+        value,
+        open,
+        triggerId: `${baseId}-acc-trig-${value}`,
+        panelId: `${baseId}-acc-panel-${value}`,
+        toggle: () => toggleItem(value),
+      }}
+    >
+      <div style={{ borderBottom: '1px solid #d4d4d8' }}>{children}</div>
+    </ItemContext.Provider>
+  );
+}
+
+export function AccordionTrigger({ headingLevel: Heading = 'h3', children }) {
+  const { open, triggerId, panelId, toggle } = useContext(ItemContext);
+
+  function handleKeyDown(e) {
+    const root = e.currentTarget.closest('[data-accordion-root]') ?? e.currentTarget.parentElement?.parentElement?.parentElement;
+    if (!root) return;
+    const triggers = [...root.querySelectorAll('button[data-accordion-trigger]')];
+    const i = triggers.indexOf(e.currentTarget);
+    if (i === -1) return;
+
+    if (e.key === 'ArrowDown') { e.preventDefault(); triggers[(i + 1) % triggers.length]?.focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); triggers[(i - 1 + triggers.length) % triggers.length]?.focus(); }
+    else if (e.key === 'Home') { e.preventDefault(); triggers[0]?.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); triggers[triggers.length - 1]?.focus(); }
+  }
+
+  return (
+    <Heading style={{ margin: 0 }}>
+      <button
+        id={triggerId}
+        type="button"
+        data-accordion-trigger
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={toggle}
+        onKeyDown={handleKeyDown}
+        style={{
+          width: '100%',
+          display: 'flex',
+          justifyContent: 'space-between',
+          padding: '12px 4px',
+          border: 'none',
+          background: 'transparent',
+          font: 'inherit',
+          fontWeight: 600,
+          cursor: 'pointer',
+        }}
+      >
+        <span>{children}</span>
+        <span aria-hidden="true">{open ? '−' : '+'}</span>
+      </button>
+    </Heading>
+  );
+}
+
+export function AccordionPanel({ children }) {
+  const { open, triggerId, panelId } = useContext(ItemContext);
+  return (
+    <div
+      id={panelId}
+      role="region"
+      aria-labelledby={triggerId}
+      hidden={!open}
+      style={{ padding: '0 4px 12px' }}
+    >
+      {children}
+    </div>
+  );
+}
+
+export const Accordion = {
+  Root: AccordionRoot,
+  Item: AccordionItem,
+  Trigger: AccordionTrigger,
+  Panel: AccordionPanel,
+};
+```
+
+> 📖 **Primary source:** [WAI-ARIA APG: Accordion Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/accordion/) and [React docs: Passing Data Deeply with Context](https://react.dev/learn/passing-data-deeply-with-context).
+
+---
+
+## Hands-on: build the Maths Duel Lobby with Tabs & FAQ Accordion
+
+<Steps>
+
+1. **Create `src/hooks/useControllableState.js`** and **`src/components/Tabs.jsx`** in your `maths-web/` project using the Level 4 code above.
+
+2. **Create `src/components/Accordion.jsx`** using the single/multi-open Accordion code above.
+
+3. **Assemble a Lobby view in `src/components/DuelLobbyTabs.jsx`** that syncs `?tab=` in the URL, keeps the `"Live Duels"` filter input mounted with `keepMounted`, and embeds an `<Accordion.Root type="multiple">` inside the `"Rules"` panel:
+
+   ```jsx
+   import { useState } from 'react';
+   import { Tabs } from './Tabs';
+   import { Accordion } from './Accordion';
+
+   export default function DuelLobbyTabs() {
+     const [filter, setFilter] = useState('');
+
+     return (
+       <Tabs.Root defaultValue="live" urlParam="tab">
+         <Tabs.List label="Maths Duel Lobby">
+           <Tabs.Tab value="live">Live Duels</Tabs.Tab>
+           <Tabs.Tab value="leaderboard">Leaderboard</Tabs.Tab>
+           <Tabs.Tab value="rules">Rules & FAQ</Tabs.Tab>
+         </Tabs.List>
+
+         <Tabs.Panel value="live" keepMounted>
+           <label>
+             Filter room code:{' '}
+             <input
+               value={filter}
+               onChange={(e) => setFilter(e.target.value)}
+               placeholder="e.g. JHVE"
+             />
+           </label>
+           <p>Showing rooms matching: {filter || 'all'}</p>
+         </Tabs.Panel>
+
+         <Tabs.Panel value="leaderboard">
+           <p>Top duelists fetched from Go `/api/duels/leaderboard`.</p>
+         </Tabs.Panel>
+
+         <Tabs.Panel value="rules">
+           <Accordion.Root type="multiple" defaultValue={['scoring']}>
+             <Accordion.Item value="scoring">
+               <Accordion.Trigger>How is speed scored?</Accordion.Trigger>
+               <Accordion.Panel>
+                 Correct answers earn 1 point; ties break by fastest Go server timestamp.
+               </Accordion.Panel>
+             </Accordion.Item>
+             <Accordion.Item value="disconnect">
+               <Accordion.Trigger>What if I disconnect mid-duel?</Accordion.Trigger>
+               <Accordion.Panel>
+                 Reconnect to the WebSocket with the same duel code — Go restores the snapshot.
+               </Accordion.Panel>
+             </Accordion.Item>
+           </Accordion.Root>
+         </Tabs.Panel>
+       </Tabs.Root>
+     );
+   }
+   ```
+
+4. **Test keyboard navigation & URL sync in your browser:** click `"Live Duels"`, type `"JHVE"` into the filter input, press `ArrowRight` twice to reach `"Rules & FAQ"`, check that the address bar updates to `?tab=rules`, then press `ArrowLeft` twice — your `"JHVE"` text is still intact!
+
+</Steps>
+
+<Think id="comp-tabs-hands-on" prompt="Predict first: if you focus the 'Live Duels' tab button and press the Tab key once (not ArrowRight), where should focus land next?" revealLabel="Check">
+Focus should jump straight into the active `Live Duels` `tabpanel` (or its filter `<input>` inside), completely skipping the `Leaderboard` and `Rules & FAQ` tab buttons because their `tabIndex` is `-1`.
+</Think>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why do WAI-ARIA tabs use roving tabIndex (0 on the active tab, -1 on inactive tabs) instead of tabIndex={0} on every tab button?"
+  options={[
+    'Browsers forbid more than one tabIndex={0} per page',
+    'So pressing Tab jumps directly from the active tab into the tabpanel instead of forcing users to Tab through every tab button',
+    'Because tabIndex={-1} hides inactive tab buttons from the screen',
+  ]}
+  answer={1}
+>
+With roving `tabIndex`, `ArrowLeft`/`ArrowRight` move between tab buttons inside the `tablist`, while `Tab` exits the `tablist` directly into the active `tabpanel`.
+</Quiz>
+
+<Quiz
+  question="When should a Tabs.Panel use keepMounted (via the hidden attribute) instead of returning null when inactive?"
+  options={[
+    'Whenever the panel holds user input, scroll position, or expensive state you do not want destroyed on tab switch',
+    'Always, because returning null from a React component is deprecated',
+    'Only when using URL query-param synchronization',
+  ]}
+  answer={0}
+>
+`hidden` keeps the DOM and React fiber mounted (preserving local state and form drafts) while hiding the panel visually and from assistive tech.
+</Quiz>
+
+<Quiz
+  question="Why does Tabs.List measure the active tab inside useLayoutEffect instead of useEffect?"
+  options={[
+    'useEffect cannot read DOM refs',
+    'useLayoutEffect runs synchronously after DOM mutations but before browser paint, preventing the sliding indicator from flashing at x=0',
+    'useLayoutEffect automatically subscribes to window.location changes',
+  ]}
+  answer={1}
+>
+Reading layout geometry (`getBoundingClientRect`) and updating indicator coordinates in `useLayoutEffect` ensures the indicator paints in the exact right position on the very first frame.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="comp-tabs-teachback" prompt="In 3–4 sentences, explain how useControllableState, roving tabIndex, and Compound Context work together in a Staff-level Tabs component." revealLabel="Compare with a model answer">
+*Model answer:* `useControllableState` lets `Tabs.Root` work seamlessly whether a caller passes `defaultValue` (uncontrolled) or `value` + `onValueChange` (controlled, such as from a router or URL sync). Sharing that state through React Context lets `Tabs.List`, `Tabs.Tab`, and `Tabs.Panel` compose in any layout without prop drilling while pairing IDs via `useId()` for `aria-controls` and `aria-labelledby`. Finally, roving `tabIndex` sets `0` on the selected tab and `-1` on all others, so `ArrowLeft`/`ArrowRight` navigate tabs and `Tab` jumps straight into the active `tabpanel`.
+</Think>
+
+**Next:** [8 · Toast & Notifications](../08-toast-and-notifications/) — build non-blocking, accessible status feedback that can even be triggered from outside React.

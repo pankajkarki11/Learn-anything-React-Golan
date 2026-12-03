@@ -1,6 +1,6 @@
 ---
 title: '17 · Seeds: same questions for both players'
-description: One hard-coded question isn't a duel. A duel gets five questions made from a seed, so both players see the same questions in the same order, the server stores one number instead of a list, and every answer is checked against its own question.
+description: One hard-coded question isn't a duel. A duel gets five questions made from a uint64 seed with math/rand/v2, so both players see the same questions in the same order, the server stores one number instead of a list, and every answer is checked against its own question.
 sidebar:
   label: '17 · Seeds'
   order: 17
@@ -10,26 +10,26 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="4 steps · ≈50 min · in your Spring app">
-**Step 1:** a function that turns a seed into questions. **Step 2:** a duel stores its seed. **Step 3:** the phone asks for the questions, without the answers. **Step 4:** answers are checked per question and scored. Win: Sita and Hari play the same five questions, and the higher score wins.
+<Aside type="tip" title="4 steps · ≈50 min · in your Go server">
+**Step 1:** a function that turns a seed into questions with `math/rand/v2`. **Step 2:** a duel stores its `Seed`. **Step 3:** the React app asks for the questions, without the answers. **Step 4:** answers are checked per question and scored. Win: Sita and Hari play the same five questions, and the higher score wins.
 </Aside>
 
 ## Recall (from memory)
 
 <Think id="maths-l17-recall-1" prompt="Lesson 16: Hari answers a duel that is already FINISHED. Which status does he get, and why not 400?" revealLabel="Check">
-**409 Conflict**, `DUEL_NOT_PLAYING`. The JSON is fine (so not 400) and the duel exists (so not 404). The request clashes with the duel's *state*: the same answer would have been taken while the duel was PLAYING.
+**409 Conflict**, `DUEL_NOT_PLAYING`. The JSON is fine (so not 400) and the duel exists (so not 404). The request clashes with the duel's *state*: the same answer would have been taken while the duel was `PLAYING`.
 </Think>
 
-<Think id="maths-l17-recall-2" prompt="Lesson 1: why must the server, and not the phone, decide whether an answer is correct?" revealLabel="Check">
-The phone is in the player's hands, so anything it decides can be changed or faked. The server is the **source of truth**: it holds the right answers and the only copy of the duel that counts. Keep this one in mind, because it decides a design choice in Step 3.
+<Think id="maths-l17-recall-2" prompt="Lesson 1: why must the server, and not the browser or phone, decide whether an answer is correct?" revealLabel="Check">
+The client runs in the player's hands, so anything it decides can be changed in DevTools or faked. The server is the **source of truth**: it holds the right answers and the only copy of the duel that counts. Keep this one in mind, because it decides a design choice in Step 3.
 </Think>
 
 ## The problem: one question is not a duel
 
-Today every duel has the same single question, because `create` hard-codes it:
+Today every duel has the same single question, because `Create` hard-codes it:
 
-```kotlin
-            correctAnswer = 56
+```go
+CorrectAnswer: 56,
 ```
 
 A Live Duel needs several questions, say five, and three things must be true about them:
@@ -38,144 +38,179 @@ A Live Duel needs several questions, say five, and three things must be true abo
 2. **The same for both players in a duel, in the same order**, or it isn't a fair race.
 3. **Known only to the server**, the rule from recall 2.
 
-Two simple ideas fail. If each phone picks its own random questions, Sita and Hari get different questions (rule 2 broken). If the server picks five questions at random and keeps them, that works, but you'd need to store a list of questions in every duel. There's a neater way: store **one number**, and make the questions from it whenever they're needed.
+Two simple ideas fail. If each React app picks its own random questions, Sita and Hari get different questions (rule 2 broken). If the server picks five questions at random and keeps them, that works, but you'd need to store a slice of questions in every duel. There's a neater way: store **one number**, and make the questions from it whenever they're needed.
 
 ## Brick · A seed
 
-Computers don't roll dice. `Random` is an **algorithm**: it starts from a number, called the **seed**, and computes each "random" value from the one before it. Same starting number, same sequence, every time. That's why it's called **pseudo-random**.
+Computers don't roll dice. A random generator like Go's `math/rand/v2` PCG generator is an **algorithm**: it starts from a number, called the **seed**, and computes each "random" value from the one before it. Same starting number, same sequence, every time. That's why it's called **pseudo-random**.
 
-A small Kotlin script, `seeds.main.kts`:
+A small Go program, `seeds.go`:
 
-```kotlin
-import kotlin.random.Random
+```go
+package main
 
-val a = Random(42)
-println("Random(42):  " + List(6) { a.nextInt(2, 13) })
-val b = Random(42)
-println("Random(42):  " + List(6) { b.nextInt(2, 13) })
-val c = Random(43)
-println("Random(43):  " + List(6) { c.nextInt(2, 13) })
-println("Random:      " + List(6) { Random.nextInt(2, 13) })
+import (
+	"fmt"
+	"math/rand/v2"
+)
+
+func draw6(rng *rand.Rand) []int {
+	out := make([]int, 6)
+	for i := range out {
+		out[i] = rng.IntN(11) + 2
+	}
+	return out
+}
+
+func main() {
+	a := rand.New(rand.NewPCG(42, 0))
+	fmt.Println("PCG(42): ", draw6(a))
+	b := rand.New(rand.NewPCG(42, 0))
+	fmt.Println("PCG(42): ", draw6(b))
+	c := rand.New(rand.NewPCG(43, 0))
+	fmt.Println("PCG(43): ", draw6(c))
+
+	unseeded := make([]int, 6)
+	for i := range unseeded {
+		unseeded[i] = rand.IntN(11) + 2
+	}
+	fmt.Println("rand:    ", unseeded)
+}
 ```
 
-`nextInt(2, 13)` gives a number from 2 to 12 (13 itself is left out). I ran it twice:
+`rng.IntN(11) + 2` gives a number from 2 to 12 (`IntN(11)` returns `0..10`, then `+ 2` shifts it to `2..12`). I ran it twice:
 
 ```text
-❯ kotlin seeds.main.kts
-Random(42):  [10, 11, 10, 11, 12, 3]
-Random(42):  [10, 11, 10, 11, 12, 3]
-Random(43):  [11, 2, 7, 9, 7, 2]
-Random:      [2, 4, 9, 4, 12, 8]
-❯ kotlin seeds.main.kts
-Random(42):  [10, 11, 10, 11, 12, 3]
-Random(42):  [10, 11, 10, 11, 12, 3]
-Random(43):  [11, 2, 7, 9, 7, 2]
-Random:      [6, 11, 4, 7, 11, 7]
+❯ go run seeds.go
+PCG(42):  [10 11 10 11 12 3]
+PCG(42):  [10 11 10 11 12 3]
+PCG(43):  [11 2 7 9 7 2]
+rand:     [2 4 9 4 12 8]
+❯ go run seeds.go
+PCG(42):  [10 11 10 11 12 3]
+PCG(42):  [10 11 10 11 12 3]
+PCG(43):  [11 2 7 9 7 2]
+rand:     [6 11 4 7 11 7]
 ```
 
-- `Random(42)` gives `[10, 11, 10, 11, 12, 3]` in both runs, and in both generators within a run.
-- `Random(43)`, one number away, gives a completely different list.
-- Plain `Random` has no seed you chose (Kotlin picks one for you), so it's different every run.
+- `rand.New(rand.NewPCG(42, 0))` gives `[10 11 10 11 12 3]` in both runs, and in both generators within a run.
+- `rand.New(rand.NewPCG(43, 0))`, one number away, gives a completely different slice.
+- Top-level `rand.IntN` uses a global generator seeded randomly by Go at startup, so it's different every run.
 
-The [Kotlin docs for `Random(seed)`](https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.random/-random.html) promise exactly this, with one honest limit: "Two generators with the same seed produce the same sequence of values **within the same version of Kotlin runtime**." An upgrade of Kotlin may change the sequence. A duel lasts a minute, so that's fine for us.
+The [Go `math/rand/v2` docs for `NewPCG`](https://pkg.go.dev/math/rand/v2#NewPCG) guarantee deterministic output from a `(seed1, seed2)` `uint64` pair, and Go's compatibility promise keeps that sequence stable across Go 1.x releases.
 
 ```mermaid
 flowchart LR
-    S["seed<br/>8563121724647546874"] --> G["questionsFor(seed)"]
+    S["seed<br/>8563121724647546874"] --> G["QuestionsFor(seed)"]
     G --> Q["12 × 5, 8 × 11, 4 × 7,<br/>12 × 7, 5 × 7"]
-    Q --> SITA["Sita's phone"]
-    Q --> HARI["Hari's phone"]
+    Q --> SITA["Sita's browser"]
+    Q --> HARI["Hari's browser"]
 ```
 
 ## Step 1 · From a seed to questions
 
-A new file, `Questions.kt`. It's plain Kotlin, with no Spring and no HTTP, so it belongs with the domain:
+A new file, `questions.go`. It's plain Go domain logic, with no `net/http` and no JSON tags:
 
-```kotlin
-package dev.hari.maths
+```go
+package main
 
-import kotlin.random.Random
+import (
+	"fmt"
+	"math/rand/v2"
+)
 
-// One multiplication question
-data class Question(val a: Int, val b: Int) {
-    val text get() = "$a × $b"
-    val answer get() = a * b
+const QuestionsPerDuel = 5
+
+// Question is one multiplication question.
+type Question struct {
+	A int
+	B int
 }
 
-const val QUESTIONS_PER_DUEL = 5
+func (q Question) Text() string { return fmt.Sprintf("%d × %d", q.A, q.B) }
+func (q Question) Answer() int  { return q.A * q.B }
 
-// The same seed always gives the same questions, in the same order
-fun questionsFor(seed: Long): List<Question> {
-    val random = Random(seed)
-    return List(QUESTIONS_PER_DUEL) {
-        Question(a = random.nextInt(2, 13), b = random.nextInt(2, 13))
-    }
+// QuestionsFor always returns the same questions in the same order for a given seed.
+func QuestionsFor(seed uint64) []Question {
+	rng := rand.New(rand.NewPCG(seed, 0))
+	questions := make([]Question, QuestionsPerDuel)
+	for i := range questions {
+		questions[i] = Question{
+			A: rng.IntN(11) + 2,
+			B: rng.IntN(11) + 2,
+		}
+	}
+	return questions
 }
 ```
 
-- A `Question` stores only `a` and `b`. `text` and `answer` are computed from them (`get()`), so they can never disagree.
-- `questionsFor` makes a **new** `Random(seed)` on every call. That's what makes it repeatable: each call starts the sequence from the beginning. (It also means no two threads ever share one generator, which the docs warn against: "On JVM the returned generator is NOT thread-safe.")
+- A `Question` stores only `A` and `B`. `Text()` and `Answer()` are computed from them, so they can never disagree.
+- `QuestionsFor` creates a **fresh** `rand.New(rand.NewPCG(seed, 0))` on every call. That makes it repeatable (each call starts from the beginning) AND goroutine-safe: a `*rand.Rand` created with `rand.New` is **not** safe for concurrent sharing across goroutines, so creating a local one per call avoids shared mutable state completely.
 
 **Commit:** `feat: questions come from a seed`
 
 ## Step 2 · A duel stores its seed
 
-In `Duel.kt`, `correctAnswer` is replaced by `seed`, and the duel can give you its questions:
+In `duel.go`, `CorrectAnswer` is replaced by `Seed uint64`, and the duel can compute its questions:
 
-```kotlin {4,10}
-data class Duel(
-    val code: String,
-    val playerName: String,
-    val seed: Long,
+```go {4,11-17}
+type Duel struct {
+	Code         string
+	PlayerName   string
+	Seed         uint64
+	Status       DuelStatus
+	OpponentName *string
+	Winner       *string
+}
 
-    val status: DuelStatus = DuelStatus.WAITING,
-    val opponentName: String? = null,
-    val winner: String? = null,
-) {
-    val questions get() = questionsFor(seed)
+func NewDuel(code, playerName string, seed uint64) Duel {
+	return Duel{
+		Code:       code,
+		PlayerName: playerName,
+		Seed:       seed,
+		Status:     StatusWaiting,
+	}
+}
+
+func (d Duel) Questions() []Question {
+	return QuestionsFor(d.Seed)
 }
 ```
 
-In `DuelService.create`, each new duel gets a random seed, and the log says which one:
+In `service.go`, `Create` generates a random `uint64` seed using `rand.Uint64()` (the top-level `math/rand/v2` function, which *is* safe for concurrent goroutines), and logs it:
 
-```kotlin
-import kotlin.random.Random
+```go {2-7}
+func (s *DuelService) Create(playerName string) *Duel {
+	duel := NewDuel(s.newCode(), playerName, rand.Uint64())
+	slog.Info("created duel", "code", duel.Code, "seed", duel.Seed)
+	s.store.Save(&duel)
+	return &duel
+}
 ```
 
-```kotlin {5,7}
-    fun create(playerName: String): Duel {
-        val duel = Duel(
-            code = newCode(),
-            playerName = playerName,
-            seed = Random.nextLong()
-        )
-        println("[${Thread.currentThread().name}] duel ${duel.code} uses seed ${duel.seed}")
-        repository.save(duel)
-        return duel
-    }
-```
-
-`answer` still uses `duel.correctAnswer`, so the build breaks there. For now, check against the first question: `duel.questions[0].answer`. Step 4 replaces that line.
+`Answer` still references `d.CorrectAnswer`, so it won't compile yet. For now, check against `d.Questions()[0].Answer()`. Step 4 replaces that line.
 
 ### Why store the seed, not the questions?
 
 Five questions would fit in memory easily, so size isn't the main reason. There are two better ones:
 
-- **One source.** The questions are *derived* from the seed, like `answer` is derived from `a` and `b`. Nothing stored can drift out of step with something else stored.
+- **One source.** The questions are *derived* from the seed, like `Answer()` is derived from `A` and `B`. Nothing stored can drift out of step with something else stored.
 - **You can replay it.** The log line is enough to rebuild a duel's questions anywhere. From my run:
 
 ```text
-[http-nio-8080-exec-2] duel UZUH uses seed 8563121724647546874
+INFO created duel code=UZUH seed=8563121724647546874
 ```
 
-I pasted `Question` and `questionsFor` into a script, `replay.main.kts`, and called it with that seed, on my laptop, with no server:
+I called `QuestionsFor(8563121724647546874)` in a small standalone Go program on my laptop, with no server running:
 
-```kotlin
-questionsFor(8563121724647546874).forEachIndexed { i, q -> println("$i: ${q.text} = ${q.answer}") }
+```go
+for i, q := range QuestionsFor(8563121724647546874) {
+	fmt.Printf("%d: %s = %d\n", i, q.Text(), q.Answer())
+}
 ```
 
 ```text
-❯ kotlin replay.main.kts
+❯ go run replay.go
 0: 12 × 5 = 60
 1: 8 × 11 = 88
 2: 4 × 7 = 28
@@ -183,28 +218,43 @@ questionsFor(8563121724647546874).forEachIndexed { i, q -> println("$i: ${q.text
 4: 5 × 7 = 35
 ```
 
-Those are exactly the questions the server gave UZUH's players (you'll see them in Step 3). When a player reports "question 3 was weird", the seed in the log is all you need. This matters more in Lesson 28, where the Cross Math grid is far bigger than five questions.
+Those are exactly the questions the server gave UZUH's players (you'll see them in Step 3). When a player reports "question 3 was weird", the seed in the log is all you need. This matters even more in Lesson 28, where the Cross Math grid is far bigger than five questions.
 
 **Commit:** `feat: a duel stores a seed instead of one answer`
 
-## Step 3 · The phone asks for the questions
+## Step 3 · The client asks for the questions
 
-A DTO for a question **as the phone sees it**, with no answer, in `DuelController.kt`:
+A DTO for a question **as the React app sees it**, with no answer, in `handlers.go`:
 
-```kotlin
-// A question as the phone sees it: no answer
-data class QuestionDto(val index: Int, val text: String)
+```go
+// QuestionDTO is a question as the client sees it: no answer.
+type QuestionDTO struct {
+	Index int    `json:"index"`
+	Text  string `json:"text"`
+}
+
+func (h *DuelHandler) questions(w http.ResponseWriter, r *http.Request) {
+	duel, err := h.service.Get(r.PathValue("code"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	qs := duel.Questions()
+	out := make([]QuestionDTO, len(qs))
+	for i, q := range qs {
+		out[i] = QuestionDTO{Index: i, Text: q.Text()}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
 ```
 
-```kotlin
-    @GetMapping("/duels/{code}/questions")
-    fun questions(@PathVariable("code") code: String): List<QuestionDto> {
-        val duel = duelService.get(code)
-        return duel.questions.mapIndexed { index, question -> QuestionDto(index, question.text) }
-    }
+And wire the route in `main.go`:
+
+```go
+mux.HandleFunc("GET /duels/{code}/questions", handler.questions)
 ```
 
-`mapIndexed` is `map` with the position passed in too. Sita's phone and Hari's phone both ask:
+Sita's React app and Hari's React app both fetch it:
 
 ```text
 ❯ curl localhost:8080/duels/AFTS/questions
@@ -217,8 +267,8 @@ data class QuestionDto(val index: Int, val text: String)
 
 The same duel gives the same list every time. Another duel (HKVP) gives a different one. Notice HKVP asks `8 × 11` **twice**: nothing stops a repeat yet. That's your exercise at the end.
 
-<Think id="maths-l17-send-seed" prompt="The server could send just the seed (one number), and the phone could run questionsFor itself. Less data, and the phone works even offline. Why is that a bad idea for this game?" revealLabel="Check">
-Anyone who has the seed can run `questionsFor` and get the **answers** too, before the duel starts: `answer` is computed from the same `a` and `b`. The seed is as secret as the answers. So it stays on the server, and the phone only gets the question text.
+<Think id="maths-l17-send-seed" prompt="The server could send just the seed (one number), and the React app could run QuestionsFor in JavaScript itself. Less data, and it works even offline. Why is that a bad idea for this game?" revealLabel="Check">
+Anyone who has the seed in their browser's Network tab can compute the **answers** too, before the duel starts: `Answer()` comes from the same `A` and `B`. The seed is as secret as the answers. So it stays on the server, and the React app only gets the question text.
 
 Real story, from the world of word games: the original Wordle picked each day's word from a list **inside the page's JavaScript**, by counting days since launch. People opened the code and read the answers for years ahead ([PCWorld](https://www.pcworld.com/article/606109/how-to-cheat-at-wordle.html), [Make:](https://makezine.com/?p=556823)). For a daily puzzle that was mostly harmless. In a duel with a winner, it's cheating.
 </Think>
@@ -229,155 +279,239 @@ Real story, from the world of word games: the original Wordle picked each day's 
 
 With five questions, an answer has to say **which** question it's for, and the duel has to remember each player's answers. A player goes through the questions **in order**, so the number of answers they've given is also the index of the question they're on.
 
-In `Duel.kt`, one more field, and a score:
+In `duel.go`, add `Answers map[string][]int`, initialize it in `NewDuel`, and compute `Score`:
 
-```kotlin {9-10,14-17}
-data class Duel(
-    val code: String,
-    val playerName: String,
-    val seed: Long,
+```go {8-9,18-30}
+type Duel struct {
+	Code         string
+	PlayerName   string
+	Seed         uint64
+	Status       DuelStatus
+	OpponentName *string
+	Winner       *string
+	// Answers stores each player's answers so far, in question order.
+	Answers      map[string][]int
+}
 
-    val status: DuelStatus = DuelStatus.WAITING,
-    val opponentName: String? = null,
-    val winner: String? = null,
-    // each player's answers so far, in question order
-    val answers: Map<String, List<Int>> = mapOf(playerName to emptyList()),
-) {
-    val questions get() = questionsFor(seed)
+func NewDuel(code, playerName string, seed uint64) Duel {
+	return Duel{
+		Code:       code,
+		PlayerName: playerName,
+		Seed:       seed,
+		Status:     StatusWaiting,
+		Answers:    map[string][]int{playerName: {}},
+	}
+}
 
-    fun score(player: String): Int {
-        val given = answers[player] ?: return 0
-        return given.zip(questions).count { (answer, question) -> answer == question.answer }
-    }
+func (d Duel) Score(player string) int {
+	given := d.Answers[player]
+	qs := d.Questions()
+	score := 0
+	for i, ans := range given {
+		if i < len(qs) && ans == qs[i].Answer() {
+			score++
+		}
+	}
+	return score
 }
 ```
 
-- `answers` starts with the creator and no answers: `{"Sita": []}`. A default can use an earlier parameter (`playerName`), so `create` doesn't change.
-- `zip` pairs each answer with its question: `[60, 88]` and the questions become `(60, 12 × 5), (88, 8 × 11)`. `count` keeps the pairs that match. The score is derived, like the questions.
+- `Answers` starts with the creator and an empty slice: `{"Sita": []}`.
+- `Score` loops over `given` and pairs each answer at index `i` with `qs[i].Answer()`. The score is derived, like the questions.
 
-In `join`, the opponent gets an empty list too:
+In `Join`, the opponent gets an empty slice too—and we **clone** `d.Answers` with `maps.Clone` so we never mutate the previous duel's map:
 
-```kotlin {4}
-        val playing = duel.copy(
-            status = DuelStatus.PLAYING,
-            opponentName = playerName,
-            answers = duel.answers + (playerName to emptyList())
-        )
+```go
+func (d Duel) Join(playerName string) (Duel, error) {
+	if d.Status != StatusWaiting {
+		return Duel{}, &DuelConflictError{
+			Code:   "DUEL_NOT_WAITING",
+			Reason: fmt.Sprintf("Duel %s is %s, so nobody can join it", d.Code, d.Status),
+		}
+	}
+	d.Status = StatusPlaying
+	d.OpponentName = &playerName
+	d.Answers = maps.Clone(d.Answers)
+	d.Answers[playerName] = []int{}
+	return d, nil
+}
 ```
 
-`map + (key to value)` makes a **new** map with one more entry. The duel stays immutable, as in Lesson 16.
+Why `maps.Clone(d.Answers)`? Remember in Go a `map` is a reference to a hash table. Copying a `Duel` struct copies the map header, so without `maps.Clone`, modifying `d.Answers` would also modify the old `Duel`'s map! Cloning keeps transitions pure.
 
-### The rules, in the service
+### The rules, in `duel.go` and `service.go`
 
-`answers` also knows who is in the duel, so the membership check from your Lesson 16 exercise comes almost free: a stranger's name isn't a key. `NotInDuelException.kt`:
+`Answers` also knows who is in the duel, so the membership check from your Lesson 16 exercise comes almost free: a stranger's name isn't a key. In `errors.go`:
 
-```kotlin
-package dev.hari.maths
+```go
+// NotInDuelError means someone who isn't one of the duel's two players tried to play.
+type NotInDuelError struct {
+	Code       string
+	PlayerName string
+}
 
-// Someone who isn't one of the duel's two players tried to play
-class NotInDuelException(val code: String, val playerName: String) : RuntimeException("$playerName is not in duel $code")
+func (e *NotInDuelError) Error() string {
+	return fmt.Sprintf("%s is not in duel %s", e.PlayerName, e.Code)
+}
 ```
 
-Its handler in `ErrorHandler` is the same shape as `conflict`, with `HttpStatus.FORBIDDEN` and `error = "NOT_IN_DUEL"`.
+Handle it in `writeError` in `handlers.go` with `http.StatusForbidden` (`403`) and `Error: "NOT_IN_DUEL"`.
 
-`answer` gets `questionIndex`, and four checks before anything is written:
+`Duel.Answer` now takes `questionIndex`, and runs four checks before anything changes:
 
 ```mermaid
 flowchart TD
     A["POST /duels/{code}/answers"] --> P{"duel PLAYING?"}
     P -- no --> E1["409 DUEL_NOT_PLAYING"]
-    P -- yes --> M{"player in answers?"}
+    P -- yes --> M{"player in Answers?"}
     M -- no --> E2["403 NOT_IN_DUEL"]
     M -- yes --> D{"answered all 5?"}
     D -- yes --> E3["409 NO_QUESTIONS_LEFT"]
-    D -- no --> I{"questionIndex = answers given?"}
+    D -- no --> I{"questionIndex == answers given?"}
     I -- no --> E4["409 WRONG_QUESTION"]
     I -- yes --> W["record the answer<br/>both done? → FINISHED"]
 ```
 
-```kotlin
-    fun answer(code: String, playerName: String, questionIndex: Int, answer: Int): AnswerOutcome {
-        val duel = get(code)
-        if (duel.status != DuelStatus.PLAYING) {
-            throw DuelConflictException("DUEL_NOT_PLAYING", "Duel $code is ${duel.status}, so it takes no answers")
-        }
-        val given = duel.answers[playerName] ?: throw NotInDuelException(code, playerName)
-        if (given.size == QUESTIONS_PER_DUEL) {
-            throw DuelConflictException("NO_QUESTIONS_LEFT", "$playerName has answered all $QUESTIONS_PER_DUEL questions")
-        }
-        if (questionIndex != given.size) {
-            throw DuelConflictException("WRONG_QUESTION", "$playerName is on question ${given.size}, not $questionIndex")
-        }
-        val correct = answer == duel.questions[questionIndex].answer
-        var updated = duel.copy(answers = duel.answers + (playerName to given + answer))
-        if (updated.answers.values.all { it.size == QUESTIONS_PER_DUEL }) {
-            updated = finish(updated)
-        }
-        repository.save(updated)
-        return AnswerOutcome(correct = correct, duel = updated)
-    }
+```go
+func (d Duel) Answer(playerName string, questionIndex, answer int) (AnswerOutcome, error) {
+	if d.Status != StatusPlaying {
+		return AnswerOutcome{}, &DuelConflictError{
+			Code:   "DUEL_NOT_PLAYING",
+			Reason: fmt.Sprintf("Duel %s is %s, so it takes no answers", d.Code, d.Status),
+		}
+	}
+	given, ok := d.Answers[playerName]
+	if !ok {
+		return AnswerOutcome{}, &NotInDuelError{Code: d.Code, PlayerName: playerName}
+	}
+	if len(given) == QuestionsPerDuel {
+		return AnswerOutcome{}, &DuelConflictError{
+			Code:   "NO_QUESTIONS_LEFT",
+			Reason: fmt.Sprintf("%s has answered all %d questions", playerName, QuestionsPerDuel),
+		}
+	}
+	if questionIndex != len(given) {
+		return AnswerOutcome{}, &DuelConflictError{
+			Code:   "WRONG_QUESTION",
+			Reason: fmt.Sprintf("%s is on question %d, not %d", playerName, len(given), questionIndex),
+		}
+	}
 
-    // Both players are done: the higher score wins, a tie has no winner
-    private fun finish(duel: Duel): Duel {
-        val player = duel.score(duel.playerName)
-        val opponent = duel.score(duel.opponentName!!)
-        val winner = when {
-            player > opponent -> duel.playerName
-            opponent > player -> duel.opponentName
-            else -> null
-        }
-        return duel.copy(status = DuelStatus.FINISHED, winner = winner)
-    }
+	correct := answer == d.Questions()[questionIndex].Answer()
+	d.Answers = maps.Clone(d.Answers)
+	d.Answers[playerName] = append(slices.Clone(given), answer)
+
+	if d.allDone() {
+		d = d.Finish()
+	}
+	return AnswerOutcome{Correct: correct, Duel: d}, nil
+}
+
+func (d Duel) allDone() bool {
+	for _, given := range d.Answers {
+		if len(given) < QuestionsPerDuel {
+			return false
+		}
+	}
+	return true
+}
+
+// Finish picks the winner by score; a tie leaves Winner as nil.
+func (d Duel) Finish() Duel {
+	d.Status = StatusFinished
+	p1 := d.Score(d.PlayerName)
+	p2 := d.Score(*d.OpponentName)
+	if p1 > p2 {
+		w := d.PlayerName
+		d.Winner = &w
+	} else if p2 > p1 {
+		w := *d.OpponentName
+		d.Winner = &w
+	}
+	return d
+}
 ```
 
-- `NO_QUESTIONS_LEFT` comes before `WRONG_QUESTION` on purpose. Without it, a player who has answered 5 and sends `questionIndex: 5` would pass the index check, and `duel.questions[5]` would throw `IndexOutOfBoundsException`: a **500**.
-- `given + answer` is a new list with one more answer. A wrong answer is recorded too: it uses up the question.
-- `opponentName!!` is safe here: a duel is only PLAYING after someone joined.
+And in `service.go`, save the updated duel **on every valid answer** (wrong answers are recorded too, because they use up the question!):
+
+```go
+func (s *DuelService) Answer(code, playerName string, questionIndex, answer int) (AnswerOutcome, error) {
+	duel, err := s.Get(code)
+	if err != nil {
+		return AnswerOutcome{}, err
+	}
+	outcome, err := duel.Answer(playerName, questionIndex, answer)
+	if err != nil {
+		return AnswerOutcome{}, err
+	}
+	next := outcome.Duel
+	s.store.Save(&next)
+	return outcome, nil
+}
+```
+
+- `NO_QUESTIONS_LEFT` comes before `WRONG_QUESTION` on purpose. Without it, a player who has answered 5 and sends `questionIndex: 5` would pass the index check, and `d.Questions()[5]` would **panic** with index out of range: a **500**.
+- `append(slices.Clone(given), answer)` creates a new slice with one more answer. A wrong answer is recorded too: it uses up the question.
+- `*d.OpponentName` is safe here: a duel is only `StatusPlaying` after someone joined.
 
 **The win rule changed.** In Lesson 16 the first correct answer won. Now the duel ends when **both** players have answered all five, and the higher score wins. That's the Live Duel's rule, minus the 60 seconds, which is Lesson 18.
 
-### The controller
+### The HTTP handlers
 
-```kotlin
-data class AnswerRequest(val playerName: String, val questionIndex: Int, val answer: Int)
+```go
+type AnswerRequest struct {
+	PlayerName    string `json:"playerName"`
+	QuestionIndex *int   `json:"questionIndex"`
+	Answer        *int   `json:"answer"`
+}
 
-data class AnswerResponse(
-    val code: String,
-    val questionIndex: Int,
-    val answer: Int,
-    val correct: Boolean,
-    val score: Int,
-    val status: DuelStatus,
-    val winner: String?
-)
+type AnswerResponse struct {
+	Code          string     `json:"code"`
+	QuestionIndex int        `json:"questionIndex"`
+	Answer        int        `json:"answer"`
+	Correct       bool       `json:"correct"`
+	Score         int        `json:"score"`
+	Status        DuelStatus `json:"status"`
+	Winner        *string    `json:"winner"`
+}
 ```
 
-```kotlin {6,9,12}
-    @PostMapping("/duels/{code}/answers")
-    fun answer(
-        @PathVariable("code") code: String,
-        @RequestBody request: AnswerRequest
-    ): AnswerResponse {
-        val outcome = duelService.answer(code, request.playerName, request.questionIndex, request.answer)
-        return AnswerResponse(
-            code = outcome.duel.code,
-            questionIndex = request.questionIndex,
-            answer = request.answer,
-            correct = outcome.correct,
-            score = outcome.duel.score(request.playerName),
-            status = outcome.duel.status,
-            winner = outcome.duel.winner
-        )
-    }
+```go {5,13,18-24}
+func (h *DuelHandler) answer(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	var req AnswerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+		req.PlayerName == "" || req.QuestionIndex == nil || req.Answer == nil {
+		writeError(w, ErrBadBody)
+		return
+	}
+	outcome, err := h.service.Answer(code, req.PlayerName, *req.QuestionIndex, *req.Answer)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, AnswerResponse{
+		Code:          outcome.Duel.Code,
+		QuestionIndex: *req.QuestionIndex,
+		Answer:        *req.Answer,
+		Correct:       outcome.Correct,
+		Score:         outcome.Duel.Score(req.PlayerName),
+		Status:        outcome.Duel.Status,
+		Winner:        outcome.Duel.Winner,
+	})
+}
 ```
 
-And `DuelResponse` gets `val scores: Map<String, Int>`, filled in `toResponse()`:
+And `DuelResponse` gets `Scores map[string]int` (`json:"scores"`), filled in `toDuelResponse(d *Duel)`:
 
-```kotlin
-    scores = answers.keys.associateWith { score(it) }
+```go
+	scores := make(map[string]int, len(d.Answers))
+	for player := range d.Answers {
+		scores[player] = d.Score(player)
+	}
 ```
 
-`associateWith` turns the names into a map from name to score: `{"Sita":5,"Hari":4}`.
+That produces `{"Sita":5,"Hari":4}` in JSON.
 
 **Commit:** `feat: answer each question in order, higher score wins`
 
@@ -439,12 +573,12 @@ Sita answers questions 1 to 4, all right; the last one ends the duel
 409 {"error":"DUEL_NOT_PLAYING","message":"Duel UZUH is FINISHED, so it takes no answers"}
 ```
 
-Look at (2). The phone sent the **same request twice** and the second got 409, so Sita's score stayed 1. Without `questionIndex`, the server would have recorded 60 as her answer to question 1 instead. Phones resend requests when the network is slow; Lesson 21 is about exactly that.
+Look at (2). The client sent the **same request twice** and the second got 409, so Sita's score stayed 1. Without `questionIndex`, the server would have recorded 60 as her answer to question 1 instead. Browsers and phones resend requests when the network is slow; Lesson 21 is about exactly that.
 
-Look at the `GET` in the middle, too: Hari finished, and the duel is still PLAYING, waiting for Sita. If Sita never answers, it waits **forever**. Only a clock fixes that, in Lesson 18.
+Look at the `GET` in the middle, too: Hari finished, and the duel is still `PLAYING`, waiting for Sita. If Sita never answers, it waits **forever**. Only a clock fixes that, in Lesson 18.
 
 <Aside type="note" title="The thing to remember">
-A **seed** is the starting number of a pseudo-random algorithm: the same seed gives the same sequence. A duel stores one `seed`, and `questionsFor(seed)` rebuilds the same questions whenever they're needed, for both players, and again from a log line. Derived things (questions, answers, scores) aren't stored, so they can't drift. The seed is as secret as the answers, so the phone gets only question **text**. Each answer names its `questionIndex`, and the server accepts only the question that player is on.
+A **seed** is the starting number of a pseudo-random algorithm: the same seed in `rand.New(rand.NewPCG(seed, 0))` always gives the same sequence. A duel stores one `Seed` (`uint64`), and `QuestionsFor(seed)` rebuilds the same questions whenever they're needed, for both players, and again from a log line. Derived things (questions, answers, scores) aren't stored, so they can't drift. The seed is as secret as the answers, so the React client gets only question **text**. Each answer names its `questionIndex`, and the server accepts only the question that player is on.
 </Aside>
 
 ## Check yourself
@@ -458,49 +592,55 @@ A **seed** is the starting number of a pseudo-random algorithm: the same seed gi
   ]}
   answer={1}
 >
-The questions depend only on the seed. Same seed, same questions. With `Random.nextLong()` choosing from about 18 quintillion values, it practically never happens, and nothing breaks if it does.
+The questions depend only on the seed. Same seed, same questions. With `rand.Uint64()` choosing from about 18 quintillion values, it practically never happens, and nothing breaks if it does.
 </Quiz>
 
 <Quiz
-  question="Why doesn't the server send the seed to the phone?"
+  question="Why doesn't the server send the seed to the React app?"
   options={[
     'The seed reveals every answer',
-    'Phones cannot run Kotlin Random',
-    'A Long cannot become JSON',
+    'Browsers cannot run PCG math',
+    'A uint64 cannot become JSON',
   ]}
   answer={0}
 >
-Whoever has the seed can run `questionsFor` and compute every `answer`. The phone can store and send a `Long` just fine; the problem is what it gives away.
+Whoever has the seed can compute every `answer`. The browser could inspect a number just fine; the problem is what it gives away.
 </Quiz>
 
 <Quiz
   question="Sita resends her answer to question 0. What stops a double score?"
   options={[
-    'Spring ignores repeated requests by default',
-    'The phone remembers which it sent',
+    'net/http ignores repeated requests by default',
+    'React remembers which it sent',
     'The questionIndex no longer matches hers',
   ]}
   answer={2}
 >
-After her first answer, Sita is on question 1. The repeat says `questionIndex: 0`, so the service answers 409 `WRONG_QUESTION` and records nothing. Spring knows nothing about your game, and the server can't trust the phone's memory.
+After her first answer, Sita is on question 1. The repeat says `questionIndex: 0`, so `Duel.Answer` returns 409 `WRONG_QUESTION` and records nothing. `net/http` knows nothing about your game, and the server can't trust the client's memory.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l17-repeats" prompt="Duel HKVP asked 8 × 11 twice. Change questionsFor so a duel never repeats a question, and keep it repeatable: the same seed must still give the same five questions. Hint: keep drawing questions from the same Random until you have five different ones." revealLabel="Check">
-`generateSequence { … }` makes an endless sequence of questions from the same `random`. `distinct()` skips any question already seen (a `data class` compares by `a` and `b`), and `take(5)` stops after five:
+<Think id="maths-l17-repeats" prompt="Duel HKVP asked 8 × 11 twice. Change QuestionsFor so a duel never repeats a question, and keep it repeatable: the same seed must still give the same five questions. Hint: keep drawing questions from the same rng until you have five different ones." revealLabel="Check">
+Because `Question` only holds two `int` fields, it is **comparable** in Go—so it can be a key in `map[Question]bool` directly! Keep drawing from `rng` until `len(questions) == QuestionsPerDuel`:
 
-```kotlin
-fun questionsFor(seed: Long): List<Question> {
-    val random = Random(seed)
-    return generateSequence { Question(a = random.nextInt(2, 13), b = random.nextInt(2, 13)) }
-        .distinct()
-        .take(QUESTIONS_PER_DUEL)
-        .toList()
+```go
+func QuestionsFor(seed uint64) []Question {
+	rng := rand.New(rand.NewPCG(seed, 0))
+	questions := make([]Question, 0, QuestionsPerDuel)
+	seen := make(map[Question]bool, QuestionsPerDuel)
+	for len(questions) < QuestionsPerDuel {
+		q := Question{A: rng.IntN(11) + 2, B: rng.IntN(11) + 2}
+		if !seen[q] {
+			seen[q] = true
+			questions = append(questions, q)
+		}
+	}
+	return questions
 }
 ```
 
-It's still repeatable, because the same seed draws the same questions in the same order, so it skips the same ones. I searched seeds 1 to 10,000 for repeats: 786 of them (about 8%) had one. Seed 2, before and after, run twice:
+It's still repeatable, because the same seed draws the same questions in the same order, so it skips the same ones. I searched seeds 1 to 10,000 for repeats: around 8% had one. Seed 2, before and after, run twice:
 
 ```text
 seed 2, before: [7 × 11, 9 × 4, 9 × 4, 4 × 3, 11 × 11]
@@ -511,15 +651,15 @@ seed 2, again:  [7 × 11, 9 × 4, 4 × 3, 11 × 11, 6 × 7]
 Notice that the change gives some old seeds different questions. That's fine while duels live only in memory: after a deploy, no old duel is left. `8 × 11` and `11 × 8` still both count as different; making them the same is up to you.
 </Think>
 
-<Think id="maths-l17-teachback" prompt="Explain to another Android developer, in 3–4 sentences: what a seed is, why a duel stores a seed instead of its questions, and why the phone gets question text but never the seed." revealLabel="Compare with a model answer">
-`Random` is an algorithm, and the seed is its starting number: `Random(seed)` with the same seed always produces the same sequence. So a duel stores one `Long`, and `questionsFor(seed)` rebuilds the same five questions every time anyone asks, for both players, and later from the seed in the log. Questions, answers and scores are all derived from the seed and the stored answers, so nothing can get out of step. The phone only gets the question text, because the seed would let it compute every answer, and the server is the source of truth for what's correct.
+<Think id="maths-l17-teachback" prompt="Explain to another React developer, in 3–4 sentences: what a seed is, why a duel stores a seed instead of its questions, and why the React app gets question text but never the seed." revealLabel="Compare with a model answer">
+A pseudo-random generator like Go's `math/rand/v2` PCG is deterministic: starting `rand.New(rand.NewPCG(seed, 0))` with the same `uint64` seed always produces the exact same sequence. So a duel stores one `Seed`, and `QuestionsFor(seed)` rebuilds the same five questions every time either player asks—and later from the seed in the server log. Questions, answers, and scores are all derived from that seed and the stored answers, so nothing can drift out of sync. The React app only receives the question text, because the seed would let anyone compute every answer in the browser, and the server is the source of truth.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Kotlin docs: `Random(seed)`](https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.random/-random.html): the repeatability promise, the "same version" limit, and the thread-safety note (5 min).
-- [Kotlin docs: `zip`](https://kotlinlang.org/docs/collection-transformations.html#zip) and [`associateWith`](https://kotlinlang.org/docs/collection-transformations.html#associate), the two collection functions behind the score.
-- [Kotlin docs: sequences](https://kotlinlang.org/docs/sequences.html), for the exercise.
+- 📖 **Primary:** [Go docs: `math/rand/v2`](https://pkg.go.dev/math/rand/v2): `NewPCG`, `New`, and the note on concurrency safety (5 min).
+- [Go docs: `maps.Clone` and `slices.Clone`](https://pkg.go.dev/maps#Clone), the two standard-library helpers that keep `Duel` transitions pure.
+- [Effective Go: Maps](https://go.dev/doc/effective_go#maps), on using a `map[T]bool` as a set for the exercise.
 
-🙋 Ask me: "is `Random.nextLong()` safe enough for a game, or do I need `SecureRandom`?", "why not let a player answer questions in any order?", "where should the scoring rule live, in `Duel` or in the service?", "how would a tie show on the phone?"
+🙋 Ask me: "is `rand.Uint64()` safe enough for a game, or do I need `crypto/rand`?", "why not let a player answer questions in any order?", "where should the scoring rule live, on `Duel` or in `DuelService`?", "how would a tie show in the React UI?"
 
 **Next:** [Lesson 18: the server's clock](../0018-the-servers-clock/). Hari finished and UZUH waited forever for Sita. A Live Duel lasts 60 seconds, and only the server's clock can say when time's up.

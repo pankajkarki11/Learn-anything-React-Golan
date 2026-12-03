@@ -1,16 +1,16 @@
 ---
 title: 'The flagship: a digital wallet'
-description: An eSewa/Khalti-style wallet backend, built from scratch under its own name.
+description: An eSewa/Khalti-style wallet backend in Go (Golang) with a React admin & client UI, built from scratch under its own name.
 sidebar:
   order: 3
 ---
 
-Inspired by how Nepal's digital wallets work, and built from scratch under our own name and branding. Working name: **TBD**.
+Inspired by how Nepal's digital wallets work, and built from scratch in **Go (Golang) + React** under our own name and branding. Working name: **TBD**.
 
 ```text
-                    ┌──────────────────── Wallet backend (Spring Boot modular monolith) ────────────────────┐
- HTTP client ──────▶│ Identity & KYC │ Ledger │ Payments │ Merchants │ Billpay │ Notify │ Back-office        │
- (Bruno / app)      └──────┬─────────────┬───────────────┬──────────────┬─────────────────────────────────────┘
+                    ┌────────────────────── Wallet backend (Go modular monolith) ─────────────────────────┐
+  React client ────▶│ Identity & KYC │ Ledger │ Payments │ Merchants │ Billpay │ Notify │ Back-office     │
+  (fetch / WS)      └──────┬─────────────┬───────────────┬──────────────┬─────────────────────────────────┘
                            │             │               │              │
                       PostgreSQL       Redis           Kafka        MinIO (KYC docs)
                                                          │
@@ -24,7 +24,7 @@ Inspired by how Nepal's digital wallets work, and built from scratch under our o
 
 ```mermaid
 flowchart TB
-  subgraph Wallet["Wallet backend (modular monolith)"]
+  subgraph Wallet["Wallet backend (Go modular monolith)"]
     ID[Identity & KYC] --> PAY[Payments]
     PAY --> LED[(Ledger<br/>double-entry)]
     MER[Merchants] --> PAY
@@ -55,4 +55,4 @@ flowchart TB
 | Back-office: reconciliation, account freeze, audit | Settlement, admin authorization, audit trails |
 
 ## After session 100
-A **Compose Multiplatform** client (Android + iOS) for this wallet, built on top of the API you designed.
+A full **React** web & PWA client (plus back-office dashboard) for this wallet, built on top of the Go API you designed and embedded or served via Caddy.

@@ -1,8 +1,8 @@
 ---
-title: '12 · Controllers and DTOs: JSON in, JSON out'
-description: The first real game endpoint. The phone posts {"answer":56} to /duels/K7QM/answers. A Kotlin data class receives it, another one answers it, and Spring turns both into JSON. Then you send it broken JSON six ways and watch what Spring does.
+title: '12 · Handlers and DTOs: JSON in, JSON out'
+description: The first real game endpoint. The React app posts {"answer":56} to /duels/K7QM/answers. A Go struct receives it, another one answers it, and encoding/json turns both into JSON. Then you send it broken JSON six ways and watch what happens.
 sidebar:
-  label: '12 · Controllers & DTOs'
+  label: '12 · Handlers & DTOs'
   order: 12
 ---
 
@@ -11,176 +11,236 @@ import Think from '../../../components/Think.astro';
 import ByteStrip from '../../../components/ByteStrip.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="4 steps · ≈45 min · in your Spring app">
-**Step 1:** return JSON. **Step 2:** read the duel code from the path. **Step 3:** read JSON into a data class. **Step 4:** break it six ways. Win: `POST /duels/K7QM/answers` with `{"answer":56}` answers `{"code":"K7QM","answer":56,"correct":true}`, and you know what Spring does with every bad input before your code even runs.
+<Aside type="tip" title="4 steps · ≈45 min · in your Go net/http app">
+**Step 1:** return JSON. **Step 2:** read the duel code from the path with `r.PathValue`. **Step 3:** decode JSON into a Go struct. **Step 4:** break it six ways. Win: `POST /duels/K7QM/answers` with `{"answer":56}` answers `{"code":"K7QM","answer":56,"correct":true}`, and you know every edge case of Go's `encoding/json`.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l12-recall-1" prompt="In lesson 11, curl -d hello came back as Received: hello=. Which header caused that, and what value fixed it?" revealLabel="Check">
-`Content-Type`. `curl -d` sends `application/x-www-form-urlencoded`, so Spring read the body as a form. `-H 'Content-Type: text/plain'` fixed it. Spring believes `Content-Type`, and today that matters a lot.
+<Think id="maths-l12-recall-1" prompt="In lesson 11, curl -d hello sent a specific Content-Type header automatically. Which header value does curl -d send, and what header value should JSON requests send instead?" revealLabel="Check">
+`curl -d` sends `Content-Type: application/x-www-form-urlencoded`. JSON requests must send `Content-Type: application/json` (lesson 6) so the server knows how to read the bytes.
 </Think>
 
-<Think id="maths-l12-recall-2" prompt="In lesson 11, what did Spring do for you that your hand-made server did with if (requestLine.target == &quot;/health&quot;)?" revealLabel="Check">
-**Routing.** `@GetMapping("/health")` tells Spring "GET + /health → this function". Spring's DispatcherServlet builds the table and also answers 404 and 405 by itself.
+<Think id="maths-l12-recall-2" prompt="In lesson 11, what did http.ServeMux do for you that your hand-made server did with if requestLine.Target == &quot;/health&quot;?" revealLabel="Check">
+**Routing.** `http.HandleFunc("GET /health", ...)` tells `ServeMux` "GET + /health → this handler". `ServeMux` matches method + path and answers 404 and 405 by itself.
 </Think>
 
-## The idea: a DTO is the JSON's shape, as a data class
+## The idea: a DTO is the JSON's shape, as a Go struct
 
-You've written these on the **phone** side for years. A Retrofit call like this:
+You've written JSON shapes on the **React** side with `fetch`:
 
-```kotlin
-// Android
-data class AnswerBody(val answer: Int)
-data class AnswerResult(val code: String, val answer: Int, val correct: Boolean)
+```ts
+// React (browser)
+type AnswerBody = { answer: number };
+type AnswerResult = { code: string; answer: number; correct: boolean };
 
-@POST("duels/{code}/answers")
-suspend fun answer(@Path("code") code: String, @Body body: AnswerBody): AnswerResult
+const res = await fetch(`/duels/${code}/answers`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ answer: 56 } satisfies AnswerBody),
+});
+const result: AnswerResult = await res.json();
 ```
 
-Moshi (or Gson, or kotlinx.serialization) turns `AnswerBody(56)` into the bytes `{"answer":56}`, and turns the reply's bytes back into an `AnswerResult`. Those data classes are **DTOs**, *data transfer objects*: classes whose only job is to match the shape of what travels over the wire.
+`JSON.stringify({ answer: 56 })` turns an object into the bytes `{"answer":56}`, and `res.json()` parses the reply bytes back into an `AnswerResult`. Those request and response shapes are **DTOs**, *data transfer objects*: types whose only job is to match the shape of what travels over the wire.
 
-The server needs **the same thing, mirrored**. Spring uses **Jackson** instead of Moshi, but the job is identical ([Spring Boot: JSON](https://docs.spring.io/spring-boot/reference/features/json.html)):
+The Go server needs **the same thing, mirrored**, using Go's standard `encoding/json` package ([Go docs: `encoding/json`](https://pkg.go.dev/encoding/json)):
 
 ```mermaid
 flowchart LR
-    subgraph phone["📱 phone (you know this side)"]
-      A1["AnswerBody(answer = 56)"] -- "Moshi" --> J1["{&quot;answer&quot;:56}"]
+    subgraph browser["🌐 React (you know this side)"]
+      A1["{ answer: 56 }"] -- "JSON.stringify" --> J1["{&quot;answer&quot;:56}"]
     end
     J1 -- "HTTP request body" --> J2
-    subgraph server["💻 server (today)"]
-      J2["{&quot;answer&quot;:56}"] -- "Jackson" --> A2["AnswerRequest(answer = 56)"]
-      A2 --> F["your function"]
-      F --> R2["AnswerResult(…, correct = true)"]
-      R2 -- "Jackson" --> J3["{&quot;code&quot;:&quot;K7QM&quot;,…}"]
+    subgraph server["💻 Go server (today)"]
+      J2["{&quot;answer&quot;:56}"] -- "json.NewDecoder" --> A2["AnswerRequest{Answer: 56}"]
+      A2 --> F["your handler"]
+      F --> R2["AnswerResult{…, Correct: true}"]
+      R2 -- "json.NewEncoder" --> J3["{&quot;code&quot;:&quot;K7QM&quot;,…}"]
     end
-    J3 -- "HTTP response body" --> phone
+    J3 -- "HTTP response body" --> browser
 ```
 
-Both sides must agree on the JSON, not on the class names. The phone's `AnswerBody` and the server's `AnswerRequest` match because both have one field, `answer`, holding a number.
+Both sides must agree on the JSON, not on the Go or TypeScript type names. React's `AnswerBody` and Go's `AnswerRequest` match because both speak `{"answer": 56}`.
 
 ## Step 1 · Return JSON
 
-Your `QuestionController` returns a `String`. Return a data class instead:
+Your `/question` handler returned plain text. Return a JSON struct instead:
 
-```kotlin
-data class QuestionResponse(val id: Int, val text: String)
+```go
+type QuestionResponse struct {
+	ID   int    `json:"id"`
+	Text string `json:"text"`
+}
 
-@RestController
-class QuestionController {
-    @GetMapping("/question")
-    fun getQuestion(): QuestionResponse {
-        return QuestionResponse(id = 1, text = "7 x 8 = ?")
-    }
+func handleQuestion(w http.ResponseWriter, r *http.Request) {
+	resp := QuestionResponse{ID: 1, Text: "7 x 8 = ?"}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		log.Println("encode error:", err)
+	}
 }
 ```
 
 ```text
 ❯ curl -i localhost:8080/question
-HTTP/1.1 200
+HTTP/1.1 200 OK
 Content-Type: application/json
-Content-Length: 27
+Date: Mon, 16 Nov 2026 09:50:12 GMT
+Content-Length: 28
 
 {"id":1,"text":"7 x 8 = ?"}
 ```
 
-Two things changed without you asking:
-- **The body is JSON.** Field names come from your property names, and values from your values.
-- **`Content-Type: application/json`.** It used to be `text/plain`. Spring picks the converter by the return type: a `String` goes out as text, anything else goes through Jackson as JSON, labelled so the client knows how to read it (lesson 6). `Content-Length: 27` is still counted from the bytes.
+Three Go details to notice:
+
+- **Capitalized field names (`ID`, `Text`).** In Go, a field starting with an uppercase letter is *exported* (visible outside your package). `encoding/json` sits in another package, so it skips lowercase fields completely!
+- **Struct tags (`` `json:"id"` ``).** Without tags, Go would write `{"ID":1,"Text":"7 x 8 = ?"}`. The struct tag tells `encoding/json` the exact lowercase JSON key to use on the wire.
+- **`w.Header().Set("Content-Type", "application/json")` comes *before* `Encode`.** Once `Encode` writes the first byte of the body, `net/http` has already sent the headers and status line, so setting a header afterwards does nothing. (`Encode` also adds a trailing `\n`, making `Content-Length: 28`.)
 
 **Commit:** `feat: return the question as JSON`
 
 ## Step 2 · Read the duel code from the path
 
-Every duel has a code, like `K7QM`, and the code is part of the **target**: `/duels/K7QM/answers`. One mapping has to match *every* code. You write the changing part in braces:
+Every duel has a code, like `K7QM`, and the code is part of the **target**: `/duels/K7QM/answers`. One route pattern has to match *every* code. In Go 1.22+'s `http.ServeMux`, you write the changing part in braces:
 
-```kotlin
-@PostMapping("/duels/{code}/answers")
-fun answer(@PathVariable code: String, /* … */)
+```go
+mux.HandleFunc("POST /duels/{code}/answers", handleAnswer)
 ```
 
-- **`{code}`** in the pattern matches one path segment: `K7QM`, `ZZZZ`, anything up to the next `/` ([Spring docs: URI patterns](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html#mvc-ann-requestmapping-uri-templates)).
-- **`@PathVariable code: String`** hands you that segment, with the parameter name matching the name in braces.
+Inside `handleAnswer`:
 
-In your hand-made router, this would have been `target.startsWith("/duels/") && target.endsWith("/answers")`, plus cutting the code out of the middle. It's the same `{code}` as Retrofit's `@Path("code")`, on the other side of the wire.
-
-## Step 3 · Read JSON into a data class
-
-<Think id="maths-l12-design" prompt="Before the code: the phone sends {&quot;answer&quot;:56}. Write the Kotlin data class the server should receive it into. Then write the one the server answers with, containing the duel code, the answer, and whether it was correct." revealLabel="Check">
-```kotlin
-data class AnswerRequest(val answer: Int)
-data class AnswerResult(val code: String, val answer: Int, val correct: Boolean)
+```go
+code := r.PathValue("code")
 ```
-One DTO for each direction. The property names *are* the JSON field names.
+
+- **`{code}`** in the pattern matches one path segment: `K7QM`, `ZZZZ`, anything up to the next `/` ([Go docs: `Request.PathValue`](https://pkg.go.dev/net/http#Request.PathValue)).
+- **`r.PathValue("code")`** hands you that segment as a `string`.
+
+In your hand-made router, this would have been checking `strings.HasPrefix(target, "/duels/") && strings.HasSuffix(target, "/answers")` and slicing out the middle.
+
+## Step 3 · Read JSON into a struct
+
+<Think id="maths-l12-design" prompt="Before the code: the browser sends {&quot;answer&quot;:56}. Write the Go struct the server should decode it into. Then write the struct the server answers with, containing the duel code, the answer, and whether it was correct." revealLabel="Check">
+```go
+type AnswerRequest struct {
+	Answer int `json:"answer"`
+}
+
+type AnswerResult struct {
+	Code    string `json:"code"`
+	Answer  int    `json:"answer"`
+	Correct bool   `json:"correct"`
+}
+```
+One DTO struct for each direction, with exported fields and `json:"..."` tags.
 </Think>
 
-Create `DuelController.kt`:
+Create `app/duel_handler.go` (in `package main`, right next to `main.go`) and register it in `main()`:
 
-```kotlin
-package dev.hari.maths
+```go
+package main
 
-import org.springframework.web.bind.annotation.PathVariable
-import org.springframework.web.bind.annotation.PostMapping
-import org.springframework.web.bind.annotation.RequestBody
-import org.springframework.web.bind.annotation.RestController
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"strings"
+)
 
-// What the phone sends: {"answer":56}
-data class AnswerRequest(val answer: Int)
+// What the browser sends: {"answer":56}
+type AnswerRequest struct {
+	Answer int `json:"answer"`
+}
 
 // What the server sends back
-data class AnswerResult(val code: String, val answer: Int, val correct: Boolean)
+type AnswerResult struct {
+	Code    string `json:"code"`
+	Answer  int    `json:"answer"`
+	Correct bool   `json:"correct"`
+}
 
-@RestController
-class DuelController {
+func handleAnswer(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
 
-    @PostMapping("/duels/{code}/answers")
-    fun answer(@PathVariable code: String, @RequestBody request: AnswerRequest): AnswerResult {
-        println("[${Thread.currentThread().name}] duel=$code request=$request")
-        return AnswerResult(code = code, answer = request.answer, correct = request.answer == 56)
-    }
+	code := r.PathValue("code")
+
+	var req AnswerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		log.Printf("[%s] bad body: %v", r.RemoteAddr, err)
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+
+	log.Printf("[%s] duel=%s request=%+v", r.RemoteAddr, code, req)
+
+	result := AnswerResult{
+		Code:    code,
+		Answer:  req.Answer,
+		Correct: req.Answer == 56,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(result); err != nil {
+		log.Println("encode error:", err)
+	}
 }
 ```
 
-**`@RequestBody request: AnswerRequest`** is your lesson-8 `readRequestBody`, *plus* parsing JSON, *plus* building the object ([Spring docs: `@RequestBody`](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/requestbody.html)). Here's what arrives, and who handles which part:
+And in `app/main.go`, create an explicit `mux := http.NewServeMux()` and pass it to `http.ListenAndServe(":8080", mux)`:
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /health", handleHealth)
+mux.HandleFunc("POST /health", handleHealthPost)
+mux.HandleFunc("GET /question", handleQuestion)
+mux.HandleFunc("POST /duels/{code}/answers", handleAnswer)
+
+log.Println("Listening on port 8080")
+log.Fatal(http.ListenAndServe(":8080", mux))
+```
+
+Here's what arrives, and who handles which part:
 
 <ByteStrip
   segments={[
-    { label: 'request line → @PostMapping + {code}', text: 'POST /duels/K7QM/answers HTTP/1.1\r\n', tone: 'line' },
-    { label: 'header → picks Jackson', text: 'Content-Type: application/json\r\n', tone: 'head' },
+    { label: 'request line → ServeMux + PathValue', text: 'POST /duels/K7QM/answers HTTP/1.1\r\n', tone: 'line' },
+    { label: 'header → checked by handler', text: 'Content-Type: application/json\r\n', tone: 'head' },
     { label: 'header → how many bytes', text: 'Content-Length: 13\r\n', tone: 'head' },
     { label: 'empty line', text: '\r\n', tone: 'gap' },
-    { label: 'body → AnswerRequest(answer=56)', text: '{"answer":56}', tone: 'body' },
+    { label: 'body → AnswerRequest{Answer: 56}', text: '{"answer":56}', tone: 'body' },
   ]}
-  caption="Tomcat reads exactly 13 body bytes. Content-Type tells Spring to hand them to Jackson. Jackson builds the data class through its constructor."
+  caption="net/http reads exactly 13 body bytes into r.Body. Our handler checks Content-Type, then json.NewDecoder populates AnswerRequest."
 />
 
 ```mermaid
 sequenceDiagram
-    participant P as phone / curl
-    participant T as Tomcat
-    participant S as Spring MVC
-    participant J as Jackson
-    participant Y as your answer()
-    P->>T: POST /duels/K7QM/answers + 13 bytes
-    T->>S: parsed request
-    S->>S: route: POST + /duels/{code}/answers, code = "K7QM"
-    S->>J: Content-Type is JSON → read the body
-    J-->>S: AnswerRequest(answer=56)
-    S->>Y: answer("K7QM", AnswerRequest(56))
-    Y-->>S: AnswerResult("K7QM", 56, true)
-    S->>J: write it as JSON
-    J-->>T: {"code":"K7QM","answer":56,"correct":true}
-    T-->>P: 200 · application/json · Content-Length: 42
+    participant P as React / curl
+    participant N as net/http + ServeMux
+    participant H as handleAnswer()
+    participant J as encoding/json
+    P->>N: POST /duels/K7QM/answers + 13 bytes
+    N->>N: route: POST + /duels/{code}/answers, code = "K7QM"
+    N->>H: call handleAnswer(w, r)
+    H->>H: check Content-Type: application/json
+    H->>J: json.NewDecoder(r.Body).Decode(&req)
+    J-->>H: AnswerRequest{Answer: 56}
+    H->>H: compute Correct = (req.Answer == 56)
+    H->>J: json.NewEncoder(w).Encode(AnswerResult{…})
+    J-->>P: 200 · application/json · {"code":"K7QM","answer":56,"correct":true}
 ```
 
-Run it:
+Run it (`go run .`):
 
 ```text
 ❯ curl -i -X POST localhost:8080/duels/K7QM/answers \
     -H 'Content-Type: application/json' -d '{"answer":56}'
-HTTP/1.1 200
+HTTP/1.1 200 OK
 Content-Type: application/json
-Content-Length: 42
+Content-Length: 43
 
 {"code":"K7QM","answer":56,"correct":true}
 
@@ -192,108 +252,138 @@ Content-Length: 42
 And your log:
 
 ```text
-[http-nio-8080-exec-9] duel=K7QM request=AnswerRequest(answer=56)
-[http-nio-8080-exec-1] duel=K7QM request=AnswerRequest(answer=65)
+2026/11/16 09:52:10 [[::1]:50901] duel=K7QM request={Answer:56}
+2026/11/16 09:52:14 [[::1]:50902] duel=K7QM request={Answer:65}
 ```
 
-`correct = request.answer == 56` is lesson 1's source of truth, in Spring: the server compares the answer against **its own** value. The phone only ever sends a number. It never gets a say in `correct`.
+`Correct: req.Answer == 56` is lesson 1's source of truth, in Go: the server compares the answer against **its own** value. The browser only ever sends a number. It never gets a say in `correct`.
 
-**Commit:** `feat: POST /duels/{code}/answers with JSON DTOs`
+**Commit:** `feat: POST /duels/{code}/answers with JSON structs`
 
 ## Step 4 · Break it six ways
 
-A phone, a bug, or a cheater can send anything. Before you look at the answers, predict what Spring does with each of these. Every one was sent with `-H 'Content-Type: application/json'` unless it says otherwise.
+A browser, a bug, or a cheater can send anything. Before you look at the answers, predict what your Go handler does with each of these. Every one was sent with `-H 'Content-Type: application/json'` unless it says otherwise.
 
 <Think id="maths-l12-break" prompt="Predict the status code for each: (a) {&quot;answer&quot;:&quot;fifty-six&quot;} (b) {} (c) {&quot;answer&quot;:56 (missing the closing brace) (d) {&quot;answer&quot;:56} with no Content-Type header (e) {&quot;answer&quot;:56,&quot;cheat&quot;:true} (f) {&quot;answer&quot;:&quot;56&quot;}" />
 
-What I got (with the WARN line Spring logged for each failure):
+What happened (and what your log printed):
 
-| Sent | Status | Spring's log says |
+| Sent | Status | What `encoding/json` / your handler did |
 |---|---|---|
-| (a) `{"answer":"fifty-six"}` | **400** | `Cannot deserialize value of type 'int' from String "fifty-six"` |
-| (b) `{}` | **400** | `Missing required creator property 'answer'` |
-| (c) `{"answer":56` | **400** | `Unexpected end-of-input: expected close marker for Object` |
-| (d) no `Content-Type` | **415** | `Content-Type 'application/x-www-form-urlencoded' is not supported` |
+| (a) `{"answer":"fifty-six"}` | **400** | `json: cannot unmarshal string into Go struct field AnswerRequest.answer of type int` |
+| (b) `{}` | **200** | (nothing: `Answer` stayed Go's zero value `0` → `{"answer":0,"correct":false}`!) |
+| (c) `{"answer":56` | **400** | `unexpected EOF` |
+| (d) no `Content-Type` | **415** | `Content-Type` was `application/x-www-form-urlencoded`, rejected by our header check |
 | (e) `{"answer":56,"cheat":true}` | **200** | (nothing: `cheat` was ignored) |
-| (f) `{"answer":"56"}` | **200** | (nothing: `"56"` was converted to the number 56) |
+| (f) `{"answer":"56"}` | **400** | `json: cannot unmarshal string into Go struct field AnswerRequest.answer of type int` |
 
-What each one teaches:
+Every single row teaches something crucial about Go:
 
-- **(a), (b) and (c) are the client's fault**, so they're a **400**, the status you'd pick yourself (lesson 6). And look at your log: there's **no `duel=` line** for them. Spring rejected the request *before calling your function*. You never see an `AnswerRequest` that didn't parse.
-- **(b) is Kotlin null safety at work.** `val answer: Int` can't be null, and there's no default, so Jackson can't build the object without it. Jackson's Kotlin module reads your constructor ([jackson-module-kotlin](https://github.com/FasterXML/jackson-module-kotlin)). If `answer` were optional, you'd write `val answer: Int? = null`, and that's a decision you make in the DTO.
-- **(d) is 415 Unsupported Media Type** ([MDN: 415](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/415)): "I can't read bytes labelled like *that*". The response even carries `Accept: application/json, application/*+json`, listing what it can read. That's lesson 6's `Content-Type`, now enforced.
-- **(e): unknown fields are ignored.** A modified app can send `"cheat":true` or `"correct":true`, and it changes nothing, because your DTO has no such property. The DTO is a filter: only fields you declared get in.
-- **(f): Jackson is lenient about numbers in strings.** `"56"` became `56`. Worth knowing, because it's the kind of surprise that shows up in a bug report.
+- **(a), (c) and (f) are the client's fault**, so `Decode` returns an error and we answer **400 Bad Request**. And look at your log: there's **no `duel=` line** for them. Your handler returned before running any game logic.
+- **(f) is strict in Go.** Unlike some JSON libraries that silently turn `"56"` into `56`, Go's `encoding/json` refuses: a string is not a JSON number.
+- **(b) is Go's zero-value trap!** In Go, every struct field starts at its zero value (`0` for `int`, `""` for `string`, `false` for `bool`). When `{}` arrives, `"answer"` isn't in the JSON, so `Decode` leaves `req.Answer` as `0` and returns `err == nil`! If the player meant to skip or sent `{}` by bug, your server thinks they answered `0`.
+  - **The Go fix:** make optional/required-checked fields a pointer (`*int`):
+    ```go
+    type AnswerRequest struct {
+        Answer *int `json:"answer"`
+    }
+    ```
+    Then `{}` leaves `req.Answer == nil`, and `if req.Answer == nil { http.Error(..., http.StatusBadRequest); return }` rejects `{}` with **400** while still accepting `{"answer": 0}`! Update `AnswerRequest` to use `*int` and verify `{}` now returns `400`.
+- **(d) is 415 Unsupported Media Type** ([MDN: 415](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/415)): "I can't read bytes labelled like *that*". That's lesson 6's `Content-Type`, now enforced by your handler.
+- **(e): unknown fields are ignored by default.** A modified client can send `"cheat":true` or `"correct":true`, and it changes nothing, because `AnswerRequest` has no such field. The struct is a filter: only declared fields get in. (If you ever *want* unknown fields to fail with 400, call `dec.DisallowUnknownFields()` before `dec.Decode`.)
 
-The error bodies are Spring's default: `{"timestamp":…,"status":400,"error":"Bad Request","path":…}`. They're honest but not very helpful to a phone. Lesson 13 replaces them with errors *you* design.
+Right now our error bodies are plain text from `http.Error` (`invalid JSON body`). That's honest, but not structured JSON that React can switch on. Lesson 13 replaces them with errors *you* design.
 
 <Aside type="note" title="The thing to remember">
-A **DTO** is a data class shaped like the JSON on the wire, one for each direction. `@PathVariable` takes a piece of the path (`{code}`). `@RequestBody` turns the body into your DTO through Jackson, and returning a DTO turns it into JSON. When the body can't become your DTO, Spring answers **400** (or **415** for the wrong `Content-Type`) **before your function runs**.
+A **DTO** is a Go struct with exported fields and `json:"..."` tags shaped like the JSON on the wire, one for each direction. `r.PathValue("code")` reads `{code}` from the route. `json.NewDecoder(r.Body).Decode(&req)` parses the body, and `json.NewEncoder(w).Encode(res)` writes JSON back after setting `Content-Type: application/json`. Use a pointer (`*int`) when you need to tell "missing field" (`nil`) apart from `0`.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question={'A modified app sends {"answer":65,"correct":true}. What does the server answer?'}
+  question={'A modified client sends {"answer":65,"correct":true}. What does the server answer?'}
   options={[
-    'true, because the app said',
+    'true, because the client said so',
     'false, from its own check',
     '400, an unexpected field arrived',
   ]}
   answer={1}
 >
-`AnswerRequest` has no `correct` property, so Jackson ignores it. Your function computes `correct` from `answer == 56`: the source of truth.
+`AnswerRequest` has no `Correct` field, so `encoding/json` ignores `"correct":true` by default. Your handler computes `Correct` from `*req.Answer == 56`: the source of truth.
 </Quiz>
 
 <Quiz
-  question="The phone forgets the Content-Type header. Which status comes back, and why?"
+  question="The browser forgets the Content-Type header when calling curl -d / fetch. Which status does our handler return?"
   options={[
     '400, because the JSON is broken',
-    '500, because Jackson crashed on it',
-    '415, the body type is unsupported',
+    '500, because Decode panicked',
+    '415, Unsupported Media Type',
   ]}
   answer={2}
 >
-Without `Content-Type: application/json`, Spring won't hand the body to Jackson. It answers 415 with an `Accept` header listing what it can read.
+Our `Content-Type` check sees the header isn't `application/json` and immediately answers `415 Unsupported Media Type` before decoding the body.
 </Quiz>
 
 <Quiz
-  question="Your log has no duel= line for the {} request. What does that tell you?"
+  question="Why did {} silently decode into Answer: 0 before we switched Answer to *int?"
   options={[
-    'Spring rejected it before calling you',
-    'The println output was lost somewhere',
-    'The request never reached the server',
+    'Go sets missing int fields to their zero value (0) and returns no error',
+    'curl automatically injects 0 into empty JSON objects',
+    'encoding/json always rejects {}, unless you pass a pointer',
   ]}
   answer={0}
 >
-The request arrived. Spring got a 400 back from Jackson trying to build `AnswerRequest`, and never called your function. Spring's own WARN line explains why.
+In Go, an `int` cannot be `nil`—its zero value is `0`. `Decode` only updates fields present in the JSON, so `{}` leaves `Answer` at `0`. Using `*int` lets you distinguish `nil` (missing) from `0` (explicitly sent).
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l12-create" prompt="Design POST /duels: the phone sends {&quot;playerName&quot;:&quot;Sita&quot;} and the server answers {&quot;code&quot;:&quot;K7QM&quot;,&quot;playerName&quot;:&quot;Sita&quot;}. Write both DTOs and the controller function. (Generate any 4-letter code for now. Storing duels comes in lesson 15.)" revealLabel="Check">
-```kotlin
-data class CreateDuelRequest(val playerName: String)
-data class DuelCreated(val code: String, val playerName: String)
+<Think id="maths-l12-create" prompt="Design POST /duels: the browser sends {&quot;playerName&quot;:&quot;Sita&quot;} and the server answers {&quot;code&quot;:&quot;K7QM&quot;,&quot;playerName&quot;:&quot;Sita&quot;}. Write both Go structs and the handler function. (Generate any 4-letter code for now. Storing duels comes in lesson 15.)" revealLabel="Check">
+```go
+type CreateDuelRequest struct {
+	PlayerName string `json:"playerName"`
+}
 
-@PostMapping("/duels")
-fun create(@RequestBody request: CreateDuelRequest): DuelCreated {
-    val code = (1..4).map { ('A'..'Z').random() }.joinToString("")
-    return DuelCreated(code = code, playerName = request.playerName)
+type DuelCreated struct {
+	Code       string `json:"code"`
+	PlayerName string `json:"playerName"`
+}
+
+func handleCreateDuel(w http.ResponseWriter, r *http.Request) {
+	var req CreateDuelRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.PlayerName) == "" {
+		http.Error(w, "playerName is required", http.StatusBadRequest)
+		return
+	}
+
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	b := make([]byte, 4)
+	for i := range b {
+		b[i] = letters[rand.IntN(len(letters))]
+	}
+
+	resp := DuelCreated{Code: string(b), PlayerName: req.PlayerName}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated) // 201 Created!
+	json.NewEncoder(w).Encode(resp)
 }
 ```
-It returns 200 for now. "Something new was created" deserves **201 Created** (lesson 6), and choosing the status yourself is lesson 13.
+Remember `import "math/rand/v2"` for `rand.IntN`! Choosing status codes like `201 Created` and returning structured JSON errors is what lesson 13 explores in detail.
 </Think>
 
-<Think id="maths-l12-teachback" prompt="Explain to another Android developer, in 3–4 sentences, what a DTO is on the server, how it relates to their Retrofit data classes, and what Spring does when the JSON doesn't fit it." revealLabel="Compare with a model answer">
-A DTO is a data class shaped like the JSON on the wire: the server's mirror of the Retrofit request and response classes on the phone. Spring uses Jackson where Android uses Moshi: `@RequestBody` turns the body bytes into the DTO, and returning a DTO turns it back into JSON with `Content-Type: application/json`. If the JSON can't become the DTO (wrong type, missing non-null field, broken syntax), Spring answers 400 before your function runs. If the `Content-Type` isn't JSON, it answers 415. Unknown fields are ignored, so the DTO acts as a filter.
+<Think id="maths-l12-teachback" prompt="Explain to another React developer, in 3–4 sentences, what a DTO struct is on the Go server, why it needs capitalized fields with json tags, and what encoding/json does with missing or unknown fields." revealLabel="Compare with a model answer">
+A DTO is a Go struct shaped like the JSON on the wire: the server's mirror of the TypeScript request and response types in our React app. Fields must be capitalized so `encoding/json` can access them across packages, and `json:"..."` tags map them to lowercase JSON keys. When decoding, `encoding/json` ignores unknown fields (filtering out things like `"cheat":true`) and leaves missing fields at their Go zero values—so using a pointer like `*int` lets us detect missing required fields (`nil`) and return 400.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Spring docs: `@RequestBody`](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/requestbody.html) and [`@ResponseBody`](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/responsebody.html) (10 min, both short).
-- [Spring docs: URI patterns](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-requestmapping.html#mvc-ann-requestmapping-uri-templates) for `{code}` and friends.
-- [jackson-module-kotlin](https://github.com/FasterXML/jackson-module-kotlin): its README explains why Kotlin data classes just work.
+- 📖 **Primary:** [Go blog: JSON and Go](https://go.dev/blog/json) (10 min). Covers structs, tags, `Decode`, and `Encode`.
+- [Go docs: `encoding/json`](https://pkg.go.dev/encoding/json) — look at `Decoder.DisallowUnknownFields` and `UnmarshalTypeError`.
+- [Go docs: `http.ServeMux` patterns](https://pkg.go.dev/net/http#hdr-Patterns-ServeMux) for `{code}` and `r.PathValue`.
 
-🙋 Ask me: "can a DTO have a default value?", "how do I rename a JSON field?", "should I make unknown fields an error?", "why did `\"56\"` become 56?"
+🙋 Ask me: "why does `json.NewEncoder(w).Encode` add a newline while `json.Marshal` doesn't?", "should I call `DisallowUnknownFields()`?", "what if a body is 50 MB of JSON (hint: `http.MaxBytesReader`)?"
 
-**Next:** [Lesson 13: errors you design](../0013-errors-you-design/). Choose your own status codes (201, 404) and replace Spring's default error body with one the phone can actually use.
+**Next:** [Lesson 13: errors you design](../0013-errors-you-design/). Choose your own status codes (201, 404) and replace plain-text errors with a JSON error shape the React app can act on.

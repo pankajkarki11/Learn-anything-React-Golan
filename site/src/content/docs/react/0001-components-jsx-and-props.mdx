@@ -1,0 +1,290 @@
+---
+title: '1 · Components, JSX and props'
+description: Build UI out of plain JavaScript functions, read JSX without guessing, pass read-only props down a tree, and render lists and conditionals safely.
+sidebar:
+  label: '1 · Components & JSX'
+  order: 1
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈30 min">
+**component function** → **JSX** → **props** → **lists & conditionals**. Win: you'll trace how a `ScoreBoard` and `QuestionCard` turn plain JavaScript data into HTML, and catch the classic React `key` and `&&` bugs before you even open an editor.
+</Aside>
+
+## The problem: strings of HTML don't scale
+
+Imagine rendering a live Maths Duel screen using raw DOM calls or string templates:
+
+```js
+// Fragile: mixing manual DOM lookups with string concatenation
+document.getElementById('score').innerHTML =
+  '<div class="card"><span>' + player + '</span>: ' + score + '</div>';
+```
+
+Every time `score` changes, you have to hunt down the right DOM node, rebuild its HTML string, worry about escaping user names like `<script>`, and remember which elements already exist.
+
+React flips that around. Instead of *mutating* DOM nodes step by step, you write **functions that describe what the UI should look like right now** for a given piece of data.
+
+## Brick 1 · Component functions
+
+A React **component** is a JavaScript function that returns UI markup. Two rules make it a component instead of an ordinary helper:
+
+1. **Its name starts with a Capital letter** (PascalCase), like `QuestionCard` or `ScoreBoard`. React treats lowercase tags like `<div>` as HTML elements and capitalized tags like `<QuestionCard />` as your components.
+2. **It returns JSX** (or `null` when nothing should appear).
+
+```jsx
+function QuestionBanner() {
+  return <h2>7 × 8 = ?</h2>;
+}
+
+export default function App() {
+  return (
+    <main>
+      <h1>Maths Duel</h1>
+      <QuestionBanner />
+    </main>
+  );
+}
+```
+
+> 📖 **Primary source:** [React docs: Your First Component](https://react.dev/learn/your-first-component) (5 min).
+
+## Brick 2 · JSX (HTML-like syntax inside JavaScript)
+
+`<h2>7 × 8 = ?</h2>` looks like HTML, but it isn't — it's **JSX**, a syntax extension for JavaScript. Before the browser runs your code, a build tool compiles `<h2 className="title">7 × 8</h2>` into a plain JavaScript function call that builds a lightweight description object (a *React element*).
+
+Because JSX lives inside JavaScript, it follows three strict rules:
+
+| Rule | HTML | JSX | Why |
+|---|---|---|---|
+| **One root returned** | any siblings | wrap in one parent or a fragment `<>...</>` | A JS function can only `return` one value |
+| **Close every tag** | `<input>` or `<br>` | `<input />` and `<br />` | JSX parses tags strictly, not loosely like HTML |
+| **camelCase attributes** | `class="card"`, `for="ans"` | `className="card"`, `htmlFor="ans"` | `class` and `for` are reserved words in JavaScript |
+
+And to jump back from JSX into JavaScript — to display a variable or compute an expression — wrap it in curly braces `{ ... }`:
+
+```jsx
+function Greeting() {
+  const player = 'Hari';
+  const score = 4;
+
+  return (
+    <>
+      <h2 className="player">{player.toUpperCase()}</h2>
+      <p>Score: {score + 1}</p>
+    </>
+  );
+}
+```
+
+Notice the empty tag `<>...</>` (a **Fragment**). It satisfies the "return one value" rule without adding an extra `<div>` to the real DOM.
+
+<Aside type="note" title="Curly braces inside attributes vs text">
+Use quotes for string literals (`className="card"`) and curly braces for JS expressions (`value={score}`, `disabled={isFinished}`). Never write `className="{myClass}"` — quotes make it a literal string with curly braces in it!
+</Aside>
+
+> 📖 **Primary source:** [React docs: Writing Markup with JSX](https://react.dev/learn/writing-markup-with-jsx) and [JavaScript in JSX with Curly Braces](https://react.dev/learn/javascript-in-jsx-with-curly-braces).
+
+## Brick 3 · Props (one-way data into a component)
+
+`QuestionBanner` above always showed `7 × 8 = ?`. To make it reusable, pass **props** (short for *properties*) — the arguments to a component function.
+
+React bundles every attribute you write on `<QuestionCard prompt="7 × 8" round={3} />` into **one object** and passes it as the first parameter. Most React code destructures that object right in the parameter list:
+
+```jsx
+function QuestionCard({ prompt, round }) {
+  return (
+    <section className="card">
+      <p>Round {round}</p>
+      <h2>{prompt} = ?</h2>
+    </section>
+  );
+}
+
+function App() {
+  return <QuestionCard prompt="7 × 8" round={3} />;
+}
+```
+
+**Props are strictly read-only.** A child component must *never* write `props.round = 4`. Data flows **one way — top-down** from parent to child. That makes bugs easy to trace: if `<QuestionCard />` shows the wrong text, you know the parent passed the wrong prop.
+
+<Stepper
+  caption="Step through how React passes props from App down to QuestionCard"
+  steps={[
+    {
+      title: '1. Parent evaluates JSX attributes',
+      art: `<App /> runs:\n  <QuestionCard prompt="7 × 8" round={3} />`,
+      note: 'String literals use quotes; numbers and variables use { ... }.',
+    },
+    {
+      title: '2. React packs them into one props object',
+      art: `props = {\n  prompt: "7 × 8",\n  round: 3\n}`,
+      note: 'All attributes become keys on a single plain JS object.',
+    },
+    {
+      title: '3. React calls QuestionCard(props)',
+      art: `function QuestionCard({ prompt, round }) {\n  // prompt === "7 × 8", round === 3\n  return <h2>{prompt} = ?</h2>;\n}`,
+      note: 'Destructuring pulls prompt and round directly out of props.',
+    },
+    {
+      title: '4. Returned elements become real DOM',
+      art: `<section class="card">\n  <p>Round 3</p>\n  <h2>7 × 8 = ?</h2>\n</section>`,
+      note: 'className becomes class in the browser DOM. Props stay untouched.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [React docs: Passing Props to a Component](https://react.dev/learn/passing-props-to-a-component).
+
+## Brick 4 · Lists (`map` + `key`) and conditionals (`? :`, `&&`)
+
+Inside JSX curly braces `{ ... }`, you can put **expressions** (things that produce a value), not statements like `for` or `if`. So React uses two standard JavaScript patterns:
+
+### Rendering a list with `.map()` and `key`
+
+Turn an array of data into an array of JSX elements using `Array.prototype.map`:
+
+```jsx
+function ScoreBoard({ players }) {
+  return (
+    <ul>
+      {players.map((p) => (
+        <li key={p.id}>
+          {p.name}: {p.score}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+Every item returned inside `.map()` needs a **`key` prop** — a string or number that uniquely identifies that item among its siblings (like `p.id`, *not* the array index when items can be reordered, added, or removed). React uses `key` to tell which item moved, changed, or vanished between renders.
+
+### Conditional rendering with `? :` and `&&`
+
+- Use the **ternary operator** `cond ? <A /> : <B />` for either/or branches:
+
+```jsx
+{isFinished ? <WinnerBanner winner={winner} /> : <QuestionCard prompt={prompt} />}
+```
+
+- Use **logical AND** `cond && <A />` when you want something or nothing:
+
+```jsx
+{isConnected && <span className="badge">Live</span>}
+```
+
+<Aside type="caution" title="The && zero trap">
+Never put a number on the left side of `&&`! If `players.length` is `0`, JavaScript evaluates `0 && <ScoreBoard />` to `0`, and React renders the literal character **`0`** onto the page. Write `players.length > 0 && <ScoreBoard />` so the left side is a true boolean.
+</Aside>
+
+> 📖 **Primary source:** [React docs: Rendering Lists](https://react.dev/learn/rendering-lists) and [Conditional Rendering](https://react.dev/learn/conditional-rendering).
+
+## Hands-on: trace before you run
+
+<Steps>
+
+1. **Trace the output.** Read the component below and write down the exact HTML structure it produces (including any subtle bug).
+
+   ```jsx
+   function DuelSummary({ code, scores, unreadAlerts }) {
+     return (
+       <>
+         <header className="duel-head">Duel {code}</header>
+         {unreadAlerts && <p>New alerts!</p>}
+         <ul>
+           {scores.map((entry) => (
+             <li key={entry.player}>
+               {entry.player}: {entry.points}
+             </li>
+           ))}
+         </ul>
+       </>
+     );
+   }
+
+   // Called with:
+   // <DuelSummary
+   //   code="JHVE"
+   //   unreadAlerts={0}
+   //   scores={[{ player: 'Hari', points: 5 }, { player: 'Sita', points: 4 }]}
+   // />
+   ```
+
+   <Think id="react-l1-trace-html" prompt="What exact elements appear in the DOM for that call, and what bug does unreadAlerts={0} cause?" revealLabel="Check">
+   Because `<>...</>` is a Fragment, there is no wrapper `<div>`. The DOM gets:
+   `<header class="duel-head">Duel JHVE</header>`, then the stray text **`0`** (from `0 && <p>New alerts!</p>`!), then `<ul><li>Hari: 5</li><li>Sita: 4</li></ul>`. Fix: `unreadAlerts > 0 && <p>New alerts!</p>`.
+   </Think>
+
+2. **Spot the three JSX errors.** Look at this broken component and list all three things that fail to compile or behave wrong:
+
+   ```jsx
+   function playerBadge(props) {
+     props.name = props.name.trim();
+     return (
+       <div class="badge">
+         <span>{props.name}</span>
+       </div>
+       <small>Ready</small>
+     );
+   }
+   ```
+
+   <Think id="react-l1-spot-bugs" prompt="List all 4 issues in playerBadge above (name, mutation, attribute, roots)." revealLabel="Check">
+   1. Function name `playerBadge` is lowercase — JSX `<playerBadge />` would look for an HTML tag, not your component. Rename to `PlayerBadge`.
+   2. `props.name = ...` mutates read-only props; compute a local `const cleanName = props.name.trim()`.
+   3. `class="badge"` should be `className="badge"`.
+   4. It returns two adjacent root elements (`<div>` and `<small>`) without wrapping them in `<>...</>` or a parent container.
+   </Think>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why must React component names start with a capital letter (e.g. ScoreBoard instead of scoreBoard)?"
+  options={[
+    'JavaScript throws a SyntaxError for lowercase functions',
+    'JSX treats lowercase tags as built-in HTML elements and capitalized tags as components',
+    'Props are only passed to capitalized functions',
+  ]}
+  answer={1}
+>
+JSX compiles `<div />` to a string `'div'` (a DOM element), while `<ScoreBoard />` compiles to a reference to your `ScoreBoard` function.
+</Quiz>
+
+<Quiz
+  question="Why should you avoid using the array index as the key when list items can be reordered or deleted?"
+  options={[
+    'React refuses to render arrays whose key is a number',
+    'Array indices change when items shift, so React matches old state/DOM to the wrong item',
+    'Using item.id makes .map() run faster in JavaScript',
+  ]}
+  answer={1}
+>
+If Sita moves from index 1 to index 0, `key={index}` tricks React into thinking index 0 is still Hari. Using a stable unique ID like `player.id` lets React track each item accurately across renders.
+</Quiz>
+
+<Quiz
+  question="What renders on screen for {count && <Badge count={count} />} when count is 0?"
+  options={[
+    'Nothing renders',
+    'The number 0 renders directly on screen',
+    'React throws a runtime error',
+  ]}
+  answer={1}
+>
+In JavaScript, `0 && anything` evaluates to `0`, and React renders numbers (other than `NaN`) as text. Always use a boolean condition like `count > 0 && ...`.
+</Quiz>
+
+## Your turn
+
+<Think id="react-l1-teachback" prompt="In 3–4 sentences, explain to a friend how a React component works: what it takes in, what it returns, why props are read-only, and what keys do in a list." revealLabel="Compare with a model answer">
+*Model answer:* A React component is a PascalCase JavaScript function that takes a single read-only `props` object as input and returns JSX describing the UI for those inputs. Because props flow strictly top-down and can't be mutated, any parent change cleanly produces fresh UI on the next render. Inside JSX, curly braces `{ ... }` evaluate JavaScript expressions, `.map()` turns data arrays into elements, and a stable `key` lets React track which list item is which when the list changes.
+</Think>
+
+**Next:** [Lesson 2 · State, events and `useState`](../0002-state-and-events-usestate/). Props come from above — next, a component remembers data that changes over time.

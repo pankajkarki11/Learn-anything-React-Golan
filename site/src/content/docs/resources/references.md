@@ -1,6 +1,6 @@
 ---
 title: Reference library
-description: Books, courses, blogs, codebases, and primary sources.
+description: Books, courses, blogs, codebases, and primary sources for Go, React, and backend systems.
 ---
 
 We read **specific sections** when they're needed, never whole books up front. Each session's notes list the exact pages.
@@ -13,23 +13,22 @@ We read **specific sections** when they're needed, never whole books up front. E
 | *Computer Networking: A Top-Down Approach*, Kurose & Ross | 1 (selected) | Networking fundamentals |
 | *Use The Index, Luke!*, Winand (free online) | 2 | Indexing |
 | *PostgreSQL 14 Internals*, Rogov (free PDF) | 2 | MVCC, WAL, locks |
-| *Spring Start Here* & *Spring Security in Action*, Spilcă | 3, 4 | The clearest Spring books |
-| *Kotlin in Action*, 2nd ed. | All | Idiomatic Kotlin |
-| *Unit Testing Principles, Practices, and Patterns*, Khorikov | 3 | What and how to test |
+| *Let's Go* & *Let's Go Further*, Alex Edwards | 3, 4 | Clean, idiomatic Go APIs using `net/http` |
+| *Learning Go*, 2nd ed., Jon Bodner | All | Idiomatic Go types, concurrency, and interfaces |
+| *100 Go Mistakes and How to Avoid Them*, Harsanyi | 3, 6 | Subtle Go slice, mutex, and context traps |
 | *Release It!*, Nygard | 7 | Stability patterns |
 | *Understanding Distributed Systems*, Vitillo | 8 | Concise distributed systems |
 | *Site Reliability Engineering*, Google (free online) | 7 | SLOs, incidents |
 | *System Design Interview* 1 & 2, Alex Xu | 8 | Interview framing |
-| *Zero To Production In Rust*, Palmieri | Inspiration | How to build a real backend properly |
-| *Let's Go Further*, Alex Edwards (Go) | Inspiration | Clean, framework-light API design |
 
-## Video
+## Video & interactive docs
+- **React.dev: Learn React** ([react.dev/learn](https://react.dev/learn)), the official mental model for components, state, and effects
 - **Sriniously, *Backend from First Principles*** ([notes](https://backend-from-first-principle.vercel.app/)), the companion series
 - **Hussein Nasser**: *Fundamentals of Backend Engineering*, *Fundamentals of Database Engineering*
 - **CMU 15-445 Database Systems** (Andy Pavlo)
 - **Martin Kleppmann**: Cambridge *Distributed Systems* lectures
-- **MIT 6.5840 Distributed Systems** (selected, for Raft)
-- **Spring**: spring.io guides, Spring Academy, Josh Long (*Spring Tips*), Dan Vega, Marco Behler, Sébastien Deleuze (Kotlin + Spring)
+- **MIT 6.5840 Distributed Systems** (selected, for Raft & Go concurrency)
+- **Go**: Ardan Labs (Bill Kennedy), Anthony GG, Jon Calhoun (*Gophercises*, *Web Development with Go*)
 - **System design**: ByteByteGo, Arpit Bhayani, Hello Interview
 - **Julia Evans** zines (DNS, HTTP, networking)
 
@@ -41,18 +40,16 @@ We read **specific sections** when they're needed, never whole books up front. E
 - TigerBeetle docs: debits/credits, two-phase transfers
 - Martin Kleppmann: *How to do distributed locking*
 
-## Codebases (any language)
+## Codebases
 | Repo | Lang | Study |
 |---|---|---|
-| Apache Fineract | Java/Spring | Open-source core banking domain |
-| Formance Ledger, Blnk | Go | Ledger design |
+| Formance Ledger, Blnk | Go | Ledger design in Go |
+| Ardan Labs `service` | Go | Production Go service layout |
+| Caddy | Go | Clean `net/http` & graceful shutdown patterns |
+| PocketBase | Go + JS | Single-binary Go + embedded SPA architecture |
 | TigerBeetle | Zig | Financial transactions database |
 | Hyperswitch (Juspay) | Rust | Payment orchestration, idempotency |
-| Kill Bill | Java | Billing & payments |
-| ddd-by-examples/library | Java/Spring | DDD + modular structure |
-| Spring Modulith examples, spring-petclinic-kotlin | Kotlin/Java | Idiomatic Spring |
-| Ardan Labs `service` | Go | Production service layout |
-| Keycloak | Java | Auth server internals |
+| Keycloak | Java | Auth server concepts (used via Docker) |
 
 ## Primary sources
-Spring Boot / Framework / Security / Data reference docs · Kotlin docs · PostgreSQL docs · Redis, Kafka, OpenTelemetry docs · RFC 9110 (HTTP), 9457 (Problem Details), 6749 & 7636 (OAuth2, PKCE), 7519 (JWT), 6238 (TOTP) · OWASP API Security Top 10 & ASVS
+Go docs ([go.dev/doc](https://go.dev/doc/)) & `pkg.go.dev` (`net/http`, `sync`, `encoding/json`, `embed`) · React docs ([react.dev](https://react.dev/)) & Vite docs ([vite.dev](https://vite.dev/)) · PostgreSQL docs · Redis, Kafka, OpenTelemetry docs · RFC 9110 (HTTP), 9457 (Problem Details), 6749 & 7636 (OAuth2, PKCE), 7519 (JWT), 6238 (TOTP) · OWASP API Security Top 10 & ASVS

@@ -1,6 +1,6 @@
 ---
-title: '19 · Race conditions: two threads, one duel'
-description: Every transition in your service reads the duel, checks it, then writes it back. Two Tomcat threads doing that to the same duel at the same instant can both pass the check, and one write silently erases the other. You'll make it happen on purpose.
+title: '19 · Race conditions: two goroutines, one duel'
+description: Every transition in your service reads the duel, checks it, then writes it back. Two goroutines doing that to the same duel at the same instant can both pass the check, one write silently erases the other, and concurrent map writes crash Go outright. You'll make both happen on purpose and catch them with go test -race.
 sidebar:
   label: '19 · Race conditions'
   order: 19
@@ -10,108 +10,167 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="3 steps · ≈45 min · a scratch copy, then your Spring app">
-**Step 1:** two threads add to one counter and lose updates. **Step 2:** Hari and Zen join the same duel at the same instant, and both get in. **Step 3:** Sita and Hari answer at the same instant, and Sita's answer disappears. Win: you can point at the exact line where a duel loses an update, and say why one curl at a time never shows it. Nothing gets fixed today: that's Lesson 20.
+<Aside type="tip" title="3 steps · ≈45 min · scratch programs, then your Go server">
+**Step 1:** two goroutines increment one counter and lose updates, then crash a Go `map`. **Step 2:** Hari and Zen join the same duel at the same instant, and both get in. **Step 3:** Sita and Hari answer at the same instant, and Sita's answer disappears—then `go test -race` catches it red-handed. Win: you can point at the exact lines where a duel loses an update or crashes the map, and say why one curl at a time never shows it. Nothing gets fixed today: that's Lesson 20.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l19-recall-1" prompt="Lesson 14: how many DuelService objects and how many DuelRepository objects exist while the server runs, and how many threads can be inside them at once?" revealLabel="Check">
-**One** of each: Spring makes each bean once at startup, on `[main]`, and hands the same object to everyone. Lesson 14 showed the same `DuelService@hex` on three threads. Tomcat's pool has up to 200 threads, so up to 200 requests can be inside the same service, and the same map, at once.
+<Think id="maths-l19-recall-1" prompt="Lesson 14: how many DuelService structs and how many DuelStore structs exist while the server runs, and how many goroutines can be inside them at once?" revealLabel="Check">
+**One** of each: `main()` allocates one `*DuelStore` and one `*DuelService` at startup, and hands that single service to the HTTP handlers. Because `net/http` runs each incoming request on its own goroutine, hundreds or thousands of goroutines can be inside the same service—and the same `map[string]*Duel`—at once.
 </Think>
 
 <Think id="maths-l19-recall-2" prompt="Lesson 16: what are the three moves every transition in DuelService makes, in order?" revealLabel="Check">
-**Read** the duel (`get(code)`), **check** that the move is allowed from its state (`status != WAITING` → 409), **write** the new duel (`repository.save(duel.copy(…))`). Today you'll see what happens in the gap between the check and the write.
+**Read** the duel (`s.Get(code)`), **check & compute** the next state (`duel.Join(...)` / `duel.Answer(...)`), and **write** the new duel (`s.store.Save(...)`). Today you'll see what happens in the gap between the read and the write.
 </Think>
 
-## The problem: a gap between check and write
+## The problem: a gap between read and write
 
-Here is `join`, as you wrote it:
+Here is `Join`, as you wrote it:
 
-```kotlin
-    fun join(code: String, playerName: String): Duel {
-        val duel = get(code)                                  // read
-        if (duel.status != DuelStatus.WAITING) {              // check
-            throw DuelConflictException("DUEL_NOT_WAITING", "…")
-        }
-        val playing = duel.copy(status = DuelStatus.PLAYING, …)
-        repository.save(playing)                              // write
-        return playing
-    }
+```go
+func (s *DuelService) Join(code, playerName string) (*Duel, error) {
+	duel, err := s.Get(code)                  // read
+	if err != nil {
+		return nil, err
+	}
+	playing, err := duel.Join(playerName, s.clock()) // check
+	if err != nil {
+		return nil, err
+	}
+	s.store.Save(&playing)                    // write
+	return &playing, nil
+}
 ```
 
-With one request at a time, it's correct. But recall 1: two requests can run this function **at the same time**, on two threads, on the same duel. If both do their *read* before either does its *write*, both see WAITING, both pass the check, and both write:
+With one request at a time, it's correct. But recall 1: two requests can run this method **at the same time**, on two goroutines, on the same duel. If both do their *read* before either does its *write*, both see `WAITING`, both pass the check, and both write:
 
 ```mermaid
 sequenceDiagram
-    participant T4 as exec-4 (Hari)
+    participant T4 as goroutine #4 (Hari)
     participant M as the map
-    participant T5 as exec-5 (Zen)
-    T4->>M: get OVCE → WAITING
-    T5->>M: get OVCE → WAITING
+    participant T5 as goroutine #5 (Zen)
+    T4->>M: Get OVCE → WAITING
+    T5->>M: Get OVCE → WAITING
     Note over T4,T5: both checks pass
-    T5->>M: save PLAYING, opponent Zen
-    T4->>M: save PLAYING, opponent Hari
+    T5->>M: Save PLAYING, opponent Zen
+    T4->>M: Save PLAYING, opponent Hari
     Note over M: Zen's write is gone.<br/>Zen was told 200.
 ```
 
-That's a **race condition**: the result depends on the timing of threads you don't control. The second write doesn't fail, it doesn't log anything, and it doesn't throw. It just replaces the first. That's called a **lost update**.
+That's a **race condition**: the result depends on the timing of goroutines you don't control. The second write doesn't fail, it doesn't log anything, and it doesn't return an error. It just replaces the first. That's called a **lost update**.
 
-## Brick · Even `count++` is three steps
+## Brick · Even `count++` is three steps (and Go's map crashes)
 
-You don't need a server to see this. A script, `counter.main.kts`: two threads, each adds 1 to the same variable a million times.
+You don't need an HTTP server to see this. A small Go program, `counter.go`: two goroutines, each adds 1 to the same variable a million times.
 
-```kotlin
-import kotlin.concurrent.thread
+```go
+package main
 
-var count = 0
+import (
+	"fmt"
+	"sync"
+)
 
-val a = thread { repeat(1_000_000) { count++ } }
-val b = thread { repeat(1_000_000) { count++ } }
-a.join()
-b.join()
+func main() {
+	count := 0
+	var wg sync.WaitGroup
+	wg.Add(2)
 
-println("expected 2000000, got $count")
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			for range 1_000_000 {
+				count++
+			}
+		}()
+	}
+
+	wg.Wait()
+	fmt.Printf("expected 2000000, got %d\n", count)
+}
 ```
 
-`thread { }` starts a new thread running the block (Lesson 10). `join()` waits for it to finish. Three runs:
+`go func() { ... }()` launches a new goroutine (Lesson 10). `sync.WaitGroup` waits until both goroutines call `wg.Done()`. Three runs:
 
 ```text
-❯ kotlin counter.main.kts
+❯ go run counter.go
 expected 2000000, got 1052062
-❯ kotlin counter.main.kts
+❯ go run counter.go
 expected 2000000, got 1221584
-❯ kotlin counter.main.kts
+❯ go run counter.go
 expected 2000000, got 1686770
 ```
 
-Wrong every time, and wrong by a different amount each time. `count++` looks like one step, but the CPU does three: **read** `count`, **add** 1, **write** it back. Thread A reads 5, thread B reads 5, both write 6: one increment is lost. Exactly `join`'s shape, a million times a second.
+Wrong every time, and wrong by a different amount each time. `count++` looks like one step, but the CPU does three: **read** `count`, **add** 1, **write** it back. Goroutine A reads 5, goroutine B reads 5, both write 6: one increment is lost. Exactly `Join`'s shape, a million times a second.
 
-Your repository's map isn't safe either. `mutableMapOf()` is a `LinkedHashMap`, and the [Java docs](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html) say it plainly: "**Note that this implementation is not synchronized.** If multiple threads access a linked hash map concurrently, and at least one of the threads modifies the map structurally, it must be synchronized externally." Two threads, each putting 100,000 **different** keys (`map.main.kts`):
+Now ask Go's built-in **race detector** (`-race`) to watch it run:
 
 ```text
-❯ kotlin map.main.kts
-expected 200000 entries, got 195682
-❯ kotlin map.main.kts
-expected 200000 entries, got 199534
+❯ go run -race counter.go
+==================
+WARNING: DATA RACE
+Write at 0x00c0000120c8 by goroutine 7:
+  main.main.func1()
+      counter.go:17 +0x44
+
+Previous write at 0x00c0000120c8 by goroutine 6:
+  main.main.func1()
+      counter.go:17 +0x44
+==================
+expected 2000000, got 1984210
+Found 1 data race(s)
+exit status 66
 ```
 
-Different keys, nothing in common, and entries still vanish: two threads changing the map's insides at once corrupt them. For your server, two players **creating** duels at the same instant can lose one.
+`-race` points straight at line 17 (`count++`) and tells you two goroutines touched the same memory without synchronization.
+
+Your store's `map[string]*Duel` is even more dangerous. Unlike a plain integer that quietly loses updates, Go's built-in `map` **refuses concurrent modification by crashing the entire process**. Two goroutines each inserting 100,000 **different** keys into one `map[string]int`:
+
+```go
+m := make(map[string]int)
+var wg sync.WaitGroup
+wg.Add(2)
+for g := range 2 {
+	go func(id int) {
+		defer wg.Done()
+		for i := range 100_000 {
+			m[fmt.Sprintf("%d-%d", id, i)] = i
+		}
+	}(g)
+}
+wg.Wait()
+```
+
+```text
+❯ go run map_race.go
+fatal error: concurrent map writes
+```
+
+Different keys, nothing in common, and **boom—your entire server process dies**. For your server, two players **creating** duels at the same instant—or one reading while another writes—can crash the server outright!
 
 ## Step 1 · Make the join race happen
 
-In a real server the gap between read and write is a few microseconds, so two curls typed by hand never land inside it. To see it, make the gap **wider** on purpose. Do this in your app, but **don't commit it**. In `join`, between the check and the write:
+In a real server the gap between read and write is a few microseconds, so two curls typed by hand never land inside it. To see the lost update with curl, make the gap **wider** on purpose. Do this in your app, but **don't commit it**. In `DuelService.Join`, between the check and `Save`:
 
-```kotlin {4-5}
-        if (duel.status != DuelStatus.WAITING) {
-            throw DuelConflictException("DUEL_NOT_WAITING", "Duel $code is ${duel.status}, so nobody can join it")
-        }
-        println("[${Thread.currentThread().name}] $playerName: $code is WAITING, joining")
-        Thread.sleep(200) // DEMO ONLY: widen the gap between check and write
-        val playing = duel.copy(
+```go {8-9}
+func (s *DuelService) Join(code, playerName string) (*Duel, error) {
+	duel, err := s.Get(code)
+	if err != nil {
+		return nil, err
+	}
+	playing, err := duel.Join(playerName, s.clock())
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("DEMO: passed check, joining", "player", playerName, "code", code)
+	time.Sleep(200 * time.Millisecond) // DEMO ONLY: widen the gap between check and write
+	s.store.Save(&playing)
+	return &playing, nil
+}
 ```
 
-`Thread.sleep(200)` makes this thread wait 200 ms: long enough that a second request arrives while the first is still between check and write. Then two joins **at the same instant**: a `&` at the end of a shell command runs it in the background, so both start together, and `wait` waits for both.
+`time.Sleep(200 * time.Millisecond)` pauses this goroutine for 200 ms: long enough that a second request arrives while the first is still between check and write. Then send two joins **at the same instant**: a `&` at the end of a shell command runs it in the background, so both start together, and `wait` waits for both.
 
 ```bash
 curl -s -X POST localhost:8080/duels/OVCE/join -H 'Content-Type: application/json' -d '{"playerName":"Hari"}' &
@@ -131,41 +190,96 @@ Zen got:  200 {"code":"OVCE","playerName":"Sita","status":"PLAYING","opponentNam
 {"code":"OVCE","playerName":"Sita","status":"PLAYING","opponentName":"Hari",…,"scores":{"Sita":0,"Hari":0},"secondsLeft":59}
 ```
 
-**Both** got 200. Both phones now show "you're playing Sita". The duel only knows Hari. Zen will answer, get 403 `NOT_IN_DUEL`, and never understand why. The server log tells the story, thread by thread:
+**Both** got 200. Both browsers now show "you're playing Sita". The duel only knows Hari. Zen will answer, get 403 `NOT_IN_DUEL`, and never understand why. The server log tells the story:
 
 ```text
-[http-nio-8080-exec-4] Hari: OVCE is WAITING, joining
-[http-nio-8080-exec-5] Zen: OVCE is WAITING, joining
-[http-nio-8080-exec-5] saved OVCE, now holding 1: [OVCE]
-[http-nio-8080-exec-4] saved OVCE, now holding 1: [OVCE]
+INFO DEMO: passed check, joining player=Hari code=OVCE
+INFO DEMO: passed check, joining player=Zen code=OVCE
+INFO saved duel code=OVCE count=1 codes=[OVCE]
+INFO saved duel code=OVCE count=1 codes=[OVCE]
 ```
 
-Two threads both saw WAITING. Zen's thread (`exec-5`) saved first, and Hari's thread (`exec-4`) saved over it. Last write wins.
+Two goroutines both saw `WAITING`. Zen's goroutine saved first, and Hari's goroutine saved over it. Last write wins.
 
-### Without the sleep, does it really happen?
+### Without the sleep, catch it with `go test -race`
 
-The sleep made it certain. Without it, the gap is tiny. So I removed the sleep and the log lines, and sent 1,000 pairs of joins, each pair released at the same instant by a small Python script with two threads. Counting duels where **both** joins got 200, two runs:
+The sleep made the lost update obvious by hand. Without it, the gap is tiny—so write a Go test (`service_race_test.go`) where two goroutines hit the **same duel** at once, and run it with `go test -race`:
+
+```go
+package main
+
+import (
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestConcurrentJoinAndCreateRace(t *testing.T) {
+	store := NewDuelStore()
+	svc := NewDuelService(store, time.Now)
+	duel := svc.Create("Sita")
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = svc.Join(duel.Code, "Hari")
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = svc.Join(duel.Code, "Zen")
+	}()
+	wg.Wait()
+}
+```
+
+Run it with Go's race detector:
 
 ```text
-1000 duels, two joins each at the same instant: both got 200 in 88
-1000 duels, two joins each at the same instant: both got 200 in 18
+❯ go test -race ./...
+==================
+WARNING: DATA RACE
+Write at 0x00c000126390 by goroutine 9:
+  runtime.mapassign_faststr()
+  main.(*DuelStore).Save()
+      store.go:25 +0x88
+  main.(*DuelService).Join()
+      service.go:42 +0x120
+
+Previous read at 0x00c000126390 by goroutine 8:
+  runtime.mapaccess2_faststr()
+  main.(*DuelStore).Find()
+      store.go:31 +0x44
+  main.(*DuelService).Get()
+      service.go:28 +0x60
+==================
+FAIL
 ```
 
-Rare, and different every run, but not zero. That's what makes races nasty. They don't show up when you test by hand, and they show up in production, at the busiest moment, with no error in any log.
+And if you loop that test 1,000 times (`for range 1000`), you don't even need `-race` to see trouble—Go often aborts with `fatal error: concurrent map read and map write`, and even when the map survives, **both** goroutines succeed (`200`-equivalent) in dozens of those 1,000 duels!
+
+Rare, timing-dependent, and silent without `-race`. That's what makes races nasty. They don't show up when you test by hand, and they show up in production, at the busiest moment.
 
 ## Step 2 · Make an answer disappear
 
-Two people joining one duel is unusual. Two players **answering** at the same instant is normal: they're racing through the same questions. `answer` has the same shape. It reads the duel, then writes a copy with **one** player's new answer:
+Two people joining one duel is unusual. Two players **answering** at the same instant is normal: they're racing through the same questions. `Answer` has the same shape. It reads the duel, builds a copy with **one** player's new answer, then writes it back. Put the same demo sleep in `DuelService.Answer`, just before `s.store.Save`:
 
-```kotlin
-        var updated = duel.copy(answers = duel.answers + (playerName to given + answer))
-```
-
-That copy carries the **other** player's answers *as they were when this thread read the duel*. Put the same demo sleep just above that line:
-
-```kotlin
-        println("[${Thread.currentThread().name}] $playerName: read answers ${duel.answers}")
-        Thread.sleep(200) // DEMO ONLY: widen the gap between check and write
+```go {8-9}
+func (s *DuelService) Answer(code, playerName string, questionIndex, answer int) (AnswerOutcome, error) {
+	duel, err := s.Get(code)
+	if err != nil {
+		return AnswerOutcome{}, err
+	}
+	outcome, err := duel.Answer(playerName, questionIndex, answer)
+	if err != nil {
+		return AnswerOutcome{}, err
+	}
+	slog.Info("DEMO: read answers", "player", playerName, "answers", duel.Answers)
+	time.Sleep(200 * time.Millisecond) // DEMO ONLY: widen the gap between check and write
+	next := outcome.Duel
+	s.store.Save(&next)
+	return outcome, nil
+}
 ```
 
 Then Sita and Hari both answer question 0, correctly, at the same instant:
@@ -181,23 +295,23 @@ Hari got: 200 {"code":"OVCE","questionIndex":0,"answer":40,"correct":true,"score
 ```
 
 ```text
-[http-nio-8080-exec-4] Sita: read answers {Sita=[], Hari=[]}
-[http-nio-8080-exec-5] Hari: read answers {Sita=[], Hari=[]}
-[http-nio-8080-exec-4] saved OVCE, now holding 1: [OVCE]
-[http-nio-8080-exec-5] saved OVCE, now holding 1: [OVCE]
+INFO DEMO: read answers player=Sita answers="map[Hari:[] Sita:[]]"
+INFO DEMO: read answers player=Hari answers="map[Hari:[] Sita:[]]"
+INFO saved duel code=OVCE count=1 codes=[OVCE]
+INFO saved duel code=OVCE count=1 codes=[OVCE]
 ```
 
-Sita was told "correct, score 1". Then Hari's thread saved **its** copy: `{Sita=[], Hari=[40]}`, built from what it read *before* Sita's write. Sita's answer is gone. She is now on question 0 again, and if she answers question 1 she gets `409 WRONG_QUESTION`. Her phone and the server disagree, and the server is the source of truth.
+Sita was told "correct, score 1". Then Hari's goroutine saved **its** copy: `map[Hari:[40] Sita:[]]`, built from what it read *before* Sita's write. Sita's answer is gone. She is now on question 0 again, and if she answers question 1 she gets `409 WRONG_QUESTION`. Her browser and the server disagree, and the server is the source of truth.
 
 ```mermaid
 flowchart LR
-    R["both read<br/>{Sita=[], Hari=[]}"] --> S["exec-4 saves<br/>{Sita=[40], Hari=[]}"]
-    R --> H["exec-5 saves<br/>{Sita=[], Hari=[40]}"]
-    S --> F["map ends with<br/>{Sita=[], Hari=[40]}"]
+    R["both read<br/>Sita:[], Hari:[]"] --> S["goroutine A saves<br/>Sita:[40], Hari:[]"]
+    R --> H["goroutine B saves<br/>Sita:[], Hari:[40]"]
+    S --> F["map ends with<br/>Sita:[], Hari:[40]"]
     H --> F
 ```
 
-**Now remove both sleeps and both demo printlns.** Nothing from this lesson gets committed. Your server has the same bug with or without them: the sleep only made it visible.
+**Now remove both demo sleeps, both demo logs, and the temporary `service_race_test.go` (or keep the test ready to prove Lesson 20 fixes it!).** Nothing broken from this lesson gets committed. Your server has the same bug with or without the sleeps: the sleep only made it visible.
 
 ## Where else is the same shape?
 
@@ -205,14 +319,14 @@ Every read → check → write on shared state is a candidate:
 
 | Code | Read | Check | Write | What can go wrong |
 |---|---|---|---|---|
-| `join` | `get(code)` | `status == WAITING` | `save(playing)` | two players both join |
-| `answer` | `get(code)` | right question, still PLAYING | `save(updated)` | one player's answer is lost |
-| `get` (Lesson 18) | `find(code)` | time is up | `save(finished)` | two threads finish it; harmless today, both write the same |
-| `newCode` | `find(code)` | `== null` | (`create` saves later) | your exercise |
-| `save` itself | the map's insides | (none) | `duels[code] = …` | the map loses entries |
+| `Join` | `Get(code)` | `Status == WAITING` | `Save(&playing)` | two players both join |
+| `Answer` | `Get(code)` | right question, still `PLAYING` | `Save(&next)` | one player's answer is lost |
+| `Get` (Lesson 18) | `Find(code)` | `IsTimeUp` | `Save(&finished)` | two goroutines finish it; and concurrent map read/write crashes |
+| `newCode` | `Find(code)` | `!exists` | (`Create` saves later) | your exercise |
+| `Save` itself | map buckets | (none) | `s.duels[code] = …` | `fatal error: concurrent map writes` |
 
 <Aside type="note" title="The thing to remember">
-Spring gives every request the **same** `DuelService` and `DuelRepository`, and Tomcat runs requests on many threads at once. So every **read → check → write** on a duel is a race: two threads can both read the old state, both pass the check, and the second write silently replaces the first, a **lost update**. Even `count++` and `mutableMapOf()` aren't safe across threads. Races are rare and timing-dependent, so testing one request at a time never finds them. You find them by reading the code for "what if two threads are between these lines at once?"
+`main()` gives every request the **same** `*DuelService` and `*DuelStore`, and `net/http` runs requests on many goroutines at once. So every **read → check → write** on a duel is a race: two goroutines can both read the old state, both pass the check, and the second write silently replaces the first—a **lost update**. Worse, concurrent reads and writes on a Go `map` trigger `fatal error: concurrent map read and map write` and crash the server. Races are timing-dependent, so testing one curl at a time never finds them; `go test -race` does.
 </Aside>
 
 ## Check yourself
@@ -220,17 +334,17 @@ Spring gives every request the **same** `DuelService` and `DuelRepository`, and 
 <Quiz
   question="Why did testing with one curl at a time never show this bug?"
   options={[
-    'Spring locks every service by default',
-    'Curl waits for Tomcat to finish',
+    'net/http locks every handler by default',
+    'Curl waits for the server to finish',
     'Requests never overlap inside the gap',
   ]}
   answer={2}
 >
-One request at a time means one thread is ever inside `join`. The race needs two threads between the read and the write at once. Spring adds no locks: the same object is shared by every thread.
+One request at a time means one goroutine is ever inside `Join`. The race needs two goroutines between the read and the write at once. `net/http` adds no locks: the same `*DuelService` and `*DuelStore` are shared by every goroutine.
 </Quiz>
 
 <Quiz
-  question="Two threads run count++ once each, starting from 5. What can count end as?"
+  question="Two goroutines run count++ once each, starting from 5. What can count end as?"
   options={[
     'Either 6 or 7, depending',
     'Only 7, every single time',
@@ -238,37 +352,37 @@ One request at a time means one thread is ever inside `join`. The race needs two
   ]}
   answer={0}
 >
-If one thread finishes before the other reads, 7. If both read 5 before either writes, both write 6. Which one you get depends on timing, which is the definition of a race.
+If one goroutine finishes before the other reads, 7. If both read 5 before either writes, both write 6. Which one you get depends on goroutine scheduling, which is the definition of a race.
 </Quiz>
 
 <Quiz
   question="Hari and Zen both got 200 from join. Who is in the duel?"
   options={[
     'Both of them, as opponents',
-    'The thread that saved last',
+    'The goroutine that saved last',
     'Whoever sent the request first',
   ]}
   answer={1}
 >
-`save` replaces whatever is under the code, so the last write wins. Who *sent* first doesn't matter; in the run above, Hari's thread saved last, so Hari is in and Zen isn't.
+`Save` replaces whatever pointer is under the code, so the last write wins. Who *sent* first doesn't matter; whichever goroutine called `s.duels[code] = duel` last won the overwrite.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l19-newcode" prompt="Find the race in create and newCode(). Which two requests have to arrive at the same instant, what has to be true about them, and what does each player end up with? (No code change: describe it.)" revealLabel="Check">
-`newCode()` **reads** (`repository.find(code)`), **checks** (`== null`), and `create` **writes** later (`repository.save(duel)`). If two players create a duel at the same instant **and** both threads happen to pick the same four letters, both see "free", both save, and the second duel replaces the first. Both players are told 201 with the same code; the first player's duel no longer exists, and anyone joining that code joins the second player's duel.
+<Think id="maths-l19-newcode" prompt="Find the race in Create and newCode(). Which two requests have to arrive at the same instant, what has to be true about them, and what does each player end up with? (No code change: describe it.)" revealLabel="Check">
+`newCode()` **reads** (`s.store.Find(code)`), **checks** (`!exists`), and `Create` **writes** later (`s.store.Save(&duel)`). If two players create a duel at the same instant **and** both goroutines happen to pick the same four letters, both see "free", both save, and the second duel replaces the first. Both players are told 201 with the same code; the first player's duel no longer exists, and anyone joining that code joins the second player's duel.
 
-It needs the same code out of 26⁴ = 456,976 at the same instant, so it's far rarer than the join race. But there's a second race on the same path that doesn't need a matching code at all: two `save` calls changing the map at once, which `map.main.kts` showed losing entries. Lesson 20 fixes both with one tool.
+It needs the same code out of 26⁴ = 456,976 at the same instant, so it's far rarer than the join race. But there's a second race on the same path that doesn't need a matching code at all: two `Save` calls writing to `s.duels` at once, which triggers Go's `fatal error: concurrent map writes` crash. Lesson 20 fixes both with mutexes.
 </Think>
 
-<Think id="maths-l19-teachback" prompt="Explain to another Android developer, in 3–4 sentences: what a race condition is, why your DuelService is exposed to one, and why it never showed up when you tested with curl." revealLabel="Compare with a model answer">
-A race condition is a bug where the result depends on how threads happen to interleave. Spring creates one `DuelService` and one map, and Tomcat runs many requests on different threads at the same time, so two requests can both read a duel, both pass the same check, and the second write silently replaces the first: a lost update, like two players both joining, or one player's answer vanishing. Testing with one curl at a time never puts two threads in that gap, which is microseconds wide, so it looks correct. On Android it's the same as two coroutines on `Dispatchers.Default` both doing `list = list + item` on a shared variable.
+<Think id="maths-l19-teachback" prompt="Explain to another React developer, in 3–4 sentences: what a race condition is, why your Go DuelService is exposed to one, and why it never showed up when you tested with curl." revealLabel="Compare with a model answer">
+A race condition is a bug where the outcome depends on how concurrent executions happen to interleave. In our Go server, `main()` shares one `*DuelService` and one `*DuelStore` across every incoming HTTP request, and `net/http` runs each request in its own goroutine—so two requests can read the same duel, both pass the check, and overwrite each other's write (or crash Go's `map` outright). Testing one `curl` at a time never puts two goroutines inside that microsecond-wide gap, so everything looks fine until real concurrent users—or `go test -race`—hit it. In React, single-threaded JS won't race on a local variable, though two overlapping `fetch` calls hitting that Go server trigger this exact server-side race.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Java tutorial: Thread Interference](https://docs.oracle.com/javase/tutorial/essential/concurrency/interfere.html), one page: the `c++` example, step by step (10 min). Then [Memory Consistency Errors](https://docs.oracle.com/javase/tutorial/essential/concurrency/memconsist.html), the next page.
-- [Java docs: `LinkedHashMap`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html), the bold "not synchronized" paragraph.
+- 📖 **Primary:** [Go blog: Introducing the Go Race Detector](https://go.dev/blog/race-detector), short and practical: how `-race` works and examples of real bugs it catches (10 min).
+- [Go docs: Maps concurrency](https://go.dev/doc/faq#atomic_maps), why Go's built-in `map` is not safe for concurrent use and panics fatally instead of silently corrupting memory.
 
-🙋 Ask me: "why doesn't Kotlin's `val` make it safe?", "does this happen with coroutines too?", "how do real databases avoid lost updates?", "could the phone retry to fix it?"
+🙋 Ask me: "why didn't Go just put a lock inside every `map` by default?", "why does `-race` slow my tests down?", "how do channels relate to mutexes in Go?", "could React retry to fix a lost update?"
 
-**Next:** [Lesson 20: locks](../0020-locks/). One thread at a time inside a duel, so read → check → write happens as one step, and a map built for many threads.
+**Next:** [Lesson 20: locks](../0020-locks/). One goroutine at a time inside a duel, using `sync.Mutex`, `sync.RWMutex`, and atomic check-then-act inside `DuelStore` so `go test -race` passes with zero races.

@@ -1,0 +1,513 @@
+---
+title: '2 · Input & Form Controls'
+description: Climb from a raw placeholder input to accessible TextField, Select, Checkbox, Switch, useControllableState, blur-then-change validation, and a Radix-style compound Field API.
+sidebar:
+  label: '2 · Input & Form Controls'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Component 2 of 10 · 4 levels · ≈40 min">
+**Level 1:** why `<input placeholder="Name" />` fails → **Level 2:** `useId()`, `TextField`, `Select`, `Checkbox`, `Switch` → **Level 3:** `useControllableState`, reward-early/punish-late validation, adornments & `inputMode` → **Level 4:** compound `<Field>` (`Root`, `Label`, `Control`, `Hint`, `Error`) powered by React Context.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-input-recall-1" prompt="In React, what is the difference between a controlled input and an uncontrolled input?" revealLabel="Check">
+A **controlled** input has its value driven by React state (`value={name}` + `onChange`), so React owns the single source of truth. An **uncontrolled** input lets the DOM hold the value (optionally initialized with `defaultValue`), read only when needed (e.g., via `ref` or `FormData`).
+</Think>
+
+<Think id="comp-input-recall-2" prompt="Why should your reusable Button component default to type='button' and accept {...rest} props?" revealLabel="Check">
+Defaulting `type="button"` prevents secondary buttons inside a `<form>` from submitting accidentally, and spreading `{...rest}` forwards standard HTML attributes (`aria-*`, `data-*`, `disabled`, `id`) without listing every attribute manually.
+</Think>
+
+## Level 1 · Basic (and why `placeholder` is not a label)
+
+At Level 1, almost everyone starts by dropping a placeholder on a bare `<input>`:
+
+```jsx
+// ❌ Level 1: Placeholder-only input — breaks UX & accessibility
+function LobbyForm({ onStart }) {
+  const [name, setName] = useState('');
+  return (
+    <form onSubmit={(e) => { e.preventDefault(); onStart(name); }}>
+      <input
+        placeholder="Player name"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
+      <button type="submit">Join Duel</button>
+    </form>
+  );
+}
+```
+
+Why does `placeholder="Player name"` fail real users?
+1. **Memory disappears on first keystroke:** The moment you focus or type, `"Player name"` vanishes. On a 6-field wallet transfer form, users forget what field #3 was asking for.
+2. **Low contrast by default:** Browser default placeholder gray fails WCAG 4.5:1 text contrast — unreadable on mobile screens in sunlight.
+3. **Screen readers don't treat placeholders as labels:** Without a `<label htmlFor="...">`, assistive tech cannot reliably announce the field's name, and clicking the label text won't focus the input.
+4. **No error or hint wiring:** If your Go server rejects `Player name` (`400 Bad Request: name must be 2–20 chars`), there is nowhere accessible to attach the error message!
+
+## Level 2 · Intermediate (`TextField` with `useId()`, `Select`, `Checkbox`, `Switch`)
+
+Let's fix all four problems. React 18+ gives us **`useId()`** — a hook that generates a stable, unique ID per component instance (even across multiple `<TextField>` components on the same page and across SSR!).
+
+We connect:
+- `<label htmlFor={inputId}>` → clicking the label focuses the input, and screen readers announce it.
+- `aria-invalid={Boolean(error) || undefined}` → tells assistive tech the value is invalid.
+- `aria-describedby` → points to both the hint `<p id={hintId}>` and error `<p id={errorId}>` when present.
+
+```jsx
+// components/ui/FormControls.jsx — Level 2
+import { useId } from 'react';
+
+export function TextField({
+  label,
+  hint,
+  error,
+  id: customId,
+  className = '',
+  ...rest
+}) {
+  const generatedId = useId();
+  const inputId = customId ?? generatedId;
+  const hintId = `${inputId}-hint`;
+  const errorId = `${inputId}-error`;
+
+  const describedBy = [hint ? hintId : '', error ? errorId : '']
+    .filter(Boolean)
+    .join(' ') || undefined;
+
+  return (
+    <div className={`field ${error ? 'field-error' : ''} ${className}`}>
+      <label htmlFor={inputId} className="field-label">
+        {label}
+      </label>
+
+      <input
+        id={inputId}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={describedBy}
+        className="field-input"
+        {...rest}
+      />
+
+      {hint && (
+        <p id={hintId} className="field-hint">
+          {hint}
+        </p>
+      )}
+      {error && (
+        <p id={errorId} role="alert" className="field-error-text">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function Select({ label, options, hint, error, id: customId, ...rest }) {
+  const generatedId = useId();
+  const selectId = customId ?? generatedId;
+  const errorId = `${selectId}-error`;
+
+  return (
+    <div className="field">
+      <label htmlFor={selectId} className="field-label">{label}</label>
+      <select
+        id={selectId}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errorId : undefined}
+        className="field-input"
+        {...rest}
+      >
+        {options.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+      {hint && <p className="field-hint">{hint}</p>}
+      {error && <p id={errorId} role="alert" className="field-error-text">{error}</p>}
+    </div>
+  );
+}
+
+export function Checkbox({ label, id: customId, ...rest }) {
+  const generatedId = useId();
+  const boxId = customId ?? generatedId;
+
+  return (
+    <label htmlFor={boxId} className="checkbox-row">
+      <input id={boxId} type="checkbox" {...rest} />
+      <span>{label}</span>
+    </label>
+  );
+}
+
+// Accessible Switch: native <button> with role="switch" + aria-checked
+export function Switch({ label, checked, onChange, disabled = false }) {
+  const labelId = useId();
+
+  return (
+    <div className="switch-row">
+      <span id={labelId}>{label}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-labelledby={labelId}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className={`switch-track ${checked ? 'switch-on' : ''}`}
+      >
+        <span className="switch-thumb" />
+      </button>
+    </div>
+  );
+}
+```
+
+Notice why `Switch` uses `<button type="button" role="switch" aria-checked={checked}>` instead of a hidden checkbox hack: `Space` and `Enter` toggle it out of the box, screen readers announce `"Sound effects, switch, on"`, and `aria-labelledby` links the visible text cleanly.
+
+## Level 3 · Production (`useControllableState`, blur-then-change validation, adornments, `inputMode`)
+
+When you ship components to a whole team, two real-world tensions appear immediately:
+
+### 1. Supporting BOTH controlled and uncontrolled usage (`useControllableState`)
+Sometimes a caller wants full React state (`<TextField value={name} onChange={setName} />`). Other times they want quick uncontrolled usage (`<TextField defaultValue="Hari" name="player" />`). Every Radix / React Aria primitive solves this with **`useControllableState`**:
+
+```jsx
+// hooks/useControllableState.js — Level 3
+import { useCallback, useState } from 'react';
+
+export function useControllableState({ prop, defaultProp, onChange }) {
+  const [uncontrolledProp, setUncontrolledProp] = useState(defaultProp);
+  const isControlled = prop !== undefined;
+  const value = isControlled ? prop : uncontrolledProp;
+
+  const setValue = useCallback(
+    (nextValue) => {
+      const resolved = typeof nextValue === 'function' ? nextValue(value) : nextValue;
+      if (!isControlled) {
+        setUncontrolledProp(resolved);
+      }
+      onChange?.(resolved);
+    },
+    [isControlled, onChange, value]
+  );
+
+  return [value, setValue];
+}
+```
+
+### 2. "Reward early, punish late" (blur-then-change validation)
+Think about the worst form UX on the internet: you type `h` into a username box (`min 2 chars`) and before you even finish typing `hari`, a bright red error yells `"Too short!"` on every keystroke!
+
+Instead, production forms follow **reward early, punish late**:
+- **First visit (`touched === false`):** stay quiet while typing — don't punish mid-word!
+- **On blur (`onBlur`):** mark `touched = true` and validate (`punish late`).
+- **Once `touched === true`:** validate live on every `onChange` so the instant the user fixes their typo, the red error vanishes immediately (`reward early`).
+
+<Stepper
+  caption="Step through 'reward early, punish late' validation on Player Name (min 2 chars)"
+  steps={[
+    {
+      title: '1. User types "H" (touched: false)',
+      art: `value = "H" | touched = false\nerror shown? -> NO (wait until user finishes typing)`,
+      note: 'No premature red error while typing the first letter.',
+    },
+    {
+      title: '2. User tabs out (onBlur fires)',
+      art: `value = "H" | touched = true\nvalidate("H") -> "Must be at least 2 characters"\nerror shown? -> YES (punish late)`,
+      note: 'Now the field is marked touched and shows the error clearly.',
+    },
+    {
+      title: '3. User returns and types "a" -> "Ha"',
+      art: `value = "Ha" | touched = true\nvalidate("Ha") -> null\nerror shown? -> NO (reward early!)`,
+      note: 'Error clears immediately on change — user does not need to blur again to feel relief.',
+    },
+  ]}
+/>
+
+### 3. Prefix/suffix adornments & `inputMode`
+In Maths Duel or a wallet transfer, users enter numbers (`56` or `₹ 250`). Using `type="number"` adds awkward browser spin arrows and strips leading zeros, whereas `type="text" inputMode="numeric"` brings up the big phone number pad on mobile without browser `type="number"` quirks!
+
+```jsx
+// components/ui/TextField.jsx — Level 3 (Production)
+import { useId, useState } from 'react';
+import { useControllableState } from '../../hooks/useControllableState';
+
+export function TextField({
+  ref, // React 19 direct ref prop
+  label,
+  hint,
+  error: externalError,
+  validate,
+  value: valueProp,
+  defaultValue = '',
+  onValueChange,
+  prefix = null,
+  suffix = null,
+  className = '',
+  onBlur,
+  ...rest
+}) {
+  const id = useId();
+  const hintId = `${id}-hint`;
+  const errorId = `${id}-error`;
+
+  const [value, setValue] = useControllableState({
+    prop: valueProp,
+    defaultProp: defaultValue,
+    onChange: onValueChange,
+  });
+
+  const [touched, setTouched] = useState(false);
+
+  // Compute client validation error only after blur ("punish late")
+  const clientError = touched && validate ? validate(value) : null;
+  const activeError = externalError ?? clientError;
+
+  const describedBy = [hint ? hintId : '', activeError ? errorId : '']
+    .filter(Boolean)
+    .join(' ') || undefined;
+
+  return (
+    <div className={`field ${activeError ? 'field-error' : ''} ${className}`}>
+      <label htmlFor={id} className="field-label">{label}</label>
+
+      <div className="field-box">
+        {prefix && <span className="field-adornment" aria-hidden="true">{prefix}</span>}
+        <input
+          ref={ref}
+          id={id}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onBlur={(e) => {
+            setTouched(true);
+            onBlur?.(e);
+          }}
+          aria-invalid={activeError ? true : undefined}
+          aria-describedby={describedBy}
+          className="field-input"
+          {...rest}
+        />
+        {suffix && <span className="field-adornment">{suffix}</span>}
+      </div>
+
+      {hint && <p id={hintId} className="field-hint">{hint}</p>}
+      {activeError && <p id={errorId} role="alert" className="field-error-text">{activeError}</p>}
+    </div>
+  );
+}
+```
+
+## Level 4 · Expert / Staff (Compound `<Field>` via React Context)
+
+Look at our Level 3 `TextField`: every time design wants a new control (`<textarea>`, `<select>`, custom currency input, or an icon inside `<label>`), you end up piling 25 props onto one giant `TextField` (`labelProps`, `wrapperClassName`, `errorIcon`, `isTextarea`...).
+
+At **Radix UI**, **Base UI**, and **React Aria**, Staff engineers invert the control with a **Compound Component** (`<Field.Root>`, `<Field.Label>`, `<Field.Control>`, `<Field.Hint>`, `<Field.Error>`). **`Field.Root` generates the IDs and holds `error`/`disabled`/`required` state in React Context**, and every subcomponent reads from that Context automatically!
+
+```mermaid
+flowchart TB
+    Root["Field.Root<br/>(Context: inputId, hintId, errorId, hasError, disabled)"]
+    Label["Field.Label<br/>reads inputId -> htmlFor={inputId}"]
+    Control["Field.Control<br/>reads inputId, hasError, hintId, errorId -> id, aria-invalid, aria-describedby"]
+    Hint["Field.Hint<br/>reads hintId -> id={hintId}"]
+    Err["Field.Error<br/>reads errorId, hasError -> renders role='alert' id={errorId}"]
+
+    Root --> Label
+    Root --> Control
+    Root --> Hint
+    Root --> Err
+```
+
+Here is the complete compound `<Field>` implementation in React 19:
+
+```jsx
+// components/ui/Field.jsx — Level 4 (Compound Component + Context)
+import { createContext, useContext, useId } from 'react';
+
+const FieldContext = createContext(null);
+
+function useFieldContext(componentName) {
+  const ctx = useContext(FieldContext);
+  if (!ctx) {
+    throw new Error(`<${componentName}> must be rendered inside <Field.Root>.`);
+  }
+  return ctx;
+}
+
+function Root({ error = null, disabled = false, required = false, className = '', children }) {
+  const baseId = useId();
+  const value = {
+    inputId: `${baseId}-control`,
+    hintId: `${baseId}-hint`,
+    errorId: `${baseId}-error`,
+    error,
+    hasError: Boolean(error),
+    disabled,
+    required,
+  };
+
+  return (
+    <FieldContext.Provider value={value}>
+      <div
+        data-invalid={value.hasError ? '' : undefined}
+        data-disabled={disabled ? '' : undefined}
+        className={`field-root ${className}`}
+      >
+        {children}
+      </div>
+    </FieldContext.Provider>
+  );
+}
+
+function Label({ className = '', children, ...rest }) {
+  const { inputId, required } = useFieldContext('Field.Label');
+  return (
+    <label htmlFor={inputId} className={`field-label ${className}`} {...rest}>
+      {children}
+      {required && <span aria-hidden="true"> *</span>}
+    </label>
+  );
+}
+
+function Control({ ref, as: Tag = 'input', className = '', ...rest }) {
+  const { inputId, hintId, errorId, hasError, disabled, required } = useFieldContext('Field.Control');
+  const describedBy = [hintId, hasError ? errorId : ''].filter(Boolean).join(' ');
+
+  return (
+    <Tag
+      ref={ref}
+      id={inputId}
+      disabled={disabled}
+      required={required}
+      aria-invalid={hasError || undefined}
+      aria-describedby={describedBy}
+      className={`field-control ${className}`}
+      {...rest}
+    />
+  );
+}
+
+function Hint({ className = '', children, ...rest }) {
+  const { hintId } = useFieldContext('Field.Hint');
+  return (
+    <p id={hintId} className={`field-hint ${className}`} {...rest}>
+      {children}
+    </p>
+  );
+}
+
+function ErrorMessage({ className = '', children, ...rest }) {
+  const { errorId, error } = useFieldContext('Field.Error');
+  const content = children ?? error;
+  if (!content) return null;
+
+  return (
+    <p id={errorId} role="alert" className={`field-error-text ${className}`} {...rest}>
+      {content}
+    </p>
+  );
+}
+
+export const Field = {
+  Root,
+  Label,
+  Control,
+  Hint,
+  Error: ErrorMessage,
+};
+```
+
+Look how clean it is to compose **any** layout — `<input>`, `<select>`, `<textarea>`, custom wrappers — with zero manual ID wiring:
+
+```jsx
+<Field.Root error={serverError} required>
+  <Field.Label>Your Answer</Field.Label>
+  <Field.Hint>Whole numbers only (e.g., 56).</Field.Hint>
+  <div className="row">
+    <Field.Control
+      inputMode="numeric"
+      value={answer}
+      onChange={(e) => setAnswer(e.target.value)}
+    />
+    <Button type="submit">Send</Button>
+  </div>
+  <Field.Error />
+</Field.Root>
+```
+
+Notice that even though `Field.Control` sits inside an extra `<div className="row">` and `Field.Hint` sits *above* the input instead of below, `Field.Label`, `Field.Control`, `Field.Hint`, and `Field.Error` stay 100% wired via Context!
+
+## Hands-on: upgrade `LobbyForm` & `QuestionCard`
+
+<Steps>
+
+1. **Create `src/hooks/useControllableState.js` and `src/components/ui/Field.jsx`** using the Level 3 and Level 4 implementations above.
+
+2. **Build a Maths Duel `LobbyForm`** using `<Field.Root>` for the player's name (with blur-then-change validation checking `name.trim().length >= 2`) and a `<Switch>` for `"Sound effects"`.
+
+3. **Add an answer field** using `<Field.Control inputMode="numeric" />` and inspect the rendered HTML in DevTools.
+
+</Steps>
+
+<Think id="comp-input-hands-on" prompt="Before opening DevTools: if you render two <Field.Root> blocks on the same page, how does React guarantee their inputId values never collide?" revealLabel="Reveal">
+`useId()` generates a unique deterministic token per hook call site in the React tree (for example `:r1:` and `:r2:`), so `<Field.Root>` #1 gets `:r1:-control` and `<Field.Root>` #2 gets `:r2:-control` automatically.
+</Think>
+
+## Check yourself
+
+<Quiz
+  question="Why do accessible design systems reject placeholder-only inputs without a <label>?"
+  options={[
+    'Placeholders cannot be styled with CSS',
+    'Placeholders disappear as soon as the user types, often fail contrast requirements, and are not a reliable accessible name for screen readers',
+    'React throws a runtime error on inputs without labels',
+  ]}
+  answer={1}
+>
+Placeholders vanish when typing starts (hurting short-term memory), default to low-contrast gray, and do not reliably bind as an accessible name or click target like `<label htmlFor="...">` does.
+</Quiz>
+
+<Quiz
+  question="In 'reward early, punish late' validation, when should a field first display a client-side validation error?"
+  options={[
+    'On the very first keystroke',
+    'On blur (after the user leaves the field), and then clear/re-check immediately on change once touched',
+    'Only after the user refreshes the page',
+  ]}
+  answer={1}
+>
+Waiting until `onBlur` avoids scolding users mid-word on their first pass; once `touched` is true, validating on `onChange` immediately clears the error the moment they fix it.
+</Quiz>
+
+<Quiz
+  question="What is the primary architectural advantage of compound <Field.Root> / <Field.Label> / <Field.Control> / <Field.Error> over a monolithic <TextField>?"
+  options={[
+    'It eliminates the need for HTML <input> elements',
+    'Subcomponents share generated IDs and error/disabled state via React Context, letting callers arrange arbitrary markup and swap control elements without prop explosion',
+    'It automatically sends form data to Go without fetch()',
+  ]}
+  answer={1}
+>
+Context decouples ARIA wiring (`htmlFor`, `id`, `aria-invalid`, `aria-describedby`) from DOM structure, so callers can wrap controls in flex rows, reorder hints, or swap `as="textarea"` freely.
+</Quiz>
+
+## Your turn
+
+<Think id="comp-input-teachback" prompt="In 3–4 sentences, explain how useControllableState and compound <Field> Context work together in a modern design system like Radix or Base UI." revealLabel="Compare with a model answer">
+*Model answer:* `useControllableState` lets a form primitive work seamlessly whether the caller passes a controlled `value` + `onChange` or leaves it uncontrolled with `defaultValue`. Meanwhile, compound `<Field>` puts `useId()`-generated IDs (`inputId`, `hintId`, `errorId`) plus `error` and `disabled` flags into React Context inside `<Field.Root>`, so `<Field.Label>`, `<Field.Control>`, `<Field.Hint>`, and `<Field.Error>` wire themselves together accessibly regardless of how the caller nests or orders the JSX.
+</Think>
+
+> 📖 **Primary sources:** [React docs: `useId`](https://react.dev/reference/react/useId), [MDN: `aria-describedby`](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Attributes/aria-describedby), [MDN: `inputmode`](https://developer.mozilla.org/en-US/docs/Web/HTML/Global_attributes/inputmode), and [WAI-ARIA APG: Switch Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/switch/).
+
+---
+
+**Next:** [3 · Placeholder, Skeleton & Empty State](./03-placeholder-skeleton-and-empty-state/) — preventing layout shift, 200ms anti-flash hooks, `Suspense`, and `AsyncBoundary`.

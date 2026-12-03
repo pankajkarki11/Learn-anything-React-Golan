@@ -1,0 +1,298 @@
+---
+title: '2 · Functions, structs, pointers and errors'
+description: Handle errors as ordinary return values, design structs with JSON tags, understand pointers and value vs pointer receivers, and guarantee cleanup with defer.
+sidebar:
+  label: '2 · Structs, pointers & errors'
+  order: 2
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈30 min">
+**errors as values** → **structs & JSON tags** → **pointers & receivers** → **`defer` cleanup**. Win: you'll build a `Duel` struct whose `Submit` method updates scores through a pointer receiver and rejects invalid answers with wrapped errors.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="go-l2-recall-1" prompt={'In Go, what happens if you declare var scores map[string]int and immediately write scores["You"] = 1? How do you fix it?'} revealLabel="Check">
+It compiles, then **panics at runtime** because `scores` is a `nil` map. Initialize it first with `scores := make(map[string]int)` or `scores := map[string]int{}`.
+</Think>
+
+<Think id="go-l2-recall-2" prompt="What keyword does Go use for `while` loops, and how do you export a function to another package?" revealLabel="Check">
+Go has **no `while` keyword**—it uses `for condition { ... }`. To export a function, start its name with an **uppercase letter** (e.g., `ScoreRound`).
+</Think>
+
+## Brick 1 · Multiple returns and `error` as a value
+
+Most languages throw exceptions that jump out of your call stack invisibly. Go takes the opposite view: **errors are ordinary values**, returned alongside results.
+
+A Go function can return more than one value—most famously `(result, error)`:
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+var ErrWrongAnswer = errors.New("wrong answer")
+
+func checkAnswer(guess, expected int) (int, error) {
+	if guess < 0 {
+		return 0, fmt.Errorf("invalid guess %d: must be non-negative", guess)
+	}
+	if guess != expected {
+		return 0, fmt.Errorf("got %d: %w", guess, ErrWrongAnswer)
+	}
+	return 10, nil
+}
+```
+
+Look closely at those three pieces:
+
+1. **`nil` means "no error".** The caller checks `if err != nil` right at the call site—every possible failure path is visible right in front of you.
+2. **`%w` wraps an error.** Using `fmt.Errorf("...: %w", ErrWrongAnswer)` adds human context while preserving the original sentinel error inside.
+3. **`errors.Is(err, ErrWrongAnswer)`** unwraps the chain and answers "was `ErrWrongAnswer` the underlying cause?", even if three layers wrapped it with extra context.
+
+```go
+pts, err := checkAnswer(65, 56)
+if errors.Is(err, ErrWrongAnswer) {
+	fmt.Println("No points awarded:", err)
+} else if err != nil {
+	fmt.Println("Unexpected input:", err)
+} else {
+	fmt.Println("Points:", pts)
+}
+```
+
+> 📖 **Primary source:** [Go standard library: `errors`](https://pkg.go.dev/errors) and [Effective Go: Errors](https://go.dev/doc/effective_go#errors).
+
+## Brick 2 · Structs and JSON tags
+
+A **`struct`** groups related fields into a single custom type. In backend APIs, you attach **struct tags** (raw backtick strings) so packages like `encoding/json` know what field names to use on the wire:
+
+```go
+type AnswerRequest struct {
+	Player string `json:"player"`
+	Value  int    `json:"value"`
+}
+
+type Duel struct {
+	ID      string         `json:"id"`
+	Answer  int            `json:"-"`      // "-" keeps the secret answer out of JSON!
+	Scores  map[string]int `json:"scores"` // exported so encoding/json can read it
+}
+```
+
+Notice why `Scores` and `ID` start with uppercase letters: `encoding/json` lives in another package, so it can only inspect **exported** struct fields. The tag `` `json:"scores"` `` tells it to emit lowercase `"scores"` in the JSON payload. And `` `json:"-"` `` guarantees the server never leaks the answer key in an HTTP response!
+
+## Brick 3 · Pointers (`&`, `*`) and value vs pointer receivers
+
+**Go passes everything by value.** When you pass a `Duel` to a function—or call a method with a **value receiver** `(d Duel)`—Go makes a *copy* of the struct. Any changes you make to `d` vanish as soon as the method returns!
+
+To mutate the original struct, you pass its memory address using a **pointer**:
+
+- `&x` means **"address of `x`"** (gives you a pointer of type `*T`).
+- `*p` means **"dereference `p`"** (reads or writes the value stored at that address).
+- `(d *Duel)` is a **pointer receiver**—the method receives `*Duel`, so mutating `d.Scores` or `d.Round` updates the caller's actual `Duel`.
+
+<Stepper
+  caption="Step through value receiver vs pointer receiver in memory"
+  steps={[
+    {
+      title: '1. Create a Duel in main()',
+      art: `main() stack frame
+┌──────────────────────────────┐
+│ duel @ 0x1040                │
+│   ID: "d1"                   │
+│   Round: 1                   │
+└──────────────────────────────┘`,
+      note: 'duel lives at memory address 0x1040.',
+    },
+    {
+      title: '2. Call value receiver: func (d Duel) AdvanceCopy()',
+      art: `main() stack frame               AdvanceCopy() stack frame
+┌────────────────────┐           ┌──────────────────────────┐
+│ duel @ 0x1040      │   copy    │ d @ 0x2080 (a brand new) │
+│   ID: "d1"         │ ────────▶ │   ID: "d1"               │
+│   Round: 1         │           │   Round: 1  ──▶  2       │
+└────────────────────┘           └──────────────────────────┘`,
+      note: 'AdvanceCopy increments d.Round to 2 on its own copy at 0x2080. When it returns, the copy is discarded and duel.Round is still 1!',
+    },
+    {
+      title: '3. Call pointer receiver: func (d *Duel) Advance()',
+      art: `main() stack frame               Advance() stack frame
+┌────────────────────┐           ┌──────────────────────────┐
+│ duel @ 0x1040      │◀── *d ────│ d = 0x1040               │
+│   ID: "d1"         │  mutates  │ (pointer to the real one)│
+│   Round: 1  ──▶  2 │           └──────────────────────────┘
+└────────────────────┘`,
+      note: 'Go automatically takes &duel when you call duel.Advance(). d points to 0x1040, so d.Round++ updates the real duel.',
+    },
+  ]}
+/>
+
+<Aside type="note" title="Rule of thumb for receivers">
+Use a **pointer receiver** `(d *Duel)` whenever a method modifies the struct, holds a mutex, or if the struct is large—and keep all methods on that type consistent (if one method needs `*Duel`, give all of them `*Duel`).
+</Aside>
+
+## Brick 4 · `defer`: guaranteed cleanup in LIFO order
+
+Whenever you open a file, lock a mutex, or finish an HTTP request body, you want cleanup to run *no matter which `return` branch exits the function*. That's what `defer` does:
+
+```go
+func recordAttempt(player string) {
+	fmt.Println("1. start attempt for", player)
+	defer fmt.Println("3. cleanup finished")
+	defer fmt.Println("2. unlock or close resource")
+	fmt.Println("   checking answer...")
+}
+```
+
+`defer` schedules a call to run right when the surrounding function returns. If you `defer` multiple calls, they run in **Last-In, First-Out (LIFO)** stack order—so `"2. unlock..."` runs before `"3. cleanup finished"`.
+
+> 📖 **Primary source:** [A Tour of Go: Pointers, Structs, and Defer](https://go.dev/tour/moretypes/1).
+
+## Hands-on: build a pointer-safe `Duel` with wrapped errors
+
+<Steps>
+
+1. **Create a new folder or replace `main.go`** with the complete `Duel` example below.
+
+   ```go
+   package main
+
+   import (
+   	"encoding/json"
+   	"errors"
+   	"fmt"
+   )
+
+   var ErrWrongAnswer = errors.New("wrong answer")
+
+   type Duel struct {
+   	ID      string         `json:"id"`
+   	Answer  int            `json:"-"`
+   	Round   int            `json:"round"`
+   	Scores  map[string]int `json:"scores"`
+   }
+
+   func NewDuel(id string, answer int) *Duel {
+   	return &Duel{
+   		ID:     id,
+   		Answer: answer,
+   		Round:  1,
+   		Scores: make(map[string]int),
+   	}
+   }
+
+   // Value receiver: mutates only a copy! (Deliberate bug to test.)
+   func (d Duel) BumpRoundBroken() {
+   	d.Round++
+   }
+
+   // Pointer receiver: mutates the real Duel.
+   func (d *Duel) Submit(player string, guess int) error {
+   	defer fmt.Printf("[audit] %s guessed %d in %s\n", player, guess, d.ID)
+
+   	if guess != d.Answer {
+   		return fmt.Errorf("player %s guessed %d: %w", player, guess, ErrWrongAnswer)
+   	}
+   	d.Scores[player]++
+   	d.Round++
+   	return nil
+   }
+
+   func main() {
+   	duel := NewDuel("duel-1", 56)
+
+   	duel.BumpRoundBroken()
+   	fmt.Println("After BumpRoundBroken, Round =", duel.Round)
+
+   	if err := duel.Submit("Sita", 65); errors.Is(err, ErrWrongAnswer) {
+   		fmt.Println("Rejected:", err)
+   	}
+   	if err := duel.Submit("You", 56); err != nil {
+   		fmt.Println("Error:", err)
+   	}
+
+   	raw, err := json.Marshal(duel)
+   	if err != nil {
+   		panic(err)
+   	}
+   	fmt.Println("JSON:", string(raw))
+   }
+   ```
+
+2. **Predict before running.** Check two things:
+   - What will `duel.Round` print right after `BumpRoundBroken()`?
+   - Will `Answer: 56` appear in the printed JSON?
+
+   <Think id="go-l2-predict" prompt="What will `Round` be after `BumpRoundBroken()`, and will `Answer` show up in JSON?" />
+
+3. **Run it with `go run .`** and inspect the output:
+
+   ```text
+   After BumpRoundBroken, Round = 1
+   [audit] Sita guessed 65 in duel-1
+   Rejected: player Sita guessed 65: wrong answer
+   [audit] You guessed 56 in duel-1
+   JSON: {"id":"duel-1","round":2,"scores":{"You":1}}
+   ```
+
+   Notice three wins at once:
+   - `BumpRoundBroken()` left `Round` at `1`, while `Submit` (with `*Duel`) moved it to `2`.
+   - The `defer` audit line printed **right as `Submit` returned**, even on the error branch.
+   - `json:"-"` kept `Answer` completely hidden from the JSON output.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question={'Why does errors.Is(err, ErrWrongAnswer) return true even when err was created with fmt.Errorf("player %s: %w", name, ErrWrongAnswer)?'}
+  options={[
+    'Because `%w` wraps the original error so `errors.Is` can walk the chain',
+    'Because `errors.Is` compares error message strings with substring matching',
+    'Because `fmt.Errorf` replaces the error with a global variable',
+  ]}
+  answer={0}
+>
+The `%w` verb embeds the underlying error inside the returned error wrapper. `errors.Is` unwraps the chain step by step and checks whether any wrapped error matches `ErrWrongAnswer`.
+</Quiz>
+
+<Quiz
+  question="In `func (d Duel) Reset() { d.Round = 0 }`, why does `duel.Round` stay unchanged after calling `duel.Reset()`?"
+  options={[
+    'Struct fields are immutable in Go',
+    '`(d Duel)` is a value receiver, so `Reset` modified a copy of `duel`',
+    'Go requires `defer` to persist struct writes',
+  ]}
+  answer={1}
+>
+Value receivers copy the struct on every method call. Changing `(d Duel)` to a pointer receiver `(d *Duel)` lets the method mutate the caller's struct.
+</Quiz>
+
+<Quiz
+  question="In what order do two deferred calls run inside a function?"
+  options={[
+    'FIFO (first deferred runs first)',
+    'LIFO (last deferred runs first)',
+    'In random goroutine order',
+  ]}
+  answer={1}
+>
+Go pushes `defer` calls onto a per-function stack, so they execute in Last-In, First-Out (LIFO) order when the function returns.
+</Quiz>
+
+## Your turn
+
+<Think id="go-l2-teachback" prompt={'Explain in 3–4 sentences why Go passes *Duel to mutating methods instead of Duel, and why a struct field tagged json:"score" still won\'t serialize if the field name starts with a lowercase letter.'} revealLabel="Compare with a model answer">
+*Model answer:* Go passes values by copy, so a value receiver `(d Duel)` only edits a temporary copy that disappears when the method returns. A pointer receiver `(d *Duel)` passes the struct's address so changes apply to the original `Duel`. For JSON, `encoding/json` lives in another package, so Go's visibility rule blocks it from reading lowercase (unexported) struct fields regardless of their `json` tag—exported fields must start with an uppercase letter.
+</Think>
+
+**Next:** [Lesson 3: interfaces, packages and testing](../0003-interfaces-packages-and-testing/). Let's decouple our code with implicit interfaces, organize files into `cmd/` and `internal/`, and write table-driven tests.

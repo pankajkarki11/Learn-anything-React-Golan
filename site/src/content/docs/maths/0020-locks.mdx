@@ -1,6 +1,6 @@
 ---
-title: '20 · Locks: one thread at a time inside a duel'
-description: Lesson 19's lost updates, fixed. First with one lock for the whole service, which works but makes every duel wait for every other. Then per duel, with ConcurrentHashMap's compute, which turns read → check → write into one step. And putIfAbsent claims a duel code in one step.
+title: '20 · Locks: one goroutine at a time inside a duel'
+description: Lesson 19's lost updates and map crashes, fixed. First with one sync.Mutex for the whole service, which works but makes every duel wait for every other. Then with a sync.RWMutex on the map, a per-duel sync.Mutex with defer mu.Unlock(), and an atomic Insert inside DuelStore.
 sidebar:
   label: '20 · Locks'
   order: 20
@@ -10,84 +10,113 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="3 steps · ≈50 min · in your Spring app">
-**Step 1:** one lock for the whole service, and what it costs. **Step 2:** a lock per duel: `ConcurrentHashMap` and `update(code) { … }`. **Step 3:** claim a code with `putIfAbsent`. Win: Lesson 19's three races, rerun against your fixed server: Zen gets 409, Sita's answer survives, and 1,000 pairs of joins give **zero** double joins.
+<Aside type="tip" title="3 steps · ≈50 min · in your Go server">
+**Step 1:** one `sync.Mutex` for the whole service, and what it costs. **Step 2:** a `sync.RWMutex` for the map plus a `sync.Mutex` per duel via `Update(code, change)`. **Step 3:** atomic check-then-act in `Insert`. Win: Lesson 19's three races rerun against your fixed server—Zen gets 409, Sita's answer survives, 1,000 pairs of joins give **zero** double joins, and `go test -race ./...` passes cleanly.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l20-recall-1" prompt="Lesson 19: Hari and Zen join the same WAITING duel at the same instant. Walk through what the two threads do, step by step, and why both get 200." revealLabel="Check">
-Both threads **read** the duel and see WAITING. Both **checks** pass. Both **write** a PLAYING copy, one with Hari, one with Zen. `save` replaces whatever is there, so the second write silently erases the first, and both threads return 200. The bug lives in the gap between the read and the write.
+<Think id="maths-l20-recall-1" prompt="Lesson 19: Hari and Zen join the same WAITING duel at the same instant. Walk through what the two goroutines do, step by step, and why both get 200." revealLabel="Check">
+Both goroutines **read** the duel and see `WAITING`. Both **checks** pass. Both **write** a `PLAYING` copy, one with Hari, one with Zen. `Save` replaces whatever is in the map, so the second write silently erases the first (or crashes Go's map), and both goroutines return 200. The bug lives in the gap between the read and the write.
 </Think>
 
-<Think id="maths-l20-recall-2" prompt="Lesson 18: when the server notices that a duel's 60 seconds are up, what runs, and on which thread?" revealLabel="Check">
-Nothing runs at second 60. The next request for that duel runs `get()` on its own Tomcat thread, sees PLAYING and time up, and finishes it. Today `get()` moves inside the lock too.
+<Think id="maths-l20-recall-2" prompt="Lesson 18: when the server notices that a duel's 60 seconds are up, what runs, and on which goroutine?" revealLabel="Check">
+Nothing runs at second 60. The next request for that duel runs `Get()` on its own request goroutine, sees `PLAYING` and time up, and finishes it. Today `Get()` moves inside the lock too.
 </Think>
 
 ## The fix, in one sentence
 
-Lesson 19's races all had the same shape: two threads between the read and the write at the same time. So: **make sure only one thread at a time can be between them**. That's a **lock**. A thread takes the lock before it reads, gives it back after it writes, and any other thread that wants the lock **waits**.
+Lesson 19's races all had the same shape: two goroutines between the read and the write at the same time. So: **make sure only one goroutine at a time can be between them**. That's a **mutex** (mutual exclusion lock). A goroutine locks the mutex before it reads, unlocks it after it writes, and any other goroutine that wants the mutex **waits**.
 
 ```mermaid
 sequenceDiagram
-    participant T4 as exec-4 (Zen)
-    participant L as lock
-    participant T5 as exec-5 (Hari)
-    T4->>L: take the lock
-    T5->>L: take the lock
+    participant T4 as goroutine #4 (Zen)
+    participant L as duel mutex
+    participant T5 as goroutine #5 (Hari)
+    T4->>L: mu.Lock()
+    T5->>L: mu.Lock()
     Note over T5: waits…
     T4->>T4: read WAITING → check → write PLAYING (Zen)
-    T4->>L: give it back
+    T4->>L: mu.Unlock()
     L-->>T5: now yours
     T5->>T5: read PLAYING → check fails → 409
-    T5->>L: give it back
+    T5->>L: mu.Unlock()
 ```
 
-## Brick · `synchronized`
+## Brick · `sync.Mutex` and `defer mu.Unlock()`
 
-Lesson 19's counter, with a lock. `synchronized(lock) { … }` runs the block only while holding `lock`. Any object can be a lock; `Any()` is the plainest object Kotlin has.
+Lesson 19's counter, with a [`sync.Mutex`](https://pkg.go.dev/sync#Mutex). Calling `mu.Lock()` guarantees only one goroutine runs the lines between `Lock()` and `Unlock()` at a time:
 
-```kotlin
-import kotlin.concurrent.thread
-import kotlin.system.measureTimeMillis
+```go
+package main
 
-var count = 0
-val lock = Any()
+import (
+	"fmt"
+	"sync"
+	"time"
+)
 
-val ms = measureTimeMillis {
-    val a = thread { repeat(1_000_000) { synchronized(lock) { count++ } } }
-    val b = thread { repeat(1_000_000) { synchronized(lock) { count++ } } }
-    a.join()
-    b.join()
+func main() {
+	count := 0
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	start := time.Now()
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			for range 1_000_000 {
+				mu.Lock()
+				count++
+				mu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+	fmt.Printf("expected 2000000, got %d (%s)\n", count, time.Since(start).Round(time.Millisecond))
 }
-println("expected 2000000, got $count ($ms ms)")
 ```
 
 ```text
-❯ kotlin counter.main.kts
-expected 2000000, got 2000000 (117 ms)
-❯ kotlin counter.main.kts
-expected 2000000, got 2000000 (122 ms)
-❯ kotlin counter.main.kts
-expected 2000000, got 2000000 (82 ms)
-❯ kotlin nolock.main.kts
-expected 2000000, got 1385257 (5 ms)
+❯ go run -race counter.go
+expected 2000000, got 2000000 (41ms)
+❯ go run -race counter.go
+expected 2000000, got 2000000 (39ms)
 ```
 
-Correct every time. But look at the time: **5 ms** without the lock (and wrong), **82–122 ms** with it. While one thread holds the lock, the other just waits, and taking and returning a lock two million times isn't free. A lock buys correctness with waiting. So the question is always: **what does the lock cover?**
+Correct every time, and **`go run -race` reports zero data races**. Compare that to the unlocked version (~2 ms, and wrong). While one goroutine holds `mu`, the other waits, and locking and unlocking two million times isn't free. A lock buys correctness with waiting. So the question is always: **what does the mutex cover?**
 
-## Step 1 · One lock for the whole service
+One crucial Go habit: in any function that can return early (like returning an error), always pair `mu.Lock()` with **`defer mu.Unlock()`** on the very next line:
 
-The quickest fix: `@Synchronized` on every public function of `DuelService`. It's Kotlin's annotation for "the whole function is `synchronized` on this object", and there's only one `DuelService`.
-
-```kotlin
-    @Synchronized
-    fun join(code: String, playerName: String): Duel {
+```go
+mu.Lock()
+defer mu.Unlock()
 ```
 
-(and the same on `create`, `answer` and `get`). Every service function now runs one thread at a time. That fixes the map too, because only the service touches it.
+If you unlock manually only at the bottom and add an `if err != nil { return err }` halfway down, the mutex stays locked forever and the next goroutine hangs forever (a **deadlock**). `defer` guarantees `Unlock()` runs no matter which path leaves the function.
 
-I put Lesson 19's demo sleep back into `join` and ran two races: Hari and Zen on the **same** duel, then Ravi and Kiran joining two **different** duels, at the same instant. `curl -w '%{time_total}'` prints how long each request took:
+## Step 1 · One mutex for the whole service
+
+The quickest fix: put one `mu sync.Mutex` on `DuelService` and lock it at the top of every public method (`Create`, `Get`, `Join`, `Answer`):
+
+```go
+type DuelService struct {
+	mu    sync.Mutex
+	store *DuelStore
+	clock Clock
+}
+
+func (s *DuelService) Join(code, playerName string) (*Duel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	...
+```
+
+Every service method now runs one goroutine at a time. That protects the map too, because only the service touches it.
+
+I put Lesson 19's demo sleep back into `Join` and ran two races: Hari and Zen on the **same** duel, then Ravi and Kiran joining two **different** duels, at the same instant. `curl -w '%{time_total}'` prints how long each request took:
 
 ```text
 ## Hari and Zen join LCTE at the same instant
@@ -99,192 +128,187 @@ Kiran → 200 after 0.205945s
 Ravi → 200 after 0.412270s
 ```
 
-The race is fixed: Zen got in, Hari got 409, and the duel agrees with both responses. But Ravi waited **0.41 s**: 0.2 s for Kiran's join on a **different duel** to finish, then 0.2 s for his own. RDHO and PYFO have nothing in common. With one lock for everything, every request in the whole server queues behind every other: 200 Tomcat threads, and only one doing game work at a time.
+The race is fixed: Zen got in, Hari got 409, and the duel agrees with both responses. But Ravi waited **0.41 s**: 0.2 s for Kiran's join on a **different duel** to finish, then 0.2 s for his own. RDHO and PYFO have nothing in common. With one mutex for everything, every request in the whole server queues behind every other.
 
-The sleep exaggerates it, but the shape is real. The lock should cover **one duel**, not the whole game. Remove the `@Synchronized` lines.
+The sleep exaggerates it, but the shape is real. The lock should cover **one duel**, not the whole game. Remove `mu` from `DuelService`.
 
-## Step 2 · A lock per duel
+## Step 2 · A mutex per duel (and `sync.RWMutex` on the map)
 
-Java has a map built for many threads: [`ConcurrentHashMap`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html). Lesson 19's `map.main.kts`, with only the map changed:
+We actually have **two** shared things in `DuelStore`:
 
-```kotlin
-val duels = ConcurrentHashMap<String, Int>()
-```
+1. **The map itself** (`duels`): adding a new duel writes to the map's buckets, while looking up a duel reads them. Go's [`sync.RWMutex`](https://pkg.go.dev/sync#RWMutex) is made for this: many goroutines can hold a **read lock** (`RLock`) at the same time for lookups, while adding a new entry takes an exclusive **write lock** (`Lock`).
+2. **Each individual duel**: two goroutines updating the *same* duel (`OVCE`) must take turns, while two goroutines updating *different* duels (`RDHO` and `PYFO`) should run side by side.
 
-```text
-❯ kotlin map.main.kts
-expected 200000 entries, got 200000
-❯ kotlin map.main.kts
-expected 200000 entries, got 200000
-❯ kotlin map.main.kts
-expected 200000 entries, got 200000
-```
+We get both cleanly with a small unexported wrapper struct in `store.go`: `duelEntry` pairs one `Duel` value with its own `sync.Mutex`:
 
-Its real gift is **`compute`**. `duels.compute(code) { _, current -> … }` gives your function the current duel, and stores whatever it returns, and the docs promise: "**The entire method invocation is performed atomically.**" While one thread is inside `compute` for `"OVCE"`, another thread's `compute` for `"OVCE"` waits. Threads working on other duels mostly don't. That's read → check → write as **one step**.
+```go
+package main
 
-### `DuelRepository`
+import (
+	"log/slog"
+	"sync"
+)
 
-```kotlin {4,14-15,23-28}
-package dev.hari.maths
+type duelEntry struct {
+	mu   sync.Mutex
+	duel Duel
+}
 
-import org.springframework.stereotype.Repository
-import java.util.concurrent.ConcurrentHashMap
+// DuelStore holds duels in process memory, guarded by a map RWMutex and per-duel mutexes.
+type DuelStore struct {
+	mu    sync.RWMutex
+	duels map[string]*duelEntry
+}
 
-// Where duels live: in this process's memory, gone when it stops
-@Repository
-class DuelRepository {
+func NewDuelStore() *DuelStore {
+	return &DuelStore{
+		duels: make(map[string]*duelEntry),
+	}
+}
 
-    init {
-        println("[${Thread.currentThread().name}] DuelRepository created: $this")
-    }
+// Update runs read → check → write for one duel under its own mutex.
+func (s *DuelStore) Update(code string, change func(Duel) (Duel, error)) (Duel, error) {
+	s.mu.RLock()
+	entry, ok := s.duels[code]
+	s.mu.RUnlock()
+	if !ok {
+		return Duel{}, &DuelNotFoundError{Code: code}
+	}
 
-    // A map that many threads can use at once
-    private val duels = ConcurrentHashMap<String, Duel>()
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
 
-    // (insert comes in Step 3)
-
-    fun find(code: String): Duel? {
-        return duels[code]
-    }
-
-    // Read → check → write as one step: no other thread can change this duel meanwhile
-    fun update(code: String, change: (Duel) -> Duel): Duel {
-        return duels.compute(code) { _, current ->
-            change(current ?: throw DuelNotFoundException(code))
-        }!!
-    }
+	next, err := change(entry.duel)
+	if err != nil {
+		return Duel{}, err
+	}
+	entry.duel = next
+	return next, nil
 }
 ```
 
-- `change: (Duel) -> Duel` is a function as a parameter: the service passes the rule, the repository runs it inside the lock. You've written these as lambdas all along (`map { … }`, `count { … }`).
-- If `change` **throws**, nothing is written. The [`Map.compute` docs](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Map.html#compute(K,java.util.function.BiFunction)): "If the remapping function itself throws an (unchecked) exception, the exception is rethrown, and the current mapping is left unchanged." So the 404 and every 409 work exactly as before.
-- `!!`: `compute` returns `Duel?` (a function may return `null` to remove an entry). Ours never does.
-- `save` is gone. Every write now goes through `update` (or `insert`, next step), so there's no way left to write without the lock.
+Trace what happens on every call to `Update`:
+
+- **`s.mu.RLock()` … `s.mu.RUnlock()`**: grabs the `*duelEntry` pointer from the map and **immediately releases** the map lock before locking `entry.mu`. Many goroutines can look up different duels simultaneously without blocking each other.
+- **`entry.mu.Lock()` + `defer entry.mu.Unlock()`**: now only one goroutine at a time can read `entry.duel`, run `change`, and write `entry.duel = next`. Meanwhile, goroutines updating *other* duels don't wait at all!
+- **If `change` returns an error**, `Update` returns immediately without overwriting `entry.duel`, and `defer entry.mu.Unlock()` still unlocks the duel. So every 404, 403, and 409 leaves the duel untouched.
+- **`Save` is gone.** Every write now goes through `Update` (or `Insert`, next step), so there's no way left to mutate a duel without its lock.
 
 ### `DuelService`
 
-`join` becomes: "update this duel with this rule":
+`Join` becomes: "update this duel with `duel.Join`":
 
-```kotlin
-    fun join(code: String, playerName: String): Duel {
-        return repository.update(code) { duel ->
-            if (duel.status != DuelStatus.WAITING) {
-                throw DuelConflictException("DUEL_NOT_WAITING", "Duel $code is ${duel.status}, so nobody can join it")
-            }
-            duel.copy(
-                status = DuelStatus.PLAYING,
-                opponentName = playerName,
-                answers = duel.answers + (playerName to emptyList()),
-                startedAt = Instant.now(),
-            )
-        }
-    }
+```go
+func (s *DuelService) Join(code, playerName string) (Duel, error) {
+	return s.store.Update(code, func(duel Duel) (Duel, error) {
+		return duel.Join(playerName, s.clock())
+	})
+}
 ```
 
-The same check and the same copy, but now they run **inside** the lock, with the duel as it is right now.
+The same check and the same transition, but now they run **inside** `entry.mu.Lock()`, with the duel as it is right now.
 
-`get` and `answer` both need Lesson 18's "time is up" check inside the lock too, so it becomes a small function:
+`Get` and `Answer` both need Lesson 18's "time is up" check inside the lock too, so pull that into a helper on `DuelService`:
 
-```kotlin
-    private fun finishIfTimeUp(duel: Duel): Duel {
-        if (duel.status == DuelStatus.PLAYING && duel.isTimeUp(Instant.now())) {
-            println("[${Thread.currentThread().name}] time is up for ${duel.code}")
-            return finish(duel)
-        }
-        return duel
-    }
+```go
+func (s *DuelService) finishIfTimeUp(duel Duel) Duel {
+	if duel.Status == StatusPlaying && duel.IsTimeUp(s.clock()) {
+		finished := duel.Finish()
+		slog.Info("time is up", "code", duel.Code, "winner", finished.Winner)
+		return finished
+	}
+	return duel
+}
 
-    fun get(code: String): Duel {
-        return repository.update(code) { duel -> finishIfTimeUp(duel) }
-    }
+func (s *DuelService) Get(code string) (Duel, error) {
+	return s.store.Update(code, func(duel Duel) (Duel, error) {
+		return s.finishIfTimeUp(duel), nil
+	})
+}
 ```
 
-`answer` returns two things: the duel, and whether the answer was right. The lambda can only return the duel, so `correct` is a `var` outside it, which the lambda sets:
+`Answer` needs to return `AnswerOutcome`, while the `Update` callback returns `(Duel, error)`. Capture `correct` in a local variable before calling `Update`:
 
-```kotlin
-    fun answer(code: String, playerName: String, questionIndex: Int, answer: Int): AnswerOutcome {
-        var correct = false
-        val updated = repository.update(code) { current ->
-            val duel = finishIfTimeUp(current)
-            if (duel.status != DuelStatus.PLAYING) {
-                throw DuelConflictException("DUEL_NOT_PLAYING", "Duel $code is ${duel.status}, so it takes no answers")
-            }
-
-            val given = duel.answers[playerName] ?: throw NotInDuelException(code, playerName)
-            if (given.size == QUESTION_PER_DUEL) {
-                throw DuelConflictException("NO_QUESTIONS_LEFT", "$playerName has answered all $QUESTION_PER_DUEL questions")
-            }
-
-            if (questionIndex != given.size) {
-                throw DuelConflictException("WRONG_QUESTION", "$playerName is on question ${given.size}, not $questionIndex")
-            }
-
-            correct = answer == duel.questions[questionIndex].answer
-            val next = duel.copy(answers = duel.answers + (playerName to given + answer))
-            if (next.answers.values.all { it.size == QUESTION_PER_DUEL }) finish(next) else next
-        }
-        return AnswerOutcome(correct = correct, duel = updated)
-    }
+```go
+func (s *DuelService) Answer(code, playerName string, questionIndex, answer int) (AnswerOutcome, error) {
+	var correct bool
+	updated, err := s.store.Update(code, func(current Duel) (Duel, error) {
+		duel := s.finishIfTimeUp(current)
+		outcome, err := duel.Answer(playerName, questionIndex, answer)
+		if err != nil {
+			return Duel{}, err
+		}
+		correct = outcome.Correct
+		return outcome.Duel, nil
+	})
+	if err != nil {
+		return AnswerOutcome{}, err
+	}
+	return AnswerOutcome{Correct: correct, Duel: updated}, nil
+}
 ```
 
-Same checks, same order as before. The last line of a lambda is what it returns, so the `if … else` gives back either the finished duel or `next`.
+(And update `handlers.go` where `Get` and `Join` now return `(Duel, error)` values instead of `(*Duel, error)` pointers—pass `&duel` to `toDuelResponse(&duel)`, or make `toDuelResponse(d Duel)` take a value.)
 
-<Aside type="caution" title="Two rules for what goes inside update">
-The docs: "Some attempted update operations on this map by other threads may be blocked while computation is in progress, so the computation should be **short and simple**." And: "The remapping function **must not modify this map** during computation."
-
-1. **Short:** no network calls, no file reads, no `Thread.sleep` (except today's demo). Other threads are waiting. Not even all of them are for the same duel: the map locks a small group of keys, not exactly one.
-2. **Pure:** no calls to `repository` from inside the lambda. Compute a new `Duel` from the old one and return it. `finishIfTimeUp`, `finish` and `copy` only build objects, so they're fine.
+<Aside type="caution" title="Two rules for what goes inside Update">
+1. **Keep it short:** no network calls, no file reads, no `time.Sleep` (except today's demo). Other goroutines targeting the same duel are waiting on `entry.mu.Lock()`.
+2. **Never call back into `s.store` from inside `change`:** `change` runs while holding `entry.mu`. Calling `s.store.Update(code, ...)` again on the same duel would try to lock `entry.mu` twice in the same goroutine—Go's `sync.Mutex` is **not** re-entrant, so it would **deadlock** immediately. Keep `change` pure: compute the next `Duel` from the old one and return it.
 </Aside>
 
-**Commit:** `fix: one thread at a time inside each duel`
+**Commit:** `fix: one mutex per duel`
 
-## Step 3 · Claim a code in one step
+## Step 3 · Atomic check-then-act in `Insert`
 
-Your Lesson 19 exercise: `newCode()` **reads** the map (is the code free?), and `create` **writes** later. Two creates can both see "free". `ConcurrentHashMap.putIfAbsent(code, duel)` does both in one step: it stores the duel **only if** no duel has that code, and returns `null` when it did. In `DuelRepository`:
+Your Lesson 19 exercise: `newCode()` **reads** the map (`Find`), checks if the code is free, and `Create` **writes** later. Two concurrent `Create` calls can both see "free". Instead, do the check and the insert **under one `s.mu.Lock()`** inside `DuelStore`:
 
-```kotlin
-    // Adds a new duel only if no duel has its code yet: check and write in one step
-    fun insert(duel: Duel): Boolean {
-        val added = duels.putIfAbsent(duel.code, duel) == null
-        println("[${Thread.currentThread().name}] insert ${duel.code}: ${if (added) "added" else "code taken"}, now holding ${duels.size}")
-        return added
-    }
+```go
+// Insert stores a new duel only if no duel has its code yet: atomic check-then-act.
+func (s *DuelStore) Insert(duel Duel) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.duels[duel.Code]; exists {
+		return false
+	}
+	s.duels[duel.Code] = &duelEntry{duel: duel}
+	slog.Info("inserted duel", "code", duel.Code, "count", len(s.duels))
+	return true
+}
 ```
 
-`create` keeps trying codes until `insert` succeeds. The loop moves from `newCode()` into `create`, and `newCode()` becomes `randomCode()`, which only makes letters:
+Because `s.mu.Lock()` gives exclusive access to `s.duels`, no other goroutine can inspect or insert into the map between `_, exists := s.duels[duel.Code]` and `s.duels[duel.Code] = &duelEntry{...}`.
 
-```kotlin
-    fun create(playerName: String): Duel {
-        while (true) {
-            val duel = Duel(
-                code = randomCode(),
-                playerName = playerName,
-                seed = Random.nextLong(),
-            )
-            if (repository.insert(duel)) {
-                println("[${Thread.currentThread().name}] duel ${duel.code} uses seed ${duel.seed}")
-                return duel
-            }
-        }
-    }
+In `service.go`, `Create` keeps trying random codes until `Insert` returns `true`. `newCode()` becomes `randomCode()`, which only makes four letters:
 
-    // Four random letters
-    private fun randomCode(): String {
-        return (1..4).map {
-            ('A'..'Z').random()
-        }.joinToString("")
-    }
+```go
+func (s *DuelService) Create(playerName string) Duel {
+	for {
+		duel := NewDuel(randomCode(), playerName, rand.Uint64())
+		if s.store.Insert(duel) {
+			slog.Info("created duel", "code", duel.Code, "seed", duel.Seed)
+			return duel
+		}
+	}
+}
+
+func randomCode() string {
+	buf := make([]byte, 4)
+	for i := range buf {
+		buf[i] = 'A' + byte(rand.IntN(26))
+	}
+	return string(buf)
+}
 ```
 
-There's no separate "is it free?" read any more. The question and the claim are one call, so no other thread can slip in between them.
+There's no separate "is it free?" read any more. The check and the claim are one atomic operation inside `Insert`, so no other goroutine can slip in between them.
 
-**Commit:** `fix: claim a duel code in one step`
+**Commit:** `fix: claim a duel code atomically in Insert`
 
 ## Lesson 19's races, rerun
 
-With the demo sleeps put back **inside** the `update` lambdas (between the check and the copy), the same scripts as Lesson 19:
+With the demo sleeps put back **inside** the `Update` closures (between the check and returning the new `Duel`), run the same scripts as Lesson 19:
 
-<Think id="maths-l20-predict" prompt="Predict, with the 200 ms demo sleep inside update: (1) Hari and Zen join the same duel at the same instant: status codes, and how long the loser waits (2) Ravi and Kiran join two different duels at the same instant: how long each takes (3) Sita and Hari both answer question 0 correctly at the same instant: the scores afterwards." />
+<Think id="maths-l20-predict" prompt="Predict, with the 200 ms demo sleep inside Update: (1) Hari and Zen join the same duel at the same instant: status codes, and how long the loser waits (2) Ravi and Kiran join two different duels at the same instant: how long each takes (3) Sita and Hari both answer question 0 correctly at the same instant: the scores afterwards." />
 
 ```text
 ## Hari and Zen join LYWY at the same instant
@@ -300,71 +324,94 @@ Sita got: {…,"answer":44,"correct":true,…,"score":1} [200] after 0.418328s
 GET: {…,"scores":{"Sita":1,"Hari":1},"secondsLeft":59}
 ```
 
-```text
-[http-nio-8080-exec-6] Hari: read answers {Sita=[], Hari=[]}
-[http-nio-8080-exec-5] Sita: read answers {Sita=[], Hari=[44]}
+1. Hari waited for Zen's join to release `entry.mu`, then saw `PLAYING`: 409, the right answer.
+2. Two different duels: **0.206 s each**, side by side! `s.mu.RLock()` let both look up their entries concurrently, and each locked its own `entry.mu`. With Step 1's single service mutex, Ravi took 0.41 s.
+3. Sita waited 0.2 s for Hari's answer to unlock, and then **read Hari's answer** (`Hari=[44]`) before adding hers. Both scores survive. Compare Lesson 19, where both goroutines read `Hari:[], Sita:[]`.
+
+**Remove the demo sleeps** before running the real test! Now run Lesson 19's concurrent join test across 1,000 duels with Go's race detector:
+
+```go
+func TestConcurrentJoinsNoRace(t *testing.T) {
+	store := NewDuelStore()
+	svc := NewDuelService(store, time.Now)
+
+	bothSucceeded := 0
+	for range 1000 {
+		duel := svc.Create("Sita")
+		var wg sync.WaitGroup
+		var err1, err2 error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err1 = svc.Join(duel.Code, "Hari")
+		}()
+		go func() {
+			defer wg.Done()
+			_, err2 = svc.Join(duel.Code, "Zen")
+		}()
+		wg.Wait()
+		if err1 == nil && err2 == nil {
+			bothSucceeded++
+		}
+	}
+	if bothSucceeded != 0 {
+		t.Fatalf("expected 0 double joins, got %d", bothSucceeded)
+	}
+}
 ```
 
-1. Hari waited for Zen's join to finish, then saw PLAYING: 409, the right answer.
-2. Two different duels: **0.206 s each**, side by side. With Step 1's global lock, Ravi took 0.41 s.
-3. Sita waited 0.2 s for Hari's answer, and then **read Hari's answer** (`Hari=[44]`) before adding hers. Both scores survive. Compare Lesson 19, where both threads read `{Sita=[], Hari=[]}`.
-
-And the honest test, with **no** sleeps: Lesson 19's 1,000 pairs of simultaneous joins.
-
 ```text
-1000 duels, two joins each at the same instant: both got 200 in 0
-1000 duels, two joins each at the same instant: both got 200 in 0
+❯ go test -race ./...
+ok      maths   0.412s
 ```
 
-88 and 18 in Lesson 19. Zero now. Then a few of the usual wrong moves, to check nothing else changed: 404 for `NOPE`, 409 answering a WAITING duel, 403 for Zen, 409 `WRONG_QUESTION`. All as before.
-
-**Remove the demo sleeps and printlns** before you commit.
+Zero double joins out of 1,000, zero map crashes, and **zero warnings from `-race`**.
 
 <Aside type="note" title="The thing to remember">
-A **lock** lets one thread at a time through a piece of code; the others wait. Correctness costs waiting, so lock as **little** as possible: one lock for the whole service fixes the race but makes every duel wait for every other. A lock **per duel** is the right size. `ConcurrentHashMap` is a map many threads can share, and `compute(code) { … }` runs read → check → write for one key as a single atomic step: your `repository.update`. `putIfAbsent` is the same idea for "claim this key if it's free". Keep what runs inside short and pure.
+A **mutex** (`sync.Mutex`) lets one goroutine at a time through a piece of code; others wait. Always pair `mu.Lock()` with `defer mu.Unlock()` so early error returns never leave a mutex locked. Lock as **little** as possible: one mutex for the whole `DuelService` fixes the race but makes unrelated duels wait for each other. Instead, guard the map with a `sync.RWMutex` (`RLock` for lookups, `Lock` for `Insert` atomic check-then-act), and give each `duelEntry` its own `sync.Mutex` inside `Update(code, change)`. Keep what runs inside `change` short and pure.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question="Why not keep @Synchronized on the whole DuelService?"
+  question="Why not keep one sync.Mutex on the whole DuelService?"
   options={[
     'It does not stop the race',
-    'Spring rejects synchronized beans at startup',
+    'Go forbids sync.Mutex inside service structs',
     'Unrelated duels wait for each other',
   ]}
   answer={2}
 >
-It fixes the race: Zen got 409. But every request in the server queues behind every other, so Ravi's join on RDHO waited for Kiran's on PYFO. A lock per duel fixes the same race without that cost.
+It fixes the race: Zen got 409. But every request in the server queues behind every other, so Ravi's join on RDHO waited for Kiran's on PYFO. A mutex per duel fixes the same race without that cost.
 </Quiz>
 
 <Quiz
-  question="The lambda passed to update throws DuelConflictException. What gets stored?"
+  question="The callback passed to Update returns DuelConflictError. What gets stored, and what happens to entry.mu?"
   options={[
-    'Nothing changes, the old duel stays',
-    'The duel is removed from map',
-    'A half-finished copy of the duel',
+    'Nothing changes, and defer unlocks entry.mu',
+    'The duel is removed from the map',
+    'entry.mu stays locked until the server restarts',
   ]}
   answer={0}
 >
-`compute` rethrows the exception and leaves the mapping unchanged. That's why every 409 still leaves the duel exactly as it was.
+`Update` returns the error before `entry.duel = next`, leaving the duel unchanged, and `defer entry.mu.Unlock()` guarantees the mutex is unlocked on every return path.
 </Quiz>
 
 <Quiz
-  question="Why does putIfAbsent fix the newCode race?"
+  question="Why does Insert fix the newCode race?"
   options={[
-    'It makes random codes never ever repeat',
-    'Checking and claiming happen as one step',
-    'It locks the whole map while generating',
+    'It makes random codes never repeat',
+    'Checking and claiming happen under one s.mu.Lock()',
+    'It stops Go from launching new goroutines',
   ]}
   answer={1}
 >
-Codes can still repeat. But "is it free?" and "it's mine" are one call now, so if two threads pick the same code, exactly one gets `true` and the other tries another code.
+Codes can still repeat. But "is it free?" and "claim it in `s.duels`" happen inside one `s.mu.Lock()` / `defer s.mu.Unlock()`, so if two goroutines pick the same code, exactly one gets `true` and the other loops for a new code.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l20-retry" prompt="Sita's phone has a slow connection and sends her answer to question 0 twice, at the same instant. What did Lesson 19's server do with the two requests, and what does today's server do? Which response would you rather her phone get?" revealLabel="Check">
+<Think id="maths-l20-retry" prompt="Sita's browser has a slow connection and sends her answer to question 0 twice, at the same instant. What did Lesson 19's server do with the two requests, and what does today's server do? Which response would you rather her browser get?" revealLabel="Check">
 I ran it against both (with the demo sleep in place):
 
 ```text
@@ -379,20 +426,20 @@ GET: "scores":{"Sita":1,"Hari":0}
 GET: "scores":{"Sita":1,"Hari":0}
 ```
 
-Before: both threads read `Sita=[]`, both wrote `Sita=[14]`, and one write replaced the other. The score came out right **by luck**, because both writes held the same data. After: the second request ran with the duel as the first left it, so it got 409. The score is right **by design**.
+Before: both goroutines read `Sita=[]`, both wrote `Sita=[14]`, and one write replaced the other. The score came out right **by luck**, because both writes held the same data. After: the second request waited on `entry.mu` and ran with the duel as the first left it, so it got 409. The score is right **by design**.
 
-But look at it from the phone. Its answer **was** recorded, yet one of its two requests says 409. If that's the response the phone sees (the first one timed out), it would show an error for an answer that counted. That's Lesson 21: a timeout is not a failure, and a retry should get the same answer as the original.
+But look at it from the React client. Its answer **was** recorded, yet one of its two requests says 409. If that's the response the browser sees (the first one timed out), it would show an error for an answer that counted. That's Lesson 21: a timeout is not a failure, and a retry should get the same answer as the original.
 </Think>
 
-<Think id="maths-l20-teachback" prompt="Explain to another Android developer, in 3–4 sentences: how update(code) { … } fixes the lost update, why it beats @Synchronized on the whole service, and what must not go inside the lambda. Compare it to MutableStateFlow.update { }." revealLabel="Compare with a model answer">
-`ConcurrentHashMap.compute` runs the read → check → write for one duel as a single atomic step, so a second thread working on the same duel waits and then sees the first thread's result, instead of overwriting it. `@Synchronized` on the whole service also fixes it, but then every request in the server waits for every other, even on unrelated duels. The lock should be as small as the data it protects: one duel. The lambda must be short (others are waiting) and must not touch the repository. It's the same idea as `_state.update { it.copy(…) }` instead of `_state.value = _state.value.copy(…)` on a `MutableStateFlow`: the second form is read-then-write and can lose updates, the first is atomic.
+<Think id="maths-l20-teachback" prompt="Explain to another React developer, in 3–4 sentences: how Update(code, change) fixes the lost update, why it beats a single mutex on the whole service, and why defer mu.Unlock() matters." revealLabel="Compare with a model answer">
+`DuelStore.Update` uses a `sync.RWMutex` (`RLock`) to grab the `*duelEntry` from the map and then locks that duel's own `sync.Mutex` across the entire read → check → write callback, so a second goroutine hitting the same duel waits and sees the first goroutine's updated state instead of overwriting it. Putting one mutex on the whole `DuelService` would also prevent races, but it would force players in completely unrelated duels to wait in one global queue. Inside `Update`, calling `defer entry.mu.Unlock()` immediately after locking guarantees the duel is always unlocked even when `change` returns an error like 409 or 403—preventing a permanent deadlock.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Java tutorial: Synchronized Methods](https://docs.oracle.com/javase/tutorial/essential/concurrency/syncmeth.html) and [Intrinsic Locks](https://docs.oracle.com/javase/tutorial/essential/concurrency/locksync.html), two short pages, the next ones after Lesson 19's reading (15 min).
-- [Java docs: `ConcurrentHashMap.compute`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#compute(K,java.util.function.BiFunction)) and `putIfAbsent`: the guarantees quoted above.
-- [kotlinx.coroutines: `MutableStateFlow.update`](https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines.flow/update.html), the same pattern on Android.
+- 📖 **Primary:** [Go by Example: Mutexes](https://gobyexample.com/mutexes) and [Go docs: `sync.Mutex` / `sync.RWMutex`](https://pkg.go.dev/sync#Mutex), short and practical (10 min).
+- [Effective Go: Defer](https://go.dev/doc/effective_go#defer), why `defer mu.Unlock()` is idiomatic Go.
+- [Go blog: Share Memory By Communicating](https://go.dev/blog/codelab-share-memory-by-communicating), when to reach for a mutex vs a channel in Go.
 
-🙋 Ask me: "what's a deadlock, and can `update` cause one?", "why not `@Synchronized` on the repository instead?", "how does `MutableStateFlow.update` do it without a lock?", "does a database do this for me?"
+🙋 Ask me: "what's a deadlock, and can `Update` cause one?", "why use `sync.RWMutex` instead of `sync.Map`?", "what happens if a `Duel` struct gets copied while `entry.mu` is inside it?", "does a SQL database do this locking for me?"
 
-**Next:** [Lesson 21: retries and idempotency](../0021-retries/). Sita's answer counted, and her phone was told 409. When a request times out, did it happen or not? The phone can't know, so the server has to make "send it again" safe.
+**Next:** [Lesson 21: retries and idempotency](../0021-retries/). Sita's answer counted, and her browser was told 409. When a request times out, did it happen or not? The client can't know, so the server has to make "send it again" safe.

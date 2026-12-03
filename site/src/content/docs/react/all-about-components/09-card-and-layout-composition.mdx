@@ -1,0 +1,539 @@
+---
+title: '9 · Card & Layout Composition'
+description: Escape 10-prop Card components using slot props, margin-free layout primitives (Stack, Cluster, Container), compound Card subcomponents, CSS @container queries, accessible stretched links, 3-tier design tokens, and polymorphic as/asChild primitives.
+sidebar:
+  label: '9 · Card & Layout Composition'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · Card & Layout Composition">
+**10-prop Card** → **slots & `Stack`/`Cluster`/`Container`** → **Compound `Card` + `@container` + stretched link** → **3-tier CSS tokens + `as`/`asChild` polymorphism**. Win: you'll build a composable Duel Match Card that adapts to any column width, stays 100% keyboard-accessible, and themes cleanly with CSS tokens.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-card-recall-1" prompt="Lesson 5: why is passing JSX between <Card>...</Card> via the children prop more flexible than passing a bodyText string prop?" revealLabel="Check">
+A `bodyText` string prop only accepts plain text, forcing you to add extra props (`showButton`, `badgeColor`, `linkHref`) whenever the layout changes. Passing JSX via `children` lets the caller place any combination of paragraphs, badges, forms, or buttons inside without touching `Card` itself.
+</Think>
+
+<Think id="comp-card-recall-2" prompt="Why is putting <button>Join</button> inside <a href='/duels/JHVE'>...</a> invalid HTML and a serious accessibility bug?" revealLabel="Check">
+HTML forbids nesting interactive elements (`<button>` inside `<a>`, or `<a>` inside `<button>`). Browsers silently break the DOM tree or fire both click handlers, and screen readers cannot reliably announce or activate the nested control.
+</Think>
+
+---
+
+## Level 1 · Basic: the 10-prop `<Card>` explosion
+
+Almost every React beginner starts by turning a design mockup into one giant configuration object:
+
+```jsx
+export function RigidDuelCard({
+  title,
+  subtitle,
+  badgeText,
+  badgeTone,
+  avatarUrl,
+  description,
+  footerText,
+  primaryActionLabel,
+  onPrimaryAction,
+  showDivider,
+}) {
+  return (
+    <article
+      style={{
+        border: '1px solid #d4d4d8',
+        borderRadius: 12,
+        padding: 16,
+        marginBottom: 16, // ⚠️ hardcoded outer margin!
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+          {avatarUrl && <img src={avatarUrl} alt="" width={36} height={36} />}
+          <div>
+            <h3 style={{ margin: 0 }}>{title}</h3>
+            {subtitle && <small>{subtitle}</small>}
+          </div>
+        </div>
+        {badgeText && (
+          <span style={{ background: badgeTone === 'live' ? '#dcfce7' : '#f4f4f5', padding: '2px 8px' }}>
+            {badgeText}
+          </span>
+        )}
+      </div>
+
+      <p>{description}</p>
+
+      {showDivider && <hr />}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <span>{footerText}</span>
+        {primaryActionLabel && (
+          <button type="button" onClick={onPrimaryAction}>
+            {primaryActionLabel}
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+```
+
+### Why Level 1 breaks in real apps
+
+1. **Prop explosion.** Next sprint someone asks for *two* footer buttons, a timestamp next to the badge, and a tooltip on the avatar — now `RigidDuelCard` has 22 props and 9 nested ternaries.
+2. **Hardcoded outer margins (`marginBottom: 16`).** Inside a vertical list that looks fine; inside a CSS `grid` or horizontal `flex` row, that `marginBottom` breaks alignment. **Reusable components must never own their outer spacing.**
+3. **Viewport-blind layout.** Putting `RigidDuelCard` in a 260px sidebar squishes the header while leaving empty space in a 700px main column.
+
+---
+
+## Level 2 · Intermediate: slot props & margin-free layout primitives
+
+Two rules fix Level 1 immediately:
+
+1. **Replace configuration props with slot props** (`header`, `media`, `footer`, `children`). Now `Card` only defines *structure and padding* — not what goes inside.
+2. **Delegate spacing to layout primitives** (`Stack`, `Cluster`, `Container`) using CSS `gap` and `padding` instead of child margins.
+
+```jsx
+// src/components/Layout.jsx
+export function Stack({ gap = '1rem', align = 'stretch', children, style }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap, alignItems: align, ...style }}>
+      {children}
+    </div>
+  );
+}
+
+export function Cluster({ gap = '0.75rem', justify = 'flex-start', align = 'center', children, style }) {
+  return (
+    <div
+      style={{
+        display: 'flex',
+        flexWrap: 'wrap',
+        gap,
+        justifyContent: justify,
+        alignItems: align,
+        ...style,
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+export function Container({ maxWidth = '68rem', padding = '0 1rem', children, style }) {
+  return (
+    <div style={{ width: '100%', maxWidth, marginInline: 'auto', padding, ...style }}>
+      {children}
+    </div>
+  );
+}
+```
+
+And a clean slot-based `SlotCard`:
+
+```jsx
+export function SlotCard({ header, media, footer, children }) {
+  return (
+    <article style={{ border: '1px solid #d4d4d8', borderRadius: 12, overflow: 'hidden' }}>
+      {media && <div>{media}</div>}
+      <Stack gap="0.75rem" style={{ padding: '1rem' }}>
+        {header && <div>{header}</div>}
+        <div>{children}</div>
+        {footer && (
+          <div style={{ borderTop: '1px solid #e4e4e7', paddingTop: '0.75rem' }}>
+            {footer}
+          </div>
+        )}
+      </Stack>
+    </article>
+  );
+}
+```
+
+Notice there are **zero** `avatarUrl`, `badgeText`, or `marginBottom` props! If you want a vertical list of cards, wrap them in `<Stack gap="1rem">`.
+
+---
+
+## Level 3 · Production: Compound `<Card>`, `@container` queries & stretched links
+
+### 1. Compound `<Card>` + CSS `@container` queries
+
+Media queries (`@media (min-width: 768px)`) ask *"How wide is the browser window?"* That fails when the exact same `<DuelCard>` lives in a narrow 280px sidebar on a 1440px desktop monitor!
+
+**CSS Container Queries (`@container`)** let the card ask *"How wide is **my own container**?"*
+
+```css
+/* src/components/Card.css */
+.card {
+  position: relative; /* Anchor for stretched link */
+  container-type: inline-size;
+  container-name: card;
+  border: 1px solid var(--card-border, #d4d4d8);
+  border-radius: var(--card-radius, 12px);
+  background: var(--card-bg, #ffffff);
+  overflow: hidden;
+}
+
+.card__inner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+}
+
+.card__header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.card__footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--card-divider, #e4e4e7);
+}
+
+/* When the card's OWN box is >= 420px wide, switch header to side-by-side */
+@container card (min-width: 420px) {
+  .card__header {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+  }
+}
+
+/* Accessible Stretched Link Pattern */
+.card__stretched-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+/* Keep secondary buttons/links clickable ABOVE the stretched overlay */
+.card__action {
+  position: relative;
+  z-index: 2;
+}
+
+.card:has(.card__stretched-link:focus-visible) {
+  outline: 2px solid var(--color-accent, #ea580c);
+  outline-offset: 2px;
+}
+```
+
+### 2. The accessible **stretched link** pattern
+
+How do you make an entire Duel Card clickable to open `/duels/JHVE`, *while* keeping a separate `"Spectate"` button inside the footer — without `onClick` on a `<div>` and without nesting `<button>` inside `<a>`?
+
+<Stepper
+  caption="How the stretched link layers the primary <a> and secondary <button> safely"
+  steps={[
+    {
+      title: '1. Card root establishes a positioning context',
+      art: '<article class="card">  (position: relative)\n  No onClick on <article>!',
+      note: 'Screen readers see a normal article landmark with real links and buttons inside.',
+    },
+    {
+      title: '2. Title holds the real <a href="/duels/JHVE">',
+      art: '<h3><a class="card__stretched-link" href="/duels/JHVE">Room JHVE</a></h3>\n  ::after { position: absolute; inset: 0; z-index: 1 }',
+      note: 'Clicking anywhere on empty card padding activates this real <a> (middle-click & right-click work too!).',
+    },
+    {
+      title: '3. Secondary footer <button> sits at z-index: 2',
+      art: '<button class="card__action">Spectate</button>  (position: relative; z-index: 2)',
+      note: 'Clicking Spectate hits the button directly without triggering the <a> link.',
+    },
+  ]}
+/>
+
+Here is the compound `Card` (`src/components/Card.jsx`):
+
+```jsx
+import './Card.css';
+
+function Root({ as: Tag = 'article', className = '', children, ...rest }) {
+  return (
+    <Tag className={`card ${className}`.trim()} {...rest}>
+      <div className="card__inner">{children}</div>
+    </Tag>
+  );
+}
+
+function Header({ className = '', children }) {
+  return <header className={`card__header ${className}`.trim()}>{children}</header>;
+}
+
+function Body({ className = '', children }) {
+  return <div className={`card__body ${className}`.trim()}>{children}</div>;
+}
+
+function Footer({ className = '', children }) {
+  return <footer className={`card__footer ${className}`.trim()}>{children}</footer>;
+}
+
+function StretchedLink({ href, className = '', children, ...rest }) {
+  return (
+    <a href={href} className={`card__stretched-link ${className}`.trim()} {...rest}>
+      {children}
+    </a>
+  );
+}
+
+export const Card = { Root, Header, Body, Footer, StretchedLink };
+```
+
+> 📖 **Primary source:** [MDN: CSS Container Queries](https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Containment/Container_queries) and [Inclusive Components: Cards (Stretched Link)](https://inclusive-components.design/cards/).
+
+---
+
+## Level 4 · Expert / Staff: 3-tier design tokens & polymorphic `as` / `asChild` primitives
+
+### 1. 3-tier design tokens in CSS custom properties
+
+At scale, hardcoding `#ea580c` or `#d4d4d8` inside components makes dark mode and rebranding painful. Design systems separate CSS custom properties into **three strict tiers**:
+
+```mermaid
+flowchart LR
+    T1["Tier 1: Primitive Tokens<br/>--primitive-orange-500: #ea580c<br/>--primitive-stone-200: #e7e5e4"]
+    T2["Tier 2: Semantic Tokens<br/>--color-accent: var(--primitive-orange-500)<br/>--color-border-subtle: var(--primitive-stone-200)"]
+    T3["Tier 3: Component Tokens<br/>--card-border: var(--color-border-subtle)<br/>--card-focus-ring: var(--color-accent)"]
+    T1 --> T2 --> T3
+```
+
+```css
+/* src/styles/tokens.css */
+:root {
+  /* Tier 1 · Primitives (raw palette, never used directly in components) */
+  --primitive-orange-500: #ea580c;
+  --primitive-orange-400: #fb923c;
+  --primitive-stone-50: #fafaf9;
+  --primitive-stone-200: #e7e5e4;
+  --primitive-stone-800: #292524;
+  --primitive-stone-900: #1c1917;
+
+  /* Tier 2 · Semantic (intent-based, flips cleanly in dark mode) */
+  --color-accent: var(--primitive-orange-500);
+  --color-surface: #ffffff;
+  --color-surface-muted: var(--primitive-stone-50);
+  --color-border-subtle: var(--primitive-stone-200);
+  --color-text: var(--primitive-stone-900);
+
+  /* Tier 3 · Component-scoped (easy per-instance overrides) */
+  --card-bg: var(--color-surface);
+  --card-border: var(--color-border-subtle);
+  --card-divider: var(--color-border-subtle);
+  --card-radius: 12px;
+}
+
+[data-theme='dark'] {
+  --color-accent: var(--primitive-orange-400);
+  --color-surface: var(--primitive-stone-900);
+  --color-surface-muted: var(--primitive-stone-800);
+  --color-border-subtle: #44403c;
+  --color-text: #f5f5f4;
+}
+```
+
+### 2. Polymorphic layout primitives (`as="section"` and `asChild`)
+
+Suppose you want `<Stack gap="1rem">` to render as an actual `<ul>` list of duel cards (so screen readers announce `"list, 4 items"`), **without** wrapping a `<ul>` inside an extra `<div>`. Two Staff patterns solve this:
+
+1. **`as` prop**: `<Stack as="ul" gap="1rem">` renders `<ul>` directly.
+2. **`asChild` slot pattern** (Radix UI / Meta style): `<Stack asChild gap="1rem"><ul className="my-list">...</ul></Stack>` merges `Stack`'s `style` and `className` straight onto the child `<ul>` via `cloneElement` — **zero wrapper DOM nodes** and **zero prop drilling**!
+
+```jsx
+// src/components/Primitives.jsx
+import { cloneElement, isValidElement } from 'react';
+
+function Slot({ children, style, className = '', ...rest }) {
+  if (!isValidElement(children)) {
+    throw new Error('asChild requires a single valid React element child.');
+  }
+
+  return cloneElement(children, {
+    ...rest,
+    ...children.props,
+    className: `${className} ${children.props.className ?? ''}`.trim() || undefined,
+    style: { ...style, ...children.props.style },
+  });
+}
+
+export function Stack({ as: Tag = 'div', asChild = false, gap = '1rem', align = 'stretch', style, className, children, ...rest }) {
+  const mergedStyle = {
+    display: 'flex',
+    flexDirection: 'column',
+    gap,
+    alignItems: align,
+    ...style,
+  };
+
+  if (asChild) {
+    return (
+      <Slot style={mergedStyle} className={className} {...rest}>
+        {children}
+      </Slot>
+    );
+  }
+
+  return (
+    <Tag className={className} style={mergedStyle} {...rest}>
+      {children}
+    </Tag>
+  );
+}
+
+export function Cluster({ as: Tag = 'div', asChild = false, gap = '0.75rem', justify = 'flex-start', align = 'center', style, className, children, ...rest }) {
+  const mergedStyle = {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap,
+    justifyContent: justify,
+    alignItems: align,
+    ...style,
+  };
+
+  if (asChild) {
+    return (
+      <Slot style={mergedStyle} className={className} {...rest}>
+        {children}
+      </Slot>
+    );
+  }
+
+  return (
+    <Tag className={className} style={mergedStyle} {...rest}>
+      {children}
+    </Tag>
+  );
+}
+```
+
+Now look at how clean **zero-prop-drilling composition** is in JSX:
+
+```jsx
+<Stack as="ul" gap="1rem" style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+  {duels.map((duel) => (
+    <li key={duel.code}>
+      <Card.Root>
+        <Card.Header>
+          <h3 style={{ margin: 0 }}>
+            <Card.StretchedLink href={`/duels/${duel.code}`}>
+              Room {duel.code} · {duel.host}
+            </Card.StretchedLink>
+          </h3>
+          <span>{duel.status}</span>
+        </Card.Header>
+
+        <Card.Body>
+          <p style={{ margin: 0 }}>5 speed-maths rounds · {duel.players}/2 players</p>
+        </Card.Body>
+
+        <Card.Footer>
+          <small>Created {duel.createdAgo}</small>
+          <button
+            type="button"
+            className="card__action"
+            onClick={() => onSpectate(duel.code)}
+          >
+            Spectate
+          </button>
+        </Card.Footer>
+      </Card.Root>
+    </li>
+  ))}
+</Stack>
+```
+
+> 📖 **Primary source:** [React docs: Passing JSX as children](https://react.dev/learn/passing-props-to-a-component#passing-jsx-as-children) and [MDN: Using CSS custom properties](https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Cascading_variables/Using_custom_properties).
+
+---
+
+## Hands-on: build a responsive Duel Card grid with `@container` & stretched links
+
+<Steps>
+
+1. **Create `src/styles/tokens.css`** and import it in `src/main.jsx` so your 3-tier tokens (`--primitive-*` → `--color-*` → `--card-*`) are available globally.
+
+2. **Create `src/components/Card.css`**, **`src/components/Card.jsx`**, and **`src/components/Primitives.jsx`** using the Level 3 & Level 4 code above.
+
+3. **Render the same `<DuelRoomCard />` in two different widths** inside `App.jsx`: once inside a `260px` sidebar and once inside a `600px` main column:
+
+   ```jsx
+   <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: '1.5rem' }}>
+     <aside>
+       <DuelRoomCard code="JHVE" host="Hari" />
+     </aside>
+     <main>
+       <DuelRoomCard code="KX92" host="Sita" />
+     </main>
+   </div>
+   ```
+
+4. **Inspect both cards in DevTools:** notice that even on a wide desktop screen, the sidebar card's header stacks vertically (`< 420px`) while the main card's header sits horizontally (`>= 420px`). Click empty padding inside a card (navigates to `/duels/...`), then click `"Spectate"` (fires `onSpectate` without navigating).
+
+</Steps>
+
+<Think id="comp-card-hands-on" prompt="Predict first: if you move the 260px sidebar card into a 500px column without changing the browser window size, what triggers its header to switch from column to row?" revealLabel="Check">
+The `@container card (min-width: 420px)` rule watches the inline width of `.card` itself (`container-type: inline-size`), not the browser viewport — so moving the card into a 500px column immediately switches `.card__header` to `flex-direction: row`.
+</Think>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why should reusable components like <Card> avoid setting outer margins (e.g. marginBottom: 16px)?"
+  options={[
+    'CSS margins are ignored inside React components',
+    'Outer spacing belongs to the parent layout primitive (Stack, Cluster, Grid) via gap so the card works cleanly in any context',
+    'Margins disable CSS @container queries',
+  ]}
+  answer={1}
+>
+When `<Card>` hardcodes `marginBottom`, placing it inside a CSS Grid or horizontal `Cluster` creates lopsided extra space. Parent layout primitives own spacing with `gap`.
+</Quiz>
+
+<Quiz
+  question="In the stretched link pattern, how does a secondary 'Spectate' <button> stay clickable inside a card whose whole surface opens an <a> link?"
+  options={[
+    'Nest the <button> directly inside the <a> tag',
+    'Give the <a>::after overlay z-index: 1 and give the secondary <button> position: relative; z-index: 2',
+    'Call e.stopPropagation() on <article onClick>',
+  ]}
+  answer={1}
+>
+Layering the `<a>::after` pseudo-element at `z-index: 1` and secondary interactive controls at `z-index: 2` keeps both controls valid, separate sibling elements in the DOM.
+</Quiz>
+
+<Quiz
+  question="What is the purpose of splitting CSS custom properties into Primitive -> Semantic -> Component tiers?"
+  options={[
+    'To swap themes (like dark mode) at the semantic tier without rewriting raw hex codes or component stylesheets',
+    'Because browsers limit CSS variables to 3 per selector',
+    'To avoid using className in React JSX',
+  ]}
+  answer={0}
+>
+Flipping semantic tokens (`--color-surface`, `--color-accent`) under `[data-theme='dark']` automatically updates every component token (`--card-bg`, `--card-border`) across the app.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="comp-card-teachback" prompt="In 3–4 sentences, explain how layout primitives (Stack/Cluster), CSS @container queries, and the stretched link pattern replace a 10-prop <Card>." revealLabel="Compare with a model answer">
+*Model answer:* Instead of cramming 10 configuration props and outer margins into `<Card>`, compound subcomponents (`Card.Header`, `Card.Body`, `Card.Footer`) accept arbitrary JSX children while `Stack` and `Cluster` manage spacing with `gap` (and `as`/`asChild` preserve semantic HTML like `<ul>`). Using `@container card (min-width: 420px)` lets each card adapt its layout to its own container width rather than the browser viewport. Finally, the stretched link pattern places an `<a>::after` overlay across the card at `z-index: 1` and lifts secondary `<button>` actions to `z-index: 2`, keeping the entire card clickable without invalid nested controls.
+</Think>
+
+**Next:** [10 · Data Table & Virtualized List](../10-data-table-and-virtual-list/) — sort, paginate against Go, build an indeterminate select-all checkbox, and virtualize 100,000 rows at 60fps.

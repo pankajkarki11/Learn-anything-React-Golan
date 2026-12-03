@@ -1,6 +1,6 @@
 ---
 title: '30 · The skeleton and the pure domain'
-description: 'Start v2 on a clean tree with a Clock, a scheduler and typed settings, then write the heart of the game as an immutable state machine whose rules return an answer or a reason, never an exception. Play a whole duel through it with a clock you move by hand.'
+description: 'Start v2 on a clean tree with typed config, a Clock interface and a Go module layout, then write the heart of the game as an immutable value state machine whose rules return a next duel or a sentinel error, never panicking. Play a whole duel through it with a fake clock you move by hand.'
 sidebar:
   label: '30 · Skeleton and domain'
   order: 30
@@ -11,127 +11,191 @@ import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="2 steps · ≈60 min · commits 2 and 3">
-**Step 1:** a clean v2 tree: settings, a `Clock`, a scheduler. **Step 2:** the `Duel`, as a pure state machine. Win: v2 starts on port 8081, and a scratch script plays a complete duel, including the deadline, in a few milliseconds.
+**Step 1:** a clean v2 module layout: `go.mod`, config from environment variables, a `Clock` interface, and `cmd/maths/main.go`. **Step 2:** `internal/domain`, the `Duel` as a pure state machine. Win: v2 starts on port `8081`, and a `go run` check script plays a complete duel, including the deadline, in a millisecond.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l30-recall-1" prompt="Lesson 29: which things may the package duel.domain import, and name two it may never import." revealLabel="Check">
-Only Kotlin and `java.time`. Never Spring, Jackson (JSON), sockets, or any other package of ours (`application`, `web`, `live`, `api`, `infra`).
+<Think id="maths-l30-recall-1" prompt="Lesson 29: which things may the package `internal/domain` import, and name three it may never import." revealLabel="Check">
+Only Go standard library packages (`errors`, `fmt`, `maps`, `math/rand/v2`, `slices`, `time`). Never `net/http`, `encoding/json`, `github.com/coder/websocket`, or any other `internal/` package of ours (`app`, `httpadapter`, `wsadapter`, `api`, `infra`).
 </Think>
 
-<Think id="maths-l30-recall-2" prompt="Lesson 22: in v1, which class adds 1 to a duel's version, and where does v2 move that, and why?" revealLabel="Check">
-In v1 the **repository** did it (`next.copy(version = duel.version + 1)` inside `update`). In v2 the **duel** does it, in the same step as the change, because a version is part of what a duel *is*: a different storage (a database) should not have to remember to bump it.
+<Think id="maths-l30-recall-2" prompt="Lesson 22: in v1, which part added 1 to a duel's version, and where does v2 move that, and why?" revealLabel="Check">
+In v1 the **repository** did it (`next.Version = duel.Version + 1` inside `Update`). In v2 the **duel** does it, in the same step as the change, because a version is part of what a duel *is*: a different storage adapter (like Postgres) should not have to remember to bump it.
 </Think>
 
 ## Step 1: a clean tree
 
-You're in `~/code/personal/maths-v2`, on branch `v2`, with your `docs/DESIGN.md` committed. v2 shares nothing with v1's code, so first remove v1's source files from this branch. (They stay untouched in `main`, and git remembers them here too.)
+You're in `~/code/personal/maths-v2`, on branch `v2`, with your `docs/DESIGN.md` committed. v2 shares nothing with v1's code, so first remove v1's `.go` files from this branch (they stay untouched in `main`, and git remembers them here too), then set up the new directories:
 
 ```bash
-cd app/src/main/kotlin/dev/hari/maths
-git rm DuelController.kt DuelNotFoundException.kt DuelSocketHandler.kt DuelService.kt \
-  NotInDuelException.kt HealthController.kt DuelConflictException.kt WebSocketConfig.kt \
-  ErrorHandler.kt LiveDuels.kt Questions.kt QuestionController.kt Duel.kt DuelRepository.kt
-mkdir infra
+cd ~/code/personal/maths-v2
+git rm *.go
+mkdir -p cmd/maths internal/infra internal/domain
 ```
 
-Only `AppApplication.kt` stays. Add the `@ConfigurationPropertiesScan` annotation (and its import) to it:
+Make sure `go.mod` targets Go 1.24 (or newer):
 
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/AppApplication.kt
-package dev.hari.maths
+```go
+// go.mod
+module maths
 
-import org.springframework.boot.autoconfigure.SpringBootApplication
-import org.springframework.boot.context.properties.ConfigurationPropertiesScan
-import org.springframework.boot.runApplication
+go 1.24
+```
 
-@SpringBootApplication
-@ConfigurationPropertiesScan
-class AppApplication
+Now create `internal/infra/config.go` so every setting lives in one struct, loaded from environment variables with defaults (and optional flags), failing fast at start-up if a value is invalid:
 
-fun main(args: Array<String>) {
-	runApplication<AppApplication>(*args)
+```go
+// internal/infra/config.go
+package infra
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+// Config holds every setting of the game in one place.
+// Environment variables (DUEL_LENGTH=20s, PORT=8081) override the defaults.
+type Config struct {
+	Port           int
+	BindAddr       string
+	DuelLength     time.Duration
+	IdempotencyTTL time.Duration
+	PingEvery      time.Duration
+	SilenceLimit   time.Duration
+	LogFormat      string
+}
+
+func DefaultConfig() Config {
+	return Config{
+		Port:           8080,
+		BindAddr:       "",
+		DuelLength:     60 * time.Second,
+		IdempotencyTTL: 10 * time.Minute,
+		PingEvery:      5 * time.Second,
+		SilenceLimit:   15 * time.Second,
+		LogFormat:      "text",
+	}
+}
+
+func LoadConfig() (Config, error) {
+	cfg := DefaultConfig()
+
+	if v := os.Getenv("PORT"); v != "" {
+		port, err := strconv.Atoi(v)
+		if err != nil || port < 1 || port > 65535 {
+			return Config{}, fmt.Errorf("invalid PORT %q: must be 1..65535", v)
+		}
+		cfg.Port = port
+	}
+	if v := os.Getenv("BIND_ADDR"); v != "" {
+		cfg.BindAddr = v
+	}
+
+	var err error
+	if cfg.DuelLength, err = envDuration("DUEL_LENGTH", cfg.DuelLength); err != nil {
+		return Config{}, err
+	}
+	if cfg.IdempotencyTTL, err = envDuration("DUEL_IDEMPOTENCY_TTL", cfg.IdempotencyTTL); err != nil {
+		return Config{}, err
+	}
+	if cfg.PingEvery, err = envDuration("DUEL_LIVE_PING_EVERY", cfg.PingEvery); err != nil {
+		return Config{}, err
+	}
+	if cfg.SilenceLimit, err = envDuration("DUEL_LIVE_SILENCE_LIMIT", cfg.SilenceLimit); err != nil {
+		return Config{}, err
+	}
+	if v := os.Getenv("LOG_FORMAT"); v != "" {
+		if v != "text" && v != "json" {
+			return Config{}, fmt.Errorf("invalid LOG_FORMAT %q: must be text or json", v)
+		}
+		cfg.LogFormat = v
+	}
+	return cfg, nil
+}
+
+func envDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: %v", key, v, err)
+	}
+	return d, nil
+}
+
+func (c Config) ListenAddr() string {
+	return fmt.Sprintf("%s:%d", c.BindAddr, c.Port)
 }
 ```
 
-`@ConfigurationPropertiesScan` tells Spring to look for classes marked `@ConfigurationProperties` and build them from settings. Here is one, `infra/DuelProperties.kt`:
+How it works: `time.ParseDuration` understands `20s`, `5m`, `500ms`. A setting nobody gave keeps the default you wrote. Nobody else in the code will ever hard-code `60 * time.Second` again.
 
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/infra/DuelProperties.kt
-package dev.hari.maths.infra
+Then `internal/infra/clock.go`, the real clock that satisfies the `Clock` port any package can ask for:
 
-import org.springframework.boot.context.properties.ConfigurationProperties
-import java.time.Duration
+```go
+// internal/infra/clock.go
+package infra
 
-// Every setting of the game in one place. application.properties or an
-// environment variable (DUEL_LENGTH=20s) overrides a default.
-@ConfigurationProperties("duel")
-data class DuelProperties(
-    // How long a duel lasts, from the moment the second player joins
-    val length: Duration = Duration.ofSeconds(60),
-    // How long an Idempotency-Key is remembered
-    val idempotencyTtl: Duration = Duration.ofMinutes(10),
-    val live: Live = Live(),
-) {
-    data class Live(
-        // How often the server pings each phone
-        val pingEvery: Duration = Duration.ofSeconds(5),
-        // How long a phone may stay silent before it is dropped
-        val silenceLimit: Duration = Duration.ofSeconds(15),
-    )
+import "time"
+
+// SystemClock returns the real UTC wall time.
+// Any package that defines `type Clock interface { Now() time.Time }` accepts it automatically.
+type SystemClock struct{}
+
+func (SystemClock) Now() time.Time {
+	return time.Now().UTC()
 }
 ```
 
-How it works: Spring reads `duel.length`, `duel.live.ping-every`, … from `application.properties`, from environment variables (`DUEL_LENGTH=20s`) and from the command line, and builds this data class. A setting nobody gave stays the default you wrote. `Duration` understands `20s`, `5m`, `500ms`. Nobody else in the code will ever write `Duration.ofSeconds(60)` again.
+Notice there's no interface in `internal/infra`! In Go, **consumers define interfaces** and providers return concrete structs (`SystemClock`). Everything that needs "now" will ask for a `Clock` interface (`Now() time.Time`), and in our check scripts we can pass a fake clock without importing `infra` or touching `time.Now()`.
 
-Then `infra/InfraConfig.kt`, the two things everyone needs and nobody should make for themselves:
+Now write a minimal `cmd/maths/main.go`:
 
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/infra/InfraConfig.kt
-package dev.hari.maths.infra
+```go
+// cmd/maths/main.go
+package main
 
-import org.springframework.context.annotation.Bean
-import org.springframework.context.annotation.Configuration
-import java.time.Clock
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
 
-// The two things everyone needs and nobody should create for themselves:
-// the time, and a few threads that run things later.
-@Configuration
-class InfraConfig {
+	"maths/internal/infra"
+)
 
-    // Every "now" in the app comes from this bean
-    @Bean
-    fun clock(): Clock = Clock.systemUTC()
+func main() {
+	cfg, err := infra.LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
+	}
 
-    // Deadlines, pings and clean-ups run here. Spring shuts it down when the app stops.
-    @Bean
-    fun scheduler(): ScheduledExecutorService =
-        Executors.newScheduledThreadPool(2, Thread.ofPlatform().name("duel-timer-", 1).daemon().factory())
+	_ = infra.SystemClock{}
+	mux := http.NewServeMux()
+
+	slog.Info("starting maths v2", "addr", cfg.ListenAddr())
+	if err := http.ListenAndServe(cfg.ListenAddr(), mux); err != nil {
+		slog.Error("server stopped", "err", err)
+		os.Exit(1)
+	}
 }
 ```
 
-- `Clock.systemUTC()` is the real clock. Everything that needs "now" will be **given** this bean. In a scratch script we'll give the domain a different one.
-- The scheduler is a pool of two threads that run things later (deadlines, pings, clean-ups). `Thread.ofPlatform().name("duel-timer-", 1)` names them `duel-timer-1`, `duel-timer-2`, so a log line tells you who ran it. `daemon()` lets the app exit even if a timer is waiting. Because it's a bean, Spring shuts it down when the app stops. In v1, `LiveDuels` and `DuelService` each started their own executor.
-
-And replace `application.properties` with one line:
-
-```properties
-spring.application.name=maths
-```
-
-Run it. I used port 8091 on my machine; you use 8081.
+Run it on port `8081` so v1 can stay on `8080`:
 
 ```bash
-cd ~/code/personal/maths-v2/app
-./gradlew bootRun --args='--server.port=8081'
+cd ~/code/personal/maths-v2
+PORT=8081 go run ./cmd/maths
 ```
 
 ```text
-INFO 1522 --- [maths] [main] o.s.boot.tomcat.TomcatWebServer          : Tomcat started on port 8091 (http) with context path '/'
-INFO 1522 --- [maths] [main] dev.hari.maths.AppApplicationKt          : Started AppApplicationKt in 1.257 seconds (process running for 1.462)
+2026/11/24 12:10:01 INFO starting maths v2 addr=:8081
 ```
 
 ```bash
@@ -142,398 +206,508 @@ curl -s -o /dev/null -w "GET /duels/ABCD -> %{http_code}\n" localhost:8081/duels
 GET /duels/ABCD -> 404
 ```
 
-An app with no controllers: Spring's own 404. Stop it (Ctrl+C).
+An empty `http.ServeMux` returns Go's built-in 404. Stop it (`Ctrl+C`).
 
 ```text
-Commit: chore: v2 skeleton, Clock bean, scheduler, properties
+Commit: chore: v2 skeleton, config, clock
 ```
 
-<Think id="maths-l30-clock" prompt="Why make Clock a bean instead of calling Clock.systemUTC() wherever it's needed?" revealLabel="Check">
-Because then **one place** chooses what time is. Production's bean is the system clock; a scratch script (below) passes a clock you set by hand. If every class called `Clock.systemUTC()` itself, none of them could be given a different one. It's the same reason `DuelService` takes a `DuelRepository`: it's handed what it needs.
+<Think id="maths-l30-clock" prompt="Why inject a `Clock` interface (`Now() time.Time`) instead of calling `time.Now()` wherever it's needed?" revealLabel="Check">
+Because then **one place** chooses what time is. Production passes `infra.SystemClock{}`; a check script (below) passes a fake clock you advance by hand. If every function called `time.Now()` itself, none of them could be tested with a different clock. It's the same reason `DuelService` takes a `DuelRepository`: it's handed what it needs.
 </Think>
 
 ## Step 2: the domain
 
 The domain is the game's rules, and nothing else. Three ideas shape it:
 
-1. **Immutable**: a `Duel` is a `data class` of `val`s. A rule never changes a duel; it returns the next one.
-2. **Rules return, they don't throw**: the result is an `Outcome`, either `Ok(value)` or `Rejected(error)`.
-3. **No clock inside**: every rule that needs time gets `now` as a parameter.
+1. **Immutable value semantics**: a `Duel` is a plain Go struct passed by value, and its methods clone its `Answers` map and slice before changing anything. A rule never mutates the caller's duel; it returns the next one.
+2. **Rules return `(value, error)`**: never `panic`, never HTTP status codes. Refusals wrap named sentinel errors so callers cannot ignore the "no".
+3. **No clock inside**: every rule that needs time takes `now time.Time` as a parameter.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> WAITING: Duel(code, playerName, seed)
-    WAITING --> PLAYING: join(opponent, now, length)
-    PLAYING --> PLAYING: answer(...) accepted, not everyone done
-    PLAYING --> FINISHED: answer(...) the last one, or finishIfTimeUp(now)
+    [*] --> WAITING: NewDuel(code, playerName, seed)
+    WAITING --> PLAYING: Join(opponent, now, length)
+    PLAYING --> PLAYING: Answer(...) accepted, not everyone done
+    PLAYING --> FINISHED: Answer(...) the last one, or FinishIfTimeUp(now)
     FINISHED --> [*]
 ```
 
-Create the package `duel/domain` and these four files.
+Create `internal/domain/` and these three files.
 
-`Questions.kt` is v1's file, with the constant renamed `QUESTIONS_PER_DUEL`:
+`questions.go` holds the deterministic seeded questions, using Go's `math/rand/v2` PCG generator so the same seed always produces the exact same five questions:
 
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/duel/domain/Questions.kt
-package dev.hari.maths.duel.domain
+```go
+// internal/domain/questions.go
+package domain
 
-import kotlin.random.Random
+import (
+	"fmt"
+	"math/rand/v2"
+)
 
-// One multiplication question
-data class Question(val a: Int, val b: Int) {
-    val text get() = "$a x $b"
-    val answer get() = a * b
+// Question is one multiplication problem.
+type Question struct {
+	A int
+	B int
 }
 
-const val QUESTIONS_PER_DUEL = 5
+func (q Question) Text() string { return fmt.Sprintf("%d x %d", q.A, q.B) }
+func (q Question) Answer() int  { return q.A * q.B }
 
-// The same seed always gives the same questions, in the same order
-fun questionsFor(seed: Long): List<Question> {
-    val random = Random(seed)
-    return List(QUESTIONS_PER_DUEL) {
-        Question(random.nextInt(2, 13), random.nextInt(2, 13))
-    }
-}
-```
+const QuestionsPerDuel = 5
 
-`Outcome.kt`: the result of a rule.
-
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/duel/domain/Outcome.kt
-package dev.hari.maths.duel.domain
-
-// What a rule gives back: the new value, or the reason it said no.
-// Rules return this instead of throwing, so a caller can't forget the "no".
-sealed interface Outcome<out T> {
-    data class Ok<out T>(val value: T) : Outcome<T>
-    data class Rejected(val error: DuelError) : Outcome<Nothing>
+// QuestionsFor always gives the same questions in the same order for a given seed.
+func QuestionsFor(seed int64) []Question {
+	rng := rand.New(rand.NewPCG(uint64(seed), uint64(seed)^0x9e3779b97f4a7c15))
+	out := make([]Question, QuestionsPerDuel)
+	for i := range out {
+		out[i] = Question{
+			A: rng.IntN(11) + 2, // 2..12
+			B: rng.IntN(11) + 2,
+		}
+	}
+	return out
 }
 ```
 
-`sealed interface` means: these are **all** the cases, and no other file can add one. `Rejected` is an `Outcome<Nothing>`, so one refusal fits any `Outcome<T>`.
+`errors.go` defines every way the game says no. Each sentinel error represents a distinct rule refusal, and `DuelError` pairs the sentinel (`Kind`) with the exact message the caller needs:
 
-`DuelError.kt`: every way the game says no. Each case carries what its message will need, so the error is data, not text.
+```go
+// internal/domain/errors.go
+package domain
 
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/duel/domain/DuelError.kt
-package dev.hari.maths.duel.domain
+import "errors"
 
-// Every way the game says no. Each case carries what a message needs.
-// Turning one into HTTP is not the domain's job (see web/ErrorMapper).
-sealed interface DuelError {
-    data class DuelNotFound(val code: String) : DuelError
-    data class NotWaiting(val code: String, val status: DuelStatus) : DuelError
-    data class NotPlaying(val code: String, val status: DuelStatus) : DuelError
-    data class NotInDuel(val code: String, val playerName: String) : DuelError
-    data class AlreadyAnswered(val playerName: String, val questionIndex: Int, val earlier: Int) : DuelError
-    data class WrongQuestion(val playerName: String, val expected: Int, val got: Int) : DuelError
-    data class NoQuestionsLeft(val playerName: String) : DuelError
+// Sentinel errors: every way the game can say no.
+// Turning one into an HTTP status is not the domain's job (see httpadapter/errors.go).
+var (
+	ErrDuelNotFound    = errors.New("duel not found")
+	ErrNotWaiting      = errors.New("duel is not waiting")
+	ErrNotPlaying      = errors.New("duel is not playing")
+	ErrNotInDuel       = errors.New("player is not in duel")
+	ErrAlreadyAnswered = errors.New("question already answered")
+	ErrWrongQuestion   = errors.New("wrong question index")
+	ErrNoQuestionsLeft = errors.New("no questions left")
+)
+
+// DuelError carries a human-readable message while wrapping one of the sentinels above,
+// so callers can check `errors.Is(err, domain.ErrWrongQuestion)` and still show `err.Error()`.
+type DuelError struct {
+	Kind    error
+	Message string
+}
+
+func (e *DuelError) Error() string { return e.Message }
+func (e *DuelError) Unwrap() error { return e.Kind }
+
+func NotFoundError(code string) error {
+	return &DuelError{
+		Kind:    ErrDuelNotFound,
+		Message: "No duel with code " + code,
+	}
 }
 ```
 
-`Duel.kt`, the heart:
+`duel.go`, the heart:
 
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/duel/domain/Duel.kt
-package dev.hari.maths.duel.domain
+```go
+// internal/domain/duel.go
+package domain
 
-import java.time.Duration
-import java.time.Instant
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+)
 
-enum class DuelStatus {
-    WAITING,
-    PLAYING,
-    FINISHED
+type Status string
+
+const (
+	StatusWaiting  Status = "WAITING"
+	StatusPlaying  Status = "PLAYING"
+	StatusFinished Status = "FINISHED"
+)
+
+// AnswerResult is what an accepted answer returns: the duel after it, and whether it was right.
+type AnswerResult struct {
+	Duel    Duel
+	Correct bool
 }
 
-// What an accepted answer gives back: the duel after it, and whether it was right
-data class AnswerResult(val duel: Duel, val correct: Boolean)
+// Duel, as the game sees it: pure value methods, no net/http, no JSON, no clock.
+// Every rule gets "now" as a parameter and returns the next Duel (or an error).
+type Duel struct {
+	Code         string
+	PlayerName   string
+	Seed         int64
+	Status       Status
+	OpponentName string
+	Winner       string
+	Answers      map[string][]int
+	EndsAt       time.Time
+	Version      int64 // goes up by one every time the duel changes
+}
 
-// A duel, as the game sees it: immutable, no Spring, no JSON, no clock.
-// Every rule gets "now" as a parameter and returns the next duel (or a reason).
-data class Duel(
-    val code: String,
-    val playerName: String,
-    val seed: Long,
+func NewDuel(code, playerName string, seed int64) Duel {
+	return Duel{
+		Code:       code,
+		PlayerName: playerName,
+		Seed:       seed,
+		Status:     StatusWaiting,
+		Answers:    map[string][]int{playerName: {}},
+		Version:    1,
+	}
+}
 
-    val status: DuelStatus = DuelStatus.WAITING,
-    val opponentName: String? = null,
-    val winner: String? = null,
-    val answers: Map<String, List<Int>> = mapOf(playerName to emptyList()),
+func (d Duel) Questions() []Question {
+	return QuestionsFor(d.Seed)
+}
 
-    val endsAt: Instant? = null,
-    // Goes up by one every time the duel changes
-    val version: Long = 1,
-) {
-    val questions get() = questionsFor(seed)
+func (d Duel) Score(player string) int {
+	given, ok := d.Answers[player]
+	if !ok {
+		return 0
+	}
+	qs := d.Questions()
+	score := 0
+	for i, ans := range given {
+		if i < len(qs) && ans == qs[i].Answer() {
+			score++
+		}
+	}
+	return score
+}
 
-    fun score(player: String): Int {
-        val given = answers[player] ?: return 0
-        return given.zip(questions).count { (answer, question) -> answer == question.answer }
-    }
+func (d Duel) Scores() map[string]int {
+	out := make(map[string]int, len(d.Answers))
+	for player := range d.Answers {
+		out[player] = d.Score(player)
+	}
+	return out
+}
 
-    fun scores(): Map<String, Int> = answers.keys.associateWith { score(it) }
+func (d Duel) IsTimeUp(now time.Time) bool {
+	if d.EndsAt.IsZero() {
+		return false
+	}
+	return !now.Before(d.EndsAt)
+}
 
-    fun isTimeUp(now: Instant): Boolean {
-        val end = endsAt ?: return false
-        return !now.isBefore(end)
-    }
+func (d Duel) Join(opponent string, now time.Time, length time.Duration) (Duel, error) {
+	// A retry of a join that already worked: same duel, nothing changes.
+	if d.Status == StatusPlaying && opponent == d.OpponentName {
+		return d, nil
+	}
+	if d.Status != StatusWaiting {
+		return Duel{}, &DuelError{
+			Kind:    ErrNotWaiting,
+			Message: fmt.Sprintf("Duel %s is %s, so nobody can join it", d.Code, d.Status),
+		}
+	}
+	next := d.clone()
+	next.Status = StatusPlaying
+	next.OpponentName = opponent
+	next.Answers[opponent] = []int{}
+	next.EndsAt = now.Add(length)
+	return next.bumped(), nil
+}
 
-    fun join(opponent: String, now: Instant, length: Duration): Outcome<Duel> {
-        // A retry of a join that already worked: same duel, nothing changes
-        if (status == DuelStatus.PLAYING && opponent == opponentName) {
-            return Outcome.Ok(this)
-        }
-        if (status != DuelStatus.WAITING) {
-            return Outcome.Rejected(DuelError.NotWaiting(code, status))
-        }
-        val joined = copy(
-            status = DuelStatus.PLAYING,
-            opponentName = opponent,
-            answers = answers + (opponent to emptyList()),
-            endsAt = now.plus(length),
-        )
-        return Outcome.Ok(joined.bumped())
-    }
+func (d Duel) Answer(player string, questionIndex, value int) (AnswerResult, error) {
+	given, inDuel := d.Answers[player]
+	qs := d.Questions()
 
-    fun answer(player: String, questionIndex: Int, value: Int): Outcome<AnswerResult> {
-        val given = answers[player]
+	// A retry of an answer that was already saved: same result, nothing changes.
+	if inDuel && questionIndex >= 0 && questionIndex < len(given) {
+		earlier := given[questionIndex]
+		if earlier != value {
+			return AnswerResult{}, &DuelError{
+				Kind:    ErrAlreadyAnswered,
+				Message: fmt.Sprintf("%s already answered question %d with %d", player, questionIndex, earlier),
+			}
+		}
+		return AnswerResult{
+			Duel:    d,
+			Correct: earlier == qs[questionIndex].Answer(),
+		}, nil
+	}
 
-        // A retry of an answer that was already saved: same result, nothing changes
-        val earlier = given?.getOrNull(questionIndex)
-        if (earlier != null) {
-            if (earlier != value) {
-                return Outcome.Rejected(DuelError.AlreadyAnswered(player, questionIndex, earlier))
-            }
-            return Outcome.Ok(AnswerResult(this, earlier == questions[questionIndex].answer))
-        }
+	if d.Status != StatusPlaying {
+		return AnswerResult{}, &DuelError{
+			Kind:    ErrNotPlaying,
+			Message: fmt.Sprintf("Duel %s is %s, so it takes no answers", d.Code, d.Status),
+		}
+	}
+	if !inDuel {
+		return AnswerResult{}, &DuelError{
+			Kind:    ErrNotInDuel,
+			Message: fmt.Sprintf("%s is not in duel %s", player, d.Code),
+		}
+	}
+	if len(given) == QuestionsPerDuel {
+		return AnswerResult{}, &DuelError{
+			Kind:    ErrNoQuestionsLeft,
+			Message: fmt.Sprintf("%s has answered all %d questions", player, QuestionsPerDuel),
+		}
+	}
+	if questionIndex != len(given) {
+		return AnswerResult{}, &DuelError{
+			Kind:    ErrWrongQuestion,
+			Message: fmt.Sprintf("%s is on question %d, not %d", player, len(given), questionIndex),
+		}
+	}
 
-        if (status != DuelStatus.PLAYING) {
-            return Outcome.Rejected(DuelError.NotPlaying(code, status))
-        }
-        if (given == null) {
-            return Outcome.Rejected(DuelError.NotInDuel(code, player))
-        }
-        if (given.size == QUESTIONS_PER_DUEL) {
-            return Outcome.Rejected(DuelError.NoQuestionsLeft(player))
-        }
-        if (questionIndex != given.size) {
-            return Outcome.Rejected(DuelError.WrongQuestion(player, expected = given.size, got = questionIndex))
-        }
+	correct := value == qs[questionIndex].Answer()
+	next := d.clone()
+	next.Answers[player] = append(slices.Clone(given), value)
 
-        val correct = value == questions[questionIndex].answer
-        val next = copy(answers = answers + (player to given + value))
-        val bothDone = next.answers.values.all { it.size == QUESTIONS_PER_DUEL }
-        val settled = if (bothDone) next.finished() else next
-        return Outcome.Ok(AnswerResult(settled.bumped(), correct))
-    }
+	bothDone := true
+	for _, list := range next.Answers {
+		if len(list) != QuestionsPerDuel {
+			bothDone = false
+			break
+		}
+	}
+	if bothDone {
+		next = next.finished()
+	}
+	return AnswerResult{Duel: next.bumped(), Correct: correct}, nil
+}
 
-    // Time passing is also a change: a PLAYING duel whose time is up becomes FINISHED
-    fun finishIfTimeUp(now: Instant): Duel {
-        if (status == DuelStatus.PLAYING && isTimeUp(now)) {
-            return finished().bumped()
-        }
-        return this
-    }
+// FinishIfTimeUp turns a PLAYING duel whose time is up into FINISHED.
+func (d Duel) FinishIfTimeUp(now time.Time) Duel {
+	if d.Status == StatusPlaying && d.IsTimeUp(now) {
+		return d.finished().bumped()
+	}
+	return d
+}
 
-    // The higher score wins, a tie has no winner
-    private fun finished(): Duel {
-        val mine = score(playerName)
-        val theirs = score(opponentName!!)
-        val winner = when {
-            mine > theirs -> playerName
-            theirs > mine -> opponentName
-            else -> null
-        }
-        return copy(status = DuelStatus.FINISHED, winner = winner)
-    }
+func (d Duel) finished() Duel {
+	mine := d.Score(d.PlayerName)
+	theirs := d.Score(d.OpponentName)
+	winner := ""
+	if mine > theirs {
+		winner = d.PlayerName
+	} else if theirs > mine {
+		winner = d.OpponentName
+	}
+	next := d.clone()
+	next.Status = StatusFinished
+	next.Winner = winner
+	return next
+}
 
-    private fun bumped(): Duel = copy(version = version + 1)
+func (d Duel) bumped() Duel {
+	d.Version++
+	return d
+}
+
+// clone copies the Answers map and slices so older Duel values stay immutable.
+func (d Duel) clone() Duel {
+	cloned := make(map[string][]int, len(d.Answers))
+	for k, v := range d.Answers {
+		cloned[k] = slices.Clone(v)
+	}
+	d.Answers = cloned
+	return d
 }
 ```
 
-Read it in this order.
+Read it in this order:
 
-**`join`** is the only way into `PLAYING`: it stores the deadline (`endsAt = now + length`), adds the opponent's empty answer list, and bumps the version. A retry of a join that already worked (same name, already `PLAYING`) returns the same duel without bumping, which is the Lesson 21 exercise built in from the start.
+**Why `clone()`?** In Go, assigning or returning a struct copies its fields, *except* maps and slices, which are pointers to shared backing storage. Calling `d.clone()` before writing `next.Answers[player] = ...` guarantees that an earlier `Duel` value held by another goroutine can never be modified under its feet.
 
-**`answer`** has seven exits. The order matters:
+**`Join`** is the only way into `PLAYING`: it stores the deadline (`EndsAt = now.Add(length)`), adds the opponent's empty slice, and bumps the version. A retry of a join that already worked (same name, already `PLAYING`) returns the same duel without bumping, which is the Lesson 21 exercise built in from the start.
+
+**`Answer`** has seven exits. The order matters:
 
 | # | Check | Result | Why this position |
 |---|---|---|---|
-| 1 | this player already answered this question with the same value | `Ok`, the saved result, **no bump** | a retry must work even after the duel finished: a timeout is exactly when a phone retries |
-| 2 | same question, a different value | `AlreadyAnswered` | (still before the status check, same reason) |
-| 3 | status is not `PLAYING` | `NotPlaying` | |
-| 4 | player not in the duel | `NotInDuel` | |
-| 5 | all 5 answered | `NoQuestionsLeft` | |
-| 6 | not the player's next question | `WrongQuestion` | |
-| 7 | otherwise | `Ok`, new duel, version + 1 | and finish if both players are done |
+| 1 | this player already answered this question with the same value | saved result, **no bump** | a retry must work even after the duel finished: a timeout is exactly when a browser retries |
+| 2 | same question, a different value | `ErrAlreadyAnswered` | (still before the status check, same reason) |
+| 3 | status is not `PLAYING` | `ErrNotPlaying` | |
+| 4 | player not in the duel | `ErrNotInDuel` | |
+| 5 | all 5 answered | `ErrNoQuestionsLeft` | |
+| 6 | not the player's next question | `ErrWrongQuestion` | |
+| 7 | otherwise | new duel, version + 1, `nil` error | and finish if both players are done |
 
-**`finishIfTimeUp(now)`** is the deadline as a rule: if the duel is `PLAYING` and `now` is at or past `endsAt`, it becomes `FINISHED`. Otherwise it returns `this`. Nothing in the domain waits; it only answers "given this `now`, what is the duel?".
+**`FinishIfTimeUp(now)`** is the deadline as a rule: if the duel is `PLAYING` and `now` is at or past `EndsAt`, it becomes `FINISHED`. Otherwise it returns `d` unchanged. Nothing in the domain sleeps or ticks; it only answers "given this `now`, what is the duel?".
 
-**Version.** `bumped()` is called **once** per accepted change (`finished().bumped()`, never two bumps), and never for a refusal or a retry. So "the version went up" and "the duel changed" mean the same thing, which Lesson 31's service will use to decide whether to announce.
+**Version.** `bumped()` is called **once** per accepted change (`next.finished().bumped()`, never two bumps), and never for a refusal or a retry. So "the version went up" and "the duel changed" mean the same thing, which Lesson 31's service will use to decide whether to emit an event.
 
 ### Check it by running
 
-No Spring, no server. Compile the domain alone into a jar, and play with it from a scratch script that lives **outside** the repo (for example `~/scratch/`):
+First verify the Lesson 29 dependency rule with `go list`:
 
 ```bash
 cd ~/code/personal/maths-v2
-kotlinc app/src/main/kotlin/dev/hari/maths/duel/domain/*.kt -d ~/scratch/domain.jar
-grep -rn "import org.springframework" app/src/main/kotlin/dev/hari/maths/duel/domain   # prints nothing
+go list -f '{{.Imports}}' ./internal/domain
 ```
 
-The second command is the Lesson 29 rule: no output means the domain imports no Spring. Now the script:
+```text
+[errors fmt math/rand/v2 slices time]
+```
+
+Zero HTTP, JSON, or socket packages. Now play a whole duel through `internal/domain` with a short check program inside the module (for example `cmd/domaincheck/main.go`, since Go's `internal/` rule only lets packages inside `maths` import `internal/domain`):
 
 <details>
-<summary>~/scratch/domain-demo.main.kts</summary>
+<summary>cmd/domaincheck/main.go (temporary scratch check)</summary>
 
-```kotlin
+```go
+package main
 
-import dev.hari.maths.duel.domain.Outcome
-import dev.hari.maths.duel.domain.AnswerResult
-import dev.hari.maths.duel.domain.Duel
-import java.time.Duration
-import java.time.Instant
+import (
+	"fmt"
+	"time"
 
-val start = Instant.parse("2026-11-24T10:00:00Z")
-val length = Duration.ofSeconds(60)
+	"maths/internal/domain"
+)
 
-fun show(label: String, outcome: Outcome<Any>) = println("%-34s %s".format(label, when (outcome) {
-    is Outcome.Ok -> when (val v = outcome.value) {
-        is AnswerResult -> "Ok correct=${v.correct} v${v.duel.version} ${v.duel.status} ${v.duel.scores()}"
-        is Duel -> "Ok v${v.version} ${v.status} ${v.scores()}"
-        else -> "Ok"
-    }
-    is Outcome.Rejected -> "Rejected ${outcome.error}"
-}))
+func main() {
+	start := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	length := 60 * time.Second
 
-val created = Duel(code = "ABCD", playerName = "Hari", seed = 7)
-println("questions: ${created.questions.map { "${it.text}=${it.answer}" }}")
-println("%-34s v${created.version} ${created.status}".format("created"))
+	created := domain.NewDuel("ABCD", "Hari", 7)
+	qs := created.Questions()
+	fmt.Printf("questions: %v\n", func() []string {
+		out := make([]string, len(qs))
+		for i, q := range qs {
+			out[i] = fmt.Sprintf("%s=%d", q.Text(), q.Answer())
+		}
+		return out
+	}())
+	fmt.Printf("%-34s v%d %s\n", "created", created.Version, created.Status)
 
-val joinedOutcome = created.join("Sita", start, length)
-show("Sita joins at 10:00:00", joinedOutcome)
-var duel = (joinedOutcome as Outcome.Ok).value
-println("%-34s %s".format("endsAt", duel.endsAt))
+	duel, err := created.Join("Sita", start, length)
+	fmt.Printf("%-34s v%d %s %v (err=%v)\n", "Sita joins at 10:00:00", duel.Version, duel.Status, duel.Scores(), err)
+	fmt.Printf("%-34s %s\n", "endsAt", duel.EndsAt.Format(time.RFC3339))
 
-show("Zen joins", duel.join("Zen", start, length))
-show("Sita joins again (retry)", duel.join("Sita", start, length))
+	_, err = duel.Join("Zen", start, length)
+	fmt.Printf("%-34s Rejected: %v\n", "Zen joins", err)
 
-val q = duel.questions
-fun answer(who: String, index: Int, value: Int, label: String) {
-    val out = duel.answer(who, index, value)
-    show(label, out)
-    if (out is Outcome.Ok) duel = out.value.duel
+	retried, err := duel.Join("Sita", start, length)
+	fmt.Printf("%-34s v%d %s %v (err=%v)\n", "Sita joins again (retry)", retried.Version, retried.Status, retried.Scores(), err)
+
+	answer := func(who string, idx, val int, label string) {
+		res, err := duel.Answer(who, idx, val)
+		if err != nil {
+			fmt.Printf("%-34s Rejected: %v\n", label, err)
+			return
+		}
+		duel = res.Duel
+		fmt.Printf("%-34s Ok correct=%v v%d %s %v\n", label, res.Correct, duel.Version, duel.Status, duel.Scores())
+	}
+
+	answer("Hari", 0, qs[0].Answer(), "Hari answers 0 right")
+	answer("Hari", 0, qs[0].Answer(), "Hari repeats the same answer")
+	answer("Hari", 0, 1, "Hari answers 0 with another value")
+	answer("Hari", 3, 1, "Hari jumps to question 3")
+	answer("Zen", 0, 1, "Zen (a stranger) answers")
+	answer("Sita", 0, qs[0].Answer()+1, "Sita answers 0 wrong")
+
+	fmt.Printf("%-34s %s\n", "time up at 10:00:59?", duel.FinishIfTimeUp(start.Add(59*time.Second)).Status)
+	late := duel.FinishIfTimeUp(start.Add(60 * time.Second))
+	fmt.Printf("%-34s v%d %s winner=%s\n", "time up at 10:01:00?", late.Version, late.Status, late.Winner)
+	_, err = late.Answer("Hari", 1, 1)
+	fmt.Printf("%-34s Rejected: %v\n", "Hari answers after the deadline", err)
 }
-answer("Hari", 0, q[0].answer, "Hari answers 0 right")
-answer("Hari", 0, q[0].answer, "Hari repeats the same answer")
-answer("Hari", 0, 1, "Hari answers 0 with another value")
-answer("Hari", 3, 1, "Hari jumps to question 3")
-answer("Zen", 0, 1, "Zen (a stranger) answers")
-answer("Sita", 0, q[0].answer + 1, "Sita answers 0 wrong")
-
-println("%-34s %s".format("time up at 10:00:59?", duel.finishIfTimeUp(start.plusSeconds(59)).status))
-val late = duel.finishIfTimeUp(start.plusSeconds(60))
-println("%-34s v${late.version} ${late.status} winner=${late.winner}".format("time up at 10:01:00?"))
-show("Hari answers after the deadline", late.answer("Hari", 1, 1))
 ```
 
 </details>
 
 ```bash
-cd ~/scratch && kotlin -cp domain.jar domain-demo.main.kts
+go run ./cmd/domaincheck
 ```
 
-(My seed 7 gives the questions below; yours will match, because a seed always gives the same questions.)
-
 ```text
-questions: [7 x 9=63, 7 x 3=21, 5 x 7=35, 2 x 4=8, 4 x 8=32]
+questions: [6 x 5=30 12 x 6=72 8 x 5=40 11 x 9=99 7 x 4=28]
 created                            v1 WAITING
-Sita joins at 10:00:00             Ok v2 PLAYING {Hari=0, Sita=0}
+Sita joins at 10:00:00             v2 PLAYING map[Hari:0 Sita:0] (err=<nil>)
 endsAt                             2026-11-24T10:01:00Z
-Zen joins                          Rejected NotWaiting(code=ABCD, status=PLAYING)
-Sita joins again (retry)           Ok v2 PLAYING {Hari=0, Sita=0}
-Hari answers 0 right               Ok correct=true v3 PLAYING {Hari=1, Sita=0}
-Hari repeats the same answer       Ok correct=true v3 PLAYING {Hari=1, Sita=0}
-Hari answers 0 with another value  Rejected AlreadyAnswered(playerName=Hari, questionIndex=0, earlier=63)
-Hari jumps to question 3           Rejected WrongQuestion(playerName=Hari, expected=1, got=3)
-Zen (a stranger) answers           Rejected NotInDuel(code=ABCD, playerName=Zen)
-Sita answers 0 wrong               Ok correct=false v4 PLAYING {Hari=1, Sita=0}
+Zen joins                          Rejected: Duel ABCD is PLAYING, so nobody can join it
+Sita joins again (retry)           v2 PLAYING map[Hari:0 Sita:0] (err=<nil>)
+Hari answers 0 right               Ok correct=true v3 PLAYING map[Hari:1 Sita:0]
+Hari repeats the same answer       Ok correct=true v3 PLAYING map[Hari:1 Sita:0]
+Hari answers 0 with another value  Rejected: Hari already answered question 0 with 30
+Hari jumps to question 3           Rejected: Hari is on question 1, not 3
+Zen (a stranger) answers           Rejected: Zen is not in duel ABCD
+Sita answers 0 wrong               Ok correct=false v4 PLAYING map[Hari:1 Sita:0]
 time up at 10:00:59?               PLAYING
 time up at 10:01:00?               v5 FINISHED winner=Hari
-Hari answers after the deadline    Rejected NotPlaying(code=ABCD, status=FINISHED)
+Hari answers after the deadline    Rejected: Duel ABCD is FINISHED, so it takes no answers
 ```
 
-Read what happened: Sita joins and the version goes 1 → 2; Zen is refused; Sita's repeated join is accepted with no new version; Hari's repeated answer keeps v3; a different value, a jump to question 3 and a stranger are each refused with a named reason; at `+59 s` the duel is still `PLAYING`, at `+60 s` it's `FINISHED` with Hari as winner. The whole deadline took no waiting, because the script **said** what time it was.
+Remove the temporary `cmd/domaincheck` folder once you've seen it run, then commit `internal/domain`:
 
 ```text
-Commit: domain: Duel as a pure state machine with sealed results
+Commit: domain: Duel as a pure value state machine
 ```
 
-<Think id="maths-l30-predict" prompt="Before running anything: what does each of these return on a PLAYING duel where Hari has answered nothing yet? (a) answer(&quot;Hari&quot;, -1, 5)  (b) answer(&quot;Hari&quot;, 99, 5)  (c) the creator answering while the duel is still WAITING. Then, after the duel is FINISHED by time: (d) Hari repeats his saved answer to question 0, (e) Hari answers question 1." revealLabel="Check">
+<Think id="maths-l30-predict" prompt="Before running anything: what does each of these return on a PLAYING duel where Hari has answered nothing yet? (a) `duel.Answer(&quot;Hari&quot;, -1, 5)`  (b) `duel.Answer(&quot;Hari&quot;, 99, 5)`  (c) the creator answering while the duel is still `WAITING`. Then, after the duel is `FINISHED` by time: (d) Hari repeats his saved answer to question 0, (e) Hari answers question 1." revealLabel="Check">
 ```text
-index -1:  Rejected(error=WrongQuestion(playerName=Hari, expected=0, got=-1))
-index 99:  Rejected(error=WrongQuestion(playerName=Hari, expected=0, got=99))
-creator answers while WAITING:  Rejected(error=NotPlaying(code=ABCD, status=WAITING))
+index -1:   ErrWrongQuestion ("Hari is on question 0, not -1")
+index 99:   ErrWrongQuestion ("Hari is on question 0, not 99")
+creator answers while WAITING:  ErrNotPlaying ("Duel ABCD is WAITING, so it takes no answers")
 finished by time: FINISHED v4
 Hari retries question 0 after FINISHED:  Ok correct=true v4
-Hari answers question 1 after FINISHED:  Rejected(error=NotPlaying(code=ABCD, status=FINISHED))
+Hari answers question 1 after FINISHED:  ErrNotPlaying ("Duel ABCD is FINISHED, so it takes no answers")
 ```
 
-(a) and (b): the check "is it the player's next question?" catches any other index, so the answer is `WrongQuestion(expected = 0)`, never a crash on `questions[-1]`; this works because the retry check only reads `getOrNull(index)`. (c) `NotPlaying(WAITING)`. (d) **Accepted**, the version doesn't move: retries survive the end of the duel. (e) `NotPlaying(FINISHED)`.
+(a) and (b): the `questionIndex >= 0 && questionIndex < len(given)` guard keeps the retry check safe from out-of-bounds panics, so the next check catches both `-1` and `99` as `ErrWrongQuestion`. (c) `ErrNotPlaying` (`WAITING`). (d) **Accepted**, the version doesn't move: retries survive the end of the duel. (e) `ErrNotPlaying` (`FINISHED`).
 </Think>
 
 <Quiz
   question="A rule says no. In v2, what does the domain do?"
   options={[
-    'Throws an exception for the controller',
-    'Returns a Rejected with a DuelError',
-    'Logs it, returns the old duel',
+    'Calls panic() for a middleware to recover',
+    'Returns a zero Duel and a wrapped sentinel error',
+    'Logs it and returns the old duel with nil error',
   ]}
   answer={1}
 >
-It **returns** the refusal as data. The caller must look at it (a `when` over `Outcome`), instead of an exception travelling up the stack to a handler far away.
+It **returns** the refusal as a Go `error` wrapping a sentinel (`ErrNotPlaying`, `ErrWrongQuestion`, ...). The caller checks `err != nil` immediately, instead of an exception or panic jumping up the call stack.
 </Quiz>
 
 <Quiz
-  question="Why does finishIfTimeUp take now as a parameter?"
+  question="Why does FinishIfTimeUp take now time.Time as a parameter?"
   options={[
-    'Kotlin forbids clocks in data classes',
-    'Instant.now() cannot run inside data classes',
+    'Go forbids time.Now() inside struct methods',
+    'time.Now() cannot run without net/http',
     'The caller decides what "now" is',
   ]}
   answer={2}
 >
-Nothing forbids it: the *design* does. A duel that reads its own clock can only be tested by waiting. A duel handed `now` can be asked about 10:00:59 and 10:01:00 back to back.
+Nothing in Go forbids it: the *design* does. A duel that reads `time.Now()` itself can only be tested by waiting. A duel handed `now` can be asked about `10:00:59` and `10:01:00` back to back.
 </Quiz>
 
 <Quiz
   question="When does a duel's version go up?"
   options={[
     'On every accepted change only',
-    'On every call, even refusals',
+    'On every method call, even refusals',
     'Once per second while playing',
   ]}
   answer={0}
 >
-Refusals and retries return the same duel with the same version, so a phone that sees a new version knows something really changed.
+Refusals and retries return the same duel with the same version, so a React client that sees a new version knows something really changed.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l30-exercise" prompt="Write the domain part of one new rule: 'a player cannot answer faster than one answer per second'. You have no clock inside the duel. List (1) what the Duel must remember, (2) what the answer function needs as a new parameter, (3) the new DuelError case. Don't write the web part." revealLabel="Check">
-(1) **When the player last answered**: a map `lastAnswerAt: Map<String, Instant>` on `Duel`, set whenever an answer is accepted. (2) `now: Instant`, passed in by the caller, like `join` does. (3) `data class TooFast(val playerName: String) : DuelError`. Nothing about HTTP, sockets or a database has to be touched yet, which is the point: the rule lives in one file.
+<Think id="maths-l30-exercise" prompt="Write the domain part of one new rule: 'a player cannot answer faster than one answer per second'. You have no clock inside the duel. List (1) what `Duel` must remember, (2) what `Answer` needs as a new parameter, (3) the new sentinel error in `errors.go`. Don't write the HTTP part." revealLabel="Check">
+(1) **When each player last answered**: a field `LastAnswerAt map[string]time.Time` on `Duel` (cloned inside `clone()`), updated whenever an answer is accepted. (2) `now time.Time`, passed in by the caller, like `Join` does. (3) `ErrTooFast = errors.New("answering too fast")` in `internal/domain/errors.go`. Nothing about HTTP, sockets, or storage has to be touched yet, which is the point: the rule lives in one package.
 </Think>
 
-<Think id="maths-l30-teachback" prompt="In 4–5 sentences: what is an Outcome, why are the rules immutable functions, and how does the domain know what time it is?" revealLabel="Compare with a model answer">
-An `Outcome` is either `Ok` with the new value or `Rejected` with a `DuelError`, so every refusal is data the caller must handle rather than an exception that travels up. A `Duel` is an immutable data class and each rule returns the next duel, which means nothing can change a duel behind your back and the version can be bumped in exactly one place. The domain never reads a clock: `join` and `finishIfTimeUp` are handed `now`, so the caller decides what time it is, and a scratch script can move from 10:00:59 to 10:01:00 without waiting. Because it imports nothing but Kotlin and `java.time`, it can be compiled and played with on its own.
+<Think id="maths-l30-teachback" prompt="In 4–5 sentences: why does `Duel` return `(Duel, error)`, why does `clone()` copy `Answers`, and how does the domain know what time it is?" revealLabel="Compare with a model answer">
+Every rule on `Duel` returns `(next, error)`, wrapping a named sentinel in `errors.go` on refusal so the caller must handle every error explicitly. `Duel` is passed by value, and `clone()` deep-copies the `Answers` map and slices so mutating one version never changes an older `Duel` held elsewhere, keeping the version bump in one place. The domain never calls `time.Now()`: `Join` and `FinishIfTimeUp` take `now time.Time` as an argument, so a script can jump from `10:00:59` to `10:01:00` in milliseconds. Because `internal/domain` imports only the Go standard library, `go list` proves it knows nothing about HTTP, JSON, or WebSockets.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Kotlin docs: Sealed classes and interfaces](https://kotlinlang.org/docs/sealed-classes.html): exhaustive `when` (10 min).
-- [Spring Boot: Externalized configuration](https://docs.spring.io/spring-boot/reference/features/external-config.html): where `duel.length` can come from, and who wins.
-- [Java `Clock`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html) and [`Thread.ofPlatform()`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html#ofPlatform()).
+- 📖 **Primary:** [Go blog: Error handling and Go](https://go.dev/blog/error-handling-and-go) and [Working with Errors in Go 1.13 (`errors.Is` / `Unwrap`)](https://go.dev/blog/go1.13-errors) (10 min).
+- [Go pkg: `math/rand/v2`](https://pkg.go.dev/math/rand/v2): deterministic `NewPCG` seeds.
+- [Go pkg: `maps.Clone` and `slices.Clone`](https://pkg.go.dev/slices#Clone): keeping value structs truly immutable.
 
-🙋 Ask me: "why `data object` vs `data class` for errors?", "what's the difference between `Outcome` and Kotlin's `Result`?", "show me my domain code reviewed", "why `copy` and not a mutable field?".
+🙋 Ask me: "why `errors.Is` + `Unwrap()` instead of plain `errors.New`?", "why does Go pass structs by value yet still need `clone()` for maps?", "show me my domain code reviewed", "why not use a pointer receiver on `Duel`?".
 
-**Next:** Lesson 31: the application layer: a repository **port**, idempotency with expiry, and the `DuelChanged` event.
+**Next:** [Lesson 31: the application layer](../0031-application-layer/).

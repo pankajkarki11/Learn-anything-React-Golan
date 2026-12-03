@@ -1,8 +1,8 @@
 ---
-title: '10 · Threads: serving you and Sita at once'
-description: Your server serves one client at a time, so one slow client makes everyone wait. You find the exact line it's stuck on, give each client its own thread, then cap the threads with a pool, which is what Spring's Tomcat does.
+title: '10 · Goroutines: serving you and Sita at once'
+description: Your server serves one client at a time, so one slow client makes everyone wait. You find the exact line it blocks on, give each client its own goroutine with go handleClient(conn), and then bound concurrency with a worker pool and a buffered channel.
 sidebar:
-  label: '10 · Threads'
+  label: '10 · Goroutines'
   order: 10
 ---
 
@@ -11,26 +11,26 @@ import Think from '../../../components/Think.astro';
 import { Aside, Steps } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="3 steps · ≈45 min · same server, three small changes">
-**Step 0:** watch one slow client freeze your server, and find the exact line. **Step 1:** one thread per client. **Step 2:** a thread pool. Win: your `curl` gets its answer in **0.04 s** while another client is still dawdling, where it used to wait 5.5 s.
+**Step 0:** watch one slow client freeze your server, and find the exact line. **Step 1:** one goroutine per client. **Step 2:** a bounded worker pool with a buffered channel. Win: your `curl` gets its answer in **0.04 s** while another client is still dawdling, where it used to wait 5.5 s.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l10-recall-1" prompt="Name two calls in your server that block, meaning the thread sleeps on that line until something arrives. What is each one waiting for?" revealLabel="Check">
-`serverSocket.accept()` waits for a client to **connect**. `inputStream.read()` (inside `readHttpLine`) waits for the client's next **byte**. Each one sleeps until its thing arrives.
+<Think id="maths-l10-recall-1" prompt="Name two calls in your server that block, meaning execution pauses on that line until something arrives. What is each one waiting for?" revealLabel="Check">
+`ln.Accept()` waits for a client to **connect**. `r.ReadByte()` (inside `readHTTPLine`) waits for the client's next **byte**. Each one sleeps until its thing arrives.
 </Think>
 
 <Think id="maths-l10-recall-2" prompt="Your loop is: accept → read → process → write → close → accept again. While it's on 'read' for client 1, can it accept client 2?" revealLabel="Check">
-No. There's one loop, and it does one thing at a time. It only reaches `accept()` again after client 1 is closed. Today is about what that costs, and how to fix it.
+No. There's one loop, and it does one thing at a time. It only reaches `Accept()` again after client 1 is closed. Today is about what that costs, and how Go fixes it.
 </Think>
 
 ## Step 0 · See the problem
 
-Your server is **one loop on one thread**. Usually each client takes microseconds, so nobody notices. Now make one client slow.
+Your server is **one loop on one goroutine (`main`)**. Usually each client takes microseconds, so nobody notices. Now make one client slow.
 
 <Steps>
 
-1. **Start your server**, then open two more terminal tabs.
+1. **Start your server** (`go run .`), then open two more terminal tabs.
 
 2. **Tab 2, playing Sita:** connect and send *only* the request line, then stop typing:
 
@@ -54,7 +54,7 @@ Your server is **one loop on one thread**. Usually each client takes microsecond
 
 </Steps>
 
-I timed it, with Sita taking 6 seconds to finish her request:
+With Sita taking 6 seconds to finish her request:
 
 ```text
 OK ← you, after 5.5s
@@ -65,94 +65,104 @@ Your request needs about a millisecond of work. It waited 5.5 seconds, the whole
 ```mermaid
 sequenceDiagram
     participant S as Sita (slow)
-    participant M as server · main thread
+    participant M as server · main goroutine
     participant Y as you (curl)
     S->>M: connect, "GET /health HTTP/1.1\r\n"
-    Note over M: accept() → Sita<br/>readRequestHeaders… read() blocks
+    Note over M: Accept() → Sita<br/>readRequestHeaders… ReadByte() blocks
     Y->>M: connect + whole request
     Note over Y: waiting…
     Note over M: still blocked on Sita's next byte
     S->>M: "Host: sita\r\n\r\n" (6 s later)
     M-->>S: 200 OK
-    Note over M: back to accept() → you
+    Note over M: back to Accept() → you
     M-->>Y: 200 OK (5.5 s late)
 ```
 
 ### Where exactly is it stuck?
 
-<Think id="maths-l10-where" prompt="Point to the exact line in your Server.kt where the server waits while Sita doesn't type. Which function, which call?" revealLabel="Check">
-Inside `readRequestHeaders`, which calls `readHttpLine`, on the line `val nextByte = inputStream.read()`. `read()` blocks until Sita's next byte arrives.
+<Think id="maths-l10-where" prompt="Point to the exact line in your handmade/main.go where the server waits while Sita doesn't type. Which function, which call?" revealLabel="Check">
+Inside `readRequestHeaders`, which calls `readHTTPLine`, on the line `nextByte, err := r.ReadByte()`. `ReadByte()` blocks until Sita's next byte arrives.
 </Think>
 
-Don't guess: the JDK can show you. `jstack <pid>` prints where every thread of a Java process is *right now* (get the PID from `lsof -nP -iTCP:8080 -sTCP:LISTEN`). I ran it while Sita was silent:
+Don't guess: Go can show you. Pressing **Ctrl+\** (`SIGQUIT`) in the server terminal makes the Go runtime print the stack trace of every active goroutine *right now* (on Linux/macOS; or inspect goroutines with Delve). While Sita is silent, it prints:
 
 ```text
-"main" #1 …
-	at java.net.Socket$SocketInputStream.read(Socket.java:966)
-	at ServerKt.readHttpLine(Server.kt:93)
-	at ServerKt.readRequestHeaders(Server.kt:113)
-	at ServerKt.main(Server.kt:40)
+goroutine 1 [IO wait]:
+internal/poll.runtime_pollWait(0x104c18eb0, 0x72)
+	/usr/local/go/src/runtime/netpoll.go:351 +0xa0
+net.(*netFD).Read(0x1400011c080, ...)
+	/usr/local/go/src/net/fd_posix.go:55 +0x28
+bufio.(*Reader).ReadByte(0x14000120000)
+	/usr/local/go/src/bufio/bufio.go:279 +0x64
+main.readHTTPLine(0x14000120000)
+	.../handmade/main.go:55 +0x50
+main.readRequestHeaders(0x14000120000)
+	.../handmade/main.go:75 +0x40
+main.main()
+	.../handmade/main.go:28 +0x110
 ```
 
-Read it **bottom up**. `main` (line 40) called `readRequestHeaders` (line 113), which called `readHttpLine`, which is sitting on line 93: `inputStream.read()`. And `main` can't be on line 93 *and* in `accept()` at the same time.
+Read it **bottom up**. `main.main()` (line 28) called `readRequestHeaders` (line 75), which called `readHTTPLine` (line 55), which is sitting inside `bufio.(*Reader).ReadByte()` waiting on network I/O (`[IO wait]`). And `main` can't be on line 55 *and* in `ln.Accept()` at the same time.
 
-**So where was your `curl`?** It had already connected. The OS finished the connection and **queued your request bytes**, waiting for the program to call `accept()` again. Your request was ready. Nobody was free to take it.
+**So where was your `curl`?** It had already connected. The OS finished the connection and **queued your request bytes**, waiting for the program to call `Accept()` again. Your request was ready. Nobody was free to take it.
 
-### You know this bug from Android
+### You know this bug from the browser
 
-It's network I/O on the main thread. One slow call, and every tap and frame waits behind it, until you get an ANR. On Android, the fix is to move slow work off the main thread so the main thread stays free for the next event. The server needs the same fix.
+In a React app, it's blocking the browser's single main thread. Run a tight synchronous loop or heavy calculation during a click handler, and every button, animation, and render freezes until the tab hangs. On the browser, you never block the main thread on slow work. The server needs the same fix: keep the accept loop free.
 
-## Step 1 · One thread per client
+## Step 1 · OS threads vs goroutines: one goroutine per client
 
-A **thread** is an independent line of execution inside one process, with its own "which line am I on". Threads run at the same time. When one blocks on `read()`, the others keep going ([Java tutorial: Processes and Threads](https://docs.oracle.com/javase/tutorial/essential/concurrency/procthread.html)). Your server process already has 19 threads (the JVM's own), but only `main` runs your code.
+An **OS thread** is managed by the operating system kernel. Each OS thread typically reserves **1–2 MB** of stack memory up front, and switching between them involves the OS kernel. Creating thousands of OS threads quickly eats gigabytes of RAM.
 
-<Think id="maths-l10-design" prompt="Design first. Your loop has steps B (accept), C (read), D (process), E (write), F (close). Which ones stay on main, and which move to a per-client thread? Why?" revealLabel="Check">
-Only **B** stays on `main`. **C, D, E and F all move**, together and in order: they're one client's whole conversation on that client's `Socket`. You can't process before reading, or close before writing. After handing off, `main` goes straight back to `accept()`.
+A **goroutine** is different. It is a lightweight concurrent execution unit managed by the **Go runtime** (not one-to-one with OS threads—Go multiplexes thousands of goroutines onto a small set of OS threads). A goroutine starts with roughly **2 KB** of stack (growing only if needed), and launching one with the `go` keyword takes nanoseconds ([Go Tour: Goroutines](https://go.dev/tour/concurrency/1)). When one goroutine blocks on `ReadByte()`, the Go runtime parks it and keeps other goroutines running on the OS thread.
+
+<Think id="maths-l10-design" prompt="Design first. Your loop has steps B (accept), C (read), D (process), E (write), F (close). Which ones stay on main, and which move to a per-client goroutine? Why?" revealLabel="Check">
+Only **B** stays on `main`. **C, D, E and F all move**, together and in order: they're one client's whole conversation on that client's `net.Conn`. You can't process before reading, or close before writing. After handing off, `main` goes straight back to `Accept()`.
 </Think>
 
 ```text
-main thread:     accept ─▶ hand off ─▶ accept ─▶ hand off ─▶ accept …
-                              │                     │
-Thread-0 (Sita):              └─ C ─ D ─ E ─ F      │        (Sita can be slow,
-Thread-1 (you):                                     └─ C ─ D ─ E ─ F   nobody else waits)
+main goroutine:    Accept ─▶ hand off ─▶ Accept ─▶ hand off ─▶ Accept …
+                                │                     │
+goroutine (Sita):               └─ C ─ D ─ E ─ F      │        (Sita can be slow,
+goroutine (you):                                      └─ C ─ D ─ E ─ F   nobody else waits)
 ```
 
-**Change 1: move C–F into one function.** Cut everything after `accept()` (from `val inputStream = …` down to `socket.close()`) and paste it in, unchanged:
+**Change 1: move C–F into one function.** Cut everything after `Accept()` (from `reader := bufio.NewReader(conn)` down to `conn.Close()`) and paste it into `handleClient`, using `defer conn.Close()` so step F always runs even if an early `return` happens on a read error:
 
-```kotlin
+```go
 /*
-steps C to F handle one client [each on its own thread]
-    - read the request, process it, write the response & close
-    - may block (eg a slow client) without stopping other clients
- */
-private fun handleClient(socket: Socket) {
-    val inputStream = socket.getInputStream()
-    // … C, D, E exactly as before …
-    socket.close()
+steps C to F handle one client [each in its own goroutine]
+  - read the request, process it, write the response & close
+  - may block (e.g. a slow client) without stopping other clients
+*/
+func handleClient(conn net.Conn) {
+	defer conn.Close()
+
+	reader := bufio.NewReader(conn)
+	// … C, D, E exactly as before …
 }
 ```
 
-**Change 2: hand each client to a new thread.**
+**Change 2: hand each client to a new goroutine.**
 
-```kotlin
-import java.net.Socket
-import kotlin.concurrent.thread
+```go
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Println("accept error:", err)
+			continue
+		}
+		fmt.Println("Client connected")
 
-    while (true) {
-        val socket = serverSocket.accept()
-        println("Client connected")
-
-        /*
-         step C-F: hand this client to a new thread, and go straight back to accept()
-         */
-        thread {
-            handleClient(socket)
-        }
-    }
+		/*
+		step C-F: launch a goroutine for this client, and go straight back to Accept()
+		*/
+		go handleClient(conn)
+	}
 ```
 
-- **`thread { … }` returns immediately.** It creates a thread, starts it running the block, and `main` carries on, back to `accept()` within microseconds ([Kotlin docs: `thread`](https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.concurrent/thread.html)).
-- **Each thread gets the right client.** Every pass of the loop has its own `val socket`, and the lambda captures *that* one. Sita's thread holds Sita's socket, and yours holds yours.
+- **`go handleClient(conn)` returns immediately.** It schedules `handleClient(conn)` as a new goroutine and `main` goes straight back to `Accept()` within microseconds.
+- **Each goroutine gets the right client.** `conn` is passed as a function argument, evaluated right there in `main`. Sita's goroutine holds Sita's `net.Conn`, and yours holds yours.
 
 Same experiment, same slow Sita:
 
@@ -160,22 +170,25 @@ Same experiment, same slow Sita:
 OK ← you, after 0.04s
 ```
 
-And `jstack`, while Sita is still silent:
+And if you dump goroutines while Sita is still silent:
 
 ```text
-"main" #1 …
-	at java.net.ServerSocket.accept(ServerSocket.java:532)
-	at ServerKt.main(Server.kt:28)                    ← in accept(), free
-"Thread-0" #14 …
-	at ServerKt.readHttpLine(Server.kt:55)            ← Sita's thread, blocked on read()
-	at ServerKt.readRequestHeaders(Server.kt:75)
-	at ServerKt.handleClient(Server.kt:268)
-	at ServerKt.main$lambda$0(Server.kt:35)           ← started by thread { … }
+goroutine 1 [IO wait]:
+net.(*netListener).Accept(...)
+main.main()
+	.../handmade/main.go:28          ← in Accept(), free
+
+goroutine 18 [IO wait]:
+bufio.(*Reader).ReadByte(...)
+main.readHTTPLine(...)
+	.../handmade/main.go:55          ← Sita's goroutine, blocked on ReadByte()
+main.handleClient(...)
+	.../handmade/main.go:115
 ```
 
-The blocked `read()` is still there, but it now blocks only **Sita's** thread.
+The blocked `ReadByte()` is still there, but it now blocks only **Sita's** goroutine.
 
-**Commit:** `feat: handle each client on its own thread`
+**Commit:** `feat: handle each client in its own goroutine`
 
 ### Whose line is this? Tag the log
 
@@ -186,157 +199,167 @@ Client connected
 GET /health HTTP/1.1          ← Sita's request line
 Client connected
 GET /health HTTP/1.1          ← yours
-{host=localhost:8080, …}      ← yours
-{host=sita}                   ← Sita's, seconds later
+map[host:localhost:8080 …]    ← yours
+map[host:sita]                ← Sita's, seconds later
 ```
 
-Two threads, each printing the moment it reaches a `println`, so their lines **interleave**. Every client has its own socket, and `socket.port` is the **client's** port, the temporary one from lesson 3. So tag every line in `handleClient` with the thread's name and that port:
+Two goroutines, each printing the moment it reaches `fmt.Println`, so their lines **interleave**. Every client has its own `net.Conn`, and `conn.RemoteAddr().String()` gives the **client's** address and ephemeral port (from lesson 3), like `[::1]:50865`. Tag every line in `handleClient` with that address (and a request number if you like):
 
-```kotlin
-// who is this? the thread's name + the client's port, on every log line
-val tag = "[${Thread.currentThread().name} :${socket.port}]"
-
-println("$tag $requestLine")
+```go
+tag := fmt.Sprintf("[%s]", conn.RemoteAddr())
+fmt.Println(tag, requestLine)
 ```
 
-Your server's log for the same experiment (I ran your code on port 8099, so the port shows up in `host`):
+Your server's log for the same experiment:
 
 ```text
 Client connected
-[Thread-0 :50865] GET /health HTTP/1.1
+[[::1]:50865] GET /health HTTP/1.1
 Client connected
-[Thread-1 :50866] GET /health HTTP/1.1
-[Thread-1 :50866] {host=localhost:8099, user-agent=curl/8.7.1, accept=*/*}
-[Thread-1 :50866] []
-[Thread-1 :50866] HttpRequestLine(method=GET, target=/health, version=HTTP/1.1)
-[Thread-1 :50866] HttpResponse(statusCode=200, statusMessage=OK, …)
-[Thread-0 :50865] {host=sita}
-[Thread-0 :50865] HttpResponse(statusCode=200, statusMessage=OK, …)
+[[::1]:50866] GET /health HTTP/1.1
+[[::1]:50866] map[accept:*/* host:localhost:8080 user-agent:curl/8.7.1]
+[[::1]:50866] []
+[[::1]:50866] {Method:GET Target:/health Version:HTTP/1.1}
+[[::1]:50866] {StatusCode:200 StatusMessage:OK …}
+[[::1]:50865] map[host:sita]
+[[::1]:50865] {StatusCode:200 StatusMessage:OK …}
 ```
 
-Now each client's story can be followed through the mix. Real server logs do the same: every line of a Spring log carries a thread name like `[nio-8080-exec-3]`.
+Now each client's story can be followed through the mix. Real server logs do the same: every line carries a request ID or client address so concurrent requests never blur together.
 
-**Commit:** `feat: tag log lines with thread and client port`
+**Commit:** `feat: tag log lines with client address`
 
-## Step 2 · A thread pool
+## Step 2 · A bounded worker pool with a buffered channel
 
-A new thread for every client works, but every thread has a cost:
+Because goroutines cost ~2 KB instead of 2 MB, Go *can* happily run tens of thousands of them at once—in fact, Go's standard `net/http` server in lesson 11 uses **one goroutine per connection**. Still, unbounded concurrency has real costs when requests hit downstream resources:
 
-- **Memory.** Each thread reserves its own stack. On this Mac's JDK, that's 2 MB by default (`java -XX:+PrintFlagsFinal -version | grep ThreadStackSize` prints `2048`, in KB).
-- **No limit.** Your server creates as many threads as clients arrive. A flood of clients, or one buggy app retrying in a loop, means unbounded threads, until the machine runs out of memory.
+- **OS limits and downstream work.** Accepting an unlimited number of concurrent clients all doing heavy work (or opening database connections) can exhaust file descriptors or overwhelm a database.
+- **No backpressure.** A flood of clients—or one buggy React component retrying in a tight loop—launches unbounded work unless you put a cap on it.
 
-<Think id="maths-l10-cost" prompt="A duel: each phone sends an answer about every 3 seconds, for 60 seconds. 1,000 people play at once. Roughly how many threads does your server create per minute?" revealLabel="Check">
-1,000 phones × 20 answers each (60 s ÷ 3 s) = about **20,000** threads created and thrown away every minute. Each one is created, used for a millisecond, and then discarded.
+<Think id="maths-l10-cost" prompt="A duel: each browser sends an answer about every 3 seconds, for 60 seconds. 1,000 people play at once. Roughly how many requests arrive per minute, and why wouldn't you want 20,000 OS threads?" revealLabel="Check">
+1,000 browsers × 20 answers each (60 s ÷ 3 s) = about **20,000** requests per minute. With OS threads (1–2 MB stack each), creating 20,000 threads would blow through gigabytes of RAM and kernel overhead. Goroutines cost ~2 KB each, and when you want a hard cap on how many clients run simultaneously, you use a **worker pool**.
 </Think>
 
-You've never created a thread per Retrofit call on Android. OkHttp, `Dispatchers.IO` and Room all use the same idea: a **thread pool**, a fixed set of threads that are created once and reused for task after task. Java's version is an `ExecutorService` ([Java tutorial: Thread Pools](https://docs.oracle.com/javase/tutorial/essential/concurrency/pools.html)):
+In Go, you build a **bounded worker pool** with two primitives: a **buffered channel** (`make(chan net.Conn, capacity)`) acting as a queue, and a fixed number of **worker goroutines** reading from it ([Go by Example: Worker Pools](https://gobyexample.com/worker-pools)):
 
-```kotlin
-import java.util.concurrent.Executors
+```go
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ln.Close()
 
-    val serverSocket = ServerSocket(8080)
-    val pool = Executors.newFixedThreadPool(2)   // 2 to make the limit visible; a real server uses many more
+	// A queue holding up to 10 waiting connections, drained by 2 worker goroutines
+	// (2 to make the limit visible; a real pool uses more)
+	jobs := make(chan net.Conn, 10)
+	for workerID := 1; workerID <= 2; workerID++ {
+		go func(id int) {
+			for conn := range jobs {
+				handleClient(id, conn)
+			}
+		}(workerID)
+	}
 
-    while (true) {
-        val socket = serverSocket.accept()
-        println("Client connected")
-
-        pool.execute {
-            handleClient(socket)
-        }
-    }
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Println("accept error:", err)
+			continue
+		}
+		fmt.Println("Client connected")
+		jobs <- conn
+	}
 ```
 
-The change is **one line**: `thread { … }` becomes `pool.execute { … }`. Everything else stays the same.
+Notice how clean that is:
 
 ```mermaid
 flowchart LR
-    A["main · accept()"] -- "pool.execute { handleClient(socket) }" --> Q[("queue of waiting clients")]
-    Q --> T1["pool-1-thread-1"]
-    Q --> T2["pool-1-thread-2"]
-    T1 -- "done → take the next one" --> Q
-    T2 -- "done → take the next one" --> Q
+    A["main · Accept()"] -- "jobs &lt;- conn" --> Q[("buffered channel<br/>make(chan net.Conn, 10)")]
+    Q --> T1["worker-1 goroutine"]
+    Q --> T2["worker-2 goroutine"]
+    T1 -- "done → range jobs takes next" --> Q
+    T2 -- "done → range jobs takes next" --> Q
 ```
 
-A pool makes **a trade**, and you should see both sides. I sent two slow clients (Sita and Ravi, 5 s each) and then a normal `curl` to a pool of size 2:
+- **`jobs := make(chan net.Conn, 10)`** creates a typed pipe that can hold up to 10 `net.Conn` values before `jobs <- conn` blocks ([Go Tour: Buffered Channels](https://go.dev/tour/concurrency/3)).
+- **`for conn := range jobs`** pulls the next waiting `net.Conn` from the channel whenever a worker finishes `handleClient`, or parks the worker goroutine with zero CPU when the channel is empty.
+
+A pool makes **a trade**, and you should see both sides. Send two slow clients (Sita and Ravi, 5 s each) and then a normal `curl` to a pool of 2 workers:
 
 ```text
 OK ← you, after 4.5s
 ```
 
 ```text
-[pool-1-thread-1 :50818] GET /health HTTP/1.1      ← Sita takes thread 1
-[pool-1-thread-2 :50819] GET /health HTTP/1.1      ← Ravi takes thread 2
-                                                    ← you: queued, both threads busy
-[pool-1-thread-1 :50818] {host=sita}
-[pool-1-thread-2 :50819] {host=ravi}
+[worker-1 [::1]:50818] GET /health HTTP/1.1      ← Sita takes worker 1
+[worker-2 [::1]:50819] GET /health HTTP/1.1      ← Ravi takes worker 2
+                                                 ← you: queued in jobs, both workers busy
+[worker-1 [::1]:50818] map[host:sita]
+[worker-2 [::1]:50819] map[host:ravi]
 …
-[pool-1-thread-2 :50821] GET /health HTTP/1.1      ← you, on a REUSED thread
+[worker-2 [::1]:50821] GET /health HTTP/1.1      ← you, on a REUSED worker
 ```
 
-- **The good side:** threads are reused. Look at the last line: `pool-1-thread-2` served Ravi (port 50819), then *you* (port 50821). No thread was created for you.
-- **The price:** with both threads busy, you waited in the queue, just like in step 0. The pool caps the cost, and the cap is how many slow clients it takes to make everyone else wait.
+- **The good side:** workers are reused and concurrency is capped at 2. Look at the last line: `worker-2` served Ravi (port 50819), then *you* (port 50821). No new goroutine was spawned for you.
+- **The price:** with both workers busy, you waited in the `jobs` channel, just like in step 0. The pool caps the cost, and the cap is how many slow clients it takes to make everyone else wait.
 
-So the pool's **size** is a real decision. Spring Boot's built-in server, Tomcat, uses a pool with a default maximum of **200** threads ([Spring Boot: `server.tomcat.threads.max`](https://docs.spring.io/spring-boot/appendix/application-properties/index.html#application-properties.server.server.tomcat.threads.max)). Lesson 11's "what Spring does for you" includes exactly this.
+That's why Go's `net/http` server chooses **one goroutine per connection** by default (goroutines are cheap enough that slow clients don't stall other connections), while you reach for a **channel-based worker pool** whenever you need to cap expensive work like database queries or CPU tasks.
 
-**Commit:** `feat: serve clients from a fixed thread pool`
-
-<Aside type="note" title="Coming up: virtual threads">
-JDK 21 added **virtual threads**: threads so cheap you *can* have one per client, even millions of them ([JEP 444](https://openjdk.org/jeps/444)). Spring Boot can switch to them with one setting. You'll see them in a later lesson. They make sense once you've felt why ordinary threads are expensive, which you now have.
-</Aside>
+**Commit:** `feat: serve clients from a bounded worker pool`
 
 <Aside type="caution" title="A door you just opened">
-Threads now run **at the same time**. That's harmless today, because each thread only touches its own client's data. From lesson 15, duels live in the server's memory, and two threads will update the **same duel** (yours and Sita's answers). That's where threads get dangerous: race conditions, in lesson 19. Keep this in mind.
+Goroutines now run **at the same time**. That's harmless today, because each goroutine only touches its own client's data. From lesson 15, duels live in the server's memory, and two goroutines will update the **same duel** (yours and Sita's answers). That's where concurrency gets dangerous: race conditions, in lesson 19. Keep this in mind.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question="With one thread per client, Sita is slow. Where is your curl handled?"
+  question="With one goroutine per client (go handleClient(conn)), Sita is slow. Where is your curl handled?"
   options={[
     'On main, after Sita is done',
-    'On its own new thread, immediately',
+    'In its own new goroutine, immediately',
     'Queued in the OS, behind Sita',
   ]}
   answer={1}
 >
-`main` accepted you right away and handed you to a fresh thread. Sita's slow `read()` only blocks her own thread.
+`main` accepted you right away and launched a fresh goroutine with `go handleClient(conn)`. Sita's slow `ReadByte()` only blocks her own goroutine.
 </Quiz>
 
 <Quiz
-  question="A pool of 2 threads, both serving slow clients. A third client connects. What happens?"
+  question="A worker pool has 2 worker goroutines reading from jobs := make(chan net.Conn, 10), and both workers are serving slow clients. A third client connects. What happens?"
   options={[
-    'It waits until a thread is free',
-    'The pool simply creates a third thread',
+    'jobs <- conn buffers it in the channel until a worker is free',
+    'Go automatically launches a third worker goroutine',
     'It is rejected with a 503 error',
   ]}
   answer={0}
 >
-`execute` puts the task in the pool's queue. It runs when a thread finishes its current client. That's the 4.5 s you saw.
+`jobs <- conn` places the third connection into the buffered channel. `main` returns to `Accept()`, and the third client runs as soon as one of the two workers finishes and reads the next `conn` from `jobs`. That's the 4.5 s wait you saw.
 </Quiz>
 
 <Quiz
-  question="In jstack, a thread's stack is listed top to bottom. Where is the line it's on now?"
+  question="Why can Go spawn a goroutine per connection comfortably when OS threads would run out of memory?"
   options={[
-    'The bottom line, where it started',
-    'Whichever line mentions your own file',
-    'The top line, the newest call',
+    'Goroutines cannot block on network I/O',
+    'Goroutines start at ~2 KB and are multiplexed onto OS threads by the Go runtime',
+    'Go deletes the request body before starting a goroutine',
   ]}
-  answer={2}
+  answer={1}
 >
-The top is the call happening now, like `read()`. Below it is who called it, down to `main` at the bottom. Read it bottom up to follow the story.
+An OS thread reserves ~1–2 MB of stack up front. A goroutine starts around ~2 KB, and the Go runtime schedules thousands of them onto a small number of OS threads.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l10-teachback" prompt="Explain to another Android developer, in 4–5 sentences: why your first server made everyone wait for one slow client, how a thread per client fixed it, and why real servers use a pool instead." revealLabel="Compare with a model answer">
-The server ran on one thread, and `read()` blocks until the client's next byte arrives. So while it waited on a slow client, it couldn't get back to `accept()`, and other clients sat in the OS queue. Giving each client its own thread moves that blocking off `main`, which goes straight back to `accept()`, so a slow client only blocks its own thread. But a thread per client is unbounded: each thread reserves memory (2 MB of stack here), and a flood of clients means a flood of threads. A pool reuses a fixed set of threads and queues the rest, the same way OkHttp and `Dispatchers.IO` do on Android. Spring's Tomcat uses a pool of up to 200.
+<Think id="maths-l10-teachback" prompt="Explain to another React developer, in 4–5 sentences: why your first server made everyone wait for one slow client, how go handleClient(conn) fixed it, and when you'd still put a buffered channel worker pool in front of it." revealLabel="Compare with a model answer">
+The server ran on one goroutine (`main`), and `ReadByte()` blocks until the client's next byte arrives. So while it waited on a slow client, it couldn't get back to `Accept()`, and other clients sat waiting in the OS queue. Calling `go handleClient(conn)` moves that blocking into a lightweight ~2 KB goroutine per client so `main` goes straight back to `Accept()`. Even though goroutines are much cheaper than 2 MB OS threads, unbounded work can still overwhelm downstream resources like a database or file descriptors. A fixed set of worker goroutines pulling from a buffered channel (`make(chan net.Conn, N)`) caps how many run at once and queues the rest.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Java tutorial: Concurrency](https://docs.oracle.com/javase/tutorial/essential/concurrency/index.html): read "Processes and Threads", "Defining and Starting a Thread" and "Thread Pools" (20 min).
-- [Java docs: `Executors`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Executors.html): `newFixedThreadPool`.
+- 📖 **Primary:** [A Tour of Go: Concurrency](https://go.dev/tour/concurrency/1) — read Goroutines, Channels, and Buffered Channels (15 min).
+- [Go by Example: Worker Pools](https://gobyexample.com/worker-pools) — the exact pattern from Step 2.
 
-🙋 Ask me: "how big should the pool be?", "what does `jstack` show for an idle pool thread?", "why does `Client connected` have no tag?", "what's a virtual thread, really?"
+🙋 Ask me: "how big should the channel buffer be?", "how does the Go runtime wake up a goroutine parked in `[IO wait]`?", "why does `Client connected` have no client address tag?"
 
-**Next:** [Lesson 11: Spring Boot](../0011-spring-boot/). You'll see which of the things you built by hand (the loop, threads, routing, writing the response) Spring now does for you.
+**Next:** [Lesson 11: Go `net/http`](../0011-go-http-server/). You'll see which of the things you built by hand (the loop, goroutines, routing, writing the response) Go's standard library now does for you.

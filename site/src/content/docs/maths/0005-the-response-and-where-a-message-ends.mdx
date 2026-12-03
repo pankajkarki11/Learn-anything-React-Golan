@@ -17,7 +17,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 ## Recall (from memory)
 
 <Think id="maths-l5-recall-1" prompt="This request line has two mistakes in its bytes: GET /duels/{code} HTTP/1.1 followed by a space, then \r\n. What are they?" revealLabel="Check">
-1. `{code}` is Retrofit's placeholder. The bytes on the wire carry the real value: `/duels/K7QM`.
+1. `{code}` is a template placeholder (like `${code}` in JS or `{code}` in a Go route pattern). The bytes on the wire carry the real value: `/duels/K7QM`.
 2. The space before `\r\n`. A request line is exactly *method · space · target · space · version*, then `\r\n` ([RFC 9112 §3](https://www.rfc-editor.org/rfc/rfc9112#section-3)). An extra space is an extra byte, and a strict server rejects it.
 </Think>
 
@@ -43,7 +43,7 @@ The server's reply has the same shape as a request: a first line, headers, an em
 
 The **status code** is the server's verdict in one number. `200` means "it worked". The reason phrase (`OK`) is just a human-readable label for it. You've seen one other code already: `400`, when `Host` was missing. Lesson 6 covers the rest.
 
-Retrofit reads this for you. `response.code()` is that `200`, and the body is what Moshi or Gson turns into your data class.
+In React, `fetch()` reads this for you. `res.status` is that `200`, and `res.json()` parses the body bytes into a JavaScript object.
 
 ## Brick 2 · Where a message ends
 
@@ -57,7 +57,7 @@ A body can hold any bytes: JSON, HTML, an image. No byte inside it can mean "the
 
 So in lesson 4, `curl` added `Content-Length: 13` so the server would know exactly where `{"answer":56}` ends. It wasn't a check that the bytes arrived. It's the *only* way the server knows when to stop reading and start answering. And `example.com` used the second way: its response said `Transfer-Encoding: chunked`.
 
-**Why the third way is a last resort:** if "the end" means "the connection closed", every response costs a whole new connection. Clients keep connections open and reuse them for the next request. OkHttp's connection pool does this, and it's a big reason your app's second API call is faster than its first ([MDN: connection management](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Connection_management_in_HTTP_1.x)). A request can't use it at all: the client still needs the connection to read the reply. So the standard says a request with neither header simply has no body.
+**Why the third way is a last resort:** if "the end" means "the connection closed", every response costs a whole new connection. Clients keep connections open and reuse them for the next request. Your browser's connection pool (and Go's `http.Client`) does this, and it's a big reason a second API call is faster than the first ([MDN: connection management](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Connection_management_in_HTTP_1.x)). A request can't use it at all: the client still needs the connection to read the reply. So the standard says a request with neither header simply has no body.
 
 **The reader trusts the number.** It doesn't guess. I tested what `curl` does with honest and dishonest lengths. The server sent the 11-byte body `7 x 8 = ?\r\n` each time and kept the connection open for 3 seconds:
 
@@ -68,7 +68,7 @@ So in lesson 4, `curl` added `Content-Length: 13` so the server would know exact
 | `Content-Length: 5` | `7 x 8` | immediately; the other 6 bytes were dropped |
 | `Content-Length: 50` | `7 x 8 = ?` | after 2.5 s, with an error: "transfer closed with 39 bytes remaining to read" |
 
-Too small cuts the body off. Too big makes the client wait for bytes that never come. Spring will compute this number for you. Now you know what breaks when it's wrong.
+Too small cuts the body off. Too big makes the client wait for bytes that never come. Go's `net/http` package will compute this number for you. Now you know what breaks when it's wrong.
 
 ## Hands-on: be the server
 
@@ -150,7 +150,7 @@ That's the third rule. It's why `curl` hung in step 1 until you pressed Ctrl+C.
   ]}
   answer={0}
 >
-Closing to mark the end means a new connection for every request. OkHttp's connection pool exists to avoid exactly that.
+Closing to mark the end means a new connection for every request. Browsers and HTTP clients maintain connection pools to avoid exactly that.
 </Quiz>
 
 ## Your turn

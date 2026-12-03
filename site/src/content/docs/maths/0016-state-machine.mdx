@@ -1,6 +1,6 @@
 ---
 title: '16 · The duel as a state machine'
-description: Today anyone can answer a duel nobody has joined. A duel gets three states (waiting, playing, finished), a second player joins, the first correct answer wins, and every action in the wrong state answers 409 Conflict.
+description: Today anyone can answer a duel nobody has joined. A duel gets three states (StatusWaiting, StatusPlaying, StatusFinished), a second player joins, the first correct answer wins, and every action in the wrong state answers 409 Conflict.
 sidebar:
   label: '16 · State machine'
   order: 16
@@ -10,14 +10,14 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="4 steps · ≈50 min · in your Spring app">
-**Step 1:** give `Duel` a status. **Step 2:** a second player joins. **Step 3:** the first correct answer wins. **Step 4:** play a whole duel and try every wrong move. Win: Sita creates, Hari joins, Hari misses, Sita wins, and every out-of-turn action answers `409` with a reason the phone can show.
+<Aside type="tip" title="4 steps · ≈50 min · in your Go server">
+**Step 1:** give `Duel` a `DuelStatus`. **Step 2:** a second player joins. **Step 3:** the first correct answer wins. **Step 4:** play a whole duel and try every wrong move. Win: Sita creates, Hari joins, Hari misses, Sita wins, and every out-of-turn action answers `409` with a reason the React UI can show.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l16-recall-1" prompt="Lesson 15: where exactly do the duels live while the server runs, and what does repository.save(duel) do when a duel with that code is already in the map?" revealLabel="Check">
-In a `MutableMap<String, Duel>` inside the one `DuelRepository`, in the server process's memory. `duels[duel.code] = duel` **replaces** whatever was stored under that code. That's why `newCode()` checks for clashes, and today that replacement becomes useful.
+<Think id="maths-l16-recall-1" prompt="Lesson 15: where exactly do the duels live while the server runs, and what does store.Save(duel) do when a duel with that code is already in the map?" revealLabel="Check">
+In a `map[string]*Duel` inside the one `DuelStore`, in the server process's memory. `s.duels[duel.Code] = duel` **replaces** whatever pointer was stored under that code. That's why `newCode()` checks for clashes, and today that replacement becomes useful.
 </Think>
 
 <Think id="maths-l16-recall-2" prompt="Lesson 13: what's the difference between a 4xx and a 5xx, and when is 404 the right one?" revealLabel="Check">
@@ -48,7 +48,7 @@ stateDiagram-v2
 
 That's a **state machine**: a fixed set of states, and a fixed set of moves (transitions) between them. Anything not drawn as an arrow is not allowed.
 
-You've met one on Android. [`MediaPlayer`](https://developer.android.com/reference/android/media/MediaPlayer#state-diagram) has a famous state diagram: Idle, Prepared, Started, Paused, Stopped… Call `start()` before `prepare()` and it throws `IllegalStateException`. Each method is only valid in certain states, and the object checks. Your duel will do the same. The difference is that a server can't throw at the phone, so it answers with a status code.
+You've met this in React: a UI component with `status: "idle" | "waiting" | "playing" | "finished"` only lets the user click "Submit" while `status === "playing"`. Your `Duel` struct will enforce the same rules on the server. The difference is that an HTTP server answers invalid moves with a status code.
 
 ## Brick · 409 Conflict
 
@@ -56,141 +56,197 @@ Which status fits "you can't join, it's already playing"?
 
 - Not **400**: the JSON is fine.
 - Not **404**: the duel exists.
-- It's **409 Conflict**: "the request could not be completed due to a conflict with the current state of the target resource" ([RFC 9110 §15.5.10](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.10), [MDN: 409](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/409)).
+- It's **409 Conflict** (`http.StatusConflict`): "the request could not be completed due to a conflict with the current state of the target resource" ([RFC 9110 §15.5.10](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.10), [MDN: 409](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/409)).
 
 So the same request, joining duel `BRSL`, is right in one state and a 409 in another. The answer depends on **state** the server holds, which is why only the server can decide it.
 
 ## Step 1 · Give `Duel` a status
 
-In `Duel.kt`, an `enum` for the three states, and the fields a duel needs to move through them:
+Go doesn't have an `enum` keyword, so we define a **typed string constant** in `duel.go`, along with the fields a duel needs to move through its states:
 
-```kotlin
-package dev.hari.maths
+```go
+package main
 
-// The three states a duel can be in
-enum class DuelStatus { WAITING, PLAYING, FINISHED }
+// DuelStatus represents the three states a duel can be in.
+type DuelStatus string
 
-// A duel, as the game sees it. No Spring, no JSON, no HTTP.
-data class Duel(
-    val code: String,
-    val playerName: String,
-    val correctAnswer: Int,
-    val status: DuelStatus = DuelStatus.WAITING,
-    val opponentName: String? = null,
-    val winner: String? = null
+const (
+	StatusWaiting  DuelStatus = "WAITING"
+	StatusPlaying  DuelStatus = "PLAYING"
+	StatusFinished DuelStatus = "FINISHED"
 )
+
+// Duel is a duel as the game sees it. No net/http, no JSON tags.
+type Duel struct {
+	Code          string
+	PlayerName    string
+	CorrectAnswer int
+	Status        DuelStatus
+	OpponentName  *string
+	Winner        *string
+}
+
+func NewDuel(code, playerName string, correctAnswer int) Duel {
+	return Duel{
+		Code:          code,
+		PlayerName:    playerName,
+		CorrectAnswer: correctAnswer,
+		Status:        StatusWaiting,
+	}
+}
 ```
 
-- **`enum class`** is exactly the Kotlin you know ([Kotlin docs: enums](https://kotlinlang.org/docs/enum-classes.html)). There are three values, and the compiler won't let you invent a fourth.
-- **Defaults** (`= DuelStatus.WAITING`, `= null`): a new duel starts waiting, with no opponent and no winner. Your `create()` doesn't change at all, because the defaults fill in the new fields.
-- **`String?`**: before anyone joins, there *is* no opponent. Kotlin's nullability says so in the type.
+- **`type DuelStatus string`**: giving `DuelStatus` its own type stops you from accidentally passing any arbitrary `string` where a status is expected ([Go spec: Type definitions](https://go.dev/ref/spec#Type_definitions)). Its three values are `StatusWaiting`, `StatusPlaying`, and `StatusFinished`.
+- **`NewDuel`**: a constructor function guarantees every new duel starts in `StatusWaiting` with `nil` for `OpponentName` and `Winner`. Update `Create` in `service.go` to call `duel := NewDuel(s.newCode(), playerName, 56)` and save `&duel`.
+- **`*string`**: before anyone joins, there *is* no opponent. A pointer `*string` can be `nil`, whereas a plain `string` defaults to `""`.
 
-The phone needs to see the state, so `DuelResponse` grows too. Converting `Duel` to `DuelResponse` is now five fields, written in three places, so put it in one function. At the bottom of `DuelController.kt`:
+The React client needs to see the state, so `DuelResponse` grows too. Converting `*Duel` to `DuelResponse` is now five fields used in multiple handlers, so put it in one helper in `handlers.go`:
 
-```kotlin
-data class DuelResponse(
-    val code: String,
-    val playerName: String,
-    val status: DuelStatus,
-    val opponentName: String?,
-    val winner: String?
-)
+```go
+type DuelResponse struct {
+	Code         string     `json:"code"`
+	PlayerName   string     `json:"playerName"`
+	Status       DuelStatus `json:"status"`
+	OpponentName *string    `json:"opponentName"`
+	Winner       *string    `json:"winner"`
+}
 
-// Domain → DTO, in one place
-fun Duel.toResponse() = DuelResponse(
-    code = code,
-    playerName = playerName,
-    status = status,
-    opponentName = opponentName,
-    winner = winner
-)
+func toDuelResponse(d *Duel) DuelResponse {
+	return DuelResponse{
+		Code:         d.Code,
+		PlayerName:   d.PlayerName,
+		Status:       d.Status,
+		OpponentName: d.OpponentName,
+		Winner:       d.Winner,
+	}
+}
 ```
 
-`fun Duel.toResponse()` is a Kotlin **extension function** ([Kotlin docs](https://kotlinlang.org/docs/extensions.html)): it reads as if `Duel` had the method, but it lives next to the DTO, in the controller's file. The domain class still knows nothing about JSON. Replace each `DuelResponse(code = duel.code, playerName = duel.playerName)` with `duel.toResponse()`. `correctAnswer` is still not in the DTO (lesson 14's leak).
+Replace each inline `DuelResponse{...}` in `handlers.go` with `toDuelResponse(duel)`. `CorrectAnswer` is still left out of `DuelResponse` (lesson 14's leak).
 
 ```text
 ❯ curl -X POST localhost:8080/duels -H 'Content-Type: application/json' -d '{"playerName":"Sita"}'
 {"code":"BRSL","playerName":"Sita","status":"WAITING","opponentName":null,"winner":null}
 ```
 
-Jackson writes an enum as its name, `"WAITING"`, and a `null` as `null`.
+`encoding/json` writes `DuelStatus` as its string value, `"WAITING"`, and a `nil` `*string` as `null`.
 
 **Commit:** `feat: duels have a status`
 
 ## Step 2 · A second player joins
 
-Joining is a **transition**: WAITING → PLAYING. In `DuelService`:
+Joining is a **transition**: `StatusWaiting` → `StatusPlaying`. Because the state rules belong to the domain, we write `Join` as a **pure method on a `Duel` value** in `duel.go`:
 
-```kotlin
-    fun join(code: String, playerName: String): Duel {
-        val duel = get(code)
-        if (duel.status != DuelStatus.WAITING) {
-            throw DuelConflictException("DUEL_NOT_WAITING", "Duel $code is ${duel.status}, so nobody can join it")
-        }
-        val playing = duel.copy(status = DuelStatus.PLAYING, opponentName = playerName)
-        repository.save(playing)
-        return playing
-    }
+```go
+// Join transitions a waiting duel to playing when a second player joins.
+func (d Duel) Join(playerName string) (Duel, error) {
+	if d.Status != StatusWaiting {
+		return Duel{}, &DuelConflictError{
+			Code:   "DUEL_NOT_WAITING",
+			Reason: fmt.Sprintf("Duel %s is %s, so nobody can join it", d.Code, d.Status),
+		}
+	}
+	d.Status = StatusPlaying
+	d.OpponentName = &playerName
+	return d, nil
+}
 ```
 
-Three beats, and every transition you write from now on has the same shape:
+Notice the value receiver `(d Duel)` instead of `(d *Duel)`: Go passes a **copy** of `Duel` into `Join`, so setting `d.Status` and `d.OpponentName` never mutates the caller's struct until the store saves the returned copy.
 
-1. **Read** the current duel (`get` gives you the 404 for free).
-2. **Check** the state: if this move isn't an arrow out of the current state, refuse.
-3. **Write** the new state: `copy(…)` makes a new `Duel` with only those fields changed, the same `copy` you use for Compose UI state ([Kotlin docs: copying](https://kotlinlang.org/docs/data-classes.html#copying)). Then `save` **replaces** the old duel under the same code (recall 1).
+Then `DuelService.Join` in `service.go` orchestrates the three beats:
+
+```go
+func (s *DuelService) Join(code, playerName string) (*Duel, error) {
+	duel, err := s.Get(code)
+	if err != nil {
+		return nil, err
+	}
+	playing, err := duel.Join(playerName)
+	if err != nil {
+		return nil, err
+	}
+	s.store.Save(&playing)
+	return &playing, nil
+}
+```
+
+Every transition you write from now on has the same shape:
+
+1. **Read** the current duel (`s.Get(code)` gives you the 404 for free).
+2. **Check & transition** via a pure method on `Duel`: if this move isn't an arrow out of the current state, return a `*DuelConflictError`.
+3. **Write** the new `Duel` copy back into `s.store.Save(&playing)`, replacing the old pointer under the same code (recall 1).
 
 ```mermaid
 flowchart LR
-    R["read<br/>get(code)"] --> C{"check<br/>status == WAITING?"}
-    C -- no --> X["throw DuelConflictException<br/>→ 409"]
-    C -- yes --> W["write<br/>save(duel.copy(PLAYING, opponent))"]
+    R["read<br/>s.Get(code)"] --> C{"check (duel.Join)<br/>status == WAITING?"}
+    C -- no --> X["return *DuelConflictError<br/>→ 409"]
+    C -- yes --> W["write<br/>store.Save(&playing)"]
 ```
 
-The new exception, `DuelConflictException.kt`. It carries the error code too, because the phone needs to know *which* conflict:
+Add `DuelConflictError` to `errors.go`. It carries an `ErrorCode` too, because the React client needs to know *which* conflict happened:
 
-```kotlin
-package dev.hari.maths
+```go
+// DuelConflictError means the duel exists, but its current state forbids this action.
+type DuelConflictError struct {
+	Code   string
+	Reason string
+}
 
-// The duel exists, but it's in the wrong state for this action
-class DuelConflictException(val error: String, val reason: String) : RuntimeException(reason)
+func (e *DuelConflictError) Error() string { return e.Reason }
 ```
 
-And its handler, in `ErrorHandler` (lesson 13's pattern):
+Handle it in `writeError` in `handlers.go` (lesson 13's pattern):
 
-```kotlin
-    @ExceptionHandler(DuelConflictException::class)
-    fun conflict(e: DuelConflictException): ResponseEntity<ErrorResponse> {
-        println("[${Thread.currentThread().name}] conflict: ${e.reason}")
-        return ResponseEntity
-            .status(HttpStatus.CONFLICT)
-            .body(ErrorResponse(error = e.error, message = e.reason))
-    }
+```go
+	var conflictErr *DuelConflictError
+	if errors.As(err, &conflictErr) {
+		slog.Warn("conflict", "error", conflictErr.Code, "reason", conflictErr.Reason)
+		writeJSON(w, http.StatusConflict, ErrorResponse{
+			Error:   conflictErr.Code,
+			Message: conflictErr.Reason,
+		})
+		return
+	}
 ```
 
-The endpoint, in `DuelController`. Joining changes a duel, so it's a `POST` (lesson 6), and the body says who's joining:
+Add the handler in `handlers.go` and register `"POST /duels/{code}/join"` in `main.go`. Joining changes a duel, so it's a `POST` (lesson 6), and the body says who's joining:
 
-```kotlin
-data class JoinRequest(val playerName: String)
+```go
+type JoinRequest struct {
+	PlayerName string `json:"playerName"`
+}
 
-    @PostMapping("/duels/{code}/join")
-    fun join(
-        @PathVariable("code") code: String,
-        @RequestBody request: JoinRequest
-    ): DuelResponse {
-        val duel = duelService.join(code, request.playerName)
-        return duel.toResponse()
-    }
+func (h *DuelHandler) join(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	var req JoinRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.PlayerName == "" {
+		writeError(w, ErrBadBody)
+		return
+	}
+	duel, err := h.service.Join(code, req.PlayerName)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toDuelResponse(duel))
+}
+```
+
+```go
+// main.go
+mux.HandleFunc("POST /duels/{code}/join", handler.join)
 ```
 
 <Think id="maths-l16-predict-join" prompt="Hari joins BRSL. Then Zen tries to join BRSL too. Predict both statuses and bodies." />
 
 ```text
 ❯ curl -i -X POST localhost:8080/duels/BRSL/join -H 'Content-Type: application/json' -d '{"playerName":"Hari"}'
-HTTP/1.1 200
+HTTP/1.1 200 OK
 {"code":"BRSL","playerName":"Sita","status":"PLAYING","opponentName":"Hari","winner":null}
 
 ❯ curl -i -X POST localhost:8080/duels/BRSL/join -H 'Content-Type: application/json' -d '{"playerName":"Zen"}'
-HTTP/1.1 409
+HTTP/1.1 409 Conflict
 {"error":"DUEL_NOT_WAITING","message":"Duel BRSL is PLAYING, so nobody can join it"}
 ```
 
@@ -198,63 +254,96 @@ HTTP/1.1 409
 
 ## Step 3 · The first correct answer wins
 
-Answering is the other transition: PLAYING → FINISHED, but only on a correct answer. The server now has to know **who** answered, so the request carries a name:
+Answering is the other transition: `StatusPlaying` → `StatusFinished`, but only on a correct answer. The server now has to know **who** answered, so the request carries a name:
 
-```kotlin
-data class AnswerRequest(val playerName: String, val answer: Int)
+```go
+type AnswerRequest struct {
+	PlayerName string `json:"playerName"`
+	Answer     *int   `json:"answer"`
+}
 ```
 
-The service returns two things: whether the answer was right, and the duel after it. That's a small domain class, next to `Duel` in `Duel.kt`:
+(`Answer` is `*int` so we can distinguish `{"answer":0}` from `{}` missing `answer` completely!)
 
-```kotlin
-// What happened when someone answered
-data class AnswerOutcome(val correct: Boolean, val duel: Duel)
+The pure domain method returns two things: whether the answer was right, and the new `Duel`. That's a small struct in `duel.go`:
+
+```go
+// AnswerOutcome holds the result of submitting an answer.
+type AnswerOutcome struct {
+	Correct bool
+	Duel    Duel
+}
+
+// Answer applies a player's answer to a playing duel.
+func (d Duel) Answer(playerName string, answer int) (AnswerOutcome, error) {
+	if d.Status != StatusPlaying {
+		return AnswerOutcome{}, &DuelConflictError{
+			Code:   "DUEL_NOT_PLAYING",
+			Reason: fmt.Sprintf("Duel %s is %s, so it takes no answers", d.Code, d.Status),
+		}
+	}
+	if answer != d.CorrectAnswer {
+		return AnswerOutcome{Correct: false, Duel: d}, nil
+	}
+	d.Status = StatusFinished
+	d.Winner = &playerName
+	return AnswerOutcome{Correct: true, Duel: d}, nil
+}
 ```
 
-`checkAnswer` becomes `answer`, with the same read → check → write shape:
+In `service.go`, `CheckAnswer` becomes `Answer`, with the same read → check → write shape:
 
-```kotlin
-    fun answer(code: String, playerName: String, answer: Int): AnswerOutcome {
-        val duel = get(code)
-        if (duel.status != DuelStatus.PLAYING) {
-            throw DuelConflictException("DUEL_NOT_PLAYING", "Duel $code is ${duel.status}, so it takes no answers")
-        }
-        if (answer != duel.correctAnswer) {
-            return AnswerOutcome(correct = false, duel = duel)
-        }
-        val finished = duel.copy(status = DuelStatus.FINISHED, winner = playerName)
-        repository.save(finished)
-        return AnswerOutcome(correct = true, duel = finished)
-    }
+```go
+func (s *DuelService) Answer(code, playerName string, answer int) (AnswerOutcome, error) {
+	duel, err := s.Get(code)
+	if err != nil {
+		return AnswerOutcome{}, err
+	}
+	outcome, err := duel.Answer(playerName, answer)
+	if err != nil {
+		return AnswerOutcome{}, err
+	}
+	if outcome.Correct {
+		next := outcome.Duel
+		s.store.Save(&next)
+	}
+	return outcome, nil
+}
 ```
 
-A wrong answer is the arrow from PLAYING back to PLAYING: nothing changes, so nothing is saved. A correct answer finishes the duel and records the winner. And because the duel is now FINISHED, **the second correct answer is refused**. "First correct answer wins" is enforced by the state, not by comparing times.
+A wrong answer is the arrow from `PLAYING` back to `PLAYING`: nothing changes, so nothing is saved. A correct answer finishes the duel and records the winner. And because the duel is now `FINISHED`, **the second correct answer is refused**. "First correct answer wins" is enforced by the state, not by comparing times.
 
-The response tells the phone what happened:
+The response tells the React client what happened:
 
-```kotlin
-data class AnswerResponse(
-    val code: String,
-    val answer: Int,
-    val correct: Boolean,
-    val status: DuelStatus,
-    val winner: String?
-)
+```go
+type AnswerResponse struct {
+	Code    string     `json:"code"`
+	Answer  int        `json:"answer"`
+	Correct bool       `json:"correct"`
+	Status  DuelStatus `json:"status"`
+	Winner  *string    `json:"winner"`
+}
 
-    @PostMapping("/duels/{code}/answers")
-    fun answer(
-        @PathVariable("code") code: String,
-        @RequestBody request: AnswerRequest
-    ): AnswerResponse {
-        val outcome = duelService.answer(code, request.playerName, request.answer)
-        return AnswerResponse(
-            code = outcome.duel.code,
-            answer = request.answer,
-            correct = outcome.correct,
-            status = outcome.duel.status,
-            winner = outcome.duel.winner
-        )
-    }
+func (h *DuelHandler) answer(w http.ResponseWriter, r *http.Request) {
+	code := r.PathValue("code")
+	var req AnswerRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.PlayerName == "" || req.Answer == nil {
+		writeError(w, ErrBadBody)
+		return
+	}
+	outcome, err := h.service.Answer(code, req.PlayerName, *req.Answer)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, AnswerResponse{
+		Code:    outcome.Duel.Code,
+		Answer:  *req.Answer,
+		Correct: outcome.Correct,
+		Status:  outcome.Duel.Status,
+		Winner:  outcome.Duel.Winner,
+	})
+}
 ```
 
 **Commit:** `feat: first correct answer finishes the duel`
@@ -297,7 +386,7 @@ What I got, one duel from start to end:
 ❯ POST /duels/BRSL/join       {"playerName":"Zen"}
 409 {"error":"DUEL_NOT_WAITING","message":"Duel BRSL is FINISHED, so nobody can join it"}
 
-(8) an old phone still sends lesson 12's body
+(8) an old client still sends lesson 12's body
 ❯ POST /duels/BRSL/answers    {"answer":56}
 400 {"error":"BAD_BODY","message":"The body is not the JSON this endpoint expects"}
 
@@ -308,17 +397,17 @@ What I got, one duel from start to end:
 And the log, where the map holds **one** entry the whole time, replaced at each transition:
 
 ```text
-[http-nio-8080-exec-2] saved BRSL, now holding 1: [BRSL]
-[http-nio-8080-exec-6] conflict: Duel BRSL is WAITING, so it takes no answers
-[http-nio-8080-exec-8] saved BRSL, now holding 1: [BRSL]
-[http-nio-8080-exec-10] conflict: Duel BRSL is PLAYING, so nobody can join it
-[http-nio-8080-exec-4] saved BRSL, now holding 1: [BRSL]
-[http-nio-8080-exec-6] conflict: Duel BRSL is FINISHED, so it takes no answers
-[http-nio-8080-exec-10] conflict: Duel BRSL is FINISHED, so nobody can join it
-[http-nio-8080-exec-2] bad body JSON parse error: Instantiation of [simple type, class dev.hari.maths.AnswerRequest] value failed for JSON property playerName due to missing (therefore NULL) value for creator parameter playerName which is a non-nullable type
+INFO saved duel code=BRSL count=1 codes=[BRSL]
+WARN conflict error=DUEL_NOT_PLAYING reason="Duel BRSL is WAITING, so it takes no answers"
+INFO saved duel code=BRSL count=1 codes=[BRSL]
+WARN conflict error=DUEL_NOT_WAITING reason="Duel BRSL is PLAYING, so nobody can join it"
+INFO saved duel code=BRSL count=1 codes=[BRSL]
+WARN conflict error=DUEL_NOT_PLAYING reason="Duel BRSL is FINISHED, so it takes no answers"
+WARN conflict error=DUEL_NOT_WAITING reason="Duel BRSL is FINISHED, so nobody can join it"
+WARN bad body reason="missing required field"
 ```
 
-Line (8) is lesson 12 again: `playerName` is a non-null `String` with no default, so a body without it can't become an `AnswerRequest`. **Changing a request DTO breaks every phone still sending the old shape.** That's worth remembering when an app is already out in the world.
+Line (8) is lesson 12 again: Go's `encoding/json` leaves a missing string as `""`, so our handler explicitly rejects `req.PlayerName == ""` with `400 BAD_BODY`. **Changing a request DTO breaks every client still sending the old shape.** That's worth remembering when a frontend or mobile app is already out in the world.
 
 Here's the whole machine as a table: every action, in every state. A state machine is only finished when every cell has an answer:
 
@@ -329,12 +418,12 @@ Here's the whole machine as a table: every action, in every state. A state machi
 | **correct answer** | 409 `DUEL_NOT_PLAYING` | ✅ → FINISHED, winner | 409 `DUEL_NOT_PLAYING` |
 | **GET** | ✅ | ✅ | ✅ |
 
-<Aside type="caution" title="Read → check → write, on many threads">
-Every transition reads the duel, checks its state, then writes a new one. If Hari and Zen send `join` **at the same instant**, on two Tomcat threads, both can read WAITING before either writes PLAYING. Then both "succeed", and the second one silently overwrites the first. With one curl at a time you'll never see it. Lesson 19 makes it happen on purpose.
+<Aside type="caution" title="Read → check → write, on many goroutines">
+Every transition reads the duel, checks its state, then writes a new one. If Hari and Zen send `join` **at the same instant**, in two goroutines, both can read `WAITING` before either writes `PLAYING`. Then both "succeed", and the second one silently overwrites the first. With one curl at a time you'll never see it. Lesson 19 makes it happen on purpose.
 </Aside>
 
 <Aside type="note" title="The thing to remember">
-A **state machine** is a fixed set of states and the allowed moves between them. In Kotlin that's an `enum` for the states, and transitions in the service that **read** the duel, **check** that the move is allowed from its current state, and **write** `duel.copy(…)` back. A move that isn't allowed in the current state is **409 Conflict**: the request is fine and the duel exists, but it clashes with the duel's state. "First correct answer wins" falls out of the machine: once FINISHED, no more answers are taken.
+A **state machine** is a fixed set of states and the allowed moves between them. In Go that's a typed `string` constant (`StatusWaiting`, `StatusPlaying`, `StatusFinished`) and pure transition methods on `Duel` that return a new `Duel` or an error, paired with a service that **reads** the duel, runs the transition, and **writes** the updated copy back. A move that isn't allowed in the current state is **409 Conflict**: the request is fine and the duel exists, but it clashes with the duel's state. "First correct answer wins" falls out of the machine: once `FINISHED`, no more answers are taken.
 </Aside>
 
 ## Check yourself
@@ -360,19 +449,19 @@ The JSON is fine and the duel exists, so it's not 400 or 404. The same request w
   ]}
   answer={0}
 >
-The first correct answer moves the duel to FINISHED. The second one arrives at a duel that no longer takes answers, and gets 409. The state decides, not a timestamp.
+The first correct answer moves the duel to `StatusFinished`. The second one arrives at a duel that no longer takes answers, and gets 409. The state decides, not a timestamp.
 </Quiz>
 
 <Quiz
-  question="Why does join write duel.copy(…) instead of changing the duel's fields?"
+  question="Why does Duel.Join use a value receiver (d Duel) and return a new Duel instead of mutating fields in place?"
   options={[
-    'Spring never lets objects change',
-    'Duel properties are all val',
-    'Maps only accept new objects',
+    'Go never lets struct fields change',
+    'It works on a copy, keeping transitions pure',
+    'Maps only accept brand-new structs',
   ]}
   answer={1}
 >
-`Duel`'s properties are `val`, so they can't change. `copy` builds a new `Duel` with a few fields replaced, and `save` puts it in the map under the same code, replacing the old one.
+A value receiver gets a copy of the `Duel`, so the transition method stays a pure function: if validation fails, nothing was mutated, and when it succeeds `Save` stores the new copy under the same code.
 </Quiz>
 
 ## Your turn
@@ -382,31 +471,38 @@ Today **Zen wins**. I ran it:
 ```text
 {"code":"AKXT","answer":56,"correct":true,"status":"FINISHED","winner":"Zen"}
 ```
-The fix is a rule, so it goes in the **service**, in `answer`, after the state check:
-```kotlin
-        if (playerName != duel.playerName && playerName != duel.opponentName) {
-            throw NotInDuelException(code, playerName)
-        }
+The fix is a domain rule, so it goes in `Duel.Answer`, right after the `StatusPlaying` check:
+```go
+	if playerName != d.PlayerName && (d.OpponentName == nil || playerName != *d.OpponentName) {
+		return AnswerOutcome{}, &NotInDuelError{Code: d.Code, PlayerName: playerName}
+	}
 ```
-```kotlin
-class NotInDuelException(val code: String, val playerName: String) : RuntimeException("$playerName is not in duel $code")
+```go
+type NotInDuelError struct {
+	Code       string
+	PlayerName string
+}
+
+func (e *NotInDuelError) Error() string {
+	return fmt.Sprintf("%s is not in duel %s", e.PlayerName, e.Code)
+}
 ```
-Its handler answers **403 Forbidden** ("I understood you, and I refuse": [RFC 9110 §15.5.4](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.4)) with `{"error":"NOT_IN_DUEL",…}`:
+In `writeError`, handle it with **403 Forbidden** (`http.StatusForbidden` — "I understood you, and I refuse": [RFC 9110 §15.5.4](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.4)) and `{"error":"NOT_IN_DUEL",…}`:
 ```text
 403 {"error":"NOT_IN_DUEL","message":"Zen is not in duel PYIO"}
 ```
-Hari's answer in the same duel still wins. One honest gap: `playerName` is just text the phone sends, so a cheater can type "Hari". Proving *who* someone is is authentication, a topic of its own. The server still enforces everything it can check.
+Hari's answer in the same duel still wins. One honest gap: `playerName` is just text the client sends, so a cheater can type `"Hari"`. Proving *who* someone is is authentication, a topic of its own. The server still enforces everything it can check.
 </Think>
 
-<Think id="maths-l16-teachback" prompt="Explain to another Android developer, in 3–4 sentences: what a duel's state machine is, how a transition is written in the service, and why the server answers 409 rather than 400 or 404. Compare it to MediaPlayer." revealLabel="Compare with a model answer">
-A duel can only be WAITING, PLAYING or FINISHED, and each action is allowed only from certain states, like MediaPlayer's `start()` only being valid after `prepare()`. Each transition in the service reads the duel, checks its status, and writes `duel.copy(newStatus, …)` back into the repository. When the action isn't allowed in the current state, the service throws `DuelConflictException`, and the handler turns it into 409, because the request is valid and the duel exists: it just conflicts with the duel's current state. MediaPlayer throws `IllegalStateException`; a server sends 409 instead.
+<Think id="maths-l16-teachback" prompt="Explain to another React developer, in 3–4 sentences: what a duel's state machine is, how a transition is written in Go, and why the server answers 409 rather than 400 or 404. Compare it to UI state in React." revealLabel="Compare with a model answer">
+A duel can only be `StatusWaiting`, `StatusPlaying`, or `StatusFinished`, and each action is only allowed from certain states—just like a React game component disabling the answer input when `status !== "playing"`. Each transition method on `Duel` uses a value receiver to work on a copy, checks the current status, and returns the updated `Duel` (which the service saves) or a `DuelConflictError`. When the action isn't allowed in the current state, `writeError` maps that error to HTTP 409 Conflict, because the JSON is valid and the duel exists—it just clashes with the duel's current state.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Android docs: MediaPlayer, "Valid and invalid states"](https://developer.android.com/reference/android/media/MediaPlayer#valid-and-invalid-states) and its state diagram, the same idea on the side you know (10 min).
+- 📖 **Primary:** [Go by Example: Enums](https://gobyexample.com/enums) — how Go represents fixed states using typed constants.
 - [RFC 9110 §15.5.10: 409 Conflict](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.10), one paragraph.
-- [Kotlin docs: data classes, copying](https://kotlinlang.org/docs/data-classes.html#copying).
+- [Go tour: Methods and pointer indirection](https://go.dev/tour/methods/1), on value vs pointer receivers.
 
-🙋 Ask me: "should `join` be `PUT` or `POST`?", "what if Sita joins her own duel?", "how does the phone find out Hari joined without asking?", "should the state machine live in `Duel` instead of the service?"
+🙋 Ask me: "should `join` be `PUT` or `POST`?", "what if Sita joins her own duel?", "how does the React app find out Hari joined without polling?", "why keep `DuelStatus` as a `string` instead of `iota` ints?"
 
 **Next:** [Lesson 17: seeds](../0017-seeds/). One question isn't a duel. Both players must get the **same** questions in the same order, and the server must keep the answers to itself. A seed makes that cheap.

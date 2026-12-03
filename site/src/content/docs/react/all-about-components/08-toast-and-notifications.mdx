@@ -1,0 +1,511 @@
+---
+title: '8 · Toast & Notifications'
+description: Evolve toast notifications from layout-shifting inline messages to auto-dismissing live regions, hover-pausing FIFO queues, and an imperative toast() pub-sub store with useSyncExternalStore, Portals, and deduplication IDs.
+sidebar:
+  label: '8 · Toast & Notifications'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · Toast & Notifications from scratch">
+**inline `{saved && <p>}`** → **auto-dismiss & ARIA roles** → **FIFO queue + pause-on-hover** → **imperative `toast.success()` + `useSyncExternalStore` + Portal + dedupe IDs**. Win: you'll build a Sonner/Meta-style notification system callable even from plain `src/api/duels.js`.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-toast-recall-1" prompt="Lesson 3: why must every setTimeout started inside useEffect return a clearTimeout cleanup function?" revealLabel="Check">
+If the user dismisses the notification early or the component unmounts before the timeout fires, an uncleaned `setTimeout` still runs in the background — updating stale state or firing side effects on an unmounted tree. Returning `() => clearTimeout(id)` cancels the timer cleanly.
+</Think>
+
+<Think id="comp-toast-recall-2" prompt="Why can't a plain helper function inside src/api/duels.js call a React useState setter directly?" revealLabel="Check">
+Hooks like `useState` only exist inside React function components and custom hooks during render. Plain modules outside the React tree have no direct access to component state — unless you bridge them with an external store (like `useSyncExternalStore`) or an event emitter.
+</Think>
+
+---
+
+## Level 1 · Basic: inline `{saved && <p>Saved!</p>}`
+
+The simplest notification in React is a boolean flag rendered inline:
+
+```jsx
+import { useState } from 'react';
+
+export function BasicSaveProfile() {
+  const [saved, setSaved] = useState(false);
+
+  function handleSave() {
+    setSaved(true);
+  }
+
+  return (
+    <div>
+      <button type="button" onClick={handleSave}>
+        Save Duel Settings
+      </button>
+      {saved && <p style={{ color: 'green' }}>Saved!</p>}
+    </div>
+  );
+}
+```
+
+### Why Level 1 breaks in real apps
+
+1. **Layout shift (CLS).** Inserting `<p>Saved!</p>` into normal flow pushes every element below it downward by 24px, making buttons jump under the user's cursor.
+2. **Stale forever.** `"Saved!"` stays on screen permanently, even after the user edits three more fields.
+3. **Silent to screen readers.** Inserting a plain `<p>` dynamically does not announce `"Saved!"` to a blind user unless it sits inside an ARIA live region.
+4. **Local-only.** A Go API helper in `src/api/duels.js` cannot trigger it without passing `setSaved` down through every component.
+
+---
+
+## Level 2 · Intermediate: auto-dismiss, manual close & ARIA tones
+
+To stop layout shift, move notifications into a `position: fixed` corner overlay, add a `setTimeout` with cleanup, give the user a manual `×` dismiss button, and choose the right ARIA live-region semantics:
+
+- **`role="status"` (`aria-live="polite"`)**: for `info` and `success` messages (`"Duel created!"`). The screen reader waits until the user finishes their current phrase before announcing.
+- **`role="alert"` (`aria-live="assertive"`)**: for urgent errors (`"Lost connection to Go server"`). Announces immediately, interrupting lower-priority speech — use sparingly!
+
+```jsx
+import { useEffect, useState } from 'react';
+
+export function IntermediateToast({ message, tone = 'info', duration = 4000, onClose }) {
+  useEffect(() => {
+    if (!message || duration === Infinity) return;
+    const timerId = setTimeout(onClose, duration);
+    return () => clearTimeout(timerId);
+  }, [message, duration, onClose]);
+
+  if (!message) return null;
+
+  const isError = tone === 'error';
+
+  return (
+    <div
+      role={isError ? 'alert' : 'status'}
+      aria-live={isError ? 'assertive' : 'polite'}
+      aria-atomic="true"
+      style={{
+        position: 'fixed',
+        bottom: 20,
+        right: 20,
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        padding: '12px 16px',
+        borderRadius: 10,
+        background: isError ? '#991b1b' : '#18181b',
+        color: '#ffffff',
+        boxShadow: '0 8px 24px rgba(0,0,0,0.2)',
+      }}
+    >
+      <span>{message}</span>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Dismiss notification"
+        style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer' }}
+      >
+        ×
+      </button>
+    </div>
+  );
+}
+```
+
+> 📖 **Primary source:** [MDN: ARIA live regions](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Guides/Live_regions) and [WAI-ARIA APG: Alert Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/alert/).
+
+---
+
+## Level 3 · Production: FIFO queue, max visible cap & pause on hover/focus
+
+Real apps fire multiple events close together: `"Opponent joined"`, `"Round 1 started"`, `"409: Already answered"`. Showing 12 stacked banners blocks half the screen, and killing a toast while the user is mid-sentence trying to read an error code is infuriating.
+
+Production toast managers solve three hard problems:
+
+1. **FIFO queue + max visible cap (e.g. `MAX_VISIBLE = 3`):** Keep all active toasts in an array, render the newest/front `MAX_VISIBLE` items (or queue extras until a slot opens).
+2. **Pause timer on hover *and* keyboard focus (`onMouseEnter`/`onMouseLeave`, `onFocus`/`onBlur`) with remaining-ms tracking:**
+   - Do **not** restart `duration` back to `4000ms` on `onMouseLeave`! Track `remainingRef.current` and `startedAtRef.current = Date.now()`.
+   - When the mouse enters at `2.3s`, subtract `Date.now() - startedAtRef.current` so `remainingRef.current` freezes at `1700ms`. When the mouse leaves, resume for `1700ms`.
+3. **Keep the live region mounted permanently:** Screen readers reliably announce changes *inside* an existing `aria-live` node, whereas mounting a brand-new `aria-live` container simultaneously with its text is often ignored!
+
+```jsx
+import { useCallback, useEffect, useRef } from 'react';
+
+export function ToastItem({ toast, onDismiss }) {
+  const duration = toast.duration ?? 4000;
+  const remainingRef = useRef(duration);
+  const startedAtRef = useRef(0);
+  const timerRef = useRef(null);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const startTimer = useCallback(() => {
+    if (duration === Infinity) return;
+    clearTimer();
+    startedAtRef.current = Date.now();
+    timerRef.current = setTimeout(() => {
+      onDismiss(toast.id);
+    }, remainingRef.current);
+  }, [clearTimer, duration, onDismiss, toast.id]);
+
+  const pauseTimer = useCallback(() => {
+    if (timerRef.current === null) return;
+    clearTimer();
+    const elapsed = Date.now() - startedAtRef.current;
+    remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+  }, [clearTimer]);
+
+  // Reset remaining time if this toast ID was updated in place
+  useEffect(() => {
+    remainingRef.current = duration;
+    startTimer();
+    return clearTimer;
+  }, [duration, toast.message, toast.tone, startTimer, clearTimer]);
+
+  const isError = toast.tone === 'error';
+
+  return (
+    <div
+      role={isError ? 'alert' : 'status'}
+      onMouseEnter={pauseTimer}
+      onMouseLeave={startTimer}
+      onFocus={pauseTimer}
+      onBlur={startTimer}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        minWidth: 280,
+        maxWidth: 380,
+        padding: '12px 14px',
+        borderRadius: 10,
+        background: isError ? '#991b1b' : toast.tone === 'success' ? '#166534' : '#18181b',
+        color: '#fff',
+        boxShadow: '0 10px 25px rgba(0,0,0,0.22)',
+      }}
+    >
+      <div>
+        {toast.title && <strong style={{ display: 'block' }}>{toast.title}</strong>}
+        <span>{toast.message}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => onDismiss(toast.id)}
+        aria-label={`Dismiss ${toast.title || 'notification'}`}
+        style={{ background: 'transparent', border: 'none', color: '#fff', cursor: 'pointer', fontSize: 18 }}
+      >
+        ×
+      </button>
+    </div>
+  );
+}
+```
+
+<Stepper
+  caption="Trace remaining-ms pause/resume on a 4000ms toast"
+  steps={[
+    {
+      title: '1. t = 0ms: Toast mounts',
+      art: 'remainingRef = 4000\nstartedAtRef = 0\nsetTimeout(dismiss, 4000)',
+      note: 'Countdown begins.',
+    },
+    {
+      title: '2. t = 2300ms: User hovers toast to read Go error',
+      art: 'onMouseEnter -> pauseTimer()\n  clearTimeout(timerRef)\n  elapsed = 2300 - 0 = 2300\n  remainingRef = 4000 - 2300 = 1700ms',
+      note: 'Timer is completely cleared; toast stays visible as long as hovered.',
+    },
+    {
+      title: '3. t = 6500ms: User moves cursor away',
+      art: 'onMouseLeave -> startTimer()\n  startedAtRef = 6500\n  setTimeout(dismiss, 1700)',
+      note: 'Resumes for the exact 1700ms left — does not vanish instantly and does not reset to 4000ms.',
+    },
+    {
+      title: '4. t = 8200ms: Timer fires',
+      art: 'onDismiss(toast.id)\n  -> toastStore removes item -> React unmounts ToastItem',
+      note: 'Clean exit.',
+    },
+  ]}
+/>
+
+---
+
+## Level 4 · Expert / Staff: imperative `toast()`, `useSyncExternalStore`, Portal & deduplication IDs
+
+Imagine your Go API client (`src/api/duels.js`) hits a `503 Service Unavailable` or your WebSocket reconnects. `src/api/duels.js` is a plain JS module — **not** a React component. How do libraries like **Sonner** or Meta's internal toast manager let you write `toast.error('Connection lost', { id: 'ws-status' })` from *anywhere*?
+
+```mermaid
+flowchart LR
+    API["src/api/duels.js<br/>toast.error('...', { id: 'ws' })"]
+    Store["toastStore (plain JS module)<br/>queue + listeners Set"]
+    Hook["useSyncExternalStore<br/>(subscribes Toaster)"]
+    Portal["createPortal(<br/>  Toaster, document.body<br/>)"]
+    API -- "1. mutates snapshot & notifies" --> Store
+    Store -- "2. triggers re-render" --> Hook
+    Hook -- "3. renders visible slice (max 3)" --> Portal
+```
+
+Four architectural pieces make this rock-solid:
+
+1. **External pub-sub store (`src/lib/toastStore.js`)**: holds an immutable array snapshot (`toasts`), a `Set` of listener callbacks, and `subscribe(listener)` + `getSnapshot()` functions.
+2. **Deduplication IDs**: if `toast.error('Reconnecting...', { id: 'ws-reconnect' })` is called 8 times during a Wi-Fi hiccup, the store checks if `'ws-reconnect'` already exists and **updates it in place** instead of pushing 8 duplicate toasts!
+3. **`useSyncExternalStore`**: React 19's official hook for subscribing to external stores safely with concurrent rendering (no tearing, no manual `useEffect` subscription boilerplate).
+4. **React Portal (`createPortal`)**: mounts `<Toaster />` directly on `document.body` inside a permanently mounted `<section aria-label="Notifications" aria-live="polite">`, immune to parent `overflow: hidden` or `z-index` stacking contexts.
+
+### 1. External pub-sub store (`src/lib/toastStore.js`)
+
+```js
+const MAX_VISIBLE = 3;
+
+let toasts = [];
+const listeners = new Set();
+let autoId = 0;
+
+function emit() {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function upsertToast(input) {
+  const id = input.id ?? `toast-${++autoId}`;
+  const existingIndex = toasts.findIndex((t) => t.id === id);
+
+  if (existingIndex !== -1) {
+    // Deduplicate: update existing toast in place with a fresh object reference
+    const updated = { ...toasts[existingIndex], ...input, id };
+    toasts = [
+      ...toasts.slice(0, existingIndex),
+      updated,
+      ...toasts.slice(existingIndex + 1),
+    ];
+  } else {
+    toasts = [...toasts, { tone: 'info', duration: 4000, ...input, id }];
+  }
+
+  emit();
+  return id;
+}
+
+export const toastStore = {
+  subscribe(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  },
+
+  getSnapshot() {
+    return toasts;
+  },
+
+  dismiss(id) {
+    const next = id === undefined ? [] : toasts.filter((t) => t.id !== id);
+    if (next.length !== toasts.length) {
+      toasts = next;
+      emit();
+    }
+  },
+
+  maxVisible: MAX_VISIBLE,
+};
+
+export const toast = Object.assign(
+  (message, options = {}) => upsertToast({ message, ...options }),
+  {
+    success: (message, options = {}) => upsertToast({ message, tone: 'success', ...options }),
+    error: (message, options = {}) => upsertToast({ message, tone: 'error', duration: 6000, ...options }),
+    info: (message, options = {}) => upsertToast({ message, tone: 'info', ...options }),
+    dismiss: (id) => toastStore.dismiss(id),
+    async promise(promise, { loading, success, error, id }) {
+      const toastId = upsertToast({ id, message: loading, tone: 'info', duration: Infinity });
+      try {
+        const result = await promise;
+        upsertToast({
+          id: toastId,
+          message: typeof success === 'function' ? success(result) : success,
+          tone: 'success',
+          duration: 4000,
+        });
+        return result;
+      } catch (err) {
+        upsertToast({
+          id: toastId,
+          message: typeof error === 'function' ? error(err) : error,
+          tone: 'error',
+          duration: 6000,
+        });
+        throw err;
+      }
+    },
+  }
+);
+```
+
+### 2. Portal `<Toaster />` (`src/components/Toaster.jsx`)
+
+```jsx
+import { useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
+import { toastStore } from '../lib/toastStore';
+import { ToastItem } from './ToastItem';
+
+export function Toaster() {
+  const allToasts = useSyncExternalStore(
+    toastStore.subscribe,
+    toastStore.getSnapshot,
+    toastStore.getSnapshot
+  );
+
+  // FIFO queue: display up to maxVisible; queued items automatically slide in as earlier ones dismiss
+  const visibleToasts = allToasts.slice(0, toastStore.maxVisible);
+  const queuedCount = Math.max(0, allToasts.length - toastStore.maxVisible);
+
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <section
+      aria-label="Notifications"
+      aria-live="polite"
+      aria-relevant="additions text"
+      style={{
+        position: 'fixed',
+        bottom: 20,
+        right: 20,
+        zIndex: 9999,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+      }}
+    >
+      {visibleToasts.map((t) => (
+        <ToastItem key={t.id} toast={t} onDismiss={toastStore.dismiss} />
+      ))}
+      {queuedCount > 0 && (
+        <div style={{ fontSize: 12, textAlign: 'right', opacity: 0.75 }}>
+          +{queuedCount} more notification{queuedCount > 1 ? 's' : ''} queued
+        </div>
+      )}
+    </section>,
+    document.body
+  );
+}
+```
+
+> 📖 **Primary source:** [React docs: `useSyncExternalStore`](https://react.dev/reference/react/useSyncExternalStore) and [React docs: `createPortal`](https://react.dev/reference/react-dom/createPortal).
+
+---
+
+## Hands-on: trigger imperative toasts from `src/api/duels.js`
+
+<Steps>
+
+1. **Create `src/lib/toastStore.js`**, **`src/components/ToastItem.jsx`**, and **`src/components/Toaster.jsx`** in `maths-web/` using the Level 3 & Level 4 code above.
+
+2. **Mount `<Toaster />` once** at the root of `src/App.jsx` (outside your routes/views):
+
+   ```jsx
+   import { Toaster } from './components/Toaster';
+   import { toast } from './lib/toastStore';
+
+   export default function App() {
+     return (
+       <>
+         <main>{/* Duel UI */}</main>
+         <Toaster />
+       </>
+     );
+   }
+   ```
+
+3. **Call `toast` directly from plain JS inside `src/api/duels.js`** — no React hooks or props required:
+
+   ```js
+   import { toast } from '../lib/toastStore';
+
+   export async function createDuel(playerName) {
+     return toast.promise(
+       fetch('/api/duels', {
+         method: 'POST',
+         headers: { 'Content-Type': 'application/json' },
+         body: JSON.stringify({ playerName }),
+       }).then(async (res) => {
+         if (!res.ok) {
+           const body = await res.json().catch(() => ({}));
+           throw new Error(body.message || `Server error (${res.status})`);
+         }
+         return res.json();
+       }),
+       {
+         id: 'create-duel',
+         loading: 'Creating duel room on Go server...',
+         success: (duel) => `Room ${duel.code} ready!`,
+         error: (err) => `Could not create duel: ${err.message}`,
+       }
+     );
+   }
+   ```
+
+4. **Test deduplication & pause-on-hover:** fire `toast.error('Reconnecting to Go...', { id: 'ws-retry' })` 5 times in a row from a test button and verify only **one** toast appears. Then hover a timed toast at ~2 seconds and verify it stays pinned until your cursor leaves!
+
+</Steps>
+
+<Think id="comp-toast-hands-on" prompt="Predict first: why did toastStore.emit() require creating a brand new array reference (toasts = [...toasts, item]) instead of calling toasts.push(item)?" revealLabel="Check">
+`useSyncExternalStore` compares the previous snapshot and the new snapshot with `Object.is`. If you mutated the existing array with `toasts.push(item)`, `getSnapshot()` would return the exact same array reference, so React would assume nothing changed and skip re-rendering `<Toaster />`.
+</Think>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why should the <section aria-live='polite'> container in <Toaster /> stay mounted in the DOM even when there are 0 toasts?"
+  options={[
+    'Because createPortal crashes if its children are empty',
+    'Screen readers reliably announce text inserted into an already-mounted live region, whereas newly mounted live regions are often skipped',
+    'To prevent useSyncExternalStore from unsubscribing',
+  ]}
+  answer={1}
+>
+Assistive technologies register `aria-live` observers when the element first appears. Pre-mounting the empty `<section aria-live="polite">` guarantees every subsequent toast insertion is announced.
+</Quiz>
+
+<Quiz
+  question="When a user hovers over a 4000ms toast at 2500ms and moves the mouse away 5 seconds later, how should pause-on-hover behave?"
+  options={[
+    'Dismiss immediately on mouseleave because 7500ms have passed since creation',
+    'Reset the countdown back to a full 4000ms on mouseleave',
+    'Resume the timer for the 1500ms that remained when the hover started',
+  ]}
+  answer={2}
+>
+Tracking `remainingRef` (`duration - elapsed`) freezes the countdown while hovered and resumes only the remaining 1500ms on `onMouseLeave`.
+</Quiz>
+
+<Quiz
+  question="What problem do deduplication IDs (like { id: 'ws-reconnect' }) solve in toast.error(...)?"
+  options={[
+    'They update the existing toast in place instead of spamming identical toasts during rapid retries',
+    'They persist toasts inside localStorage across page reloads',
+    'They automatically convert role="alert" into role="dialog"',
+  ]}
+  answer={0}
+>
+If a WebSocket reconnect loop fires 10 failures in 5 seconds, passing a stable `id` updates that single toast cleanly without overflowing the queue.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="comp-toast-teachback" prompt="In 3–4 sentences, trace what happens from the moment src/api/duels.js calls toast.error('Timeout', { id: 'net' }) to the moment the toast renders in document.body and auto-dismisses." revealLabel="Compare with a model answer">
+*Model answer:* Calling `toast.error('Timeout', { id: 'net' })` updates `toastStore`'s immutable `toasts` array (updating in place if `'net'` already exists, or appending otherwise) and invokes every registered listener. `<Toaster />`, subscribed via `useSyncExternalStore`, receives the new snapshot, slices up to 3 visible items, and renders them into `document.body` through `createPortal`. Inside `ToastItem`, a `useEffect` starts a `setTimeout` for the remaining milliseconds, pausing via `clearTimeout` if the user hovers or focuses the notification and calling `toastStore.dismiss` when the remaining time expires.
+</Think>
+
+**Next:** [9 · Card & Layout Composition](../09-card-and-layout-composition/) — stop prop explosion with layout primitives, compound cards, CSS `@container` queries, and 3-tier design tokens.

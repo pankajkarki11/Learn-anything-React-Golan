@@ -1,0 +1,314 @@
+---
+title: '11 · Go net/http: your server, already written'
+description: Initialize a Go module with go.mod, build /health in 20 lines using net/http, and find every one of your steps A–F inside Go's standard library—from ListenAndServe's accept loop and ServeMux to goroutine-per-connection.
+sidebar:
+  label: '11 · Go net/http'
+  order: 11
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="5 steps · ≈50 min · a new app next to your hand-made one">
+**Initialize** a Go module, **read** `go.mod`, **run** it, **rebuild `/health`** in `net/http`, then **find your steps A–F** inside it. Win: the same four `curl`s you sent your own server get the right answers from `net/http`, and you can say which part of Go's standard library did what.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="maths-l11-recall-1" prompt="1,000 browsers each send an answer every 3 seconds for 60 seconds. With one worker per request, about how many requests arrive per minute, and why does Go use goroutines instead of OS threads?" revealLabel="Check">
+1,000 × 20 = about **20,000** requests per minute. Each *answer* is its own HTTP request. Spawning 20,000 OS threads (~1–2 MB stack each) wastes gigabytes of RAM, whereas a Go goroutine starts at ~2 KB and is multiplexed onto a small pool of OS threads.
+</Think>
+
+<Think id="maths-l11-recall-2" prompt="Your hand-made server has steps A–F. Name them, and say which goroutine runs each one after lesson 10." revealLabel="Check">
+**A** initialize (`net.Listen`) and **B** accept (`ln.Accept()`) run on `main`. **C** read, **D** process, **E** write and **F** close run in a per-client (or worker) goroutine, inside `handleClient`.
+</Think>
+
+## The idea: you already wrote `net/http`'s core
+
+Everything you built by hand is still there in a Go `net/http` server. Go's standard library does it for you:
+
+| Your hand-made server | In Go `net/http` |
+|---|---|
+| **A** `net.Listen("tcp", ":8080")` | `http.ListenAndServe(":8080", nil)` opens the listener on `:8080` |
+| **B** `for { ln.Accept() }` on `main` | `Server.Serve` accept loop inside `net/http` |
+| `go handleClient(conn)` | `go c.serve(connCtx)` — one lightweight goroutine per connection |
+| **C** `readHTTPLine`, headers map, `io.ReadFull` | `net/http` parses the wire bytes into `*http.Request` (`r.Header`, `r.Body`) |
+| **D(i)** `parseRequestLine` | `r.Method`, `r.URL.Path`, `r.Proto` |
+| **D(ii)** `switch` on method + target | `http.ServeMux` + `http.HandleFunc("GET /health", ...)` |
+| automatic 404 / 405 branches | `http.ServeMux` answers 404 and 405 (with `Allow`) by itself |
+| **E** status line, headers, `Content-Length`, `Flush()` | `http.ResponseWriter` (`w.Header()`, `w.WriteHeader()`, `w.Write()`) |
+| **F** `conn.Close()` | `net/http` closes or keeps the connection open for reuse (lesson 5) |
+
+What's left for *you* is one thing: **the handler function that decides**, the body of your `processRequest` branch. The rest of this lesson proves the table line by line.
+
+```mermaid
+flowchart LR
+    C(["curl"]) -- "connect" --> A["net/http <b>Server.Serve</b><br/>ln.Accept() loop<br/><i>your steps A &amp; B</i>"]
+    A --> P["<b>go c.serve()</b><br/>one goroutine per connection<br/><i>your lesson 10</i>"]
+    P --> D["<b>http.ServeMux</b><br/>method + path → which handler<br/><i>your step D(ii) routing</i>"]
+    D --> F["<b>your</b> HandleFunc<br/>writes &quot;OK&quot;"]
+    F --> W["ResponseWriter formats bytes<br/>status · headers · Content-Length · body<br/><i>your step E</i>"]
+    W -- "bytes" --> C
+```
+
+## Step 1 · Initialize the Go module
+
+**Stop your hand-made server first** (Ctrl+C). Both servers want port 8080, and you know what happens if two processes try to listen on the same port (lesson 2).
+
+Inside your `maths` repo, create an `app/` directory next to `handmade/` and initialize a Go module:
+
+```bash
+mkdir app
+cd app
+go mod init maths
+```
+
+This is what you get—no generator wizard, no megabytes of build scripts, just one tiny file, and you'll add `main.go` next to it:
+
+```text
+app/
+├── go.mod      ← module name and Go version (plus dependencies later)
+└── main.go     ← your server's entry point
+```
+
+**Commit:** `feat: initialize Go module for app`
+
+## Step 2 · Read `go.mod`
+
+A **Go module** is a collection of Go packages versioned together, with `go.mod` at its root ([Go docs: `go.mod`](https://go.dev/doc/modules/gomod-ref)). Open `app/go.mod`:
+
+```text
+module maths
+
+go 1.24
+```
+
+Two lines. That's the entire build file:
+
+- **`module maths`** is the import path prefix for packages inside this repo.
+- **`go 1.24`** tells the Go toolchain which language and standard-library features the module expects (including Go 1.22+'s method-and-path routing in `http.ServeMux`).
+
+Notice what's *not* there: **zero external dependencies**. Your hand-made server needed only `net`, `bufio`, and `strings` from Go's standard library. Your real HTTP server needs only `net/http` from the exact same standard library. When you later add a third-party package (like a WebSocket library in lesson 25) with `go get`, `go.mod` gains a `require` block and Go creates a `go.sum` file locking cryptographic hashes so every machine builds identically.
+
+## Step 3 · Run it
+
+Create `app/main.go`:
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+)
+
+func main() {
+	log.Println("Listening on port 8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+```
+
+From `app/`:
+
+```bash
+go run .
+```
+
+The startup log is one line:
+
+```text
+2026/11/16 09:45:00 Listening on port 8080
+```
+
+Check it the same way: `lsof -nP -iTCP:8080 -sTCP:LISTEN` shows your `main` process listening on `*:8080 (LISTEN)`.
+
+Now `curl -i http://localhost:8080/health` gets a **404** (`404 page not found`). The server is up—`http.ListenAndServe` opened the socket, accepted your connection, read the HTTP request, asked the default `http.ServeMux` (`nil` uses `http.DefaultServeMux`), found no route for `/health`, wrote a 404 response, and closed/reused the connection. Now you just register `/health`.
+
+## Step 4 · `/health` in `net/http`
+
+<Think id="maths-l11-predict" prompt="Before the code: in your hand-made server, which parts of processRequest would you still have to write in net/http, and which parts disappear?" revealLabel="Check">
+You still write the *decision*: for `GET /health`, write `OK`, and for `POST /health`, read the body and write `Received: …`. What disappears: splitting the request line, the giant `switch` on every method, the 404 and 405 branches, building `HTTPResponse`, and formatting status lines and `Content-Length`.
+</Think>
+
+Update `app/main.go`:
+
+```go
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+)
+
+func main() {
+	http.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("[%s] GET /health", r.RemoteAddr)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprint(w, "OK")
+	})
+
+	http.HandleFunc("POST /health", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "could not read body", http.StatusBadRequest)
+			return
+		}
+		log.Printf("[%s] POST /health contentType=%q body=%s",
+			r.RemoteAddr, r.Header.Get("Content-Type"), string(body))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintf(w, "Received: %s", body)
+	})
+
+	log.Println("Listening on port 8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+```
+
+Each piece, in terms of your own code:
+
+- **`http.HandleFunc("GET /health", ...)`**: one branch of your `switch`, `Method == "GET" && Target == "/health"`, registered in `http.ServeMux` ([Go docs: `http.ServeMux`](https://pkg.go.dev/net/http#ServeMux)). **Routing** is now a table inside `ServeMux`.
+- **`r *http.Request`**: your `HTTPRequestLine`, `headers` map, and `readRequestBody` rolled into one struct (`r.Method`, `r.URL.Path`, `r.Header`, `r.Body`).
+- **`w http.ResponseWriter`**: your step E. Writing `"OK"` to `w` sends status `200 OK`, computes `Content-Length`, and flushes the bytes for you.
+- **`io.ReadAll(r.Body)`**: your `readRequestBody`—reads the request body bytes up to `Content-Length` (or chunked end).
+
+Restart (`go run .`) and send **exactly the four requests you sent your own server in lesson 9**:
+
+```text
+❯ curl -i localhost:8080/health
+HTTP/1.1 200 OK
+Date: Mon, 16 Nov 2026 09:45:06 GMT
+Content-Length: 2
+Content-Type: text/plain; charset=utf-8
+
+OK
+
+❯ curl -i localhost:8080/unknown
+HTTP/1.1 404 Not Found
+Content-Type: text/plain; charset=utf-8
+X-Content-Type-Options: nosniff
+Date: Mon, 16 Nov 2026 09:45:06 GMT
+Content-Length: 19
+
+404 page not found
+
+❯ curl -i -X POST localhost:8080/health -d hello
+HTTP/1.1 200 OK
+Date: Mon, 16 Nov 2026 09:45:06 GMT
+Content-Length: 15
+Content-Type: text/plain; charset=utf-8
+
+Received: hello
+
+❯ curl -i -X DELETE localhost:8080/health
+HTTP/1.1 405 Method Not Allowed
+Allow: GET, HEAD, POST
+Content-Type: text/plain; charset=utf-8
+X-Content-Type-Options: nosniff
+Date: Mon, 16 Nov 2026 09:45:06 GMT
+Content-Length: 19
+
+Method Not Allowed
+```
+
+Compare them with your hand-made server's answers. Everything you know shows up here:
+
+- **You never wrote a 404 or a 405,** and both came back. `http.ServeMux` knows every pattern you registered, so it tells "no such path" (`404`) apart from "path exists, wrong method" (`405`). It even adds **`Allow: GET, HEAD, POST`**, automatically including `HEAD` whenever you register `GET` (because `HEAD` is `GET` without the body).
+- **`Content-Length: 2`** for `OK`: computed from the body's bytes, exactly like your `writeResponseHeaders`.
+- **Look at `contentType` in your `POST` log:** `curl -d hello` still sent `Content-Type: application/x-www-form-urlencoded` (lesson 6!). `io.ReadAll(r.Body)` gave you the raw bytes `hello` regardless, because it didn't interpret `Content-Type`. In lesson 12, when we start decoding JSON, we'll inspect `Content-Type` intentionally.
+
+**Commit:** `feat: GET and POST /health in net/http`
+
+## Step 5 · Find your goroutines inside `net/http`
+
+Look at your `log.Printf` lines:
+
+```text
+2026/11/16 09:45:06 [[::1]:50865] GET /health
+2026/11/16 09:45:06 [[::1]:50866] GET /health
+2026/11/16 09:45:06 [[::1]:50867] POST /health contentType="application/x-www-form-urlencoded" body=hello
+```
+
+Inside Go's standard library (`net/http/server.go`), `Server.Serve` runs a loop almost identical to your Lesson 10 code:
+
+```go
+// Inside Go's net/http package (simplified)
+for {
+    rw, err := l.Accept()
+    if err != nil { ... }
+    c := srv.newConn(rw)
+    go c.serve(connCtx) // ← your `go handleClient(conn)`!
+}
+```
+
+- **`l.Accept()`** is your step B: one goroutine (`main`), looping on `Accept()`.
+- **`go c.serve(connCtx)`** is your Lesson 10 Step 1: every accepted connection gets its own ~2 KB goroutine. If you hit **Ctrl+\** (`SIGQUIT`) while a slow client is connected, you'll see `goroutine 1` sitting in `Accept()` and a separate `goroutine N` inside `c.serve(...)` waiting for that client's bytes.
+
+Run the lesson 10 test—slow Sita in `nc localhost 8080` plus your `curl`:
+
+```text
+OK ← you, after 0.033s
+```
+
+Same result as your concurrent server: a slow client blocks only its own goroutine, never everyone else.
+
+<Aside type="note" title="The thing to remember">
+Go's `net/http` is your hand-made server with every step except your route logic already written. **`http.ListenAndServe`** opens the listener and runs the `Accept()` loop, spawning **`go c.serve(...)`** per connection. **`http.ServeMux`** routes by method + path (`"GET /health"`), answers 404 and 405 (`Allow`) by itself, and **`http.ResponseWriter`** writes the status, headers, and computed `Content-Length`.
+</Aside>
+
+## Check yourself
+
+<Quiz
+  question="DELETE /health returns 405 with Allow: GET, HEAD, POST. Who wrote that response?"
+  options={[
+    'http.ServeMux, from your registered route patterns',
+    'Your POST handler, in a hidden branch',
+    'curl, after the server closed early',
+  ]}
+  answer={0}
+>
+`http.ServeMux` knows `/health` has `GET` (which implies `HEAD`) and `POST` handlers and nothing else. So it answers 405 and lists the allowed methods. You wrote no code for it.
+</Quiz>
+
+<Quiz
+  question="Inside Go's net/http server, how does Server.Serve prevent one slow client from blocking everyone else?"
+  options={[
+    'It drops slow clients after 100 ms',
+    'It spawns a lightweight goroutine (go c.serve) for each accepted connection',
+    'It processes all requests synchronously on main',
+  ]}
+  answer={1}
+>
+Just like your Lesson 10 Step 1 server, `Server.Serve` loops on `l.Accept()` and calls `go c.serve(connCtx)` so each connection runs in its own goroutine.
+</Quiz>
+
+<Quiz
+  question="Why does app/go.mod have no require lines yet?"
+  options={[
+    'Go downloads net/http silently without listing it',
+    'net/http is built into Go’s standard library, so no external dependency is needed',
+    'go mod init skips dependencies until production',
+  ]}
+  answer={1}
+>
+`net/http` ships in Go's standard library alongside `fmt`, `io`, and `log`. Only third-party packages appear as `require` entries in `go.mod`.
+</Quiz>
+
+## Your turn
+
+<Think id="maths-l11-map" prompt="Take your handmade/main.go and, for each of steps A–F plus concurrency, name what does that job in your net/http app." revealLabel="Check">
+**A** `net.Listen` inside `http.ListenAndServe(":8080", nil)`. **B** `l.Accept()` inside `Server.Serve` on `main`. **Concurrency**: `go c.serve(connCtx)` spawns one goroutine per connection. **C and D(i)**: `net/http` parses the request into `*http.Request`. **D(ii)**: `http.ServeMux` matches `"GET /health"` or `"POST /health"`, with automatic 404/405. **E**: `http.ResponseWriter` writes the status line, headers, and computed `Content-Length`. **F**: `net/http` closes the connection, or keeps it open for HTTP keep-alive reuse.
+</Think>
+
+<Think id="maths-l11-question" prompt="Add GET /question to your net/http app, returning 7 x 8 = ?. How many lines did it take, compared with your hand-made server? What didn't you have to touch?" />
+
+## Read alongside
+- 📖 **Primary:** [Go docs: Writing Web Applications](https://go.dev/doc/articles/wiki/) — read the `net/http` introduction (10 min).
+- [Go blog: Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements) — explains `"GET /health"` and method-aware `http.ServeMux`.
+- [Go docs: `net/http`](https://pkg.go.dev/net/http) — skim `ListenAndServe`, `ServeMux`, `HandlerFunc`, and `ResponseWriter`.
+
+🙋 Ask me: "what is a `http.Handler` interface?", "why does `w.Header().Set(...)` have to come before `w.Write(...)`?", "how do I create my own `http.NewServeMux()` instead of using the global default?"
+
+**Next:** [Lesson 12: handlers and DTOs](../0012-controllers-and-dtos/). Real JSON in and out: `POST /duels/K7QM/answers` with `{"answer":56}`, decoded into and encoded from Go structs.

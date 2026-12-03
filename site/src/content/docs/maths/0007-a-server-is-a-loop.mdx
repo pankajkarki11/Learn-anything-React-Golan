@@ -1,6 +1,6 @@
 ---
 title: '7 · A server is a loop'
-description: The six steps every HTTP server repeats, and the first two in Kotlin. Open a ServerSocket, wait in accept(), and get handed a Socket for each client that connects.
+description: The six steps every HTTP server repeats, and the first two in Go. Open a net.Listener, wait in Accept(), and get handed a net.Conn for each client that connects.
 sidebar:
   label: '7 · A server is a loop'
   order: 7
@@ -30,8 +30,8 @@ Lessons 2–6 covered everything a server does, from the outside. A server is th
 
 ```mermaid
 flowchart TB
-    A["<b>A · initialize</b><br/>open a ServerSocket on port 8080<br/><i>lesson 7</i>"]
-    B["<b>B · accept</b><br/>wait until a client connects,<br/>get a Socket for it<br/><i>lesson 7</i>"]
+    A["<b>A · initialize</b><br/>open a net.Listener on port 8080<br/><i>lesson 7</i>"]
+    B["<b>B · accept</b><br/>wait until a client connects,<br/>get a net.Conn for it<br/><i>lesson 7</i>"]
     C["<b>C · read the request</b><br/>request line → headers → body<br/><i>lesson 8</i>"]
     D["<b>D · process</b><br/>method + target → a response<br/><i>lesson 9</i>"]
     E["<b>E · write the response</b><br/>status line → headers → empty line → body<br/><i>lesson 9</i>"]
@@ -40,11 +40,11 @@ flowchart TB
     F -- "next client" --> B
 ```
 
-Step A runs **once**. Steps B to F run **once per client**, in a loop that never ends. Every HTTP server works this way, including the Spring server you'll build later. Spring just writes most of these steps for you.
+Step A runs **once**. Steps B to F run **once per client**, in a loop that never ends. Every HTTP server works this way, including the `net/http` server you'll build later. `net/http` just writes most of these steps for you.
 
 Write this plan at the top of your file *before* any code. It's a map you'll fill in one step at a time:
 
-```kotlin
+```go
 /*
 - lifecycle of a server:
     a. initialize a server
@@ -53,107 +53,131 @@ Write this plan at the top of your file *before* any code. It's a map you'll fil
     d. process request [determine method + target + response]
     e. write response [status line + headers + empty line + body]
     f. close connection & repeat step b to f in a loop
- */
+*/
 ```
 
 ## Your workspace
 
-The server lives in your private repo `maths`, in `handmade/Server.kt`. Open the `maths` folder in IntelliJ and let it load the Gradle project. That gives you hover docs, autocomplete and red underlines. (Gradle is the build tool. Lesson 11 explains its files. For now, they make the IDE and the run command work.)
-
-Run the server from the repo root, in IntelliJ's terminal:
+The server lives in your private repo `maths`, in `handmade/main.go`. Open the `maths` folder in VS Code (with the Go extension) or GoLand so you get hover docs, autocomplete and red underlines. Initialize a Go module inside `handmade/` once:
 
 ```bash
-./gradlew -q run
+cd handmade
+go mod init handmade
 ```
 
-It keeps running, because a server never finishes, and Gradle shows `EXECUTING` until you stop it with **Ctrl+C**. Use a second terminal tab for `curl` and `lsof`.
+Run the server from `handmade/`:
+
+```bash
+go run .
+```
+
+It keeps running, because a server never finishes, until you stop it with **Ctrl+C**. Use a second terminal tab for `curl` and `lsof`.
 
 **One commit per step.** After each step works, commit it. Your git history then becomes a record of how the server was built.
 
 ## Step A · Initialize: start listening
 
-```kotlin
-import java.net.ServerSocket
+```go
+package main
 
-fun main() {
-    // step A: initialize the server
-    val serverSocket = ServerSocket(8080)
-    println("Listening on port 8080")
+import (
+	"fmt"
+	"log"
+	"net"
+)
+
+func main() {
+	// step A: initialize the server
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ln.Close()
+	fmt.Println("Listening on port 8080")
 }
 ```
 
-`ServerSocket(8080)` asks the OS to do exactly what `nc -l 8080` did in lesson 2: "anything that arrives for port 8080, hand it to this process" ([Java docs: `ServerSocket`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/ServerSocket.html)).
+`net.Listen("tcp", ":8080")` asks the OS to do exactly what `nc -l 8080` did in lesson 2: "anything that arrives for port 8080, hand it to this process" ([Go docs: `net.Listen`](https://pkg.go.dev/net#Listen)). Notice Go's explicit error check: if port 8080 is already taken, `net.Listen` returns an `err`, and `log.Fatal(err)` prints it and exits.
 
-<Think id="maths-l7r-predict-a" prompt="Before running it: this main() opens the ServerSocket, prints, and then reaches its last line. What happens to the port when the program ends? Would lsof find anything a second later?" />
+<Think id="maths-l7r-predict-a" prompt="Before running it: this main() opens the net.Listener, prints, and then reaches its last line. What happens to the port when the program ends? Would lsof find anything a second later?" />
 
-When `main()` ends, the process ends, and the OS takes the port back. A listener that's gone before anyone can connect is useless. So step B has to *keep the program alive*, waiting.
+When `main()` ends, `defer ln.Close()` runs, the process exits, and the OS takes the port back. A listener that's gone before anyone can connect is useless. So step B has to *keep the program alive*, waiting.
 
 **Commit:** `feat: initialize the server`
 
 ## Step B · Accept: wait for a client
 
-```kotlin
-fun main() {
-    // step A: initialize the server
-    val serverSocket = ServerSocket(8080)
-    println("Listening on port 8080")
+```go
+func main() {
+	// step A: initialize the server
+	ln, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ln.Close()
+	fmt.Println("Listening on port 8080")
 
-    while (true) {
-        /*
-        step B: accept a client connection
-            - [ServerSocket] merely listens for connections
-            - [Socket] represents an established connection with a client
-         */
-        val socket = serverSocket.accept()
-        println("Client connected")
-    }
+	for {
+		/*
+		step B: accept a client connection
+		    - [net.Listener] merely listens for connections
+		    - [net.Conn] represents an established connection with a client
+		*/
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Println("accept error:", err)
+			continue
+		}
+		fmt.Println("Client connected")
+		_ = conn // we will read and write on conn in lessons 8–9
+	}
 }
 ```
 
 Two new ideas here.
 
-**1. `accept()` blocks.** The program stops on that line. The thread sleeps, using no CPU, until a client connects. Then `accept()` returns, and the code moves on ([Java docs: `accept()`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/ServerSocket.html#accept())). This is the "a process can sit and wait" brick from lesson 2, now in your own code.
+**1. `Accept()` blocks.** The program stops on that line. The goroutine sleeps, using no CPU, until a client connects. Then `Accept()` returns, and the code moves on ([Go docs: `net.Listener`](https://pkg.go.dev/net#Listener)). This is the "a process can sit and wait" brick from lesson 2, now in your own code.
 
 **2. Two kinds of socket.** This is the part that confuses everyone at first, so here it is as a picture:
 
 ```mermaid
 flowchart LR
-    SS(["<b>ServerSocket</b><br/>*:8080 · LISTEN<br/><i>one, for the whole life of the server</i>"])
-    S1["<b>Socket</b> #1<br/>8080 ⇄ curl's port 50257"]
-    S2["<b>Socket</b> #2<br/>8080 ⇄ curl's port 50258"]
-    S3["<b>Socket</b> #3<br/>8080 ⇄ curl's port 50259"]
-    SS -- "accept() → client 1" --> S1
-    SS -- "accept() → client 2" --> S2
-    SS -- "accept() → client 3" --> S3
+    SS(["<b>net.Listener</b><br/>*:8080 · LISTEN<br/><i>one, for the whole life of the server</i>"])
+    S1["<b>net.Conn</b> #1<br/>8080 ⇄ curl's port 50257"]
+    S2["<b>net.Conn</b> #2<br/>8080 ⇄ curl's port 50258"]
+    S3["<b>net.Conn</b> #3<br/>8080 ⇄ curl's port 50259"]
+    SS -- "Accept() → client 1" --> S1
+    SS -- "Accept() → client 2" --> S2
+    SS -- "Accept() → client 3" --> S3
 ```
 
-- The **`ServerSocket`** never carries any request bytes. Its only job is to wait for connections. There's one, and it lives as long as the server.
-- Each **`Socket`** that `accept()` returns is **one connection**, the two-way byte pipe from lesson 3, to one client. Request and response bytes travel through it. You get a new one for every client.
+- The **`net.Listener`** never carries any request bytes. Its only job is to wait for connections. There's one, and it lives as long as the server.
+- Each **`net.Conn`** that `Accept()` returns is **one connection**, the two-way byte pipe from lesson 3, to one client. Request and response bytes travel through it. You get a new one for every client.
 
-`lsof` shows the same split: one `LISTEN` line for the `ServerSocket`, and, while a client is connected, an `ESTABLISHED` line for each `Socket`.
+`lsof` shows the same split: one `LISTEN` line for the `net.Listener`, and, while a client is connected, an `ESTABLISHED` line for each `net.Conn`.
 
 Here's what happens, in time order, when `curl` connects:
 
 ```mermaid
 sequenceDiagram
     participant S as your server
-    participant OS as macOS
+    participant OS as OS kernel
     participant C as curl
-    S->>OS: ServerSocket(8080)
+    S->>OS: net.Listen("tcp", ":8080")
     Note over OS: port 8080 → LISTEN
-    S->>OS: accept()
+    S->>OS: ln.Accept()
     Note over S: blocked, sleeping
     C->>OS: connect to localhost:8080
     OS-->>C: connected
-    OS-->>S: accept() returns a Socket
-    Note over S: prints "Client connected"<br/>loops back to accept()
+    OS-->>S: Accept() returns a net.Conn
+    Note over S: prints "Client connected"<br/>loops back to Accept()
 ```
 
-The `while (true)` is what makes it a *server* and not a one-shot program. After handling a client, it goes straight back to `accept()` for the next one.
+The `for { ... }` loop (Go's equivalent of `while (true)`) is what makes it a *server* and not a one-shot program. After handling a client, it goes straight back to `Accept()` for the next one.
 
 <Steps>
 
-1. **Run it**, and in the second tab:
+1. **Run it** with `go run .`, and in the second tab:
 
    ```bash
    lsof -nP -iTCP:8080 -sTCP:LISTEN
@@ -161,10 +185,10 @@ The `while (true)` is what makes it a *server* and not a one-shot program. After
 
    ```text
    COMMAND   PID       USER   FD   TYPE  ...  NODE NAME
-   java    29724 hari.joshi    5u  IPv6  ...   TCP *:8080 (LISTEN)
+   main    29724 hari.joshi    5u  IPv6  ...   TCP *:8080 (LISTEN)
    ```
 
-   That's your `ServerSocket`. `*` means "on every address this machine has", and `IPv6` covers IPv4 clients too.
+   That's your `net.Listener`. `*` means "on every address this machine has", and `IPv6` covers IPv4 clients too.
 
 2. **Connect.**
 
@@ -174,64 +198,64 @@ The `while (true)` is what makes it a *server* and not a one-shot program. After
 
    Your server prints `Client connected`. `curl`, however, is left waiting: the server accepted the connection but never reads the request or writes a response. Press Ctrl+C in the `curl` tab.
 
-3. **Connect again.** It prints `Client connected` again. That's the loop going back to `accept()`.
+3. **Connect again.** It prints `Client connected` again. That's the loop going back to `Accept()`.
 
 </Steps>
 
 **Commit:** `feat: accept incoming client connections`
 
 <Aside type="note" title="The thing to remember">
-A server is a loop: **accept → read → process → write → close**, forever. `ServerSocket` listens (one per server). `accept()` blocks until a client connects, then returns a `Socket`, which is one connection to that client. Every byte of the conversation goes through the `Socket`.
+A server is a loop: **accept → read → process → write → close**, forever. `net.Listener` listens (one per server). `Accept()` blocks until a client connects, then returns a `net.Conn`, which is one connection to that client. Every byte of the conversation goes through the `net.Conn`.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question="What does serverSocket.accept() do when no client is connecting?"
+  question="What does ln.Accept() do when no client is connecting?"
   options={[
-    'It returns null straight away',
+    'It returns nil straight away',
     'It blocks until a client connects',
-    'It throws an exception after a timeout',
+    'It returns a timeout error after 1 second',
   ]}
   answer={1}
 >
-It blocks. The thread sleeps on that line until a client connects, then returns that client's `Socket`.
+It blocks. The server sleeps on that line until a client connects, then returns that client's `net.Conn`.
 </Quiz>
 
 <Quiz
-  question="Three clients have connected. How many ServerSocket and Socket objects exist?"
+  question="Three clients have connected. How many net.Listener and net.Conn values exist?"
   options={[
-    'One ServerSocket and three Sockets',
-    'Three ServerSockets and three Sockets',
-    'One ServerSocket and one Socket',
+    'One net.Listener and three net.Conns',
+    'Three net.Listeners and three net.Conns',
+    'One net.Listener and one net.Conn',
   ]}
   answer={0}
 >
-One `ServerSocket` listens for the whole life of the server. `accept()` makes a new `Socket` for each client.
+One `net.Listener` listens for the whole life of the server. `Accept()` makes a new `net.Conn` for each client.
 </Quiz>
 
 <Quiz
-  question="Which object do the request and response bytes actually travel through?"
+  question="Which value do the request and response bytes actually travel through?"
   options={[
-    'The ServerSocket listening on 8080',
+    'The net.Listener listening on 8080',
     'The OS port table for 8080',
-    'The Socket that accept() returned',
+    'The net.Conn that Accept() returned',
   ]}
   answer={2}
 >
-The `ServerSocket` only accepts connections. The conversation happens on each client's `Socket`.
+The `net.Listener` only accepts connections. The conversation happens on each client's `net.Conn`.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l7r-teachback" prompt="Explain to another Android developer, in 3–4 sentences, the difference between ServerSocket and Socket, and why the server needs while (true)." revealLabel="Compare with a model answer">
-`ServerSocket` is the listener: it tells the OS to hand this process the connections arriving on a port, and it exists once for the whole server. Each call to `accept()` blocks until a client connects, then returns a `Socket`: one two-way byte connection to that one client, which is where the request and response travel. `while (true)` sends the server back to `accept()` after each client. Without it, the server would serve one client and exit.
+<Think id="maths-l7r-teachback" prompt="Explain to another React developer, in 3–4 sentences, the difference between net.Listener and net.Conn, and why the server needs for { ... }." revealLabel="Compare with a model answer">
+`net.Listener` is the listener: it tells the OS to hand this process the connections arriving on a port, and it exists once for the whole server. Each call to `Accept()` blocks until a client connects, then returns a `net.Conn`: one two-way byte connection to that one client, which is where the request and response travel. The infinite `for` loop sends the server back to `Accept()` after each client. Without it, the server would serve one client and exit.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Oracle's Java tutorial: Writing the Server Side of a Socket](https://docs.oracle.com/javase/tutorial/networking/sockets/clientServer.html) (10 min). The same `ServerSocket` → `accept()` → `Socket` in Java, which Kotlin uses directly.
-- [Java docs: `ServerSocket`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/ServerSocket.html). Hover over `accept` in IntelliJ: it's the same text.
+- 📖 **Primary:** [Go `net` package documentation](https://pkg.go.dev/net) (10 min): read the package overview and the `Listen`, `Listener`, and `Conn` types.
+- [Go by Example: Command-Line / Net](https://gobyexample.com/) or the official [Effective Go](https://go.dev/doc/effective_go#for) section on `for` loops.
 
-🙋 Ask me anything that's fuzzy. Good ones: "what is the `5u` in lsof?", "can two programs have a ServerSocket on 8080?", "what happens to a client that connects while my server is busy?"
+🙋 Ask me anything that's fuzzy. Good ones: "what is the `5u` in lsof?", "can two programs have a `net.Listener` on 8080?", "what happens to a client that connects while my server is busy?"
 
-**Next:** [Lesson 8: reading a request, byte by byte](../0008-reading-a-request/). The `Socket` is open, so now we read what the client sent.
+**Next:** [Lesson 8: reading a request, byte by byte](../0008-reading-a-request/). The `net.Conn` is open, so now we read what the client sent.

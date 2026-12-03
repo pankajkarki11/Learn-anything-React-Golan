@@ -1,6 +1,6 @@
 ---
 title: "18 · The server's clock: a 60-second duel"
-description: A duel that waits forever for a player who left isn't a game. A Live Duel lasts 60 seconds from the moment the second player joins, measured by the server's clock, never the phone's, and the server notices time is up the next time anyone asks.
+description: A duel that waits forever for a player who left isn't a game. A Live Duel lasts 60 seconds from the moment the second player joins, measured by an injected server Clock (func() time.Time), never the browser's, and the server notices time is up the next time anyone asks.
 sidebar:
   label: "18 · The server's clock"
   order: 18
@@ -10,162 +10,214 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="3 steps · ≈45 min · in your Spring app">
-**Step 1:** a duel remembers when it started. **Step 2:** the service finishes a duel whose time is up. **Step 3:** the phone gets a countdown. Win: Hari answers two questions, Sita answers one and stops, and 60 seconds later the server says Hari won, with nobody answering all five.
+<Aside type="tip" title="3 steps · ≈45 min · in your Go server">
+**Step 1:** a duel remembers when it started, using an injected `Clock`. **Step 2:** the service finishes a duel whose time is up. **Step 3:** the React UI gets a countdown. Win: Hari answers two questions, Sita answers one and stops, and 60 seconds later the server says Hari won, with nobody answering all five.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l18-recall-1" prompt="Lesson 17: what does the server store for a duel's questions, and what does the phone receive? Why not send the phone the other one?" revealLabel="Check">
-The server stores only the **seed**, and rebuilds the questions with `questionsFor(seed)` whenever it needs them. The phone receives the question **text** (`QuestionDto(index, text)`), never the seed. Whoever has the seed can compute every answer, so it never leaves the server.
+<Think id="maths-l18-recall-1" prompt="Lesson 17: what does the server store for a duel's questions, and what does the React app receive? Why not send the client the other one?" revealLabel="Check">
+The server stores only the **`Seed`** (`uint64`), and rebuilds the questions with `QuestionsFor(seed)` whenever it needs them. The React app receives the question **text** (`QuestionDTO{Index, Text}`), never the seed. Whoever has the seed can compute every answer, so it never leaves the server.
 </Think>
 
-<Think id="maths-l18-recall-2" prompt="Lesson 10: when Tomcat runs your code for a request, what is it running on? And what runs your code when no request arrives?" revealLabel="Check">
-On a **thread** from Tomcat's pool (`http-nio-8080-exec-N`), one request at a time per thread. When no request arrives, **nothing** runs your code: your controller and service only run because a request came in. Keep that in mind for Step 2.
+<Think id="maths-l18-recall-2" prompt="Lesson 10: when Go's net/http runs your handler for a request, what is it running on? And what runs your handler when no request arrives?" revealLabel="Check">
+On a **goroutine** spawned by `net/http` for that connection, handling one request at a time. When no request arrives, **nothing** runs your handler or service: your code only runs because a request came in. Keep that in mind for Step 2.
 </Think>
 
 ## The problem: a duel that never ends
 
-At the end of Lesson 17, Hari answered all five questions, and duel UZUH stayed PLAYING, waiting for Sita:
+At the end of Lesson 17, Hari answered all five questions, and duel UZUH stayed `PLAYING`, waiting for Sita:
 
 ```text
 ❯ GET /duels/UZUH
 200 {"code":"UZUH",…,"status":"PLAYING",…,"scores":{"Sita":1,"Hari":4}}
 ```
 
-If Sita puts her phone down, it stays PLAYING **forever**. Hari never gets a result. The Live Duel's rule fixes it: **60 seconds**, then the higher score wins, whoever has answered how much.
+If Sita closes her browser tab, it stays `PLAYING` **forever**. Hari never gets a result. The Live Duel's rule fixes it: **60 seconds**, then the higher score wins, regardless of how many questions each player answered.
 
 That needs a clock. There are two clocks in this game, and only one of them can be trusted.
 
 ## Brick · Whose clock?
 
-Your Android example for this lesson: **Settings → System → Date & time → turn off "Set time automatically"**. Any user can set their phone to any date and time. Games with timers (lives that refill in 30 minutes, daily rewards) were famously cheated exactly this way: move the clock forward, get the reward now.
+Try this on your laptop or phone: **System Settings → Date & Time → turn off "Set time automatically"** and push the clock forward by ten minutes. Inside any React app, `Date.now()` immediately jumps ten minutes into the future. Browser games with timers (energy refills, daily rewards) have famously been cheated this way.
 
-So a phone that says "I answered at 12:00:30" proves nothing. The rule from Lesson 1 again: the server is the source of truth, and that includes **time**. The phone may show a countdown, but only the server's clock decides when the duel is over.
+So a React client that sends `"answeredAt": 1731914430000` proves nothing. The rule from Lesson 1 again: the server is the source of truth, and that includes **time**. The React UI can show a countdown, but only the server's clock decides when the duel is over.
 
-On the server, Java's [`Instant`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Instant.html) is a point on the timeline, counted from 1970 in UTC, with no time zone. [`Duration`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Duration.html) is an amount of time between two instants. A script, `clock.main.kts`:
+On the server, Go's [`time.Time`](https://pkg.go.dev/time#Time) represents a point on the timeline (a real instant in time), and [`time.Duration`](https://pkg.go.dev/time#Duration) is the elapsed time between two `time.Time` values. A small script, `clock.go`:
 
-```kotlin
-import java.time.Duration
-import java.time.Instant
-import java.time.ZoneId
+```go
+package main
 
-val now = Instant.now()
-println("now:            $now")
-println("in Kathmandu:   ${now.atZone(ZoneId.of("Asia/Kathmandu"))}")
-println("in New York:    ${now.atZone(ZoneId.of("America/New_York"))}")
-val end = now.plus(Duration.ofSeconds(60))
-println("ends at:        $end")
-println("seconds left:   ${Duration.between(now, end).toSeconds()}")
-println("time up now?    ${!now.isBefore(end)}")
-println("time up at end? ${!end.isBefore(end)}")
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	now := time.Now().UTC()
+	ktm, _ := time.LoadLocation("Asia/Kathmandu")
+	nyc, _ := time.LoadLocation("America/New_York")
+
+	fmt.Println("now:           ", now.Format(time.RFC3339Nano))
+	fmt.Println("in Kathmandu:  ", now.In(ktm).Format(time.RFC3339))
+	fmt.Println("in New York:   ", now.In(nyc).Format(time.RFC3339))
+
+	end := now.Add(60 * time.Second)
+	fmt.Println("ends at:       ", end.Format(time.RFC3339Nano))
+	fmt.Println("seconds left:  ", int64(end.Sub(now)/time.Second))
+	fmt.Println("time up now?   ", !now.Before(end))
+	fmt.Println("time up at end?", !end.Before(end))
+}
 ```
 
 ```text
-❯ kotlin clock.main.kts
+❯ go run clock.go
 now:            2026-11-18T07:29:11.960812Z
-in Kathmandu:   2026-11-18T13:14:11.960812+05:45[Asia/Kathmandu]
-in New York:    2026-11-18T02:29:11.960812-05:00[America/New_York]
+in Kathmandu:   2026-11-18T13:14:11+05:45
+in New York:    2026-11-18T02:29:11-05:00
 ends at:        2026-11-18T07:30:11.960812Z
 seconds left:   60
 time up now?    false
 time up at end? true
 ```
 
-- One `Instant`, three ways to write it. `Z` means UTC. Kathmandu and New York are the **same moment** shown on different wall clocks. A duel's deadline is a moment, so `Instant` is the right type, and players in different countries share it.
-- `!now.isBefore(end)` means "now is at or after the end". At exactly `end`, time is up.
+- One `time.Time` value, three ways to display it. `Z` means UTC. Kathmandu and New York are the **same moment** shown on different wall clocks. A duel's deadline is a moment, so `time.Time` is the right type, and players in different countries share it.
+- `!now.Before(end)` means "now is at or after the end". At the exact instant of `end`, time is up.
 
 ## Step 1 · A duel remembers when it started
 
-The 60 seconds start when the second player **joins** (before that, nobody can answer). In `Duel.kt`:
+The 60 seconds start when the second player **joins** (before that, nobody can answer). In `duel.go`:
 
-```kotlin
-import java.time.Duration
-import java.time.Instant
+```go
+import "time"
 
-// How long a Live Duel lasts, from the moment the second player joins
-val DUEL_LENGTH: Duration = Duration.ofSeconds(60)
+// DuelLength is how long a Live Duel lasts from the moment the second player joins.
+const DuelLength = 60 * time.Second
 ```
 
-```kotlin {2-3,7,9-12}
-    val answers: Map<String, List<Int>> = mapOf(playerName to emptyList()),
-    // when the duel started PLAYING, by the server's clock
-    val startedAt: Instant? = null,
-) {
-    val questions get() = questionsFor(seed)
+Add `StartedAt *time.Time` to `Duel`, plus `EndsAt` and `IsTimeUp`:
 
-    val endsAt get() = startedAt?.plus(DUEL_LENGTH)
+```go {4-5,10-20}
+	// Answers stores each player's answers so far, in question order.
+	Answers map[string][]int
+	// StartedAt is when the duel started PLAYING, by the server's clock.
+	StartedAt *time.Time
+}
 
-    fun isTimeUp(now: Instant): Boolean {
-        val end = endsAt ?: return false
-        return !now.isBefore(end)
-    }
+// EndsAt returns the deadline if the duel has started.
+func (d Duel) EndsAt() (time.Time, bool) {
+	if d.StartedAt == nil {
+		return time.Time{}, false
+	}
+	return d.StartedAt.Add(DuelLength), true
+}
+
+// IsTimeUp reports whether now is at or past the duel's deadline.
+func (d Duel) IsTimeUp(now time.Time) bool {
+	end, ok := d.EndsAt()
+	if !ok {
+		return false
+	}
+	return !now.Before(end)
+}
 ```
 
-- `startedAt` is `null` while WAITING: the clock hasn't started.
-- `endsAt` is **derived**, like `questions` and `score`. Only the start is stored.
-- `isTimeUp` takes `now` as a parameter instead of calling `Instant.now()` itself. `Duel` stays a plain object that does no I/O, and "what time is it" is decided in one place, the service.
+- `StartedAt` is `nil` while `WAITING`: the clock hasn't started.
+- `EndsAt()` is **derived**, like `Questions()` and `Score()`. Only the start time is stored.
+- `IsTimeUp(now time.Time)` takes `now` as a parameter instead of calling `time.Now()` itself. `Duel` stays pure domain logic with no clock side effects, and "what time is it" is injected into the service.
 
-In `DuelService.join`, the clock starts:
+And update `Duel.Join` to accept `now time.Time`:
 
-```kotlin {5}
-        val playing = duel.copy(
-            status = DuelStatus.PLAYING,
-            opponentName = playerName,
-            answers = duel.answers + (playerName to emptyList()),
-            startedAt = Instant.now()
-        )
+```go {9}
+func (d Duel) Join(playerName string, now time.Time) (Duel, error) {
+	if d.Status != StatusWaiting {
+		return Duel{}, &DuelConflictError{
+			Code:   "DUEL_NOT_WAITING",
+			Reason: fmt.Sprintf("Duel %s is %s, so nobody can join it", d.Code, d.Status),
+		}
+	}
+	d.Status = StatusPlaying
+	d.OpponentName = &playerName
+	d.Answers = maps.Clone(d.Answers)
+	d.Answers[playerName] = []int{}
+	started := now
+	d.StartedAt = &started
+	return d, nil
+}
 ```
 
-(`import java.time.Instant` at the top of `DuelService.kt`.)
+### Inject a `Clock` into `DuelService`
+
+Instead of hard-coding `time.Now()` inside `service.go`, give `DuelService` an injected `Clock` type:
+
+```go
+// Clock returns the current server time.
+type Clock func() time.Time
+
+type DuelService struct {
+	store *DuelStore
+	clock Clock
+}
+
+func NewDuelService(store *DuelStore, clock Clock) *DuelService {
+	return &DuelService{store: store, clock: clock}
+}
+```
+
+In `main.go`, pass `time.Now` (which already matches `func() time.Time`!):
+
+```go
+service := NewDuelService(store, time.Now)
+```
+
+In `DuelService.Join`, pass `s.clock()` into `duel.Join(playerName, s.clock())`. Later, in tests, you can pass a fake clock `func() time.Time { return fakeNow }` and jump forward 61 seconds in zero milliseconds!
 
 **Commit:** `feat: a duel remembers when it started`
 
 ## Step 2 · Who notices that time is up?
 
-Recall 2: your code only runs when a request arrives. At second 60 there is no request, so **nothing happens**. No thread is watching the duel. So who moves it to FINISHED?
+Recall 2: your HTTP handlers only run when a request arrives. At second 60 there is no request, so **nothing happens**. No goroutine is watching the duel. So who moves it to `FINISHED`?
 
 Two options:
 
-1. **A timer**: something that wakes up at second 60 and finishes the duel. That's a separate thread running your code at the same time as Tomcat's threads. Lesson 19 shows why "another thread touches the same duel" needs care, so not yet.
-2. **Lazily**: nothing happens at second 60. The **next time anyone asks** about the duel, the server compares the clock with `endsAt` and finishes it then. Before anyone asks, nobody can tell the difference.
+1. **A background goroutine / `time.AfterFunc`**: something that wakes up at second 60 and finishes the duel. That's another goroutine touching the same duel at the same time as incoming HTTP requests. Lesson 19 shows why concurrent access needs care, so not yet.
+2. **Lazily**: nothing happens at second 60. The **next time anyone asks** about the duel, the server compares `s.clock()` with `EndsAt()` and finishes it then. Before anyone asks, nobody can tell the difference.
 
-We'll do option 2. Every action already starts with `get(code)` (`answer`, `join`, `GET /duels/{code}`, the questions), so that's the one place to check:
+We'll do option 2. Every action already starts with `s.Get(code)` (`Answer`, `Join`, `GET /duels/{code}`, `GET /duels/{code}/questions`), so that's the one place to check:
 
-```kotlin
-    fun get(code: String): Duel {
-        val duel = repository.find(code) ?: throw DuelNotFoundException(code)
-        if (duel.status == DuelStatus.PLAYING && duel.isTimeUp(Instant.now())) {
-            val finished = finish(duel)
-            println("[${Thread.currentThread().name}] time is up for ${duel.code}, winner: ${finished.winner}")
-            repository.save(finished)
-            return finished
-        }
-        return duel
-    }
+```go
+func (s *DuelService) Get(code string) (*Duel, error) {
+	duel, ok := s.store.Find(code)
+	if !ok {
+		return nil, &DuelNotFoundError{Code: code}
+	}
+	if duel.Status == StatusPlaying && duel.IsTimeUp(s.clock()) {
+		finished := duel.Finish()
+		slog.Info("time is up", "code", duel.Code, "winner", finished.Winner)
+		s.store.Save(&finished)
+		return &finished, nil
+	}
+	return duel, nil
+}
 ```
 
-`finish` is the function from Lesson 17: the higher score wins, a tie has no winner. It never cared whether the players had answered everything, so it works for "time is up" unchanged. Update its comment:
-
-```kotlin
-    // Both players are done, or time is up: the higher score wins, a tie has no winner
-```
+`Finish()` is the method from Lesson 17: the higher score wins, a tie leaves `Winner` as `nil`. It never cared whether the players had answered everything, so it works for "time is up" unchanged.
 
 ```mermaid
 sequenceDiagram
-    participant H as Hari's phone
+    participant H as Hari's browser
     participant S as Server
-    participant Si as Sita's phone
+    participant Si as Sita's browser
     H->>S: join (startedAt = 13:14:24)
     H->>S: answers 0, 1
     Si->>S: answers 0
     Note over S: 13:15:24 — time is up,<br/>but no request, so nothing runs
     Si->>S: answer 1 (13:15:25)
-    Note over S: get(): PLAYING and time is up<br/>→ finish → save FINISHED
+    Note over S: Get(): PLAYING and time is up<br/>→ Finish() → save FINISHED
     S-->>Si: 409 DUEL_NOT_PLAYING
 ```
 
-And the answer that arrives late? `answer` calls `get` first, `get` returns the FINISHED duel, and the check you wrote in Lesson 16 refuses it: `409 DUEL_NOT_PLAYING`. No new error code needed.
+And the answer that arrives late? `Answer` calls `s.Get` first, `s.Get` returns the `FINISHED` duel, and the check you wrote in Lesson 17 refuses it: `409 DUEL_NOT_PLAYING`. No new error code needed.
 
 The state machine gets one more arrow:
 
@@ -181,38 +233,46 @@ stateDiagram-v2
 
 **Commit:** `feat: a duel finishes when its 60 seconds are up`
 
-## Step 3 · A countdown for the phone
+## Step 3 · A countdown for the React client
 
-The phone needs to show a countdown. Two ways to tell it:
+The React UI needs to show a countdown. Two ways to tell it:
 
-- Send `endsAt`, the moment it ends. The phone then compares it with **its own** clock, which is the clock the player can change. A phone 5 minutes slow would show 5:60.
-- Send **`secondsLeft`**, how long is left by the server's clock. The phone counts down from there with its own timer, which only measures time passing, not what time it is.
+- Send `endsAt`, the timestamp when it ends. The browser then compares it with **its own** `Date.now()`, which is the clock the user can change. A laptop 5 minutes slow would show 5:60.
+- Send **`secondsLeft`**, how many seconds remain by the server's clock. React counts down from there in a `useEffect` with `setInterval`, which only measures time passing, not what time it is.
 
-`secondsLeft` it is. In `DuelController.kt`, `DuelResponse` gets one more field:
+`secondsLeft` it is. In `handlers.go`, `DuelResponse` gets one more field, and `DuelHandler` receives `clock Clock` too so it uses the same clock:
 
-```kotlin
-    val scores: Map<String, Int>,
-    val secondsLeft: Long?
-)
+```go
+type DuelResponse struct {
+	Code         string         `json:"code"`
+	PlayerName   string         `json:"playerName"`
+	Status       DuelStatus     `json:"status"`
+	OpponentName *string        `json:"opponentName"`
+	Winner       *string        `json:"winner"`
+	Scores       map[string]int `json:"scores"`
+	SecondsLeft  *int64         `json:"secondsLeft"`
+}
 ```
 
-and `toResponse()` fills it (`import java.time.Duration` and `java.time.Instant`):
+And in `toDuelResponse(d *Duel, now time.Time)`:
 
-```kotlin
-    scores = answers.keys.associateWith { score(it) },
-    secondsLeft = if (status == DuelStatus.PLAYING) {
-        Duration.between(Instant.now(), endsAt).toSeconds().coerceAtLeast(0)
-    } else null
-)
+```go
+	var secondsLeft *int64
+	if d.Status == StatusPlaying {
+		if end, ok := d.EndsAt(); ok {
+			secs := max(int64(end.Sub(now)/time.Second), 0)
+			secondsLeft = &secs
+		}
+	}
 ```
 
-- `null` when WAITING (no clock yet) or FINISHED (no time left to count).
-- `toSeconds()` drops the fraction: 59.98 seconds becomes 59.
-- `coerceAtLeast(0)` never shows a negative number. That can't happen through `get`, which would have finished the duel, but a countdown below zero is a bug you'd see on screen, so it's guarded.
+- `nil` → `null` in JSON when `WAITING` (no clock yet) or `FINISHED` (no time left to count).
+- `int64(end.Sub(now) / time.Second)` drops the fraction: 59.98 seconds becomes `59`.
+- `max(..., 0)` never shows a negative number. That can't happen through `Get`, which would have finished the duel, but a countdown below zero is a bug you'd see on screen, so it's guarded.
 
-The countdown is a **display**. If the phone's timer says 0 a little early or late, nothing changes: the server's `get` still decides.
+The React countdown is just a **display**. If the browser's `setInterval` hits `0` a split second early or late, nothing changes: the server's `Get` still decides.
 
-**Commit:** `feat: tell the phone how many seconds are left`
+**Commit:** `feat: tell the client how many seconds are left`
 
 ## A whole duel, with a real wait
 
@@ -245,25 +305,25 @@ Duel SNYQ. I ran this one with a real 61-second wait:
 Sita's answer was **right** (7 × 3 = 21), and it still got 409: it arrived one second after the deadline. Hari won 2–1 without anyone answering all five. And the server log, which only shows anything when a request comes in:
 
 ```text
-[http-nio-8080-exec-10] saved SNYQ, now holding 1: [SNYQ]
-[http-nio-8080-exec-2] saved SNYQ, now holding 1: [SNYQ]
-[http-nio-8080-exec-6] time is up for SNYQ, winner: Hari
-[http-nio-8080-exec-6] saved SNYQ, now holding 1: [SNYQ]
-[http-nio-8080-exec-6] conflict: Duel SNYQ is FINISHED, so it takes no answers
+INFO saved duel code=SNYQ count=1 codes=[SNYQ]
+INFO saved duel code=SNYQ count=1 codes=[SNYQ]
+INFO time is up code=SNYQ winner=Hari
+INFO saved duel code=SNYQ count=1 codes=[SNYQ]
+WARN conflict error=DUEL_NOT_PLAYING reason="Duel SNYQ is FINISHED, so it takes no answers"
 ```
 
-<Aside type="caution" title="A read that writes, on many threads">
-`get` used to only read. Now it can also **write** (save the FINISHED duel). If two requests for SNYQ arrive in the same instant after the deadline, both can see PLAYING-and-time-up, both finish it, both save. Here they'd save the same thing, so no harm. But the pattern, read → check → write on two threads at once, is exactly what Lesson 19 breaks on purpose.
+<Aside type="caution" title="A read that writes, on many goroutines">
+`Get` used to only read. Now it can also **write** (save the `FINISHED` duel). If two requests for SNYQ arrive in the same instant after the deadline, both goroutines can see `PLAYING`-and-time-up, both finish it, both save. Here they'd save the same thing, so no harm—except concurrent map writes in Go panic! That read → check → write pattern on two goroutines at once is exactly what Lesson 19 breaks on purpose.
 </Aside>
 
 <Aside type="note" title="The thing to remember">
-Time is part of the game's truth, so it comes from the **server's clock**: a phone's clock can be set to anything. A duel stores one moment, `startedAt` (an `Instant`, set at join), and derives `endsAt` from it. Nothing runs at the deadline itself, since your code only runs when a request arrives, so the service checks **lazily**: every `get` finishes a PLAYING duel whose time is up, before anything else happens. The phone gets `secondsLeft` to draw a countdown, but the server decides.
+Time is part of the game's truth, so it comes from the **server's clock**: a browser's `Date.now()` can be moved by changing the OS clock. Inject `Clock` (`func() time.Time`, passing `time.Now` in production) into `DuelService` so `Duel` methods stay pure. A duel stores `StartedAt` (`*time.Time`, set at join) and derives `EndsAt()` from `DuelLength` (`60 * time.Second`). Nothing runs at the deadline itself, so `Get` checks **lazily** and finishes an expired duel on the next request. The React UI gets `secondsLeft` for its countdown, while the server decides.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question="Sita sets her phone's clock back two minutes. What changes in the duel?"
+  question="Sita sets her laptop's clock back two minutes. What changes in the duel?"
   options={[
     'Sita gets two more playing minutes',
     'The duel ends two minutes early',
@@ -271,7 +331,7 @@ Time is part of the game's truth, so it comes from the **server's clock**: a pho
   ]}
   answer={2}
 >
-Only the server's `Instant.now()` decides. And since the phone gets `secondsLeft`, not a clock time, even its countdown stays right.
+Only the server's `clock()` (`time.Now()`) decides. And since the React app gets `secondsLeft`, not a wall-clock timestamp, even its countdown stays right.
 </Quiz>
 
 <Quiz
@@ -283,42 +343,41 @@ Only the server's `Instant.now()` decides. And since the phone gets `secondsLeft
   ]}
   answer={0}
 >
-Nothing runs at second 60, so the stored duel is still PLAYING. The first request that calls `get` finishes it. From outside, nobody can tell: every answer they'd get is the same.
+Nothing runs at second 60, so the stored duel is still `PLAYING`. The first request that calls `Get` finishes it. From outside, nobody can tell: every answer they'd get is the same.
 </Quiz>
 
 <Quiz
-  question="Why does isTimeUp take now as a parameter?"
+  question="Why does IsTimeUp take now as a parameter instead of calling time.Now()?"
   options={[
-    'Kotlin forbids Instant.now() inside data classes',
-    'The service decides the time, once',
+    'Go forbids time.Now() inside struct methods',
+    'The service reads the clock once and keeps Duel pure',
     'A parameter makes it run faster',
   ]}
   answer={1}
 >
-`Duel` stays a plain object that does no I/O. The service reads the clock in one place and passes it in, so "what time is it" has one answer per request.
+`Duel` stays a pure domain struct with no I/O or hidden clock calls. The service reads the injected `Clock` in one place and passes `now` in—which also makes `Duel` effortless to test with fake times.
 </Quiz>
 
 ## Your turn
 
 <Think id="maths-l18-expire" prompt="The same problem one step earlier: Sita creates a duel and nobody ever joins. Make a duel that nobody joined within 2 minutes refuse to be joined. Which field does Duel need, where does the check go, and what does a late joiner get?" revealLabel="Check">
-Same shape as Step 1: store one moment, derive the deadline, check it with the server's clock. In `Duel.kt`:
+Same shape as Step 1: store one moment, derive the deadline, check it with the server's clock. In `duel.go`:
 
-```kotlin
-// How long a new duel waits for a second player
-val JOIN_WINDOW: Duration = Duration.ofMinutes(2)
+```go
+const JoinWindow = 2 * time.Minute
 ```
 
-```kotlin
-    val startedAt: Instant? = null,
-    val createdAt: Instant = Instant.now(),
-```
+Add `CreatedAt time.Time` to `Duel` and set it in `NewDuel(code, playerName string, seed uint64, now time.Time)`. (`DuelService.Create` passes `s.clock()`.)
 
-The default means `create` doesn't change. The check goes in the **service**, in `join`, right after the WAITING check:
+The check goes in `Duel.Join`, right after the `StatusWaiting` check:
 
-```kotlin
-        if (!Instant.now().isBefore(duel.createdAt.plus(JOIN_WINDOW))) {
-            throw DuelConflictException("DUEL_EXPIRED", "Nobody joined duel $code within ${JOIN_WINDOW.toMinutes()} minutes")
-        }
+```go
+	if !now.Before(d.CreatedAt.Add(JoinWindow)) {
+		return Duel{}, &DuelConflictError{
+			Code:   "DUEL_EXPIRED",
+			Reason: fmt.Sprintf("Nobody joined duel %s within %d minutes", d.Code, int(JoinWindow/time.Minute)),
+		}
+	}
 ```
 
 A late joiner gets **409**: the duel exists, but its state (too old) refuses the join. I ran it, with a real two-minute wait. Duel YYGB, joined straight away, wasn't affected:
@@ -333,18 +392,18 @@ A late joiner gets **409**: the duel exists, but its state (too old) refuses the
 409 {"error":"DUEL_EXPIRED","message":"Nobody joined duel NJTC within 2 minutes"}
 ```
 
-Notice that NJTC is still in the map, WAITING, and always will be. Expired duels are refused, not removed. Removing them needs either a timer (Lesson 19 territory) or a `delete` in the repository. For a game on your laptop, a few hundred bytes per old duel don't matter yet.
+Notice that NJTC is still in the map, `WAITING`, and always will be. Expired duels are refused, not removed. Removing them needs either a background goroutine (Lesson 19 territory) or a `Delete` in `DuelStore`. For a game on your laptop, a few hundred bytes per old duel don't matter yet.
 </Think>
 
-<Think id="maths-l18-teachback" prompt="Explain to another Android developer, in 3–4 sentences: why the server's clock decides when a duel ends, how the server notices the deadline when no request arrives at that moment, and why the phone gets secondsLeft instead of endsAt." revealLabel="Compare with a model answer">
-A phone's clock can be set to anything in Settings, so anything time-based that decides a winner uses the server's `Instant.now()`. The duel stores `startedAt` when the second player joins, and `endsAt` is 60 seconds later. Nothing runs at the deadline, because server code only runs when a request arrives, so `get` checks on every request: if the duel is PLAYING and time is up, it finishes it first. The phone gets `secondsLeft`, measured by the server's clock, and counts down with its own timer, so a wrong phone clock can't make the countdown wrong.
+<Think id="maths-l18-teachback" prompt="Explain to another React developer, in 3–4 sentences: why the server's clock decides when a duel ends, how the server notices the deadline when no request arrives at that moment, and why React gets secondsLeft instead of endsAt." revealLabel="Compare with a model answer">
+A browser's `Date.now()` follows the user's OS clock, which anyone can change, so anything time-based that decides a winner uses the server's injected `Clock` (`time.Now`). The duel stores `StartedAt` when the second player joins, and `EndsAt()` is 60 seconds later. Nothing runs at the deadline itself because server code only runs when a request arrives, so `Get` checks lazily on every request and finishes the duel if time is up. React receives `secondsLeft` measured by the server's clock and counts down locally with `setInterval`, so a skewed laptop clock can't break the countdown.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Java docs: `Instant`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Instant.html), the first three paragraphs: what an instant is, and the "time-scale" it counts on (10 min).
-- [Java docs: `Duration`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Duration.html): `ofSeconds`, `between`, `toSeconds`.
-- [Android docs: `SystemClock`](https://developer.android.com/reference/android/os/SystemClock): why Android itself says the wall clock "can be set by the user" and offers `elapsedRealtime()` for measuring intervals, the same idea as `secondsLeft`.
+- 📖 **Primary:** [Go docs: `time` package](https://pkg.go.dev/time), `Time`, `Duration`, `Add`, `Sub`, and `Before` (10 min).
+- [Go by Example: Time](https://gobyexample.com/time), quick hands-on examples with `time.Now()`, `Add`, `Sub`, and `Before`.
+- [MDN: `Performance.now()`](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now), why browsers offer a monotonic timer for measuring intervals instead of trusting `Date.now()`, the same reason we use `secondsLeft`.
 
-🙋 Ask me: "what if the server's own clock jumps?", "how would a timer thread finish the duel instead?", "should a late answer get its own error code?", "what does the phone do when its countdown hits 0?"
+🙋 Ask me: "what if the server's own clock jumps via NTP?", "how does Go's `time.Time` handle monotonic clocks?", "how would a `time.AfterFunc` goroutine finish the duel instead?", "what should the React UI do when its countdown hits 0?"
 
-**Next:** [Lesson 19: race conditions](../0019-race-conditions/). Hari and Zen join the same duel at the same instant, and both get in. You'll make it happen on purpose, with real threads, and watch a duel lose an update.
+**Next:** [Lesson 19: race conditions](../0019-race-conditions/). Hari and Zen join the same duel at the same instant, and both get in. You'll make it happen on purpose, with goroutines and `go test -race`, and watch a duel lose an update—and even crash Go's map.

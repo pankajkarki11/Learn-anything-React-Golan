@@ -1,0 +1,57 @@
+---
+title: 'The knowledge map'
+description: Every Go concept in the from-scratch track, what each brick rests on, and which lesson teaches it.
+sidebar:
+  label: The knowledge map
+  order: 0.5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="The rule this track follows">
+**No lesson uses a Go feature that hasn't been taught yet.** Each concept is a **brick** that builds strictly on bricks above it. Once you finish these 6 lessons, every Go idiom in [Maths: build a duel game](../../maths/0001-what-is-a-server/) and the 100-session wallet track will feel familiar.
+</Aside>
+
+## The layers
+
+Each layer needs only the layers above it.
+
+```mermaid
+flowchart TB
+    A["1 · Program shape & basics<br/>compiled binary · package main · go.mod · variables · slices · maps"]
+    B["2 · Data, memory & failure<br/>error values · structs · JSON tags · pointers · pointer receivers · defer"]
+    C["3 · Boundaries & verification<br/>implicit interfaces · cmd/ & internal/ · table-driven testing"]
+    D["4 · HTTP APIs<br/>http.Handler · ServeMux method+path routing · encoding/json · middleware"]
+    E["5 · Concurrent servers<br/>goroutines · race detector · sync.RWMutex · channels · context · shutdown"]
+    F["6 · Packaging & shipping<br/>//go:embed · SPA fallback · cross-compilation · multi-stage Docker"]
+    A --> B --> C --> D --> E --> F
+```
+
+## Every brick
+
+**Built on** lists the bricks that must come first. ✅ = taught.
+
+| # | Brick | Built on | Lesson |
+|---|---|---|---|
+| G1 | **Compiled binary & modules**: `go mod init`, `go run`, `go build`, `package main` | (none) | 1 ✅ |
+| G2 | **Bindings & visibility**: `var`, `:=`, `const`, zero values, Uppercase export rule | G1 | 1 ✅ |
+| G3 | **Control flow**: `if` with init statement, `for` (and `for range`), `switch` | G2 | 1 ✅ |
+| G4 | **Collections**: slices (`[]T`, `make`, `append`) and maps (`map[K]V`, comma-ok) | G3 | 1 ✅ |
+| G5 | **Errors as values**: multiple returns, `if err != nil`, `errors.New`, `fmt.Errorf("%w")`, `errors.Is` | G3 | 2 ✅ |
+| G6 | **Structs & tags**: defining `struct` types and `` `json:"..."` `` field metadata | G2 | 2 ✅ |
+| G7 | **Pointers & receivers**: `&`, `*`, value copies vs `(d *Duel)` pointer mutation | G6 | 2 ✅ |
+| G8 | **`defer`**: LIFO cleanup guaranteed on function return | G5 | 2 ✅ |
+| G9 | **Implicit interfaces**: method sets without `implements`; `error`, `io.Reader`, `io.Writer` | G6, G7 | 3 ✅ |
+| G10 | **Package layout**: `cmd/` entrypoints, compiler-enforced `internal/` packages | G1, G2 | 3 ✅ |
+| G11 | **Table-driven tests**: `testing.T`, `t.Run`, `go test -v ./...` | G4, G5, G9 | 3 ✅ |
+| G12 | **`net/http` core**: `http.Handler`, `http.ResponseWriter`, `*http.Request` | G7, G9 | 4 ✅ |
+| G13 | **Go 1.22+ `ServeMux`**: `"METHOD /path/{id}"` patterns and `r.PathValue("id")` | G12 | 4 ✅ |
+| G14 | **JSON & middleware**: `encoding/json` streaming decoder/encoder and wrapping `http.Handler` | G6, G8, G12 | 4 ✅ |
+| G15 | **Goroutines & races**: `go fn()` lightweight concurrency and `go test -race` | G11 | 5 ✅ |
+| G16 | **Mutexes**: guarding shared maps/structs with `sync.RWMutex` + `defer` | G7, G8, G15 | 5 ✅ |
+| G17 | **Channels & `select`**: passing values safely between goroutines | G15 | 5 ✅ |
+| G18 | **`context.Context` & shutdown**: cancellation, `signal.NotifyContext`, `srv.Shutdown` | G12, G17 | 5 ✅ |
+| G19 | **`//go:embed` & SPA serving**: `embed.FS`, `fs.Sub`, `/api/` vs React fallback | G10, G13 | 6 ✅ |
+| G20 | **Cross-compile & Docker**: `GOOS`/`GOARCH`/`CGO_ENABLED=0` static binaries & multi-stage builds | G1, G19 | 6 ✅ |
+
+Next up after Lesson 6: **[Maths: build a duel game](../../maths/0001-what-is-a-server/)**, where you apply these bricks starting from raw TCP sockets.

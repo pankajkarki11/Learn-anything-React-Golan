@@ -1,6 +1,6 @@
 ---
 title: '3 · A connection is a pipe of bytes'
-description: What actually travels from the phone to the server. Text becomes bytes, a connection carries them both ways, and nothing marks where one message ends.
+description: What actually travels from the browser to the server. Text becomes bytes, a connection carries them both ways, and nothing marks where one message ends.
 sidebar:
   label: '3 · A pipe of bytes'
   order: 3
@@ -16,8 +16,8 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 ## Recall (from memory)
 
-<Think id="maths-l3-recall-1" prompt="Sita's app sends 65 and claims it's correct. What exactly does the server do with that claim, and what does it check instead?" revealLabel="Check">
-It ignores the claim. A phone's word is never evidence. The server compares the `value` it received against **its own** `correctAnswer` (56), and 65 doesn't match. "Not handled" isn't the reason: the server handles it fine, it just never trusts what the phone says about correctness.
+<Think id="maths-l3-recall-1" prompt="Sita's browser sends 65 and claims it's correct. What exactly does the server do with that claim, and what does it check instead?" revealLabel="Check">
+It ignores the claim. A client's word is never evidence. The server compares the `Value` it received against **its own** `correctAnswer` (56), and 65 doesn't match. "Not handled" isn't the reason: the server handles it fine, it just never trusts what the browser says about correctness.
 </Think>
 
 <Think id="maths-l3-recall-2" prompt="Write the full command that shows which process is listening on port 8080. What does it mean if it prints nothing?" revealLabel="Check">
@@ -26,7 +26,7 @@ It ignores the claim. A phone's word is never evidence. The server compares the 
 
 ## The question for today
 
-In lesson 2 a client reached `192.168.1.88:8080`: one listening process on one machine. Now the phone wants to send its answer, `56`. **What actually travels to the server, and how?**
+In lesson 2 a client reached `192.168.1.88:8080`: one listening process on one machine. Now the browser wants to send its answer, `56`. **What actually travels to the server, and how?**
 
 Two answers, one per brick: what travels is **bytes**, and they travel through a **connection**.
 
@@ -34,7 +34,7 @@ Two answers, one per brick: what travels is **bytes**, and they travel through a
 
 A **byte** is the unit computers store and send: 8 bits, a number from 0 to 255, usually written in hexadecimal (`00` to `ff`). Memory, files and networks only ever hold bytes. **Text is a convention on top**: an *encoding* maps each character to one or more bytes. The encoding everyone uses is **UTF-8**.
 
-You've already done this: in Kotlin, `"56".encodeToByteArray()` turns a string into its UTF-8 bytes ([Kotlin docs](https://kotlinlang.org/api/core/kotlin-stdlib/kotlin.text/encode-to-byte-array.html)). Whenever your app sends text anywhere, that conversion happens somewhere.
+In Go, `[]byte("56")` turns a string into its UTF-8 bytes ([Go spec: Conversions to and from a string type](https://go.dev/ref/spec#Conversions_to_and_from_a_string_type)). Whenever your server or browser sends text anywhere, that conversion happens somewhere.
 
 The tool `xxd` prints the bytes of anything you give it:
 
@@ -55,14 +55,21 @@ Read the middle column in pairs: `48 69 0a` is three bytes. Three facts:
 - **A line break is a byte, too.** `\n` (newline) is `0a`. `\r\n` (carriage return + newline) is two bytes, `0d 0a`. You'll meet `\r\n` again in lesson 4, because HTTP ends every line with it.
 - **Characters ≠ bytes.** `×` is *one* character but *two* bytes (`c3 97`) in UTF-8, so `7×8` is 3 characters and 4 bytes.
 
-The same check in Kotlin, if you want to see it there ([play.kotlinlang.org](https://play.kotlinlang.org)):
+The same check in Go, if you want to see it there ([go.dev/play](https://go.dev/play/)):
 
-```kotlin
-fun main() {
-    for (s in listOf("56\n", "7×8")) {
-        val bytes = s.encodeToByteArray()
-        println("${s.length} chars, ${bytes.size} bytes: " + bytes.joinToString(" ") { "%02x".format(it) })
-    }
+```go
+package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+func main() {
+	for _, s := range []string{"56\n", "7×8"} {
+		b := []byte(s)
+		fmt.Printf("%d chars, %d bytes: % x\n", utf8.RuneCountInString(s), len(b), b)
+	}
 }
 ```
 
@@ -97,7 +104,7 @@ Lesson 1 said "the client always speaks first". Now we can be exact:
 - The **server** is the process that **listens** on a port and waits.
 - The **client** is the process that **connects** to it, because it knows the server's `IP:port`.
 
-That's the *whole* difference, and it's only about **who opened the connection**. Once it's open, the pipe is symmetric: the server could write first. "The client speaks first" is a rule that HTTP adds on top (lesson 4), not a property of the pipe. Hold on to that: it's exactly why, in lesson 23, the server will struggle to tell your phone that Sita scored.
+That's the *whole* difference, and it's only about **who opened the connection**. Once it's open, the pipe is symmetric: the server could write first. "The client speaks first" is a rule that HTTP adds on top (lesson 4), not a property of the pipe. Hold on to that: it's exactly why, in lesson 23, the server will struggle to tell your browser that Sita scored.
 
 ## Hands-on: open a connection yourself
 
@@ -204,8 +211,8 @@ Only who opened the connection. In step 4 the server wrote first, and it was sti
 
 ## Your turn
 
-<Think id="maths-l3-teachback" prompt="Your phone sends the answer 56 to the maths server. In 3–4 sentences, describe what travels and how, using today's three bricks: what 56 becomes, who listens and who connects, and why the server needs an agreed way to know the answer has ended." revealLabel="Compare with a model answer">
-The text `56` becomes bytes, `35 36`, in UTF-8. The server process is listening on `IP:8080`; the phone connects to it, and the OS gives the phone's end a temporary port. The phone writes the bytes into the connection and the server reads them in the same order. But the pipe doesn't mark where a message ends, so if the server just reads, it could get `5`, or `56`, or `5657` if a second answer follows. The two sides need a rule, such as "an answer ends at `\n`".
+<Think id="maths-l3-teachback" prompt="Your browser sends the answer 56 to the maths server. In 3–4 sentences, describe what travels and how, using today's three bricks: what 56 becomes, who listens and who connects, and why the server needs an agreed way to know the answer has ended." revealLabel="Compare with a model answer">
+The text `56` becomes bytes, `35 36`, in UTF-8. The server process is listening on `IP:8080`; the browser connects to it, and the OS gives the browser's end a temporary port. The browser writes the bytes into the connection and the server reads them in the same order. But the pipe doesn't mark where a message ends, so if the server just reads, it could get `5`, or `56`, or `5657` if a second answer follows. The two sides need a rule, such as "an answer ends at `\n`".
 </Think>
 
 ## Read alongside

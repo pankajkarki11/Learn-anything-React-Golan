@@ -26,20 +26,22 @@ A **request**: the server reads requests and writes responses. A request with ne
 
 ## The example for today
 
-The maths phone app will call your server like this:
+The maths React app will call your Go server like this:
 
-```kotlin
-interface MathsApi {
-    @GET("duels/{code}")
-    suspend fun duel(@Path("code") code: String): Duel
+```jsx
+// Read the duel
+const duelRes = await fetch(`/duels/${code}`);
+const duel = await duelRes.json();
 
-    @POST("duels/{code}/answers")
-    suspend fun answer(@Path("code") code: String, @Body body: AnswerBody): AnswerResult
-}
-data class AnswerBody(val answer: Int)
+// Submit an answer
+const answerRes = await fetch(`/duels/${code}/answers`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ answer: 56 }),
+});
 ```
 
-You know all of a request's bytes now, except three things these annotations decide: **`@GET` vs `@POST`**, the **status code** that comes back, and the **JSON** in `@Body`. One brick each.
+You know all of a request's bytes now, except three things this `fetch()` call decides: **`GET` vs `POST`**, the **status code** that comes back (`res.status`), and the **JSON** in `body`. One brick each.
 
 ## Brick 1 · Methods
 
@@ -50,7 +52,7 @@ The **method** is the first word of the request line. It tells the server what *
 | **`GET`** | "give me the current state of this". **Changes nothing** on the server. | no | `GET /duels/K7QM`: read the duel and its scores |
 | **`POST`** | "process this body": create something, or submit something | yes | `POST /duels`: create a duel. `POST /duels/K7QM/answers`: submit an answer |
 
-The standard calls `GET` **safe**: a client may send it any number of times without changing anything ([RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1)). Phones, browsers and proxies rely on that, for example to retry or cache a `GET`. So if reading a duel ever *changed* it, that would be a bug.
+The standard calls `GET` **safe**: a client may send it any number of times without changing anything ([RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1)). Browsers, proxies and HTTP clients rely on that, for example to retry or cache a `GET`. So if reading a duel ever *changed* it, that would be a bug.
 
 Method and target go together. On the server, the pair `POST /duels/K7QM/answers` picks which code runs (that's routing, lesson 9). A server that has the path but not that method answers **`405 Method Not Allowed`**.
 
@@ -75,17 +77,17 @@ The ones maths will use:
 | `400 Bad Request` | the body is malformed: `{"answer":"fifty-six"}` |
 | `404 Not Found` | no such duel: `POST /duels/ZZZZ/answers` |
 | `409 Conflict` | the request is fine, but the duel's **current state** forbids it: answering after the 60 seconds |
-| `500 Internal Server Error` | a bug in your code threw an exception |
+| `500 Internal Server Error` | a bug in your Go code caused an unexpected failure or panic |
 
-In Retrofit, `response.isSuccessful()` is exactly "the code is 2xx". Until now *you* branched on these codes. From now on, your server **chooses** them, and a wrong choice misleads every client. Return `500` for a bad answer, and the app shows "server error, try later" when the player just typed nonsense.
+In React's `fetch()`, `res.ok` is exactly "the code is 2xx". Until now on the frontend *you* branched on `res.ok` and `res.status`. From now on, your Go server **chooses** those codes, and a wrong choice misleads every client. Return `500` for a bad answer, and the React UI shows "server error, try later" when the player just typed nonsense.
 
 ## Brick 3 · JSON bodies
 
 A body is bytes. **`Content-Type`** is the header that says what those bytes are ([RFC 9110 §8.3](https://www.rfc-editor.org/rfc/rfc9110#section-8.3)). For JSON, it's `application/json`. Without it, the reader has to guess, and guesses wrong. You'll see that below.
 
-Retrofit's JSON converter (Moshi, Gson or kotlinx.serialization) does two things on each call: it turns `AnswerBody(56)` into the bytes `{"answer":56}`, and it adds `Content-Type: application/json`. On the server, Spring will do the reverse: read the header, then parse the bytes into a Kotlin data class.
+In React, `JSON.stringify({ answer: 56 })` turns the object into the bytes `{"answer":56}`, and you attach `Content-Type: application/json` in `headers`. On the Go server, `encoding/json` will do the reverse: parse those bytes into a Go struct.
 
-So the full request your app sends to submit an answer is:
+So the full request your React app sends to submit an answer is:
 
 ```text
 POST /duels/K7QM/answers HTTP/1.1
@@ -184,7 +186,7 @@ The **method** says what kind of action (`GET` reads and changes nothing; `POST`
 ## Check yourself
 
 <Quiz
-  question="The app wants to show duel K7QM's current scores. Which request fits?"
+  question="The React app wants to show duel K7QM's current scores. Which request fits?"
   options={[
     'GET, because it only reads state',
     'POST, because it sends a request',
@@ -196,7 +198,7 @@ Reading changes nothing, so it's `GET`. Every method "sends a request", and sens
 </Quiz>
 
 <Quiz
-  question={'The phone sends {"answer":"fifty-six"}. Which status should the server return?'}
+  question={'The browser sends {"answer":"fifty-six"}. Which status should the server return?'}
   options={[
     '500, the server could not parse',
     '409, the duel state forbids it',
@@ -233,7 +235,7 @@ Content-Length: 19\r\n
 `{"playerId":"p-42"}` is 19 bytes: `{` 1 + `"playerId"` 10 + `:` 1 + `"p-42"` 6 + `}` 1. Check it with `printf '{"playerId":"p-42"}' | wc -c`.
 </Think>
 
-<Think id="maths-l6-codes" prompt="Pick a status code for each, with a few words of why: (a) Sita joins K7QM, but it already has two players. (b) You read duel QQQQ, which never existed. (c) Your answer is checked and it's correct. (d) Your server code throws a NullPointerException while checking an answer." revealLabel="Check">
+<Think id="maths-l6-codes" prompt="Pick a status code for each, with a few words of why: (a) Sita joins K7QM, but it already has two players. (b) You read duel QQQQ, which never existed. (c) Your answer is checked and it's correct. (d) Your Go server code panics on a nil pointer while checking an answer." revealLabel="Check">
 (a) **`409`**: the request is valid, but the duel's state (full) forbids it. (b) **`404`**: no such duel. (c) **`200`**: it worked, with the result in the body. (d) **`500`**: the server's own bug, and the client did nothing wrong. (a) is the subtle one: `400` would claim the *request* was malformed, and it wasn't.
 </Think>
 
@@ -241,6 +243,6 @@ Content-Length: 19\r\n
 - 📖 **Primary:** [MDN: HTTP request methods](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods) (just `GET` and `POST`) and [MDN: HTTP response status codes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status) (skim the class headings and the six codes above). 15 min.
 - [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110): §9.3.1 (GET), §9.3.3 (POST), §15 (status codes), when you want the exact rule.
 
-🙋 Anything fuzzy? Ask me. Good ones: "what about PUT and DELETE?", "why not return 200 with an error inside the JSON?", "what's the charset=UTF-8 OkHttp adds?"
+🙋 Anything fuzzy? Ask me. Good ones: "what about PUT and DELETE?", "why not return 200 with an error inside the JSON?", "why do some clients send `Content-Type: application/json; charset=utf-8`?"
 
-**Next:** [Lesson 7](../0007-a-server-is-a-loop/): a server is a loop. You'll write one in Kotlin by hand, and it'll speak everything from lessons 3–6.
+**Next:** [Lesson 7](../0007-a-server-is-a-loop/): a server is a loop. You'll write one in Go by hand, and it'll speak everything from lessons 3–6.

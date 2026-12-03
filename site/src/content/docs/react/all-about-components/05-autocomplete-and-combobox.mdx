@@ -1,0 +1,840 @@
+---
+title: '5 · Autocomplete & Combobox'
+description: Build an async, accessible React Combobox backed by a Go search API — from naive filtering to debounced AbortController requests, WAI-ARIA keyboard navigation, and a headless useCombobox hook with LRU cache and multi-select chips.
+sidebar:
+  label: '5 · Autocomplete & Combobox'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · from .filter() to headless useCombobox">
+**Naive `.filter()`** → **Debounced Go API + `AbortController`** → **WAI-ARIA `aria-activedescendant` + keyboard nav** → **Headless `useCombobox`, `Map` LRU cache, multi-select chips & viewport flip**. Win: you'll eliminate search race conditions and build a Downshift-style combobox you can drive without touching a mouse.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-auto-recall-1" prompt="Why does firing a fetch() on every keystroke without cleanup often display results for an older query instead of the latest one?" revealLabel="Check">
+Network responses do not arrive in the exact order requests were sent. If typing `"go"` takes 500ms and typing `"gol"` takes 80ms, `"gol"` renders first and then `"go"` arrives 420ms later and overwrites the state with stale data. Cancelling or ignoring out-of-date requests in `useEffect` cleanup prevents this race condition.
+</Think>
+
+<Think id="comp-auto-recall-2" prompt="What happens if an autocomplete <input> closes its dropdown on onBlur before an option's onClick fires?" revealLabel="Check">
+Because `blur` fires when the mouse button goes *down* on an option (before `click` completes on mouse-up), the dropdown unmounts the option element mid-click and `onClick` never runs! Preventing default on `onMouseDown` (or detecting outside clicks via `pointerdown` instead of `onBlur`) keeps selection working reliably.
+</Think>
+
+---
+
+## Level 1 · Basic: Static `.filter()` dropdown
+
+When a dataset has 10 items, a quick autocomplete filters an in-memory array during render:
+
+```jsx
+import { useState } from 'react';
+
+const RECIPIENTS = [
+  { id: '1', name: 'Sita Sharma', handle: '@sita' },
+  { id: '2', name: 'Hari Thapa', handle: '@hari' },
+  { id: '3', name: 'Maya Gurung', handle: '@maya' },
+  { id: '4', name: 'Rabin KC', handle: '@rabin' },
+];
+
+export function NaiveAutocomplete({ onSelect }) {
+  const [query, setQuery] = useState('');
+  const [open, setOpen] = useState(false);
+
+  const matches = RECIPIENTS.filter((r) =>
+    r.name.toLowerCase().includes(query.toLowerCase()),
+  );
+
+  return (
+    <div style={{ position: 'relative', width: 280 }}>
+      <input
+        value={query}
+        placeholder="Search recipient..."
+        onFocus={() => setOpen(true)}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setOpen(true);
+        }}
+      />
+      {open && matches.length > 0 && (
+        <ul style={{ position: 'absolute', left: 0, right: 0, background: '#fff', border: '1px solid #ccc', listStyle: 'none', margin: 0, padding: 0 }}>
+          {matches.map((item) => (
+            <li
+              key={item.id}
+              onClick={() => {
+                setQuery(item.name);
+                setOpen(false);
+                onSelect(item);
+              }}
+              style={{ padding: '8px 10px', cursor: 'pointer' }}
+            >
+              {item.name} ({item.handle})
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+```
+
+Four real-world cracks appear immediately:
+1. **No server scale:** Real wallets have 500,000 users in Postgres, not a 4-item constant in `App.jsx`.
+2. **No async lifecycle:** There is no loading indicator, empty state (`"No matches found"`), error handling, or protection against out-of-order responses.
+3. **Zero keyboard support:** Pressing `ArrowDown`, `Enter`, or `Escape` does nothing—users are forced onto the mouse.
+4. **Stays open forever:** Clicking outside the input leaves the `<ul>` floating over the page because `open` only turns `false` when an item is clicked.
+
+---
+
+## Level 2 · Intermediate: Debounced Go API search, `AbortController`, and match highlighting
+
+First, let's look at the Go HTTP endpoint our React component talks to (`GET /api/users?q=...` using Go 1.24 `http.ServeMux`):
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+)
+
+type User struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Handle string `json:"handle"`
+}
+
+func handleSearchUsers(users []User) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("q")))
+		matches := make([]User, 0)
+		if q != "" {
+			for _, u := range users {
+				if strings.Contains(strings.ToLower(u.Name), q) ||
+					strings.Contains(strings.ToLower(u.Handle), q) {
+					matches = append(matches, u)
+					if len(matches) == 10 {
+						break
+					}
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(matches)
+	}
+}
+```
+
+On the React side, typing `"sita"` fires `s` → `si` → `sit` → `sita`. Without protection, that causes **four** Go queries and a classic race condition:
+
+```mermaid
+sequenceDiagram
+    participant U as User Input
+    participant R as React Effect
+    participant G as Go /api/users
+
+    U->>R: Types "si"
+    R->>G: fetch("?q=si", signal1)
+    Note over R: 120ms later user types "sita"
+    R--xG: signal1.abort() cancels stale request!
+    R->>G: fetch("?q=sita", signal2)
+    G-->>R: 200 OK [{ name: "Sita Sharma" }]
+```
+
+We combine three tools in Level 2:
+1. **Debounce (`setTimeout` + `clearTimeout`)** *or* **`useDeferredValue(query)`**: `setTimeout(..., 250)` stops us from hitting the Go API while the user is mid-word; `useDeferredValue(query)` keeps the `<input>` responsive at 60fps even when rendering/highlighting hundreds of rows.
+2. **`AbortController`:** Every `useEffect` run creates a fresh `const controller = new AbortController()`, passes `{ signal: controller.signal }` to `fetch`, and calls `controller.abort()` in cleanup—ignoring `err.name === 'AbortError'`.
+3. **Safe substring highlighting (`<HighlightMatch />`):** Split text using an escaped `RegExp` (never `dangerouslySetInnerHTML`, which opens an XSS hole!) and wrap matches in `<mark>`.
+
+```jsx
+import { useDeferredValue, useEffect, useState } from 'react';
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function HighlightMatch({ text, query }) {
+  const q = query.trim();
+  if (!q) return <>{text}</>;
+  const regex = new RegExp(`(${escapeRegExp(q)})`, 'ig');
+  const parts = text.split(regex);
+
+  return (
+    <>
+      {parts.map((part, i) =>
+        i % 2 === 1 ? <mark key={i}>{part}</mark> : <span key={i}>{part}</span>,
+      )}
+    </>
+  );
+}
+
+export function AsyncAutocomplete({ onSelect }) {
+  const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
+  const [items, setItems] = useState([]);
+  const [status, setStatus] = useState('idle'); // 'idle' | 'loading' | 'error'
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    const trimmed = deferredQuery.trim();
+    if (!trimmed) {
+      setItems([]);
+      setStatus('idle');
+      return;
+    }
+
+    const controller = new AbortController();
+    setStatus('loading');
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/users?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        setItems(data);
+        setStatus('idle');
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        setStatus('error');
+      }
+    }, 250);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [deferredQuery]);
+
+  return (
+    <div style={{ position: 'relative', width: 300 }}>
+      <input
+        value={query}
+        placeholder="Search recipient..."
+        onFocus={() => setOpen(true)}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setOpen(true);
+        }}
+      />
+      {open && query.trim() !== '' && (
+        <div style={{ position: 'absolute', left: 0, right: 0, background: '#fff', color: '#111', border: '1px solid #ccc' }}>
+          {status === 'loading' && <div style={{ padding: 10 }}>Searching…</div>}
+          {status === 'error' && <div style={{ padding: 10, color: '#b91c1c' }}>Failed to load results.</div>}
+          {status === 'idle' && items.length === 0 && <div style={{ padding: 10 }}>No matches found.</div>}
+          {status === 'idle' && items.length > 0 && (
+            <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+              {items.map((item) => (
+                <li
+                  key={item.id}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setQuery(item.name);
+                    setOpen(false);
+                    onSelect(item);
+                  }}
+                  style={{ padding: '8px 10px', cursor: 'pointer' }}
+                >
+                  <HighlightMatch text={item.name} query={query} />{' '}
+                  <small>({item.handle})</small>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+> 📖 **Primary source:** [React docs: `useDeferredValue`](https://react.dev/reference/react/useDeferredValue) and [MDN: `AbortController`](https://developer.mozilla.org/en-US/docs/Web/API/AbortController).
+
+---
+
+## Level 3 · Production: Full WAI-ARIA Combobox + keyboard & `pointerdown` outside click
+
+In a modal (Lesson 4), focus moves *into* the overlay. In a **Combobox**, DOM focus must **stay on the `<input>`** the entire time so the user can type `"si"`, press `ArrowDown` twice, type `"t"` to refine, and hit `Enter` seamlessly!
+
+How does a screen reader know which option the user highlighted if DOM focus never leaves `<input>`? Via **`aria-activedescendant`**:
+
+- `<input>` gets:
+  - `role="combobox"`
+  - `aria-autocomplete="list"`
+  - `aria-expanded={isOpen}`
+  - `aria-controls={listboxId}`
+  - `aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}`
+- `<ul>` gets `id={listboxId}` and `role="listbox"`.
+- Each `<li>` gets `id={optionId(index)}`, `role="option"`, and `aria-selected={index === activeIndex}`.
+
+<Stepper
+  caption="Trace aria-activedescendant without moving DOM focus off <input>"
+  steps={[
+    {
+      title: '1. User types "s" -> Go returns 3 options',
+      art: `DOM focus: <input role="combobox" aria-expanded="true" />\nactiveIndex: -1  -> aria-activedescendant: undefined`,
+      note: 'User can keep typing freely because focus remains inside the text input.',
+    },
+    {
+      title: '2. User presses ArrowDown',
+      art: `activeIndex: -1 -> 0\n<input aria-activedescendant="cb-1-opt-0" />\n<li id="cb-1-opt-0" role="option" aria-selected="true">Sita Sharma</li>`,
+      note: 'Screen readers announce "Sita Sharma, 1 of 3" even though DOM focus never left the input!',
+    },
+    {
+      title: '3. User presses Enter',
+      art: `e.preventDefault()  // avoid submitting enclosing <form>\nonSelect(items[0])  // commits Sita Sharma\nisOpen: true -> false`,
+      note: 'Escape closes the listbox without clearing or selecting, returning activeIndex to -1.',
+    },
+    {
+      title: '4. User taps/clicks outside the container',
+      art: `document pointerdown listener:\n  !containerRef.current.contains(e.target) -> setIsOpen(false)`,
+      note: 'pointerdown handles mouse, touch, and stylus uniformly before click completes.',
+    },
+  ]}
+/>
+
+Here is the complete Level 3 `AccessibleCombobox`:
+
+```jsx
+import { useEffect, useId, useRef, useState } from 'react';
+
+export function AccessibleCombobox({ items, query, onQueryChange, onSelect, loading }) {
+  const baseId = useId();
+  const listboxId = `${baseId}-listbox`;
+  const optionId = (index) => `${baseId}-opt-${index}`;
+
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const containerRef = useRef(null);
+  const optionRefs = useRef([]);
+
+  useEffect(() => {
+    setActiveIndex(-1);
+  }, [items]);
+
+  useEffect(() => {
+    if (activeIndex >= 0) {
+      optionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex]);
+
+  useEffect(() => {
+    function handlePointerDown(e) {
+      if (!containerRef.current?.contains(e.target)) {
+        setIsOpen(false);
+        setActiveIndex(-1);
+      }
+    }
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, []);
+
+  function commitOption(item) {
+    onSelect(item);
+    setIsOpen(false);
+    setActiveIndex(-1);
+  }
+
+  function handleKeyDown(e) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (!isOpen) {
+        setIsOpen(true);
+        setActiveIndex(items.length > 0 ? 0 : -1);
+      } else if (items.length > 0) {
+        setActiveIndex((prev) => (prev + 1) % items.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!isOpen) {
+        setIsOpen(true);
+        setActiveIndex(items.length > 0 ? items.length - 1 : -1);
+      } else if (items.length > 0) {
+        setActiveIndex((prev) => (prev <= 0 ? items.length - 1 : prev - 1));
+      }
+    } else if (e.key === 'Enter' && isOpen && activeIndex >= 0 && items[activeIndex]) {
+      e.preventDefault();
+      commitOption(items[activeIndex]);
+    } else if (e.key === 'Escape' && isOpen) {
+      e.preventDefault();
+      setIsOpen(false);
+      setActiveIndex(-1);
+    }
+  }
+
+  const showPopup = isOpen && (loading || query.trim() !== '');
+
+  return (
+    <div ref={containerRef} style={{ position: 'relative', width: 320 }}>
+      <input
+        type="text"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={showPopup}
+        aria-controls={listboxId}
+        aria-activedescendant={showPopup && activeIndex >= 0 ? optionId(activeIndex) : undefined}
+        value={query}
+        onFocus={() => setIsOpen(true)}
+        onChange={(e) => {
+          onQueryChange(e.target.value);
+          setIsOpen(true);
+        }}
+        onKeyDown={handleKeyDown}
+        placeholder="Search recipient..."
+        style={{ width: '100%', padding: '8px 10px', boxSizing: 'border-box' }}
+      />
+
+      {showPopup && (
+        <ul
+          id={listboxId}
+          role="listbox"
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            maxHeight: 220,
+            overflowY: 'auto',
+            background: '#fff',
+            color: '#111',
+            border: '1px solid #cbd5e1',
+            margin: '4px 0 0',
+            padding: 0,
+            listStyle: 'none',
+            zIndex: 50,
+          }}
+        >
+          {loading && <li style={{ padding: '8px 10px' }}>Searching…</li>}
+          {!loading && items.length === 0 && (
+            <li style={{ padding: '8px 10px', color: '#64748b' }}>No results</li>
+          )}
+          {!loading &&
+            items.map((item, index) => {
+              const selected = index === activeIndex;
+              return (
+                <li
+                  key={item.id}
+                  id={optionId(index)}
+                  ref={(el) => {
+                    optionRefs.current[index] = el;
+                  }}
+                  role="option"
+                  aria-selected={selected}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => commitOption(item)}
+                  style={{
+                    padding: '8px 10px',
+                    cursor: 'pointer',
+                    background: selected ? '#e0f2fe' : 'transparent',
+                  }}
+                >
+                  {item.name}
+                </li>
+              );
+            })}
+        </ul>
+      )}
+    </div>
+  );
+}
+```
+
+> 📖 **Primary source:** [WAI-ARIA APG: Combobox Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/) and [MDN: `aria-activedescendant`](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Attributes/aria-activedescendant).
+
+---
+
+## Level 4 · Expert / Staff: Headless `useCombobox`, `Map` LRU cache, multi-select chips, and viewport flip
+
+Design-system teams separate **state + accessibility wiring** from **DOM markup** using a **headless hook** (like Downshift or React Aria). Instead of rendering fixed JSX, `useCombobox` returns **prop getters** (`getInputProps`, `getListboxProps`, `getOptionProps`) that compose your event handlers cleanly with ours.
+
+We pair that hook with three staff-level upgrades:
+1. **`Map`-backed LRU query cache:** JavaScript `Map` preserves insertion order. On a cache hit, `delete` + `set` moves the query to the most-recent slot; when `cache.size >= maxEntries`, `cache.keys().next().value` evicts the oldest entry in `O(1)` time. Backspacing `"sita"` → `"sit"` serves instantaneously without hitting your Go server!
+2. **Multi-select tags/chips with `Backspace` removal:** When `query === ''` and the user presses `Backspace`, pop the last selected chip—plus give each chip a dedicated remove `<button>` with `aria-label`.
+3. **Viewport flip positioning:** Before opening, compare `inputRect.bottom` against `window.innerHeight`. If fewer than `220px` remain below and more room exists above, set `placement = 'top'` so the listbox flips upward instead of getting cut off by the bottom of the screen.
+
+```jsx
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+
+// O(1) Least-Recently-Used cache backed by Map insertion order
+export class QueryLRUCache {
+  constructor(maxEntries = 30) {
+    this.maxEntries = maxEntries;
+    this.map = new Map();
+  }
+
+  get(key) {
+    if (!this.map.has(key)) return undefined;
+    const value = this.map.get(key);
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
+  set(key, value) {
+    if (this.map.has(key)) this.map.delete(key);
+    else if (this.map.size >= this.maxEntries) {
+      const oldestKey = this.map.keys().next().value;
+      this.map.delete(oldestKey);
+    }
+    this.map.set(key, value);
+  }
+}
+
+const callAll = (...fns) => (...args) => fns.forEach((fn) => fn?.(...args));
+
+export function useCombobox({
+  items,
+  query,
+  onQueryChange,
+  onSelect,
+  onBackspaceEmpty,
+}) {
+  const baseId = useId();
+  const listboxId = `${baseId}-listbox`;
+  const optionId = (i) => `${baseId}-opt-${i}`;
+
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const [placement, setPlacement] = useState('bottom');
+
+  const containerRef = useRef(null);
+  const inputRef = useRef(null);
+
+  const updatePlacement = useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    setPlacement(spaceBelow < 220 && spaceAbove > spaceBelow ? 'top' : 'bottom');
+  }, []);
+
+  useEffect(() => {
+    setActiveIndex(-1);
+  }, [items]);
+
+  useEffect(() => {
+    function onPointerDown(e) {
+      if (!containerRef.current?.contains(e.target)) {
+        setIsOpen(false);
+        setActiveIndex(-1);
+      }
+    }
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, []);
+
+  const openMenu = () => {
+    updatePlacement();
+    setIsOpen(true);
+  };
+
+  const getInputProps = (userProps = {}) => ({
+    ...userProps,
+    ref: inputRef,
+    type: 'text',
+    role: 'combobox',
+    'aria-autocomplete': 'list',
+    'aria-expanded': isOpen,
+    'aria-controls': listboxId,
+    'aria-activedescendant': isOpen && activeIndex >= 0 ? optionId(activeIndex) : undefined,
+    value: query,
+    onFocus: callAll(userProps.onFocus, openMenu),
+    onChange: callAll(userProps.onChange, (e) => {
+      onQueryChange(e.target.value);
+      openMenu();
+    }),
+    onKeyDown: callAll(userProps.onKeyDown, (e) => {
+      if (e.key === 'Backspace' && query === '') {
+        onBackspaceEmpty?.();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (!isOpen) {
+          openMenu();
+          setActiveIndex(items.length ? 0 : -1);
+        } else if (items.length) {
+          setActiveIndex((i) => (i + 1) % items.length);
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!isOpen) {
+          openMenu();
+          setActiveIndex(items.length ? items.length - 1 : -1);
+        } else if (items.length) {
+          setActiveIndex((i) => (i <= 0 ? items.length - 1 : i - 1));
+        }
+      } else if (e.key === 'Enter' && isOpen && activeIndex >= 0 && items[activeIndex]) {
+        e.preventDefault();
+        onSelect(items[activeIndex]);
+        setActiveIndex(-1);
+      } else if (e.key === 'Escape' && isOpen) {
+        e.preventDefault();
+        setIsOpen(false);
+        setActiveIndex(-1);
+      }
+    }),
+  });
+
+  const getListboxProps = (userProps = {}) => ({
+    ...userProps,
+    id: listboxId,
+    role: 'listbox',
+    style: {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      ...(placement === 'top'
+        ? { bottom: '100%', marginBottom: 4 }
+        : { top: '100%', marginTop: 4 }),
+      maxHeight: 200,
+      overflowY: 'auto',
+      background: '#fff',
+      color: '#111',
+      border: '1px solid #cbd5e1',
+      borderRadius: 8,
+      listStyle: 'none',
+      padding: 0,
+      margin: 0,
+      zIndex: 50,
+      ...userProps.style,
+    },
+  });
+
+  const getOptionProps = ({ item, index, ...userProps }) => ({
+    ...userProps,
+    id: optionId(index),
+    role: 'option',
+    'aria-selected': index === activeIndex,
+    onMouseEnter: callAll(userProps.onMouseEnter, () => setActiveIndex(index)),
+    onMouseDown: callAll(userProps.onMouseDown, (e) => e.preventDefault()),
+    onClick: callAll(userProps.onClick, () => {
+      onSelect(item);
+      setActiveIndex(-1);
+      inputRef.current?.focus();
+    }),
+  });
+
+  return {
+    containerRef,
+    isOpen,
+    setIsOpen,
+    activeIndex,
+    placement,
+    getInputProps,
+    getListboxProps,
+    getOptionProps,
+  };
+}
+```
+
+Now look how cleanly a **Multi-Select Tag Combobox with LRU caching** composes `useCombobox`:
+
+```jsx
+import { useEffect, useRef, useState } from 'react';
+import { QueryLRUCache, useCombobox } from './useCombobox';
+
+export function MultiTagCombobox() {
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState([]);
+  const [results, setResults] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const cacheRef = useRef(new QueryLRUCache(30));
+
+  useEffect(() => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) {
+      setResults([]);
+      setLoading(false);
+      return;
+    }
+
+    const cached = cacheRef.current.get(trimmed);
+    if (cached) {
+      setResults(cached);
+      setLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoading(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/users?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+        const data = await res.json();
+        cacheRef.current.set(trimmed, data);
+        setResults(data);
+        setLoading(false);
+      } catch (err) {
+        if (err.name !== 'AbortError') setLoading(false);
+      }
+    }, 200);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query]);
+
+  const available = results.filter(
+    (item) => !selected.some((s) => s.id === item.id),
+  );
+
+  const {
+    containerRef,
+    isOpen,
+    activeIndex,
+    getInputProps,
+    getListboxProps,
+    getOptionProps,
+  } = useCombobox({
+    items: available,
+    query,
+    onQueryChange: setQuery,
+    onSelect: (item) => {
+      setSelected((prev) => [...prev, item]);
+      setQuery('');
+    },
+    onBackspaceEmpty: () => {
+      setSelected((prev) => prev.slice(0, -1));
+    },
+  });
+
+  return (
+    <div ref={containerRef} style={{ position: 'relative', width: 360 }}>
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          gap: 6,
+          padding: 6,
+          border: '1px solid #94a3b8',
+          borderRadius: 8,
+        }}
+      >
+        {selected.map((tag) => (
+          <span
+            key={tag.id}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: '#e2e8f0', padding: '2px 8px', borderRadius: 999 }}
+          >
+            {tag.name}
+            <button
+              type="button"
+              aria-label={`Remove ${tag.name}`}
+              onClick={() => setSelected((prev) => prev.filter((x) => x.id !== tag.id))}
+              style={{ border: 'none', background: 'none', cursor: 'pointer' }}
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        <input
+          {...getInputProps({ placeholder: 'Add recipients...' })}
+          style={{ border: 'none', outline: 'none', flex: 1, minWidth: 120 }}
+        />
+      </div>
+
+      {isOpen && query.trim() !== '' && (
+        <ul {...getListboxProps()}>
+          {loading && <li style={{ padding: 8 }}>Searching…</li>}
+          {!loading && available.length === 0 && <li style={{ padding: 8 }}>No matches</li>}
+          {!loading &&
+            available.map((item, index) => (
+              <li
+                key={item.id}
+                {...getOptionProps({
+                  item,
+                  index,
+                  style: {
+                    padding: '8px 10px',
+                    cursor: 'pointer',
+                    background: index === activeIndex ? '#e0f2fe' : 'transparent',
+                  },
+                })}
+              >
+                {item.name} ({item.handle})
+              </li>
+            ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+```
+
+---
+
+## Hands-on: wire `MultiTagCombobox` to a Go search endpoint
+
+<Steps>
+
+1. **Add `GET /api/users` to your Go server** using `handleSearchUsers` above (or return mock JSON rows if testing standalone) and ensure Vite proxies `/api` to `:8080`.
+
+2. **Create `src/hooks/useCombobox.js` and `src/components/MultiTagCombobox.jsx`** with the Level 4 code.
+
+3. **Test race conditions & cache hits in DevTools Network tab:** Type `"sita"` quickly—observe only one request fires (and any earlier in-flight request is aborted). Backspace to `"si"` and re-type `"sita"`—verify `QueryLRUCache` serves `"sita"` with **zero** new network requests!
+
+4. **Test keyboard-only multi-select:** Arrow through options with `ArrowDown`/`ArrowUp`, hit `Enter` to add two chips, then press `Backspace` with an empty input to pop the last chip.
+
+</Steps>
+
+<Think id="comp-auto-hands-on" prompt="Predict before testing: why does getOptionProps attach onMouseDown={(e) => e.preventDefault()} in addition to onClick?" revealLabel="Check">
+If the user clicks an option with their mouse, the browser normally blurs `<input>` on `mousedown` before `click` fires. Calling `e.preventDefault()` inside `onMouseDown` stops the `<input>` from losing focus so `click` fires reliably, the chip is added, and the user can immediately keep typing the next search query!
+</Think>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="In an async React autocomplete, why should you use AbortController inside useEffect cleanup even if you already debounce with setTimeout?"
+  options={[
+    'Debouncing prevents requests during typing, whereas AbortController cancels an already-sent slow HTTP request if the user types again before it finishes',
+    'fetch() throws a syntax error without an AbortSignal',
+    'AbortController automatically caches JSON responses in localStorage',
+  ]}
+  answer={0}
+>
+Debouncing only delays *sending* the request. Once Request A is in flight over a slow network, typing again schedules Request B; `controller.abort()` ensures slow Request A cannot resolve later and overwrite Request B's fresher results.
+</Quiz>
+
+<Quiz
+  question="In the WAI-ARIA Combobox pattern, why do we use aria-activedescendant on <input> instead of calling optionEl.focus() on ArrowDown?"
+  options={[
+    'Browser <li> elements cannot receive focus even with tabIndex',
+    'Keeping DOM focus on <input> lets the user keep typing or backspacing while screen readers still announce the highlighted option',
+    'aria-activedescendant automatically scrolls the page to the top',
+  ]}
+  answer={1}
+>
+If `ArrowDown` moved real DOM focus onto an `<li>`, typing another letter would no longer edit the search box. `aria-activedescendant` keeps focus on `<input>` while informing assistive technology which option is virtually selected.
+</Quiz>
+
+<Quiz
+  question="In QueryLRUCache backed by a JavaScript Map, why does get(key) call map.delete(key) followed by map.set(key, value)?"
+  options={[
+    'JavaScript Map refuses to return values without deleting them first',
+    'To refresh that key to the end (most-recently-used position) of the Map so cache.keys().next().value always points to the least-recently-used key',
+    'To convert the key from a string into a symbol',
+  ]}
+  answer={1}
+>
+`Map` iterates keys in insertion order. Moving accessed entries to the tail keeps the oldest, least-recently-used entry at the head (`keys().next().value`) for `O(1)` eviction.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="comp-auto-teachback" prompt="In 3–4 sentences, explain how an async Combobox coordinates debouncing, AbortController, and aria-activedescendant so fast typists and screen-reader users both get an accurate experience." revealLabel="Compare with a model answer">
+*Model answer:* Debouncing waits until the user pauses briefly before calling the Go search endpoint, while `AbortController` in `useEffect` cleanup cancels any earlier in-flight `fetch` so slow stale responses never overwrite newer results. On the accessibility side, DOM focus stays on `<input role="combobox">` so typing never breaks, while `ArrowUp`/`ArrowDown` update `activeIndex` and point `aria-activedescendant` to the active `role="option"` ID. An `O(1)` `Map` LRU cache avoids re-fetching repeated queries when the user backspaces.
+</Think>

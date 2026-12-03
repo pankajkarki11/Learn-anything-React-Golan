@@ -1,0 +1,576 @@
+---
+title: '1 · Button'
+description: Master the React Button across 4 engineering levels — from the HTML type="button" trap and variant maps to React 19 ref forwarding, double-click protection, and Radix-style asChild Slot composition.
+sidebar:
+  label: '1 · Button'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Component 1 of 10 · 4 levels · ≈30 min">
+**Level 1:** the `type="button"` form trap → **Level 2:** variant/size lookup maps & `{...rest}` forwarding → **Level 3:** `IconButton`, `aria-busy`, React 19 `ref`, double-click guard, `:focus-visible` → **Level 4:** polymorphic `as`, Radix `asChild` `<Slot>`, CSS design tokens & unified press/keyboard activation.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-btn-recall-1" prompt="In React, when you attach an onClick handler to a button, why shouldn't you write onClick={handleAnswer()} with parentheses?" revealLabel="Check">
+Writing `handleAnswer()` calls the function immediately during render and passes its return value (`undefined`) to `onClick`. Passing `onClick={handleAnswer}` (or `() => handleAnswer(56)`) hands React a function to invoke later when the user clicks.
+</Think>
+
+<Think id="comp-btn-recall-2" prompt="Why does React encourage passing JSX between tags (like <Button>Submit</Button>) via props.children instead of a prop named label='Submit'?" revealLabel="Check">
+`children` lets callers pass plain text, icons, badges, or formatted spans inside `<Button>...</Button>` naturally just like HTML elements, keeping the component composable.
+</Think>
+
+## Level 1 · Basic (and the classic `<form>` trap)
+
+At Level 1, a developer writes a button straight in JSX:
+
+```jsx
+// ❌ Level 1: Naive button — subtle bug waiting to happen
+function QuestionCard({ question, onSubmitAnswer, onClear }) {
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmitAnswer();
+      }}
+    >
+      <p>{question.text} = ?</p>
+      <input name="answer" />
+
+      {/* Bug! Missing type="button" — clicking "Clear" SUBMITS the form! */}
+      <button onClick={onClear}>Clear</button>
+      <button>Submit Answer</button>
+    </form>
+  );
+}
+```
+
+Why does clicking **Clear** fire `onSubmit` and send an empty answer to `POST /api/duels/{id}/answer` on your Go server?
+
+Because according to the HTML specification, the default `type` of `<button>` inside a `<form>` is **`"submit"`**, not `"button"`! Only an explicit `type="button"` prevents form submission.
+
+And don't reach for `<div onClick={onClear}>Clear</div>` as a workaround — a `<div>` is not focusable via `Tab`, ignores `Enter` and `Space`, isn't announced as a button by screen readers, and ignores `disabled`. Always use `<button type="button">`.
+
+## Level 2 · Intermediate (variants, icons, `{...rest}`, `className`)
+
+Once your app grows past one screen, copy-pasting inline styles (`background: '#2563eb'`, `padding: '8px 16px'`) everywhere creates visual drift. And writing `if (variant === 'primary') ... else if (variant === 'danger') ...` gets noisy fast.
+
+Instead, design systems use **lookup maps** for `variant` and `size`, default `type = 'button'`, support `loading` / `disabled`, optional `leftIcon` / `rightIcon` slots, and **forward remaining HTML attributes** (`{...rest}`) while merging caller `className`s cleanly:
+
+```jsx
+// components/ui/Button.jsx — Level 2
+const VARIANT_CLASSES = {
+  primary: 'btn-primary',
+  secondary: 'btn-secondary',
+  ghost: 'btn-ghost',
+  danger: 'btn-danger',
+};
+
+const SIZE_CLASSES = {
+  sm: 'btn-sm',
+  md: 'btn-md',
+  lg: 'btn-lg',
+};
+
+export function Button({
+  type = 'button', // Safe default: never accidentally submits forms
+  variant = 'primary',
+  size = 'md',
+  loading = false,
+  disabled = false,
+  leftIcon = null,
+  rightIcon = null,
+  className = '',
+  children,
+  ...rest
+}) {
+  const isDisabled = disabled || loading;
+
+  const classes = [
+    'btn',
+    VARIANT_CLASSES[variant] ?? VARIANT_CLASSES.primary,
+    SIZE_CLASSES[size] ?? SIZE_CLASSES.md,
+    loading ? 'btn-loading' : '',
+    className,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <button
+      type={type}
+      disabled={isDisabled}
+      className={classes}
+      {...rest}
+    >
+      {loading && <span className="btn-spinner" aria-hidden="true" />}
+      {!loading && leftIcon && <span className="btn-icon">{leftIcon}</span>}
+      <span className="btn-label">{children}</span>
+      {!loading && rightIcon && <span className="btn-icon">{rightIcon}</span>}
+    </button>
+  );
+}
+```
+
+Notice two crucial details:
+1. **`type = 'button'` is the default.** Inside a `<form>`, your submit button explicitly passes `type="submit"`, while every other button (`Clear`, `Hint`, `Cancel`) is safe by default.
+2. **`{...rest}` comes after internal defaults or explicitly merges `className`.** Notice we destructure `className` *before* `{...rest}`; if we didn't, `className={classes}` would be overwritten by `{...rest}`!
+
+## Level 3 · Production (`IconButton`, `aria-busy`, React 19 `ref`, double-click guard, `:focus-visible`)
+
+Level 2 breaks under four real-world pressures:
+1. **Icon-only buttons have no accessible name.** `<Button><TrashIcon /></Button>` tells a screen reader `"button"` — zero clue what it does!
+2. **Focus disappears on `disabled` during loading.** When you disable a button while waiting on Go (`POST /api/duels/{id}/answer`), browsers yank keyboard focus back to `<body>`. Worse, double-clicking before state updates can fire two duplicate `POST` requests!
+3. **Callers need a DOM `ref`** (e.g., to restore focus to a trigger button after a dialog closes). In React 19, `ref` is passed as a **normal prop** — no `React.forwardRef` wrapper required!
+4. **Mouse users hate ugly focus outlines, keyboard users need them.** `:focus-visible` shows a crisp ring *only* for keyboard navigation (`Tab`), never on mouse clicks.
+
+Let's build the Production `Button` + `IconButton` + CSS:
+
+```css
+/* components/ui/Button.css */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  font: inherit;
+  font-weight: 600;
+  border-radius: 0.5rem;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 120ms ease, transform 80ms ease;
+}
+
+.btn:active:not(:disabled):not([aria-disabled='true']) {
+  transform: scale(0.98);
+}
+
+/* Remove default ring for mouse clicks, keep crisp ring for keyboard Tab */
+.btn:focus {
+  outline: none;
+}
+.btn:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.btn:disabled,
+.btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-icon-only {
+  padding: 0.5rem;
+  aspect-ratio: 1 / 1;
+}
+```
+
+Now look at the React 19 `Button` with **in-flight double-click protection** (both synchronous ref lock for async `onClick` promises and `aria-busy` / `aria-disabled` awareness):
+
+```jsx
+// components/ui/Button.jsx — Level 3 (Production)
+import { useRef, useState } from 'react';
+import './Button.css';
+
+const VARIANT_CLASSES = {
+  primary: 'btn-primary',
+  secondary: 'btn-secondary',
+  ghost: 'btn-ghost',
+  danger: 'btn-danger',
+};
+
+const SIZE_CLASSES = {
+  sm: 'btn-sm',
+  md: 'btn-md',
+  lg: 'btn-lg',
+};
+
+export function Button({
+  ref, // React 19: ref is a regular prop!
+  type = 'button',
+  variant = 'primary',
+  size = 'md',
+  loading = false,
+  disabled = false,
+  leftIcon = null,
+  rightIcon = null,
+  className = '',
+  onClick,
+  children,
+  ...rest
+}) {
+  // Synchronous guard blocks rapid double-clicks before React re-renders
+  const pendingRef = useRef(false);
+  const [autoLoading, setAutoLoading] = useState(false);
+
+  const isLoading = loading || autoLoading;
+  const isInactive = disabled || isLoading;
+
+  async function handleClick(event) {
+    if (isInactive || pendingRef.current) {
+      event.preventDefault();
+      return;
+    }
+    if (!onClick) return;
+
+    const result = onClick(event);
+    // If caller returned a Promise (e.g. fetch to Go), lock until it settles
+    if (result && typeof result.then === 'function') {
+      pendingRef.current = true;
+      setAutoLoading(true);
+      try {
+        await result;
+      } finally {
+        pendingRef.current = false;
+        setAutoLoading(false);
+      }
+    }
+  }
+
+  const classes = [
+    'btn',
+    VARIANT_CLASSES[variant] ?? VARIANT_CLASSES.primary,
+    SIZE_CLASSES[size] ?? SIZE_CLASSES.md,
+    className,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <button
+      ref={ref}
+      type={type}
+      // Keep button focusable while loading via aria-disabled when busy,
+      // or hard-disable when explicitly disabled by caller.
+      disabled={disabled}
+      aria-disabled={isInactive || undefined}
+      aria-busy={isLoading || undefined}
+      onClick={handleClick}
+      className={classes}
+      {...rest}
+    >
+      {isLoading && <span className="btn-spinner" aria-hidden="true" />}
+      {!isLoading && leftIcon && <span aria-hidden="true">{leftIcon}</span>}
+      <span>{children}</span>
+      {!isLoading && rightIcon && <span aria-hidden="true">{rightIcon}</span>}
+    </button>
+  );
+}
+
+// Dedicated IconButton enforces an accessible name!
+export function IconButton({ 'aria-label': ariaLabel, icon, ...rest }) {
+  if (!ariaLabel && import.meta.env.DEV) {
+    console.warn('IconButton requires an `aria-label` for screen-reader users.');
+  }
+
+  return (
+    <Button aria-label={ariaLabel} className="btn-icon-only" {...rest}>
+      <span aria-hidden="true">{icon}</span>
+    </Button>
+  );
+}
+```
+
+Look closely at why `pendingRef` + `disabled={disabled}` + `aria-disabled` is so smart:
+- If a user double-clicks **Submit Answer** in 50ms, the *first* click sets `pendingRef.current = true` **synchronously** before React even schedules a re-render — the second click is dropped cleanly!
+- Screen readers announce `"Submit Answer, busy"` via `aria-busy="true"`, and keyboard focus isn't yanked away mid-flight.
+- `IconButton` warns in dev if someone forgets `aria-label`, and wraps `icon` in `aria-hidden="true"` so screen readers read `"Delete duel"` instead of `"trash svg button"`.
+
+## Level 4 · Expert / Staff (`as` prop, Radix `asChild` `<Slot>`, CSS tokens, unified activation)
+
+At Staff / design-system level (Radix UI, Adobe React Aria, Meta StyleX), you hit a classic dilemma:
+
+> *"We want a link `<a href="/duels/42">Join Duel</a>` to **look** identical to our primary `<Button>`, while keeping native browser link behavior (Ctrl+Click to open in a new tab, hover URL preview, SEO)!"*
+
+Never wrap `<a href="...">` around `<button>` (invalid HTML!) and never fake navigation with `onClick={() => navigate(...)}` on a `<button>`. Instead, libraries solve this in two ways:
+
+1. **Polymorphic `as` prop:** `<Button as="a" href="/duels/42">Join Duel</Button>`. Simple, though TypeScript prop inference can get tricky.
+2. **Radix UI's `asChild` + `<Slot>` pattern:** `<Button asChild><a href="/duels/42">Join Duel</a></Button>`. Here `Button` doesn't render `<button>` at all — it clones its single child (`<a>`) and **merges** its `className`, `style`, `ref`, and event handlers (`onClick`, `onKeyDown`) onto that child!
+
+<Stepper
+  caption="How Radix-style <Slot> merges Button props onto a child <a> element"
+  steps={[
+    {
+      title: '1. Caller passes asChild with a single JSX child',
+      art: `<Button asChild variant="primary" onClick={trackClick}>\n  <a href="/duels/42" className="underline" onClick={logLink}>Join Duel</a>\n</Button>`,
+      note: 'Button sees asChild=true, so it delegates rendering to <Slot>.',
+    },
+    {
+      title: '2. <Slot> validates the single React element child',
+      art: `isValidElement(children) -> true (type: 'a')\nchild.props = { href: '/duels/42', className: 'underline', onClick: logLink }`,
+      note: 'If children is not a single valid element, Slot throws/warns in dev.',
+    },
+    {
+      title: '3. <Slot> merges className, style, and composes onClick',
+      art: `mergedClassName = "btn btn-primary underline"\nmergedOnClick = (e) => { childProps.onClick?.(e); slotProps.onClick?.(e); }`,
+      note: 'Neither className nor event handler overwrites the other!',
+    },
+    {
+      title: '4. Final DOM output: native <a> with Button styles & tracking',
+      art: `<a href="/duels/42" class="btn btn-primary underline">\n  Join Duel\n</a>`,
+      note: 'Ctrl+Click, right-click "Open in new tab", and focus-visible all work natively.',
+    },
+  ]}
+/>
+
+Here is the complete Level 4 implementation with **CSS design tokens**, **polymorphic `as`**, **Radix-style `<Slot>`**, and **unified Enter/Space keyboard activation** if someone passes a non-native interactive element (like `as="span" role="button"`):
+
+```css
+/* components/ui/tokens.css — Design Tokens */
+:root {
+  --color-accent: #2563eb;
+  --color-accent-hover: #1d4ed8;
+  --color-danger: #dc2626;
+  --color-surface: #ffffff;
+  --color-text: #0f172a;
+  --radius-md: 0.5rem;
+  --focus-ring: 0 0 0 2px #ffffff, 0 0 0 4px var(--color-accent);
+}
+
+.btn {
+  --btn-bg: var(--color-accent);
+  --btn-fg: #ffffff;
+  --btn-border: transparent;
+  background-color: var(--btn-bg);
+  color: var(--btn-fg);
+  border: 1px solid var(--btn-border);
+  border-radius: var(--radius-md);
+  text-decoration: none;
+}
+
+.btn-primary:hover:not([aria-disabled='true']) {
+  --btn-bg: var(--color-accent-hover);
+}
+.btn-secondary {
+  --btn-bg: var(--color-surface);
+  --btn-fg: var(--color-text);
+  --btn-border: #cbd5e1;
+}
+.btn-danger {
+  --btn-bg: var(--color-danger);
+}
+.btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+```
+
+```jsx
+// components/ui/Slot.jsx — Radix-style Slot utility
+import { Children, cloneElement, isValidElement } from 'react';
+
+function mergeProps(slotProps, childProps) {
+  const merged = { ...slotProps, ...childProps };
+
+  for (const propName of Object.keys(childProps)) {
+    const slotVal = slotProps[propName];
+    const childVal = childProps[propName];
+
+    // Compose event handlers (onClick, onKeyDown, etc.)
+    if (/^on[A-Z]/.test(propName) && typeof slotVal === 'function' && typeof childVal === 'function') {
+      merged[propName] = (...args) => {
+        childVal(...args);
+        slotVal(...args);
+      };
+    } else if (propName === 'style') {
+      merged.style = { ...slotVal, ...childVal };
+    } else if (propName === 'className') {
+      merged.className = [slotVal, childVal].filter(Boolean).join(' ');
+    }
+  }
+
+  return merged;
+}
+
+export function Slot({ children, ...slotProps }) {
+  const child = Children.only(children);
+  if (!isValidElement(child)) {
+    throw new Error('<Slot> expects a single valid React element child.');
+  }
+  return cloneElement(child, mergeProps(slotProps, child.props));
+}
+```
+
+Now combine `as`, `asChild` (`Slot`), unified Enter/Space activation for non-`<button>` elements, and our Level 3 double-click guard:
+
+```jsx
+// components/ui/Button.jsx — Level 4 (Staff / Design System)
+import { useRef, useState } from 'react';
+import { Slot } from './Slot';
+
+const VARIANT_CLASSES = {
+  primary: 'btn-primary',
+  secondary: 'btn-secondary',
+  ghost: 'btn-ghost',
+  danger: 'btn-danger',
+};
+
+const SIZE_CLASSES = { sm: 'btn-sm', md: 'btn-md', lg: 'btn-lg' };
+
+export function Button({
+  ref,
+  as = 'button',
+  asChild = false,
+  type = 'button',
+  variant = 'primary',
+  size = 'md',
+  loading = false,
+  disabled = false,
+  className = '',
+  onClick,
+  onKeyDown,
+  children,
+  ...rest
+}) {
+  const pendingRef = useRef(false);
+  const [autoLoading, setAutoLoading] = useState(false);
+
+  const isLoading = loading || autoLoading;
+  const isInactive = disabled || isLoading;
+  const Component = asChild ? Slot : as;
+  const isNativeButton = !asChild && as === 'button';
+
+  async function triggerClick(event) {
+    if (isInactive || pendingRef.current) {
+      event.preventDefault();
+      return;
+    }
+    if (!onClick) return;
+    const res = onClick(event);
+    if (res && typeof res.then === 'function') {
+      pendingRef.current = true;
+      setAutoLoading(true);
+      try {
+        await res;
+      } finally {
+        pendingRef.current = false;
+        setAutoLoading(false);
+      }
+    }
+  }
+
+  // Unified keyboard activation when rendering non-native button elements
+  function handleKeyDown(event) {
+    onKeyDown?.(event);
+    if (event.defaultPrevented || isNativeButton || as === 'a') return;
+    if (event.key === ' ' || event.key === 'Enter') {
+      event.preventDefault();
+      triggerClick(event);
+    }
+  }
+
+  const classes = [
+    'btn',
+    VARIANT_CLASSES[variant] ?? VARIANT_CLASSES.primary,
+    SIZE_CLASSES[size] ?? SIZE_CLASSES.md,
+    className,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  return (
+    <Component
+      ref={ref}
+      {...(isNativeButton ? { type, disabled } : {})}
+      {...(!isNativeButton && !asChild ? { role: 'button', tabIndex: isInactive ? -1 : 0 } : {})}
+      aria-disabled={isInactive || undefined}
+      aria-busy={isLoading || undefined}
+      onClick={triggerClick}
+      onKeyDown={handleKeyDown}
+      className={classes}
+      {...rest}
+    >
+      {children}
+    </Component>
+  );
+}
+```
+
+Look how clean caller code becomes:
+
+```jsx
+// 1. Safe non-submitting button inside a form
+<Button variant="secondary" onClick={handleClear}>Clear</Button>
+
+// 2. Async Go submission with automatic double-click guard + spinner
+<Button type="submit" onClick={() => submitAnswerToGo(answer)}>Submit</Button>
+
+// 3. Link that looks like a primary Button while preserving native <a> semantics
+<Button asChild variant="primary">
+  <a href="/duels/42">Enter Duel Room</a>
+</Button>
+```
+
+## Hands-on: build & test `Button` + `Slot`
+
+<Steps>
+
+1. **Create `src/components/ui/Slot.jsx` and `src/components/ui/Button.jsx`** using the Level 4 code above (plus `IconButton` from Level 3).
+
+2. **Test the `<form>` trap & double-click guard** in your Maths Duel `QuestionCard`:
+   - Put a `<Button variant="secondary" onClick={handleClear}>Clear</Button>` and `<Button type="submit" onClick={handleSubmitAsync}>Submit</Button>` inside your `<form>`.
+   - Make `handleSubmitAsync` await a `setTimeout` promise of `800ms` (simulating a slow Go server) and click **Submit** 4 times rapidly.
+
+3. **Test `asChild` link composition** by rendering `<Button asChild variant="primary"><a href="#lobby">Back to Lobby</a></Button>` and inspecting the DOM in DevTools.
+
+</Steps>
+
+<Think id="comp-btn-hands-on" prompt="Before inspecting DevTools: in step 3 above, what tag name appears in the Elements panel — <button> or <a> — and what happens when you right-click it?" revealLabel="Reveal">
+Only `<a>` appears in the DOM (no wrapper `<button>`!). Right-clicking shows native browser link options like "Open link in new tab" and "Copy link address", while still inheriting `.btn.btn-primary` styling.
+</Think>
+
+## Check yourself
+
+<Quiz
+  question="What is the default HTML type of <button> when placed inside a <form> element?"
+  options={[
+    'button',
+    'submit',
+    'reset',
+  ]}
+  answer={1}
+>
+By the HTML specification, a `<button>` inside a `<form>` defaults to `type="submit"`. Always default your reusable `Button` component to `type = 'button'` so secondary actions never submit forms by accident.
+</Quiz>
+
+<Quiz
+  question="Why does a Production Button use a synchronous ref (pendingRef.current) in addition to disabled/loading state for async onClick handlers?"
+  options={[
+    'Because React state updates are asynchronous, so two clicks 20ms apart can both run before the first re-render disables the button',
+    'Because useRef causes React to re-render twice as fast',
+    'Because CSS :disabled only works in Firefox',
+  ]}
+  answer={0}
+>
+`setAutoLoading(true)` schedules a re-render for the next frame. Two rapid clicks inside the same 20ms window both read the old `loading === false` closure unless a synchronous `useRef` lock blocks the second invocation immediately.
+</Quiz>
+
+<Quiz
+  question="What problem does Radix-style asChild + <Slot> solve that wrapping <a href='...'> around <button> breaks?"
+  options={[
+    'It reduces CSS bundle size by 90%',
+    'It lets a link look like a Button while rendering a single valid native <a> element, merging className, style, and event handlers without invalid nested interactive HTML',
+    'It forces <a> tags to submit forms automatically',
+  ]}
+  answer={1}
+>
+Nesting `<button>` inside `<a>` (or `<a>` inside `<button>`) is invalid HTML and breaks screen readers and keyboard navigation. `<Slot>` clones the child `<a>` and merges the Button's styling and handlers onto it directly.
+</Quiz>
+
+## Your turn
+
+<Think id="comp-btn-teachback" prompt="Explain in 3–4 sentences why a Staff-level Button separates type='button' defaults, aria-busy + pendingRef double-click guards, and asChild Slot composition." revealLabel="Compare with a model answer">
+*Model answer:* Defaulting `type="button"` eliminates accidental form submissions inside `<form>` tags. Pairing `aria-busy` with a synchronous `pendingRef` lock prevents rapid double-clicks from sending duplicate requests to the Go backend while keeping keyboard focus intact. Finally, `asChild` with `<Slot>` merges button styles and handlers onto a native `<a>` element when navigation is needed, preserving browser and screen-reader semantics without nesting interactive elements.
+</Think>
+
+> 📖 **Primary sources:** [React docs: Passing a ref as a prop (React 19)](https://react.dev/reference/react/forwardRef#usage), [MDN: `<button>` element](https://developer.mozilla.org/en-US/docs/Web/HTML/Element/button), and [WAI-ARIA APG: Button Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/button/).
+
+---
+
+**Next:** [2 · Input & Form Controls](./02-input-and-forms/) — where placeholders fail, why `useId()` matters, `useControllableState`, and Radix/Base UI compound `<Field>` primitives.

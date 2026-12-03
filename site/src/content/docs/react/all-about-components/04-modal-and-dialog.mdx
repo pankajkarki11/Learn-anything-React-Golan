@@ -1,0 +1,682 @@
+---
+title: '4 · Modal & Dialog'
+description: Build accessible, bulletproof React modals from a naive fixed div up to portals, focus trapping, nested modal stack managers, native HTML dialog top-layer, and compound Dialog APIs.
+sidebar:
+  label: '4 · Modal & Dialog'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · from fixed divs to compound <Dialog>">
+**CSS stacking traps** → **Portals, Escape & scroll lock** → **WAI-ARIA & focus trap** → **Nested modal stack, native `<dialog>` & compound API**. Win: you'll understand every failure mode of a "simple modal" and build one that survives `overflow: hidden`, screen readers, and nested confirmations.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="comp-modal-recall-1" prompt="Why do we attach global listeners like window.addEventListener('keydown', ...) inside useEffect with a cleanup return function instead of inside the component render body?" revealLabel="Check">
+Component render functions must stay pure and can run multiple times (including React Strict Mode double-invocations in development). Putting `addEventListener` inside `useEffect` ensures the listener attaches after commit, and returning `() => removeEventListener(...)` prevents memory leaks and stale duplicate handlers when props change or the component unmounts.
+</Think>
+
+<Think id="comp-modal-recall-2" prompt="What does useRef give you across re-renders that a plain local variable does not, and why is it essential for referencing DOM nodes?" revealLabel="Check">
+A plain `let` variable resets on every render, whereas `useRef` returns the same mutable `{ current: ... }` box across the component's entire lifetime without triggering re-renders when `.current` changes. React attaches real DOM elements to `ref.current` after commit so you can imperatively call `.focus()` or `.showModal()`.
+</Think>
+
+---
+
+## Level 1 · Basic: `<div style={{ position: 'fixed' }}>` and why parents clip it
+
+Every developer's first React modal looks like this: conditionally render a full-screen `<div>` with `position: 'fixed'` and a high `zIndex`:
+
+```jsx
+import { useState } from 'react';
+
+function NaiveModal({ open, onClose, title, children }) {
+  if (!open) return null;
+
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(0, 0, 0, 0.55)',
+        display: 'grid',
+        placeItems: 'center',
+        zIndex: 9999,
+      }}
+    >
+      <div style={{ background: '#fff', padding: 24, borderRadius: 12, width: 360 }}>
+        <h2>{title}</h2>
+        {children}
+        <button type="button" onClick={onClose}>Close</button>
+      </div>
+    </div>
+  );
+}
+
+export default function WalletCard() {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <section
+      style={{
+        overflow: 'hidden',
+        transform: 'translateY(0)', // subtle hover-lift or animation wrapper
+        border: '1px solid #ddd',
+        borderRadius: 12,
+        padding: 16,
+        height: 140,
+      }}
+    >
+      <h3>Transfer NPR 500</h3>
+      <button type="button" onClick={() => setOpen(true)}>Confirm</button>
+
+      <NaiveModal open={open} onClose={() => setOpen(false)} title="Confirm transfer">
+        <p>Send NPR 500 to Sita?</p>
+      </NaiveModal>
+    </section>
+  );
+}
+```
+
+At first glance this works on a blank page. Inside a real app, it breaks in **three** subtle CSS ways:
+
+1. **The `transform` / `filter` containing-block trap:** Under the CSS specification, `position: fixed` attaches to the viewport *unless* an ancestor has `transform`, `filter`, `perspective`, `backdrop-filter`, or `will-change: transform`. The moment a card has a hover animation (`transform: translateY(-2px)`), that card becomes the fixed element's **containing block**!
+2. **`overflow: hidden` clipping:** Combined with that containing block, `overflow: hidden` on the 140px-tall card slices your "full-screen" modal in half.
+3. **Stacking context ceiling:** If the parent card has `z-index: 1` (or `opacity: 0.99`, or `isolation: isolate`), it creates a **local stacking context**. Your modal's `zIndex: 9999` only competes *inside* that card—a sticky navbar with `z-index: 2` outside the card will paint right on top of your modal!
+
+```mermaid
+flowchart TB
+    Body["document.body (viewport stacking context)"]
+    Header["Sticky Navbar (z-index: 10)"]
+    Card["WalletCard (transform + overflow: hidden + z-index: 1)"]
+    Naive["NaiveModal (z-index: 9999 trapped inside Card!)"]
+    Portal["PortalModal (teleported directly under document.body)"]
+
+    Body --> Header
+    Body --> Card
+    Card --> Naive
+    Body -. "createPortal(jsx, document.body)" .-> Portal
+```
+
+---
+
+## Level 2 · Intermediate: `createPortal`, backdrop click, `Escape`, and scroll lock
+
+To escape every parent `overflow: hidden`, `transform`, and `z-index` trap, React gives us **`createPortal(children, domNode)`** from `'react-dom'`. It renders the DOM nodes inside `document.body` while keeping the component logically inside its React parent (context and synthetic events still flow through your React tree!).
+
+While fixing the DOM location, we also solve three essential UX behaviors:
+- **Backdrop click without closing on inner clicks:** Put `onClick={onClose}` on the backdrop and either `e.stopPropagation()` on the panel *or* check `if (e.target === e.currentTarget) onClose()` on the backdrop itself.
+- **`Escape` key listener in `useEffect`:** Register `keydown` when `open` is `true` and remove it in cleanup.
+- **Body scroll lock:** Save the previous `document.body.style.overflow`, set it to `'hidden'` while open, and restore the saved value in cleanup so scrolling the page behind the backdrop doesn't move the site underneath.
+
+```jsx
+import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
+
+export function PortalModal({ open, onClose, title, children }) {
+  useEffect(() => {
+    if (!open) return;
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return createPortal(
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(15, 23, 42, 0.6)',
+        display: 'grid',
+        placeItems: 'center',
+        zIndex: 1000,
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          background: '#fff',
+          color: '#111',
+          padding: 24,
+          borderRadius: 12,
+          width: 'min(420px, 92vw)',
+          boxShadow: '0 20px 50px rgba(0, 0, 0, 0.25)',
+        }}
+      >
+        <h2 style={{ marginTop: 0 }}>{title}</h2>
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+```
+
+> 📖 **Primary source:** [React docs: `createPortal`](https://react.dev/reference/react-dom/createPortal) and [MDN: Stacking context](https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Understanding_z-index/Stacking_context).
+
+---
+
+## Level 3 · Production: WAI-ARIA, full focus trap, and restoring focus
+
+Unplug your mouse and try using `PortalModal` with only `Tab`, `Shift+Tab`, and `Enter`. You will immediately hit **three** accessibility failures:
+
+1. **Focus stays outside on the trigger button:** Pressing `Tab` walks right behind the dark backdrop through every link on the page!
+2. **Screen readers don't know a modal opened:** Without `role="dialog"`, `aria-modal="true"`, and `aria-labelledby`, assistive technology treats the dialog as random text appended at the end of `<body>`.
+3. **Focus is lost on close:** When the modal unmounts, the focused "Confirm" button disappears from the DOM, so the browser resets focus all the way back to `<body>`.
+
+A production modal enforces the **WAI-ARIA Modal Dialog Pattern**:
+- Give the dialog `role="dialog"`, `aria-modal="true"`, `aria-labelledby={titleId}`, and `tabIndex={-1}` as a fallback focus target if the dialog contains no interactive controls.
+- On open, snapshot `document.activeElement` in a ref, then move focus to the first focusable descendant (or the panel itself).
+- Intercept `Tab` and `Shift+Tab` inside the dialog:
+  - Pressing `Tab` on the **last** focusable element wraps back to the **first**.
+  - Pressing `Shift+Tab` on the **first** focusable element wraps back to the **last**.
+- On close (cleanup), return focus to the saved `previousFocusRef.current`!
+
+<Stepper
+  caption="Step through the focus lifecycle of an accessible modal"
+  steps={[
+    {
+      title: '1. User activates Trigger button',
+      art: `document.activeElement === <button>Confirm Transfer</button>\nopen transitions: false -> true`,
+      note: 'Before moving focus, snapshot document.activeElement in previousFocusRef.',
+    },
+    {
+      title: '2. Modal mounts & steals focus safely',
+      art: `Focusable elements inside [role="dialog"]:\n  [0] <input name="pin" />   <-- focused!\n  [1] <button>Cancel</button>\n  [2] <button>Send</button>`,
+      note: 'Focus moves to the first focusable control (or the dialog container itself with tabIndex={-1}).',
+    },
+    {
+      title: '3. User presses Tab on the last button (<button>Send</button>)',
+      art: `document.activeElement === focusables[2]\n!e.shiftKey -> e.preventDefault()\nfocusables[0].focus()  // wraps to <input name="pin" />`,
+      note: 'Shift+Tab on focusables[0] wraps in reverse to focusables[2]. Focus never escapes to background links.',
+    },
+    {
+      title: '4. User presses Escape or closes modal',
+      art: `Cleanup runs:\n  restore body.style.overflow\n  previousFocusRef.current?.focus()`,
+      note: 'Keyboard focus lands right back on <button>Confirm Transfer</button> where the user left off.',
+    },
+  ]}
+/>
+
+Here is the complete Level 3 implementation:
+
+```jsx
+import { useEffect, useId, useRef } from 'react';
+import { createPortal } from 'react-dom';
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'textarea:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute('disabled') && el.getClientRects().length > 0,
+  );
+}
+
+export function AccessibleModal({ open, onClose, title, children }) {
+  const titleId = useId();
+  const panelRef = useRef(null);
+  const previousFocusRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+
+    previousFocusRef.current = document.activeElement;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const panel = panelRef.current;
+    const initialFocusables = getFocusableElements(panel);
+    if (initialFocusables.length > 0) {
+      initialFocusables[0].focus();
+    } else {
+      panel?.focus();
+    }
+
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+
+      if (e.key !== 'Tab') return;
+
+      const focusables = getFocusableElements(panel);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        panel?.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === panel)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.body.style.overflow = prevOverflow;
+      const prev = previousFocusRef.current;
+      if (prev && typeof prev.focus === 'function' && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  return createPortal(
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(15, 23, 42, 0.6)',
+        display: 'grid',
+        placeItems: 'center',
+        zIndex: 1000,
+      }}
+    >
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        style={{
+          background: '#fff',
+          color: '#111',
+          padding: 24,
+          borderRadius: 12,
+          width: 'min(440px, 92vw)',
+          outline: 'none',
+        }}
+      >
+        <h2 id={titleId} style={{ marginTop: 0 }}>{title}</h2>
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+```
+
+Notice two subtle production details above:
+- Using **`onMouseDown`** (`e.target === e.currentTarget`) instead of `onClick` on the backdrop stops a common annoyance: if a user clicks inside the modal to select text and drags their mouse slightly outside onto the backdrop before releasing, `onClick` would fire on the backdrop and accidentally close the modal! `onMouseDown` checks where the press *started*.
+- Checking `prev.isConnected` before calling `prev.focus()` avoids attempting to focus a detached node if the trigger was removed while the modal was open.
+
+> 📖 **Primary source:** [WAI-ARIA Authoring Practices: Dialog (Modal) Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/).
+
+---
+
+## Level 4 · Expert / Staff: Nested stack manager, native `<dialog>` + `inert`, and compound `<Dialog>`
+
+At staff/library scale, three harder problems appear:
+
+### 1. Nested modal stack manager (Escape & scroll lock)
+
+Suppose **Modal A** ("Wallet Settings") opens **Modal B** ("Confirm Delete Key").
+- In Level 3, both modals attached `document.addEventListener('keydown', ...)`. Pressing `Escape` closes **both** Modal B and Modal A at once!
+- Worse: when Modal B closes, its cleanup restores `document.body.style.overflow = ''` even though Modal A is still open—unlocking page scroll behind Modal A!
+
+The fix is a small **stack manager**:
+- Maintain an ordered array `modalStack = []` of open modal IDs.
+- Only the topmost modal (`modalStack[modalStack.length - 1] === id`) handles `Escape` and backdrop clicks.
+- Only lock `document.body` scroll when the stack transitions from `0 → 1`, and only unlock when it transitions back to `0`.
+
+```jsx
+// modalStack.js
+const stack = [];
+let savedOverflow = '';
+
+export function pushModal(id) {
+  if (stack.length === 0) {
+    savedOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+  }
+  stack.push(id);
+}
+
+export function removeModal(id) {
+  const idx = stack.lastIndexOf(id);
+  if (idx !== -1) stack.splice(idx, 1);
+  if (stack.length === 0) {
+    document.body.style.overflow = savedOverflow;
+  }
+}
+
+export function isTopModal(id) {
+  return stack[stack.length - 1] === id;
+}
+
+export function stackDepth() {
+  return stack.length;
+}
+```
+
+### 2. Native HTML `<dialog>` (`showModal()`) + `inert`
+
+Modern browsers ship a built-in top-layer primitive: **`<dialog>`**. When you call `dialogRef.current.showModal()` (instead of `.show()` or setting the `open` attribute):
+- The browser places `<dialog>` in the **Top Layer**, above every `z-index` and `transform` in the document—even without `createPortal`!
+- Everything outside the modal becomes automatically **inert** (unreachable by keyboard, pointer, or screen reader virtual cursors).
+- Pressing `Escape` fires a native `cancel` event on the `<dialog>`.
+
+And if you build a custom portal modal (for full animation control) rather than `<dialog>`, you can set the HTML **`inert`** attribute on `#root` while `stackDepth() > 0` (`rootEl.inert = true`) so screen reader swipe/virtual-cursor navigation cannot leak behind the modal either!
+
+```jsx
+import { useEffect, useRef } from 'react';
+
+export function NativeDialog({ open, onClose, title, children }) {
+  const dialogRef = useRef(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    if (open && !dialog.open) {
+      dialog.showModal(); // places in browser top-layer + makes background inert
+    } else if (!open && dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      onCancel={(e) => {
+        e.preventDefault(); // let React state own closing
+        onClose();
+      }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) onClose();
+      }}
+      style={{ border: 'none', borderRadius: 12, padding: 24, maxWidth: 420 }}
+    >
+      <h2 style={{ marginTop: 0 }}>{title}</h2>
+      {children}
+    </dialog>
+  );
+}
+```
+
+### 3. Compound `<Dialog>` API (`Dialog.Root`, `Dialog.Trigger`, `Dialog.Content`, `Dialog.Title`, `Dialog.Close`)
+
+Instead of passing 12 configuration props (`triggerLabel`, `titleText`, `hideCloseButton`, `footerButtons`), library authors expose **compound components** sharing state through React Context:
+
+```jsx
+import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { isTopModal, pushModal, removeModal, stackDepth } from './modalStack';
+
+const DialogContext = createContext(null);
+
+function useDialogContext(part) {
+  const ctx = useContext(DialogContext);
+  if (!ctx) throw new Error(`${part} must be used inside <Dialog.Root>`);
+  return ctx;
+}
+
+function Root({ open: controlledOpen, onOpenChange, children }) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : uncontrolledOpen;
+
+  const setOpen = (next) => {
+    const value = typeof next === 'function' ? next(open) : next;
+    if (!isControlled) setUncontrolledOpen(value);
+    onOpenChange?.(value);
+  };
+
+  const id = useId();
+  const titleId = `${id}-title`;
+  const triggerRef = useRef(null);
+
+  return (
+    <DialogContext.Provider value={{ id, open, setOpen, titleId, triggerRef }}>
+      {children}
+    </DialogContext.Provider>
+  );
+}
+
+function Trigger({ children }) {
+  const { open, setOpen, triggerRef } = useDialogContext('Dialog.Trigger');
+  return (
+    <button
+      ref={triggerRef}
+      type="button"
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      onClick={() => setOpen(true)}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Content({ children }) {
+  const { id, open, setOpen, titleId, triggerRef } = useDialogContext('Dialog.Content');
+  const panelRef = useRef(null);
+  const [depth, setDepth] = useState(1);
+
+  useEffect(() => {
+    if (!open) return;
+
+    pushModal(id);
+    setDepth(stackDepth());
+
+    const appRoot = document.getElementById('root');
+    if (appRoot) appRoot.inert = true;
+
+    const panel = panelRef.current;
+    panel?.focus();
+
+    function onKeyDown(e) {
+      if (!isTopModal(id)) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
+      if (e.key === 'Tab' && panel) {
+        const focusables = Array.from(
+          panel.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === panel)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    }
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      removeModal(id);
+      if (appRoot && stackDepth() === 0) appRoot.inert = false;
+      triggerRef.current?.focus();
+    };
+  }, [open, id, setOpen, triggerRef]);
+
+  if (!open) return null;
+
+  return createPortal(
+    <div
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && isTopModal(id)) setOpen(false);
+      }}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(15, 23, 42, 0.55)',
+        display: 'grid',
+        placeItems: 'center',
+        zIndex: 1000 + depth,
+      }}
+    >
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        style={{ background: '#fff', color: '#111', padding: 24, borderRadius: 12, width: 'min(440px, 92vw)', outline: 'none' }}
+      >
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function Title({ children }) {
+  const { titleId } = useDialogContext('Dialog.Title');
+  return <h2 id={titleId} style={{ marginTop: 0 }}>{children}</h2>;
+}
+
+function Close({ children }) {
+  const { setOpen } = useDialogContext('Dialog.Close');
+  return (
+    <button type="button" onClick={() => setOpen(false)}>
+      {children}
+    </button>
+  );
+}
+
+export const Dialog = { Root, Trigger, Content, Title, Close };
+```
+
+Look how clean consumer code becomes—even with nested dialogs:
+
+```jsx
+<Dialog.Root>
+  <Dialog.Trigger>Wallet Settings</Dialog.Trigger>
+  <Dialog.Content>
+    <Dialog.Title>Wallet Settings</Dialog.Title>
+    <p>Manage your API keys and limits.</p>
+
+    <Dialog.Root>
+      <Dialog.Trigger>Revoke Key</Dialog.Trigger>
+      <Dialog.Content>
+        <Dialog.Title>Confirm Revoke</Dialog.Title>
+        <p>Only this inner dialog closes when you press Escape.</p>
+        <Dialog.Close>Cancel</Dialog.Close>
+      </Dialog.Content>
+    </Dialog.Root>
+
+    <Dialog.Close>Done</Dialog.Close>
+  </Dialog.Content>
+</Dialog.Root>
+```
+
+> 📖 **Primary source:** [MDN: `<dialog>` element](https://developer.mozilla.org/en-US/docs/Web/HTML/Element/dialog) and [MDN: `HTMLElement.inert`](https://developer.mozilla.org/en-US/docs/Web/API/HTMLElement/inert).
+
+---
+
+## Hands-on: prove the stacking trap and test nested focus
+
+<Steps>
+
+1. **Create `src/components/modalStack.js` and `src/components/Dialog.jsx`** inside your Vite React app using the Level 4 code above.
+
+2. **Put a `NaiveModal` and a `<Dialog.Root>` inside a clipped card** (`overflow: 'hidden'`, `transform: 'translateZ(0)'`, `height: 120`) in `src/App.jsx`. Open both and observe how `NaiveModal` is sliced in half while `Dialog` escapes into `document.body`.
+
+3. **Test keyboard-only navigation:** Open the outer dialog, open the inner nested dialog, press `Tab` repeatedly to verify focus wraps inside the inner dialog, then press `Escape` once—confirm only the inner dialog closes and `document.body` stays scroll-locked until the outer dialog closes too.
+
+</Steps>
+
+<Think id="comp-modal-hands-on" prompt="Predict before running: if <Dialog.Root> is rendered inside <div onClick={() => console.log('card clicked')}>, and you click a button inside <Dialog.Content> (which is portaled to document.body), will 'card clicked' log in the console?" revealLabel="Check">
+Yes! React portals move the **DOM** nodes into `document.body`, but React synthetic events bubble up the **React component tree** (parent JSX), not the DOM tree. That is why checking `e.stopPropagation()` or being intentional about portal event bubbling matters when modals live inside clickable cards or table rows.
+</Think>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why can a <div style={{ position: 'fixed', inset: 0 }}> modal still get clipped inside a parent card?"
+  options={[
+    'position: fixed only works on <dialog> elements',
+    'An ancestor with transform, filter, or will-change creates a new containing block, so overflow: hidden on that ancestor clips the fixed modal',
+    'React ignores inline zIndex values over 100',
+  ]}
+  answer={1}
+>
+CSS defines that `transform`, `filter`, `perspective`, and `backdrop-filter` turn an ancestor into the containing block for `position: fixed` descendants, allowing `overflow: hidden` and local `z-index` contexts to clip or trap the modal.
+</Quiz>
+
+<Quiz
+  question="In a nested modal stack (Modal A opens Modal B), what breaks if each modal unconditionally restores document.body.style.overflow = '' on cleanup?"
+  options={[
+    'Closing Modal B unlocks background scrolling while Modal A is still open',
+    'Modal B fails to render via createPortal',
+    'aria-labelledby stops working on Modal A',
+  ]}
+  answer={0}
+>
+Scroll locking across nested overlays must be stack-aware (or reference-counted): lock when the stack size goes from `0` to `1`, and only restore `overflow` when the last modal pops off the stack.
+</Quiz>
+
+<Quiz
+  question="What happens when you call dialogRef.current.showModal() on a native HTML <dialog>?"
+  options={[
+    'It mounts a second React root inside Shadow DOM',
+    'The browser places it in the Top Layer above all z-index contexts and automatically marks background content inert',
+    'It disables the Escape key unless you add a window listener',
+  ]}
+  answer={1}
+>
+`showModal()` promotes `<dialog>` to the browser's Top Layer, makes background DOM `inert`, renders `::backdrop`, and fires a `cancel` event when `Escape` is pressed.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="comp-modal-teachback" prompt="In 3–4 sentences, explain why createPortal alone is not enough for a production modal—covering focus trapping, focus restoration, and nested Escape handling." revealLabel="Compare with a model answer">
+*Model answer:* `createPortal` solves visual CSS clipping by moving the modal DOM into `document.body`, but keyboard and screen-reader users still need WAI-ARIA semantics (`role="dialog"`, `aria-modal="true"`, `aria-labelledby`) and focus management. On open, the modal must snapshot `document.activeElement`, move focus inside, and wrap `Tab`/`Shift+Tab` between its first and last focusable elements—then restore focus to the saved trigger on close. Finally, when modals nest, a stack manager ensures only the topmost dialog responds to `Escape` and unlocks `document.body` scroll only when the stack empties.
+</Think>

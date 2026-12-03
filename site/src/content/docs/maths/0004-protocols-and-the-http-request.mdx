@@ -1,6 +1,6 @@
 ---
 title: '4 · Protocols, and the HTTP request'
-description: A connection carries raw bytes. A protocol is the agreement that gives them meaning. Here's the one your Retrofit calls have always spoken, byte by byte.
+description: A connection carries raw bytes. A protocol is the agreement that gives them meaning. Here's the one every browser fetch() call speaks, byte by byte.
 sidebar:
   label: '4 · The HTTP request'
   order: 4
@@ -46,23 +46,23 @@ ANSWER 57
 
 Same pipe as lesson 3, but now there are two answers, not `5657`. Nothing about the connection changed. Only the agreement did.
 
-You'll never ship maths-v0. Inventing protocols is how systems end up with a thousand incompatible ones. Instead, everyone agrees on **HTTP**: every phone, server, library and tool already speaks it. Here's how HTTP answers the three questions:
+You'll never ship maths-v0. Inventing protocols is how systems end up with a thousand incompatible ones. Instead, everyone agrees on **HTTP**: every browser, server, library and tool already speaks it. Here's how HTTP answers the three questions:
 1. **The client speaks first** with a **request**, and the server replies with one **response**. *This* is where lesson 1's rule comes from: HTTP's rule, not the pipe's.
 2. Messages are made of **lines that end with `\r\n`**, then an empty line, then an optional body.
 3. The first line says **what the client wants**. The next lines add details.
 
 ## Brick 2 · The HTTP request
 
-Your Retrofit code has always written HTTP. This interface:
+Your React `fetch()` calls have always written HTTP. This helper:
 
-```kotlin
-interface MathsApi {
-    @GET("duels/{code}")
-    suspend fun duel(@Path("code") code: String): Duel
+```jsx
+async function getDuel(code) {
+  const res = await fetch(`http://localhost:8080/duels/${code}`);
+  return res.json();
 }
 ```
 
-called as `api.duel("K7QM")`, makes OkHttp write a request into a connection. Here's what `curl` writes for the same request. I captured it by pointing `curl` at `nc -l 8080 | cat -v`. `cat -v` shows invisible bytes, so `\r` appears as `^M`:
+called as `getDuel("K7QM")`, makes the browser write a request into a connection. Here's what `curl` writes for the same request. I captured it by pointing `curl` at `nc -l 8080 | cat -v`. `cat -v` shows invisible bytes, so `\r` appears as `^M`:
 
 ```text
 GET /duels/K7QM HTTP/1.1^M
@@ -103,7 +103,7 @@ Content-Length: 13^M
 {"answer":56}
 ```
 
-There's the JSON from your data classes, as plain bytes after the empty line. The standard sums up the shape in one line of grammar: a start line, header lines, an empty line, then an optional body ([RFC 9112 §2.1](https://www.rfc-editor.org/rfc/rfc9112#section-2.1)).
+There's the JSON object as plain bytes after the empty line. The standard sums up the shape in one line of grammar: a start line, header lines, an empty line, then an optional body ([RFC 9112 §2.1](https://www.rfc-editor.org/rfc/rfc9112#section-2.1)).
 
 <Think id="maths-l4-why-length" prompt="curl added Content-Length: 13 on its own. Using lesson 3, why do you think the server needs it?" />
 
@@ -207,13 +207,13 @@ The standard says the server MUST answer `400 Bad Request`, and Cloudflare did e
 
 ## Your turn
 
-<Think id="maths-l4-write" prompt="The maths server runs on your laptop at 192.168.1.88:8080. Write the exact request a phone sends to read duel K7QM: every line, and mark where each \r\n goes." revealLabel="Check against the answer">
+<Think id="maths-l4-write" prompt="The maths server runs on your laptop at 192.168.1.88:8080. Write the exact request a browser sends to read duel K7QM: every line, and mark where each \r\n goes." revealLabel="Check against the answer">
 ```text
 GET /duels/K7QM HTTP/1.1\r\n
 Host: 192.168.1.88:8080\r\n
 \r\n
 ```
-That's the minimum. Real clients add more headers (OkHttp sends `User-Agent: okhttp/…` and `Accept-Encoding: gzip`, for example), but `Host` is the only required one. Forgot the last `\r\n`? Then the server is still waiting for headers.
+That's the minimum. Real clients add more headers (browsers send `User-Agent: Mozilla/…` and `Accept-Encoding: gzip`, for example), but `Host` is the only required one. Forgot the last `\r\n`? Then the server is still waiting for headers.
 </Think>
 
 <Think id="maths-l4-teachback" prompt="In 2–3 sentences: what is a protocol, and how does HTTP answer its three questions?" revealLabel="Compare with a model answer">
@@ -224,6 +224,6 @@ A protocol is the set of rules two programs agree on for the bytes they send thr
 - 📖 **Primary:** [MDN: HTTP messages](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Messages), the parts about **requests** (10 min). Skip responses until lesson 5.
 - [RFC 9112 §2.1](https://www.rfc-editor.org/rfc/rfc9112#section-2.1) and [§3](https://www.rfc-editor.org/rfc/rfc9112#section-3): the real standard. Short, and now readable.
 
-🙋 Anything fuzzy? Ask me. Good ones: "what's `Accept: */*`?", "why port 80 for example.com?", "what does OkHttp send that curl doesn't?"
+🙋 Anything fuzzy? Ask me. Good ones: "what's `Accept: */*`?", "why port 80 for example.com?", "what does a browser's `fetch()` send that curl doesn't?"
 
 **Next:** [Lesson 5](../0005-the-response-and-where-a-message-ends/): the response, and how the reader knows where a body ends. Your `Content-Length` guess gets checked.

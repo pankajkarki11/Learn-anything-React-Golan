@@ -1,6 +1,6 @@
 ---
 title: '13 · Errors you design: status codes and an error body'
-description: Today a duel that doesn't exist answers 200 and "correct". You make the server say 201 when it creates something and 404 when it can't find it, read your first Spring stack trace, and give every error one JSON shape the phone can act on.
+description: Today a duel that doesn't exist answers 200 and "correct". You make the server say 201 when it creates something and 404 when it can't find it, read a Go stack trace, use custom error types with errors.Is and errors.As, and give every error one JSON shape React can act on.
 sidebar:
   label: '13 · Errors you design'
   order: 13
@@ -10,131 +10,136 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="4 steps · ≈45 min · in your Spring app">
-**Step 1:** say 201 when a duel is created. **Step 2:** throw an exception and read the stack trace. **Step 3:** turn your own exception into a 404. **Step 4:** give every error one shape with `@RestControllerAdvice`. Win: `POST /duels/ZZZZ/answers` answers `404 {"error":"DUEL_NOT_FOUND","message":"No duel with code ZZZZ"}`, and you can tell from the log alone what went wrong and where.
+<Aside type="tip" title="4 steps · ≈45 min · in your Go net/http app">
+**Step 1:** say 201 when a duel is created. **Step 2:** return an unhandled error (500) and read a Go stack trace. **Step 3:** design your own Go error type (`DuelNotFoundError`) and match it with `errors.As`. **Step 4:** give every error one JSON shape with an `appHandler` wrapper. Win: `POST /duels/ZZZZ/answers` answers `404 {"error":"DUEL_NOT_FOUND","message":"No duel with code ZZZZ"}`, and you can tell from the log alone what went wrong and where.
 </Aside>
 
 ## Recall (from memory)
 
 <Think id="maths-l13-recall-1" prompt="In lesson 12, you sent {&quot;answer&quot;:56} with no Content-Type header. Which status came back, and why?" revealLabel="Check">
-**415 Unsupported Media Type.** `curl -d` labels the body `application/x-www-form-urlencoded`, and Spring won't hand a form to Jackson. It only reads JSON into your DTO when the request says `Content-Type: application/json`.
+**415 Unsupported Media Type.** `curl -d` labels the body `application/x-www-form-urlencoded`, and our handler rejected any request whose `Content-Type` doesn't start with `application/json`.
 </Think>
 
-<Think id="maths-l13-recall-2" prompt="When you sent {} to /duels/K7QM/answers, did your answer() function run? How do you know?" revealLabel="Check">
-No. Spring answered 400 because Jackson couldn't build `AnswerRequest` without `answer`, so your function was never called. The proof is the log: no line from your code, only Spring's `WARN … HttpMessageNotReadableException`.
+<Think id="maths-l13-recall-2" prompt="When you sent {&quot;answer&quot;:&quot;fifty-six&quot;} to /duels/K7QM/answers, did your duel comparison run? How do you know?" revealLabel="Check">
+No. `json.NewDecoder(r.Body).Decode(&req)` returned an error, so our handler logged `bad body:` and returned 400 early. The `duel=` log line never printed.
 </Think>
 
-## The problem: the phone reads the status first
+## The problem: the browser reads the status first
 
 Your server today, asked about a duel that doesn't exist:
 
 ```text
 ❯ curl -i -X POST localhost:8080/duels/ZZZZ/answers \
     -H 'Content-Type: application/json' -d '{"answer":56}'
-HTTP/1.1 200
+HTTP/1.1 200 OK
 Content-Type: application/json
-Content-Length: 42
+Content-Length: 43
 
 {"code":"ZZZZ","answer":56,"correct":true}
 ```
 
 **200 and `correct: true`, for a duel nobody created.** Your server is telling a confident lie.
 
-Now look at it from the side you know. A Retrofit call that returns `Response<T>` hands you the status before anything else:
+Now look at it from the side you know. A `fetch` call in React hands you `res.ok` and `res.status` before you touch the body:
 
-```kotlin
-// Android
-val response = api.answer("ZZZZ", AnswerBody(56))   // Response<AnswerResult>
-if (response.isSuccessful) {                          // true for any 2xx
-    show(response.body()!!)
+```ts
+// React (browser)
+const res = await fetch(`/duels/ZZZZ/answers`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ answer: 56 }),
+});
+
+if (res.ok) { // true for any 2xx
+  const result = await res.json();
+  showResult(result);
 } else {
-    val raw = response.errorBody()?.string()         // the body of a 4xx/5xx
-    // ...and now what? What shape is `raw`?
+  const err = await res.json(); // the body of a 4xx/5xx
+  // ...and now what? What shape is `err`?
 }
 ```
 
-Every client works this way: **status first, body second**. The status picks the branch, and the body fills in the details. So the server owes the phone two things:
+Every client works this way: **status first, body second**. The status picks the branch, and the body fills in the details. So the server owes the client two things:
 
-1. **The right status**, so the phone takes the right branch.
-2. **An error body with a known shape**, so the `else` branch can say something useful.
+1. **The right status**, so React takes the right branch.
+2. **An error body with a known JSON shape**, so the `else` branch can say something useful (not crash trying to `res.json()` plain text!).
 
 ```mermaid
 flowchart TD
-    R["response arrives"] --> S{"status?"}
-    S -- "2xx" --> OK["parse body as AnswerResponse<br/>show the result"]
-    S -- "4xx" --> C["the request was wrong<br/>parse body as an error<br/>tell the player what to fix"]
+    R["response arrives"] --> S{"res.status?"}
+    S -- "2xx (res.ok)" --> OK["parse body as AnswerResult<br/>show the result"]
+    S -- "4xx" --> C["the request was wrong<br/>parse body as ErrorResponse<br/>tell the player what to fix"]
     S -- "5xx" --> F["the server broke<br/>show 'try again later'<br/>(not the player's fault)"]
 ```
 
 The statuses you'll use for the duel game, all from [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110#section-15) (the HTTP spec):
 
-| Status | Means | In the duel game |
-|---|---|---|
-| **200 OK** | here's what you asked for | an answer was checked |
-| **201 Created** | I made a new thing | a duel was created |
-| **400 Bad Request** | your request is malformed | broken JSON (lesson 12) |
-| **404 Not Found** | there's nothing at that target | no duel with that code |
-| **409 Conflict** | it clashes with the current state | joining a full duel (lesson 15, once duels are stored) |
-| **415 Unsupported Media Type** | I can't read that kind of body | missing `Content-Type` (lesson 12) |
-| **500 Internal Server Error** | I broke | a bug in your code |
+| Status | Go constant | Means | In the duel game |
+|---|---|---|---|
+| **200 OK** | `http.StatusOK` | here's what you asked for | an answer was checked |
+| **201 Created** | `http.StatusCreated` | I made a new thing | a duel was created |
+| **400 Bad Request** | `http.StatusBadRequest` | your request is malformed | broken JSON (lesson 12) |
+| **404 Not Found** | `http.StatusNotFound` | there's nothing at that target | no duel with that code |
+| **409 Conflict** | `http.StatusConflict` | it clashes with the current state | joining a full duel (lesson 15) |
+| **415 Unsupported Media Type** | `http.StatusUnsupportedMediaType` | I can't read that kind of body | missing `Content-Type` (lesson 12) |
+| **500 Internal Server Error** | `http.StatusInternalServerError` | I broke | a bug in your code |
 
 The split that matters most: **4xx means the client should change something. 5xx means the server has a bug.** Retrying a 404 gets you the same 404. A 500 is your problem, not the player's.
 
 ## Step 1 · Say 201 when you create something
 
-`POST /duels` creates a duel, so "200 OK" undersells it. One annotation on the function picks the status:
+`POST /duels` creates a duel, so "200 OK" undersells it. Call `w.WriteHeader(http.StatusCreated)` *after* setting headers and *before* encoding the body:
 
-```kotlin
-import org.springframework.http.HttpStatus
-import org.springframework.web.bind.annotation.ResponseStatus
+```go
+func handleCreateDuel(w http.ResponseWriter, r *http.Request) {
+	// ... decode DuelRequest ...
+	resp := DuelResponse{Code: "K7QM", PlayerName: req.PlayerName}
 
-    @PostMapping("/duels")
-    @ResponseStatus(HttpStatus.CREATED)
-    fun duel(
-        @RequestBody request: DuelRequest
-    ): DuelResponse {
-        return DuelResponse(code = "K7QM", playerName = request.playerName)
-    }
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(resp)
+}
 ```
 
 ```text
 ❯ curl -i -X POST localhost:8080/duels \
     -H 'Content-Type: application/json' -d '{"playerName":"Sita"}'
-HTTP/1.1 201
+HTTP/1.1 201 Created
 Content-Type: application/json
-Content-Length: 35
+Content-Length: 36
 
 {"code":"K7QM","playerName":"Sita"}
 ```
 
-`@ResponseStatus` says "when this function returns normally, use this status instead of 200" ([Spring javadoc: `@ResponseStatus`](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/web/bind/annotation/ResponseStatus.html)). `HttpStatus.CREATED` is just Spring's name for 201, and `HttpStatus` has one entry per code, so you never type a bare number.
-
-On the phone, `isSuccessful` is true for 201 as well, so nothing breaks there.
+`http.StatusCreated` is Go's constant for `201`, so you never type a bare number ([Go docs: HTTP status codes](https://pkg.go.dev/net/http#pkg-constants)). On the React side, `res.ok` is true for any `200–299` status, so `201` works seamlessly.
 
 **Commit:** `feat: POST /duels answers 201 Created`
 
-## Step 2 · Throw, and read the stack trace
+## Step 2 · Return an error, and read a stack trace
 
-Duels aren't stored anywhere yet; that's lesson 15. Until then, pretend **`K7QM` is the only duel that exists**. Any other code is unknown. In `answer()`, add a check before the return:
+Duels aren't stored anywhere yet; that's lesson 15. Until then, pretend **`K7QM` is the only duel that exists**. Any other code is unknown.
 
-```kotlin {6-8}
-    @PostMapping("/duels/{code}/answers")
-    fun answer(
-        @PathVariable("code") code: String,
-        @RequestBody request: AnswerRequest
-    ): AnswerResponse {
-        if (code != "K7QM") {
-            throw RuntimeException("No duel with code $code")
-        }
-        return AnswerResponse(
-            code = code,
-            answer = request.answer,
-            correct = request.answer == 56
-        )
-    }
+In Go, functions don't throw exceptions—they **return an `error`**. Suppose our duel-checking logic returns a plain error when the code isn't `K7QM`:
+
+```go
+func checkDuelAnswer(code string, answer int) (bool, error) {
+	if code != "K7QM" {
+		return false, fmt.Errorf("no duel with code %s", code)
+	}
+	return answer == 56, nil
+}
 ```
 
-`throw` is the same `throw` you use on Android. It stops the function right there, and the exception travels up to whoever called `answer()`. You didn't call `answer()`; Spring did. So Spring catches it.
+And suppose `handleAnswer` doesn't know what that `error` means yet, so it treats any returned `err != nil` as an unexpected server failure:
+
+```go
+	correct, err := checkDuelAnswer(code, *req.Answer)
+	if err != nil {
+		log.Printf("[%s] error: %v", r.RemoteAddr, err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+```
 
 <Think id="maths-l13-predict-500" prompt="Send {&quot;answer&quot;:56} to /duels/ZZZZ/answers. Which status do you expect, and what will the body say?" />
 
@@ -143,213 +148,252 @@ What came back:
 ```text
 ❯ curl -i -X POST localhost:8080/duels/ZZZZ/answers \
     -H 'Content-Type: application/json' -d '{"answer":56}'
-HTTP/1.1 500
-Content-Type: application/json
-Transfer-Encoding: chunked
-Connection: close
+HTTP/1.1 500 Internal Server Error
+Content-Type: text/plain; charset=utf-8
+Content-Length: 22
 
-{"timestamp":"2026-11-16T12:04:40.565Z","status":500,"error":"Internal Server Error","path":"/duels/ZZZZ/answers"}
+Internal Server Error
 ```
 
-- **500.** Spring caught an exception that nobody told it how to handle, so it assumes the worst: a bug in the server. From the phone's side that's now the "try again later" branch, which is wrong. The player typed a bad code; that's a 4xx.
-- **Your message isn't in the body.** "No duel with code ZZZZ" is gone. Spring Boot leaves the exception's message out of error bodies by default (`server.error.include-message=never`), because messages often contain internals you don't want to show the world ([Spring Boot: error handling](https://docs.spring.io/spring-boot/reference/web/servlet.html#web.servlet.spring-mvc.error-handling)).
+- **500.** Our handler treated a generic `error` as a server bug. From React's side that's now the "try again later" branch, which is wrong. The player typed a bad code; that's a 4xx.
+- **Plain text, no detail.** `http.Error` sent `"Internal Server Error"` as `text/plain`, so `await res.json()` in React would throw a `SyntaxError`. And our `"no duel with code ZZZZ"` string went only to the server log.
 
-So where *did* the message go? **Into your log**, along with a stack trace. Look at your terminal.
+### Brick · Reading a Go stack trace
 
-### Brick · Reading a stack trace
-
-Here's what printed: one log line, then 49 lines of trace. Here it is cut down to the parts you read:
+When something *truly* unexpected crashes—say, a `nil` pointer dereference (like forgetting `if req.Answer == nil` before writing `*req.Answer`)—`net/http` catches the panic so the server stays alive for other clients, and prints a **stack trace** to your terminal:
 
 ```text
-2026-11-16T17:49:40.560+05:45 ERROR 97344 --- [app] [nio-8080-exec-4] o.a.c.c.C.[.[.[/].[dispatcherServlet] : Servlet.service() for servlet [dispatcherServlet] in context with path [] threw exception [Request processing failed: java.lang.RuntimeException: No duel with code ZZZZ] with root cause
-
-java.lang.RuntimeException: No duel with code ZZZZ                                  ← ① what was thrown + message
-	at dev.hari.maths.DuelController.answer(DuelController.kt:28) ~[main/:na]          ← ② YOUR line: start here
-	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(...)
-	at kotlin.reflect.jvm.internal.calls.CallerImpl$Method.callMethod(CallerImpl.kt:97)
-	at org.springframework.web.method.support.InvocableHandlerMethod.doInvoke(InvocableHandlerMethod.java:250)
-	at org.springframework.web.servlet.DispatcherServlet.doDispatch(DispatcherServlet.java:963)
-	at org.springframework.web.servlet.FrameworkServlet.doPost(FrameworkServlet.java:903)
-	at org.apache.catalina.core.ApplicationFilterChain.doFilter(ApplicationFilterChain.java:132)
-	… 25 more Spring and Tomcat lines …
-	at org.apache.coyote.http11.Http11Processor.service(Http11Processor.java:411)
-	at org.apache.tomcat.util.net.NioEndpoint$SocketProcessor.doRun(NioEndpoint.java:2202)
-	at org.apache.tomcat.util.threads.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:481)
-	at java.base/java.lang.Thread.run(Thread.java:1474)                                  ← ③ where the thread began
+2026/11/16 17:49:40 http: panic serving [::1]:50891: runtime error: invalid memory address or nil pointer dereference   ← ① what panicked
+goroutine 22 [running]:
+net/http.(*conn).serve.func1()
+	/usr/local/go/src/net/http/server.go:1947 +0xb0
+panic({0x104d010a0?, 0x104ef9810?})
+	/usr/local/go/src/runtime/panic.go:791 +0x124
+main.handleAnswer({0x104d34820, 0x14000142000}, 0x14000138140)
+	.../app/duel_handler.go:42 +0x1b4                                                                                 ← ② YOUR line: start here
+net/http.HandlerFunc.ServeHTTP(0x104d2c1b0?, {0x104d34820?, 0x14000142000?}, 0x14000138140?)
+	/usr/local/go/src/net/http/server.go:2220 +0x38
+net/http.(*ServeMux).ServeHTTP(0x1400011c0c0?, {0x104d34820, 0x14000142000}, 0x14000138140)
+	/usr/local/go/src/net/http/server.go:2747 +0x1b4
+net/http.serverHandler.ServeHTTP({0x1400012c090?}, {0x104d34820?, 0x14000142000?}, 0x6?)
+	/usr/local/go/src/net/http/server.go:3210 +0xbc
+net/http.(*conn).serve(0x14000130000, {0x104d350b8, 0x140001241b0})
+	/usr/local/go/src/net/http/server.go:2092 +0x4dc                                                                   ← ③ where the goroutine began
 ```
 
 Read it in this order:
 
-1. **The log line.** `ERROR` is the level. `[nio-8080-exec-4]` is the thread: one of Tomcat's pool threads, exactly like `jstack` showed you in lesson 10. The message ends with the exception.
-2. **① The first trace line** is the exception's class and its message: `RuntimeException: No duel with code ZZZZ`. That's *what* happened.
-3. **② The first line with your package, `dev.hari.maths`,** is *where* it happened: `DuelController.kt:28`, the `throw` line (your number may be a line or two off). In IntelliJ's console that's a link you can click.
-4. **Everything below** is *how you got there*. Each line is a function that called the line above it. You don't need to read them, but they tell a story you already know:
+1. **① The panic line** at the top is *what* happened: `invalid memory address or nil pointer dereference`, plus which client (`[::1]:50891`).
+2. **② The first `main.*` line below `panic(...)`** is *where* in your code it happened: `main.handleAnswer` at `duel_handler.go:42`.
+3. **Everything below** is *how you got there*:
 
 ```mermaid
 flowchart BT
-    T["Thread.run · ThreadPoolExecutor<br/>a pool thread (lesson 10)"] --> N["NioEndpoint · Http11Processor<br/>Tomcat reads the HTTP bytes (lesson 8's job)"]
-    N --> FI["ApplicationFilterChain<br/>Spring's filters"]
-    FI --> D["DispatcherServlet.doDispatch<br/>routing: POST + /duels/{code}/answers (lesson 11)"]
-    D --> I["InvocableHandlerMethod · kotlin.reflect<br/>Spring calls your function"]
-    I --> Y["DuelController.answer · line 28<br/>your throw 💥"]
+    T["net/http.(*conn).serve<br/>goroutine 22 (lesson 11)"] --> S["serverHandler.ServeHTTP<br/>net/http reads request"]
+    S --> M["ServeMux.ServeHTTP<br/>routing: POST + /duels/{code}/answers"]
+    M --> F["HandlerFunc.ServeHTTP<br/>calls your handler"]
+    F --> Y["main.handleAnswer · line 42<br/>nil dereference 💥"]
 ```
 
-It's the call stack at the moment of the `throw`, frozen and printed with the newest call on top. The ~45 framework lines in the middle are the same every time, so you'll learn to skim past them to the first `dev.hari.maths` line. A trace that has *no* line from your package means the problem happened inside Spring, often in one of your annotations or your config.
+It's the call stack of that goroutine at the moment of the crash, newest call on top. Skim past the `net/http` lines straight to your own `main.*` file and line number.
 
-<Think id="maths-l13-trace" prompt="A teammate pastes you a 60-line stack trace from the server. Which two lines do you read first, and what does each tell you?" revealLabel="Check">
-1. The exception line at the top (class + message): **what** went wrong, e.g. `RuntimeException: No duel with code ZZZZ`.
-2. The first `at dev.hari.maths…` line: **where** in your code, as `File.kt:line`.
-
-The thread name in the log line tells you which request's thread it was, and the rest is the chain of callers.
+<Think id="maths-l13-trace" prompt="A teammate pastes you a 60-line Go stack trace from the server. Which two lines do you read first, and what does each tell you?" revealLabel="Check">
+1. The top `http: panic serving ...` (or `panic: ...`) line: **what** went wrong.
+2. The first `main.…` (or your module package) line right below `panic(...)`: **where** in your code, as `file.go:line`.
 </Think>
 
-Don't commit this step. A 500 is the wrong answer, and the next step fixes it.
+Don't commit Step 2. A 500 is the wrong answer for an unknown duel, and the next step fixes it.
 
-## Step 3 · Your own exception, your own status
+## Step 3 · Your own error type, your own status
 
-The problem with `RuntimeException` is that it means nothing in particular, so Spring can only guess 500. Give the situation **its own exception class**, and tell Spring what status it means. New file `DuelNotFoundException.kt`:
+The problem with `fmt.Errorf("no duel with code %s", code)` is that it's just an anonymous string—code calling `checkDuelAnswer` can't tell "duel not found" apart from "database crashed" without fragile string matching.
 
-```kotlin
-package dev.hari.maths
+In Go, **`error` is a built-in interface**:
 
-import org.springframework.http.HttpStatus
-import org.springframework.web.bind.annotation.ResponseStatus
-
-@ResponseStatus(HttpStatus.NOT_FOUND)
-class DuelNotFoundException(code: String) : RuntimeException("No duel with code $code")
+```go
+type error interface {
+	Error() string
+}
 ```
 
-- **It's just a class** that extends `RuntimeException`, the same way you'd write a custom exception on Android. The message is passed up to `RuntimeException`'s constructor.
-- **`@ResponseStatus` on the class** means "whenever this exception escapes a controller, answer with 404".
+Any struct that defines `Error() string` *is* an `error` ([Go blog: Working with Errors in Go 1.13](https://go.dev/blog/go1.13-errors)). Create `app/errors.go`:
 
-In `answer()`, throw it instead:
+```go
+package main
 
-```kotlin
-        if (code != "K7QM") {
-            throw DuelNotFoundException(code)
-        }
+import (
+	"errors"
+	"fmt"
+)
+
+// Sentinel error: a fixed, reusable error value matched with errors.Is
+var ErrBadBody = errors.New("the body is not the JSON this endpoint expects")
+
+// Custom error type: carries data (the Code) and is matched with errors.As
+type DuelNotFoundError struct {
+	Code string
+}
+
+func (e *DuelNotFoundError) Error() string {
+	return fmt.Sprintf("no duel with code %s", e.Code)
+}
 ```
 
-```text
-❯ curl -i -X POST localhost:8080/duels/ZZZZ/answers \
-    -H 'Content-Type: application/json' -d '{"answer":56}'
-HTTP/1.1 404
-Content-Type: application/json
-Transfer-Encoding: chunked
+Two Go error tools live here, and you'll use both:
 
-{"timestamp":"2026-11-16T12:04:52.735Z","status":404,"error":"Not Found","path":"/duels/ZZZZ/answers"}
+- **Sentinel errors (`errors.New`)**: a single fixed value like `ErrBadBody` when no extra fields are needed. Checked with **`errors.Is(err, ErrBadBody)`**.
+- **Custom error structs (`*DuelNotFoundError`)**: when you want to carry data like `Code` (`"ZZZZ"`). Checked with **`errors.As(err, &notFound)`**.
+- **Wrapping (`fmt.Errorf("...: %w", err)`)**: adds context as an error bubbles up *without hiding the original error inside*, so `errors.Is` and `errors.As` still find it!
+
+Now update `checkDuelAnswer` to return `&DuelNotFoundError{Code: code}`:
+
+```go
+func checkDuelAnswer(code string, answer int) (bool, error) {
+	if code != "K7QM" {
+		return false, fmt.Errorf("checking duel: %w", &DuelNotFoundError{Code: code})
+	}
+	return answer == 56, nil
+}
 ```
 
-The status is right now. And look at your log: **nothing at all**. No ERROR, no stack trace. That's deliberate: Spring treats a status you declared as an expected outcome, not a bug. A 404 is the client's mistake, and there's no line of your code to go and fix.
+And in `handleAnswer`, match it with `errors.As`:
 
-Two problems remain, both in the body. Compare it with what Spring sends for a URL that has no route at all:
-
-```text
-❯ curl -i localhost:8080/nope
-HTTP/1.1 404
-Content-Type: application/json
-
-{"timestamp":"2026-11-16T12:04:25.439Z","status":404,"error":"Not Found","path":"/nope"}
+```go
+	correct, err := checkDuelAnswer(code, *req.Answer)
+	if err != nil {
+		var notFound *DuelNotFoundError
+		if errors.As(err, &notFound) {
+			http.Error(w, notFound.Error(), http.StatusNotFound)
+			return
+		}
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
 ```
 
-1. **The phone can't tell them apart.** "This duel code doesn't exist" is something the player fixes by retyping. "This URL doesn't exist" is a bug in the app. Same status, same body shape, same `"error":"Not Found"`.
-2. **The useful part is missing.** "No duel with code ZZZZ" is still hidden, and `timestamp` and `path` don't help the player.
+Now `curl` gets **404 Not Found** instead of 500!
 
 **Commit:** `feat: unknown duel code answers 404`
 
 ## Step 4 · One error shape, designed by you
 
-You want every error your server sends on purpose to look like this:
+You want every error your server sends on purpose to look like this JSON:
 
 ```json
 {"error":"DUEL_NOT_FOUND","message":"No duel with code ZZZZ"}
 ```
 
-- **`error`** is a fixed code, the same every time. The phone `when`s on it.
-- **`message`** is for a human: a log, a toast, a bug report. The phone never parses it.
+- **`error`** is a fixed code, the same every time. React `switch`es on it.
+- **`message`** is for a human: a log, a toast, a bug report. The app never parses it.
 
-It's a DTO, like the ones in lesson 12, only it goes out on errors. Then you need one place that turns exceptions into it. Spring calls that place a **controller advice**: a class whose `@ExceptionHandler` functions catch exceptions thrown by *any* controller ([Spring docs: `@ExceptionHandler`](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-exceptionhandler.html), [Controller Advice](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-advice.html)).
+Define it as a DTO struct, just like lesson 12's structs. Then give your handlers **one central place** that turns returned `error` values into JSON responses.
 
-First, take `@ResponseStatus` off the exception and give it a `val code`, so the handler can read the code back:
+In Go, a clean, idiomatic pattern is a small function type `appHandler` that returns an `error` and implements `http.Handler` ([Go blog: Error Handling and Go](https://go.dev/blog/error-handling-and-go)):
 
-```kotlin
-package dev.hari.maths
+Update `app/errors.go`:
 
-class DuelNotFoundException(val code: String) : RuntimeException("No duel with code $code")
-```
+```go
+package main
 
-New file `ErrorHandler.kt`:
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+)
 
-```kotlin
-package dev.hari.maths
+var ErrBadBody = errors.New("the body is not the JSON this endpoint expects")
 
-import org.springframework.http.HttpStatus
-import org.springframework.http.ResponseEntity
-import org.springframework.http.converter.HttpMessageNotReadableException
-import org.springframework.web.bind.annotation.ExceptionHandler
-import org.springframework.web.bind.annotation.RestControllerAdvice
+type DuelNotFoundError struct {
+	Code string
+}
 
-// Every error the phone gets has this one shape
-data class ErrorResponse(val error: String, val message: String)
+func (e *DuelNotFoundError) Error() string {
+	return fmt.Sprintf("no duel with code %s", e.Code)
+}
 
-@RestControllerAdvice
-class ErrorHandler {
+// Every error the browser gets has this one shape
+type ErrorResponse struct {
+	Error   string `json:"error"`
+	Message string `json:"message"`
+}
 
-    @ExceptionHandler(DuelNotFoundException::class)
-    fun duelNotFound(e: DuelNotFoundException): ResponseEntity<ErrorResponse> {
-        println("[${Thread.currentThread().name}] duel not found: ${e.code}")
-        return ResponseEntity
-            .status(HttpStatus.NOT_FOUND)
-            .body(ErrorResponse(error = "DUEL_NOT_FOUND", message = "No duel with code ${e.code}"))
-    }
+// appHandler is a handler that returns an error instead of writing error HTTP manually
+type appHandler func(w http.ResponseWriter, r *http.Request) error
 
-    @ExceptionHandler(HttpMessageNotReadableException::class)
-    fun badBody(e: HttpMessageNotReadableException): ResponseEntity<ErrorResponse> {
-        println("[${Thread.currentThread().name}] bad body: ${e.message}")
-        return ResponseEntity
-            .status(HttpStatus.BAD_REQUEST)
-            .body(ErrorResponse(error = "BAD_BODY", message = "The body is not the JSON this endpoint expects"))
-    }
+func (fn appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := fn(w, r); err != nil {
+		writeError(w, r, err)
+	}
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var notFound *DuelNotFoundError
+
+	switch {
+	case errors.As(err, &notFound):
+		log.Printf("[%s] duel not found: %s", r.RemoteAddr, notFound.Code)
+		writeJSONError(w, http.StatusNotFound, "DUEL_NOT_FOUND",
+			fmt.Sprintf("No duel with code %s", notFound.Code))
+
+	case errors.Is(err, ErrBadBody):
+		log.Printf("[%s] bad body: %v", r.RemoteAddr, err)
+		writeJSONError(w, http.StatusBadRequest, "BAD_BODY",
+			"The body is not the JSON this endpoint expects")
+
+	default:
+		log.Printf("[%s] unexpected error: %v", r.RemoteAddr, err)
+		writeJSONError(w, http.StatusInternalServerError, "INTERNAL_ERROR",
+			"Something went wrong")
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(ErrorResponse{
+		Error:   code,
+		Message: message,
+	}); err != nil {
+		log.Println("encode error response:", err)
+	}
 }
 ```
 
-Piece by piece:
+Look at what that gives you:
 
-- **`@RestControllerAdvice`** means "this class advises every `@RestController`". Spring finds it on startup, like it finds your controllers.
-- **`@ExceptionHandler(DuelNotFoundException::class)`** means "when a controller throws *this* type, call *this* function instead of the default". The exception arrives as the parameter `e`, so `e.code` is right there.
-- **`ResponseEntity<ErrorResponse>`** is a whole response as an object: status, headers and body together ([Spring docs: `ResponseEntity`](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-methods/responseentity.html)). You've built this before. It's your lesson-9 `HttpResponse(statusCode, statusMessage, headers, body)`, and Spring writes it out just like your `writeResponseLine` / `writeResponseHeaders` / `writeResponseBody` did. The body goes through Jackson, so it becomes JSON.
-- **`HttpMessageNotReadableException`** is the exception Spring itself throws when Jackson can't build your DTO: lesson 12's (a), (b) and (c). Handling it here means even *Spring's* 400s now use your shape.
+- **`handleAnswer` just returns `error`** (`func handleAnswer(w http.ResponseWriter, r *http.Request) error`). When JSON decoding fails, it returns `fmt.Errorf("%w: %v", ErrBadBody, err)`—wrapping `ErrBadBody` so `errors.Is(err, ErrBadBody)` matches in `writeError`, while still keeping the low-level `encoding/json` message for your server log!
+- **In `main.go`**, register it with `mux.Handle("POST /duels/{code}/answers", appHandler(handleAnswer))`. Because `appHandler` has a `ServeHTTP` method, it satisfies `http.Handler` directly!
+- **One place** formats every error JSON and picks every status code.
 
-Here's the whole path of the 404, from `throw` to bytes:
+Here's the whole path of the 404, from `return` to bytes:
 
 ```mermaid
 sequenceDiagram
-    participant P as phone / curl
-    participant S as Spring MVC
-    participant Y as your answer()
-    participant A as ErrorHandler
-    participant J as Jackson
-    P->>S: POST /duels/ZZZZ/answers {"answer":56}
-    S->>Y: answer("ZZZZ", AnswerRequest(56))
-    Y--xS: throw DuelNotFoundException("ZZZZ")
-    S->>S: who handles DuelNotFoundException?
-    S->>A: duelNotFound(e)
-    A-->>S: ResponseEntity(404, ErrorResponse(…))
-    S->>J: write the body as JSON
-    J-->>P: 404 · {"error":"DUEL_NOT_FOUND",…}
+    participant P as React / curl
+    participant M as ServeMux
+    participant A as appHandler.ServeHTTP
+    participant H as handleAnswer()
+    participant W as writeError()
+    P->>M: POST /duels/ZZZZ/answers {"answer":56}
+    M->>A: ServeHTTP(w, r)
+    A->>H: handleAnswer(w, r)
+    H-->>A: return fmt.Errorf("...: %w", &DuelNotFoundError{"ZZZZ"})
+    A->>W: writeError(w, r, err)
+    W->>W: errors.As(err, &notFound) → true
+    W-->>P: 404 · {"error":"DUEL_NOT_FOUND","message":"No duel with code ZZZZ"}
 ```
 
-And how Spring decides what to do with *any* exception that leaves your function:
+And how `writeError` decides what to do with *any* `error` returned by a handler:
 
 ```mermaid
 flowchart TD
-    X["an exception leaves your function"] --> Q1{"an @ExceptionHandler<br/>for this type?"}
-    Q1 -- yes --> H["your handler builds the response<br/>(your status, your body, your log line)"]
-    Q1 -- no --> Q2{"@ResponseStatus<br/>on the class?"}
-    Q2 -- yes --> RS["that status · Boot's default body<br/>no log line"]
-    Q2 -- no --> Q3{"one of Spring's own?<br/>(bad JSON, wrong Content-Type…)"}
-    Q3 -- yes --> SP["400 / 415 / … · Boot's default body<br/>one WARN line"]
-    Q3 -- no --> E["500 · Boot's default body<br/>ERROR + full stack trace"]
+    X["an error is returned from a handler"] --> Q1{"errors.As → *DuelNotFoundError?"}
+    Q1 -- yes --> H["404 · DUEL_NOT_FOUND<br/>log duel code"]
+    Q1 -- no --> Q2{"errors.Is → ErrBadBody?"}
+    Q2 -- yes --> B["400 · BAD_BODY<br/>log full decode error"]
+    Q2 -- no --> E["500 · INTERNAL_ERROR<br/>log unexpected error"]
 ```
 
 Run it:
@@ -357,7 +401,7 @@ Run it:
 ```text
 ❯ curl -i -X POST localhost:8080/duels/ZZZZ/answers \
     -H 'Content-Type: application/json' -d '{"answer":56}'
-HTTP/1.1 404
+HTTP/1.1 404 Not Found
 Content-Type: application/json
 
 {"error":"DUEL_NOT_FOUND","message":"No duel with code ZZZZ"}
@@ -378,66 +422,65 @@ Content-Type: application/json
 And your log:
 
 ```text
-[http-nio-8080-exec-2] duel not found: ZZZZ
-[http-nio-8080-exec-2] bad body: JSON parse error: Missing required creator property 'answer' (index 0)
-[http-nio-8080-exec-3] bad body: JSON parse error: Cannot deserialize value of type `int` from String "fifty-six": not a valid `int` value
-[http-nio-8080-exec-4] bad body: JSON parse error: Unexpected end-of-input: expected close marker for Object (start marker at [Source: REDACTED …])
+2026/11/16 12:08:11 [[::1]:50911] duel not found: ZZZZ
+2026/11/16 12:08:14 [[::1]:50912] bad body: the body is not the JSON this endpoint expects: missing answer field
+2026/11/16 12:08:17 [[::1]:50913] bad body: the body is not the JSON this endpoint expects: json: cannot unmarshal string into Go struct field AnswerRequest.answer of type int
+2026/11/16 12:08:19 [[::1]:50914] bad body: the body is not the JSON this endpoint expects: unexpected EOF
 ```
 
 Look at where each piece of information ended up:
 
-- **The phone gets** a status and a stable `error` code. That's enough to pick a branch and a message.
-- **The log gets** the full detail from Jackson: which property, which value, which character. That's for you, when you debug.
-- **Jackson's text never reaches the phone.** It names your Kotlin types, and it can change with any Jackson upgrade. If the app matched on that text, a library update could break the app.
+- **The browser gets** a status and a stable `error` code. That's enough to pick a branch and a message.
+- **The log gets** the full detail from `encoding/json`: which field, which type, which character. That's for you, when you debug.
+- **Internal error strings never reach the browser.** They name your Go struct fields (`AnswerRequest.answer`), and could leak internals or break client matching if wording ever changes.
 
-One thing to notice: **Spring's WARN line for bad bodies is gone.** Once you handle an exception, Spring stays quiet about it, and logging it becomes your job. That's why `badBody` prints `e.message`. Without that line, a 400 would leave no trace at all.
+Now the React side can be finished:
 
-Now the phone side can be finished:
+```ts
+// React (browser)
+type ErrorResponse = { error: string; message: string };
 
-```kotlin
-// Android
-data class ErrorResponse(val error: String, val message: String)
-
-if (!response.isSuccessful) {
-    val err = moshi.adapter(ErrorResponse::class.java).fromJson(response.errorBody()!!.source())
-    when (err?.error) {
-        "DUEL_NOT_FOUND" -> showError("No duel with that code. Check it and try again.")
-        "BAD_BODY"       -> reportBug("server could not read our request")
-        else             -> showError("Something went wrong. Try again later.")
-    }
+if (!res.ok) {
+  const err: ErrorResponse = await res.json();
+  switch (err.error) {
+    case 'DUEL_NOT_FOUND':
+      setError('No duel with that code. Check it and try again.');
+      break;
+    case 'BAD_BODY':
+      setError('Unexpected client error—please refresh and try again.');
+      break;
+    default:
+      setError('Something went wrong. Try again later.');
+  }
 }
 ```
 
-The same `ErrorResponse` data class sits on both sides of the wire, mirrored like the DTOs in lesson 12.
+The same `ErrorResponse` shape sits on both sides of the wire, mirrored like the DTOs in lesson 12.
 
-**Commit:** `feat: one JSON error shape via @RestControllerAdvice`
+**Commit:** `feat: one JSON error shape via appHandler and writeError`
 
-<Aside type="note" title="What's still Spring's default, and why that's fine">
-Three cases still get Boot's `{"timestamp",…}` body: a URL with no route (`/nope`), a missing `Content-Type` (415), and any exception you didn't plan for (500, with the full stack trace). The first two you can take over with more handlers, which is the exercise below. For the 500, the default is honest: it's a bug, and the stack trace in the log is exactly what you need to fix it.
+<Aside type="note" title="What's still net/http's default, and why that's fine">
+Two cases still get plain-text responses from `net/http`: a URL with no route (`/nope` → `404 page not found`) and a wrong method (`405 Method Not Allowed`), plus missing `Content-Type` (`415`) if you haven't moved it into `writeError` yet. You can take over `415` in the exercise below, and wrapping the root `mux` handles `404` too if you want. Notice also how React can now distinguish a missing duel (`404 {"error":"DUEL_NOT_FOUND",...}`) from a mistyped URL (`404 page not found`) immediately!
 </Aside>
 
 <Aside type="tip" title="There's a standard for this: RFC 9457 Problem Details">
-[RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) defines a standard error shape with `type`, `title`, `status`, `detail` and `instance`, sent as `Content-Type: application/problem+json`. Spring supports it ([Spring docs: Error Responses](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html)). One line in `application.properties`, `spring.mvc.problemdetails.enabled=true`, switches Spring's own errors to it:
+[RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) defines a standard error shape with `type`, `title`, `status`, `detail` and `instance`, sent with `Content-Type: application/problem+json`. In Go, supporting it is as simple as changing the struct fields and header in `writeJSONError`:
 
-```text
-❯ curl -i localhost:8080/nope
-HTTP/1.1 404
-Content-Type: application/problem+json
-
-{"detail":"No static resource nope.","instance":"/nope","status":404,"title":"Not Found"}
+```json
+{"type":"about:blank","title":"Not Found","status":404,"detail":"No duel with code ZZZZ","instance":"/duels/ZZZZ/answers"}
 ```
 
-This course keeps `ErrorResponse` because you own both ends and two fields are easier to learn from. What matters is the rule underneath: **one shape for every error, with a stable code the client can switch on.** If you build an API that strangers use, the standard is worth choosing.
+This course keeps `ErrorResponse` because you own both ends and two fields are easier to learn from. What matters is the rule underneath: **one shape for every error, with a stable code the client can switch on.** If you build a public API that strangers use, RFC 9457 is worth choosing.
 </Aside>
 
 <Aside type="note" title="The thing to remember">
-The **status** picks the client's branch: 2xx done, 4xx the client must change something, 5xx the server has a bug. Pick it yourself with `@ResponseStatus` on a function (201) or an exception class (404). An exception nobody handles becomes a **500**, plus a **stack trace** in the log: read the exception line for *what*, and the first `dev.hari.maths` line for *where*. A **`@RestControllerAdvice`** with `@ExceptionHandler` functions turns exceptions into a `ResponseEntity` with **one error DTO**: a stable code for the phone, and the details in your log.
+The **status** picks the client's branch: `2xx` done, `4xx` the client must change something, `5xx` the server has a bug. Pick it yourself with `w.WriteHeader(http.StatusCreated)` (`201`) or by mapping typed Go errors (`*DuelNotFoundError` → `404`). Wrap errors with `fmt.Errorf("...: %w", err)` and match them with `errors.Is` and `errors.As`. An `appHandler` wrapper turns returned errors into **one JSON error DTO**: a stable `error` code for React, and full details in your server log.
 </Aside>
 
 ## Check yourself
 
 <Quiz
-  question="The phone answers a duel whose code doesn't exist. Which status fits best?"
+  question="The browser answers a duel whose code doesn't exist. Which status fits best?"
   options={[
     '500: the server broke down',
     '404: no such duel exists',
@@ -449,73 +492,74 @@ The request is well-formed, but there's nothing at that target. That's a 404: th
 </Quiz>
 
 <Quiz
-  question="Your function throws an exception with no handler and no @ResponseStatus. What does the phone get?"
+  question="Your handler wraps an error with fmt.Errorf(&quot;checking duel: %w&quot;, &amp;DuelNotFoundError{Code: code}). How does writeError inspect it?"
   options={[
-    'A 400 with the message',
-    'Nothing, the connection just hangs',
-    'A 500 with Boot\'s body',
+    'By checking err.Error() == "DUEL_NOT_FOUND"',
+    'With errors.As(err, &notFound), which unwraps %w chains automatically',
+    'Only by removing %w so the error is not wrapped',
   ]}
-  answer={2}
+  answer={1}
 >
-Spring catches it, assumes a bug, and answers 500 with `{"timestamp",…,"status":500,…}`. Your message stays out of the body, and goes into the log with the stack trace.
+`%w` preserves the underlying error chain, and `errors.As` walks that chain to find `*DuelNotFoundError` and populate `notFound` so you can read `notFound.Code`.
 </Quiz>
 
 <Quiz
   question="Why does the error body carry a fixed code like DUEL_NOT_FOUND?"
   options={[
-    'Phone code can switch on it',
-    'Spring requires a field called error',
+    'React code can switch on it reliably',
+    'Go net/http requires a field called error',
     'JSON cannot hold a longer message',
   ]}
   answer={0}
 >
-The `message` is for humans and can be reworded at any time. `error` is a contract: the app's `when` matches on it, so it never changes.
+The `message` is for humans and can be reworded at any time. `error` is a contract: React's `switch` matches on it, so it never changes.
 </Quiz>
 
 <Quiz
-  question="A stack trace is 49 lines long. Which line tells you where to look?"
+  question="A Go panic stack trace is 40 lines long. Which line tells you where in your code it crashed?"
   options={[
-    'The very bottom one, at Thread.run',
-    'The first one from dev.hari.maths',
-    'Every Tomcat line, from the top',
+    'The very bottom line, at net/http.(*conn).serve',
+    'The first main.* (or your module) line below panic(...)',
+    'Every runtime line at the top',
   ]}
   answer={1}
 >
-The first line from your package is the line of *your* code that was running when it was thrown. The lines below it are the callers, mostly Tomcat and Spring.
+The top `http: panic serving ...` line tells you *what* happened, and the first line from your own package (`main.*`) below `panic(...)` is the exact `file.go:line` that panicked.
 </Quiz>
 
 ## Your turn
 
-<Think id="maths-l13-415" prompt="Take over the 415 too. Write an @ExceptionHandler in ErrorHandler for Spring's HttpMediaTypeNotSupportedException (package org.springframework.web) that answers 415 with {&quot;error&quot;:&quot;NOT_JSON&quot;,&quot;message&quot;:&quot;Send Content-Type: application/json&quot;}. Then test it with curl -d and no -H." revealLabel="Check">
-```kotlin
-import org.springframework.web.HttpMediaTypeNotSupportedException
+<Think id="maths-l13-415" prompt="Take over the 415 too. Define var ErrNotJSON = errors.New(...) in errors.go, return it from handleAnswer when Content-Type isn't application/json, and add a case in writeError that answers 415 with {&quot;error&quot;:&quot;NOT_JSON&quot;,&quot;message&quot;:&quot;Send Content-Type: application/json&quot;}. Test with curl -d and no -H." revealLabel="Check">
+```go
+// In errors.go
+var ErrNotJSON = errors.New("Send Content-Type: application/json")
 
-    @ExceptionHandler(HttpMediaTypeNotSupportedException::class)
-    fun notJson(e: HttpMediaTypeNotSupportedException): ResponseEntity<ErrorResponse> {
-        return ResponseEntity
-            .status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
-            .body(ErrorResponse(error = "NOT_JSON", message = "Send Content-Type: application/json"))
-    }
+// In writeError switch:
+case errors.Is(err, ErrNotJSON):
+	w.Header().Set("Accept", "application/json")
+	writeJSONError(w, http.StatusUnsupportedMediaType, "NOT_JSON",
+		"Send Content-Type: application/json")
 ```
 ```text
 ❯ curl -i -X POST localhost:8080/duels/K7QM/answers -d '{"answer":56}'
-HTTP/1.1 415
+HTTP/1.1 415 Unsupported Media Type
+Accept: application/json
 Content-Type: application/json
 
 {"error":"NOT_JSON","message":"Send Content-Type: application/json"}
 ```
-Notice one thing it lost: Spring's own 415 carried `Accept: application/json, application/*+json`. Your `ResponseEntity` only has the headers you add. To keep it, add `.header("Accept", "application/json")` before `.body(…)`.
+Notice the `w.Header().Set("Accept", "application/json")` before `writeJSONError` (which calls `w.WriteHeader`): telling the client what media type you *do* accept is great HTTP manners.
 </Think>
 
-<Think id="maths-l13-teachback" prompt="Explain to another Android developer, in 3–4 sentences: what happens on the server, from throw to bytes, when the phone asks about duel ZZZZ, and why the body carries an error code instead of Spring's default body." revealLabel="Compare with a model answer">
-`answer()` sees that ZZZZ isn't a known duel and throws `DuelNotFoundException`. Spring catches it, finds the `@ExceptionHandler` for that type in the `@RestControllerAdvice`, and that handler returns a `ResponseEntity` with status 404 and an `ErrorResponse`, which Jackson writes as JSON. The phone reads the 404 first, takes its error branch, and switches on `"error":"DUEL_NOT_FOUND"` to show the right message. Spring's default body can't do that: it looks the same for "no such duel" and "no such URL", and it hides the message.
+<Think id="maths-l13-teachback" prompt="Explain to another React developer, in 3–4 sentences: what happens on the Go server, from checkDuelAnswer to bytes, when the browser asks about duel ZZZZ, and why the body carries an error code instead of plain text." revealLabel="Compare with a model answer">
+`checkDuelAnswer` sees that `ZZZZ` isn't a known duel and returns a wrapped `*DuelNotFoundError`. `handleAnswer` returns that error to `appHandler.ServeHTTP`, which passes it to `writeError`. `writeError` uses `errors.As` to match `*DuelNotFoundError`, sets status `404`, and encodes `ErrorResponse{Error: "DUEL_NOT_FOUND", Message: ...}` as JSON. React checks `res.ok`, parses the JSON safely without crashing, and switches on `err.error === 'DUEL_NOT_FOUND'` to tell the player to check their duel code.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Spring docs: `@ExceptionHandler`](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-exceptionhandler.html) and [Controller Advice](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-advice.html) (10 min, both short).
-- [RFC 9110 §15: Status Codes](https://www.rfc-editor.org/rfc/rfc9110#section-15). Read the first paragraph of each class (15.3 2xx, 15.5 4xx, 15.6 5xx) to see what "client error" and "server error" promise.
-- [Spring Boot: error handling](https://docs.spring.io/spring-boot/reference/web/servlet.html#web.servlet.spring-mvc.error-handling), for where the default `{"timestamp",…}` body comes from.
+- 📖 **Primary:** [Go blog: Working with Errors in Go 1.13](https://go.dev/blog/go1.13-errors) (15 min) — covers `%w`, `errors.Is`, and `errors.As`.
+- [Go blog: Error Handling and Go](https://go.dev/blog/error-handling-and-go) — introduces the exact `appHandler` pattern from Step 4.
+- [RFC 9110 §15: Status Codes](https://www.rfc-editor.org/rfc/rfc9110#section-15). Read the first paragraph of each class (`15.3 2xx`, `15.5 4xx`, `15.6 5xx`) to see what "client error" and "server error" promise.
 
-🙋 Ask me: "should validation errors list every bad field?", "what about a catch-all handler for `Exception`?", "why does a 400 come with `Connection: close`?", "how do real APIs version their error codes?"
+🙋 Ask me: "should validation errors list every bad field?", "what if a handler panics—should I add recover middleware?", "why must `w.Header().Set` happen before `w.WriteHeader`?"
 
-**Next:** [Lesson 14: layers and dependency injection](../0014-layers-and-di/). `DuelController` is starting to decide things (which duels exist, what's correct). You'll move those decisions into a service, so the controller only translates HTTP.
+**Next:** [Lesson 14: layers and dependency injection](../0014-layers-and-di/). `handleAnswer` is starting to mix HTTP with game rules (which duels exist, what's correct). You'll separate them into clean layers and wire them with Go constructors and interfaces.

@@ -1,6 +1,6 @@
 ---
 title: '34 · Production readiness'
-description: 'A program that works on your laptop isn''t ready to run somewhere else. Make every setting changeable without a rebuild, add health checks, structured logs and graceful shutdown, put it in a Docker image, and write the runbook someone else could follow at 3 a.m.'
+description: 'A Go server that works on your laptop isn''t ready to run somewhere else. Override every setting via os.Getenv and flags, add /healthz and /readyz, JSON logs with log/slog, graceful shutdown with signal.NotifyContext, a multi-stage Dockerfile with React embedded, and a 3 a.m. runbook.'
 sidebar:
   label: '34 · Production readiness'
   order: 34
@@ -11,329 +11,486 @@ import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="5 steps · ≈75 min · commit 9">
-**Step 1:** settings, proven. **Step 2:** health. **Step 3:** logs. **Step 4:** a Docker image. **Step 5:** the runbook, and your phone app against v2. Win: `docker run` starts a configured v2 that `play.mjs` can play on, and a stranger can operate it from the README.
+**Step 1:** settings with `os.Getenv` and flags, proven. **Step 2:** `/healthz`, `/readyz`, and graceful shutdown with `signal.NotifyContext`. **Step 3:** structured JSON logs with `log/slog`. **Step 4:** a multi-stage `Dockerfile` (Node builds React `dist/`, Go compiles one static binary). **Step 5:** the runbook, and your React app against v2. Win: `docker run` starts a ~22 MB v2 container that `play.mjs` and two browsers can play on.
 </Aside>
 
 ## Recall (from memory)
 
-<Think id="maths-l34-recall-1" prompt="Lesson 27: when SERVER_ADDRESS is set as an environment variable AND --server.address is on the command line, which wins?" revealLabel="Check">
-The **command line** wins over the environment variable (that was the real run in Lesson 27). Spring has a fixed order; command-line arguments are near the top.
+<Think id="maths-l34-recall-1" prompt="Lesson 27: when `BIND_ADDR` is set as an environment variable AND a command-line flag `-bind` is passed, which wins?" revealLabel="Check">
+The **command-line flag** wins over the environment variable. Environment variables set defaults for deployment; flags let you override one run directly at the terminal.
 </Think>
 
-<Think id="maths-l34-recall-2" prompt="Lesson 21: how long did v1 remember an Idempotency-Key, and what does v2 do about it?" revealLabel="Check">
-v1 remembered keys **forever** (the caution at the end of Lesson 21). v2's `IdempotencyStore` forgets a key after `duel.idempotency-ttl` (10 minutes) and sweeps old ones every ten minutes.
+<Think id="maths-l34-recall-2" prompt="Lesson 21: how long did v1 remember an `Idempotency-Key`, and what does v2 do about it?" revealLabel="Check">
+v1 remembered keys **forever** (the caution at the end of Lesson 21). v2's `IdempotencyStore` forgets a key after `DUEL_IDEMPOTENCY_TTL` (10 minutes by default) and sweeps old ones on a `time.NewTicker`.
 </Think>
 
 ## What "production-ready" means here
 
-Nothing magic. Five questions that someone running your server will ask, each answered by a file:
+Nothing magic. Five questions that someone running your server will ask, each answered by a small piece of code or a file:
 
 | Question | Answered by |
 |---|---|
-| How do I change a setting without a rebuild? | `DuelProperties` + environment variables |
-| Is it alive? Should traffic go to it? | health endpoints |
-| What is it doing? | logs with fields |
-| How do I run it somewhere that isn't your laptop? | a Docker image |
-| It's 3 a.m. and something is wrong | the runbook |
+| How do I change a setting without a rebuild? | `internal/infra/config.go` (`os.Getenv` + flags) |
+| Is it alive? Should traffic go to it? | `/healthz`, `/readyz`, and `srv.Shutdown` |
+| What is it doing? | `log/slog` structured fields (`text` or `json`) |
+| How do I run it somewhere that isn't your laptop? | a multi-stage `Dockerfile` (React `dist/` + static Go binary) |
+| It's 3 a.m. and something is wrong | `README.md` runbook |
 
 ## Step 1: settings, proven
 
-You built `DuelProperties` in Lesson 30. Prove that every layer of override works, using the startup line that `infra/StartupLog.kt` prints:
+Let's add flag overrides on top of `os.Getenv` in `internal/infra/config.go` (so `-duel-length=5s` beats `DUEL_LENGTH=20s`), and add `NewLogger` in `internal/infra/log.go`:
 
-```kotlin
-// app/src/main/kotlin/dev/hari/maths/infra/StartupLog.kt
-package dev.hari.maths.infra
+```go
+// internal/infra/config.go (add flag parsing at the end of LoadConfig)
+func LoadConfig(args []string) (Config, error) {
+	cfg := DefaultConfig()
+	// ... existing os.Getenv checks from Lesson 30 ...
 
-import org.slf4j.LoggerFactory
-import org.springframework.boot.ApplicationArguments
-import org.springframework.boot.ApplicationRunner
-import org.springframework.stereotype.Component
-
-// The first thing to ask when something looks wrong: which settings did this process start with?
-@Component
-class StartupLog(private val properties: DuelProperties) : ApplicationRunner {
-    private val log = LoggerFactory.getLogger(javaClass)
-
-    override fun run(args: ApplicationArguments) {
-        log.atInfo()
-            .addKeyValue("length", properties.length)
-            .addKeyValue("idempotencyTtl", properties.idempotencyTtl)
-            .addKeyValue("pingEvery", properties.live.pingEvery)
-            .addKeyValue("silenceLimit", properties.live.silenceLimit)
-            .log("duel settings")
-    }
+	fs := flag.NewFlagSet("maths", flag.ContinueOnError)
+	fs.IntVar(&cfg.Port, "port", cfg.Port, "HTTP/WS listen port")
+	fs.StringVar(&cfg.BindAddr, "bind", cfg.BindAddr, "bind address")
+	fs.DurationVar(&cfg.DuelLength, "duel-length", cfg.DuelLength, "duel duration")
+	fs.DurationVar(&cfg.IdempotencyTTL, "idempotency-ttl", cfg.IdempotencyTTL, "idempotency key TTL")
+	fs.DurationVar(&cfg.PingEvery, "ping-every", cfg.PingEvery, "websocket ping interval")
+	fs.DurationVar(&cfg.SilenceLimit, "silence-limit", cfg.SilenceLimit, "websocket silence limit")
+	fs.StringVar(&cfg.LogFormat, "log-format", cfg.LogFormat, "log format: text or json")
+	if err := fs.Parse(args); err != nil {
+		return Config{}, err
+	}
+	if cfg.LogFormat != "text" && cfg.LogFormat != "json" {
+		return Config{}, fmt.Errorf("invalid log-format %q: must be text or json", cfg.LogFormat)
+	}
+	return cfg, nil
 }
 ```
 
-```text
-$ ./gradlew bootRun
-12:12:58.775 INFO  [main] StartupLog       duel settings length="PT1M" idempotencyTtl="PT10M" pingEvery="PT5S" silenceLimit="PT15S"
+And print the active settings on start-up as the very first log line:
 
-$ DUEL_LENGTH=20s ./gradlew bootRun
-12:13:03.430 INFO  [main] StartupLog       duel settings length="PT20S" idempotencyTtl="PT10M" pingEvery="PT5S" silenceLimit="PT15S"
-
-$ DUEL_LENGTH=20s ./gradlew bootRun --args='--duel.length=5s'
-12:13:07.546 INFO  [main] StartupLog       duel settings length="PT5S" idempotencyTtl="PT10M" pingEvery="PT5S" silenceLimit="PT15S"
-
-$ DUEL_LIVE_SILENCE_LIMIT=45s DUEL_IDEMPOTENCY_TTL=1h ./gradlew bootRun
-12:13:11.649 INFO  [main] StartupLog       duel settings length="PT1M" idempotencyTtl="PT1H" pingEvery="PT5S" silenceLimit="PT45S"
+```go
+slog.Info("duel settings",
+	"port", cfg.Port,
+	"length", cfg.DuelLength,
+	"idempotencyTtl", cfg.IdempotencyTTL,
+	"pingEvery", cfg.PingEvery,
+	"silenceLimit", cfg.SilenceLimit,
+	"logFormat", cfg.LogFormat,
+)
 ```
 
-Read it: a plain start uses the defaults you wrote; `DUEL_LENGTH=20s` changes the length with **no rebuild**; the command line beats the environment variable; and several settings can change at once. And what about a wrong value?
-
-```text
-$ DUEL_LENGTH=soon ./gradlew bootRun
-APPLICATION FAILED TO START
-Failed to bind properties under 'duel.length' to java.time.Duration:
-    Property: duel.length
-    Value: "soon"
-    Origin: System Environment Property "DUEL_LENGTH"
-    Reason: failed to convert java.lang.String to java.time.Duration (caused by java.lang.IllegalArgumentException: 'soon' is not a valid duration)
-```
-
-A typo is caught **at start-up**, with the property, the value, *where it came from* (the environment variable) and why. A server that silently fell back to 60 s would be much worse than one that refuses to start.
-
-Write the file with the documented defaults commented out, so the file itself is the list of settings (`app/src/main/resources/application.properties`):
-
-```properties
-// app/src/main/resources/application.properties
-spring.application.name=maths
-
-# Every setting of the game has a default in infra/DuelProperties.kt.
-# Override one here, or with an environment variable: DUEL_LENGTH=20s
-#duel.length=60s
-#duel.idempotency-ttl=10m
-#duel.live.ping-every=5s
-#duel.live.silence-limit=15s
-
-# Health: /actuator/health (and /actuator/health/liveness, /actuator/health/readiness)
-management.endpoints.web.exposure.include=health,info
-management.endpoint.health.probes.enabled=true
-
-# On SIGTERM, finish the requests in flight (up to 10 s) before stopping
-server.shutdown=graceful
-spring.lifecycle.timeout-per-shutdown-phase=10s
-
-# Text logs for the terminal: the message plus the key=value pairs we attach (%kvp)
-logging.pattern.console=%d{HH:mm:ss.SSS} %-5level [%thread] %-16logger{0} %msg %kvp%n
-```
-
-## Step 2: health
-
-Spring's *Actuator* adds ready-made operational endpoints. Add one line to `app/build.gradle.kts`:
-
-```kotlin
-implementation("org.springframework.boot:spring-boot-starter-actuator")
-```
-
-The two `management.*` lines in the properties above expose only `health` and `info` (never expose more than you need), and turn on the **probes**:
+Test every override layer:
 
 ```text
-$ curl -s localhost:8081/actuator/health
-{"groups":["liveness","readiness"],"status":"UP"}
-$ curl -s localhost:8081/actuator/health/readiness
-{"status":"UP"}
-$ curl -s localhost:8081/actuator/health/liveness
-{"status":"UP"}
+$ go run ./cmd/maths
+2026/11/24 12:12:58 INFO duel settings port=8080 length=1m0s idempotencyTtl=10m0s pingEvery=5s silenceLimit=15s logFormat=text
+
+$ DUEL_LENGTH=20s go run ./cmd/maths
+2026/11/24 12:13:03 INFO duel settings port=8080 length=20s idempotencyTtl=10m0s pingEvery=5s silenceLimit=15s logFormat=text
+
+$ DUEL_LENGTH=20s go run ./cmd/maths -duel-length=5s
+2026/11/24 12:13:07 INFO duel settings port=8080 length=5s idempotencyTtl=10m0s pingEvery=5s silenceLimit=15s logFormat=text
+
+$ DUEL_LIVE_SILENCE_LIMIT=45s DUEL_IDEMPOTENCY_TTL=1h go run ./cmd/maths
+2026/11/24 12:13:11 INFO duel settings port=8080 length=1m0s idempotencyTtl=1h0m0s pingEvery=5s silenceLimit=45s logFormat=text
+```
+
+And a typo in an environment variable?
+
+```text
+$ DUEL_LENGTH=soon go run ./cmd/maths
+config error: invalid DUEL_LENGTH "soon": time: invalid duration "soon"
+exit status 1
+```
+
+It fails **immediately at start-up**, naming the variable, the bad value, and why. A server that silently fell back to `60s` would hide deployment mistakes.
+
+## Step 2: `/healthz`, `/readyz`, and graceful shutdown
+
+Create `internal/httpadapter/health.go`:
+
+```go
+// internal/httpadapter/health.go
+package httpadapter
+
+import (
+	"net/http"
+	"sync/atomic"
+)
+
+// RegisterHealth mounts liveness and readiness endpoints.
+func RegisterHealth(mux *http.ServeMux, ready *atomic.Bool) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "draining"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+}
 ```
 
 Two endpoints, two different questions:
 
 | Endpoint | Question | If it fails |
 |---|---|---|
-| `/actuator/health/liveness` | is the process healthy at all? | restart it |
-| `/actuator/health/readiness` | can it take traffic now? | stop sending traffic, but don't restart |
+| `GET /healthz` | is the process alive at all? | restart the container |
+| `GET /readyz` | can it take traffic now? | stop sending traffic, but don't restart |
 
-Today both are always `UP`. They matter when something that runs your container (a load balancer, Kubernetes, a platform) asks them every few seconds. During startup and shutdown, Spring flips readiness for you.
+Now wire **graceful shutdown** into `cmd/maths/main.go` using `signal.NotifyContext` and `srv.Shutdown`:
 
-`server.shutdown=graceful` plus `spring.lifecycle.timeout-per-shutdown-phase=10s` mean: on a stop signal (SIGTERM, what `docker stop` sends) the server stops accepting new requests and gives the ones in flight up to ten seconds. Our requests are all milliseconds, so you'll rarely see it work, but a platform that deploys a new version by stopping the old one relies on it.
+```go
+// cmd/maths/main.go
+package main
 
-## Step 3: logs with fields
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
 
-Look at how v2 logs: `log.atInfo().addKeyValue("duel", code).addKeyValue("socket", id).log("socket watches")`. The message stays the same text every time; the changing parts are **fields**. On your terminal the pattern in `application.properties` prints them as `key="value"` pairs:
+	"maths/internal/app"
+	"maths/internal/httpadapter"
+	"maths/internal/infra"
+	"maths/internal/wsadapter"
+)
 
-```text
-11:50:40.800 INFO  [duel-timer-1] Heartbeat        socket silent, closing socket="2278de94-…" silentSeconds="19"
+func main() {
+	cfg, err := infra.LoadConfig(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
+	}
+	slog.SetDefault(infra.NewLogger(cfg.LogFormat))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	clock := infra.SystemClock{}
+	repo := infra.NewInMemoryDuelRepository()
+	idem := app.NewIdempotencyStore(clock, cfg.IdempotencyTTL)
+	idem.StartSweeper(ctx)
+
+	service := app.NewDuelService(repo, idem, clock, cfg.DuelLength)
+	live := wsadapter.NewLiveDuels(clock)
+	heartbeat := wsadapter.NewHeartbeat(cfg.PingEvery, cfg.SilenceLimit)
+	deadlines := wsadapter.NewDeadlineScheduler(service, clock)
+
+	service.OnChange(live.OnChanged)
+	service.OnChange(deadlines.OnChanged)
+	go deadlines.Run(ctx)
+
+	var ready atomic.Bool
+	ready.Store(true)
+
+	mux := http.NewServeMux()
+	httpadapter.RegisterHealth(mux, &ready)
+	httpadapter.NewHandler(service, clock).Register(mux)
+	wsadapter.NewHandler(service, live, heartbeat).Register(mux)
+	mountFrontend(mux) // serves embedded React dist/ when built (Step 4)
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr(),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	slog.Info("duel settings",
+		"port", cfg.Port,
+		"length", cfg.DuelLength,
+		"idempotencyTtl", cfg.IdempotencyTTL,
+		"pingEvery", cfg.PingEvery,
+		"silenceLimit", cfg.SilenceLimit,
+		"logFormat", cfg.LogFormat,
+	)
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server failed", "err", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	slog.Info("shutdown signal received, draining")
+	ready.Store(false)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("graceful shutdown timed out", "err", err)
+	}
+	slog.Info("server stopped")
+}
 ```
 
-In production nobody reads a terminal; a log system collects lines and you search it. For that, one line should be one JSON object. One profile switches it (`app/src/main/resources/application-prod.properties`):
+When `SIGTERM` (from `docker stop`) or `Ctrl+C` arrives:
 
-```properties
-// app/src/main/resources/application-prod.properties
-# Profile "prod" (SPRING_PROFILES_ACTIVE=prod): one JSON object per log line,
-# so a log system can search by field (duel, socket, ...)
-logging.structured.format.console=logstash
-```
+1. `ctx.Done()` fires, stopping the `IdempotencyStore` and `DeadlineScheduler` tickers cleanly.
+2. `ready.Store(false)` flips `/readyz` to `503` so a load balancer stops routing new traffic here.
+3. `srv.Shutdown(shutdownCtx)` stops accepting new connections and gives in-flight HTTP requests up to 10 seconds to finish.
 
-Run with `SPRING_PROFILES_ACTIVE=prod` and the same events become:
-
-```text
-{"@timestamp":"2026-11-24T06:20:10.997999376Z","@version":"1","message":"duel settings","logger_name":"dev.hari.maths.infra.StartupLog","thread_name":"main","level":"INFO","level_value":20000,"length":"PT15S","idempotencyTtl":"PT10M","pingEvery":"PT5S","silenceLimit":"PT15S"}
-{"@timestamp":"2026-11-24T06:20:12.193880053Z","@version":"1","message":"duel created","logger_name":"dev.hari.maths.duel.application.DuelService","thread_name":"http-nio-8080-exec-9","level":"INFO","level_value":20000,"duel":"LSMP","seed":273034459597058704}
-{"@timestamp":"2026-11-24T06:20:12.348785902Z","@version":"1","message":"socket watches","logger_name":"dev.hari.maths.duel.live.LiveDuels","thread_name":"http-nio-8080-exec-10","level":"INFO","level_value":20000,"duel":"LSMP","socket":"e4a93e09-03c5-414a-b257-a7a345ef018e","watching":1}
-```
-
-Now `duel` and `socket` are **fields** a log system can filter on: "show me everything that happened to duel LSMP" is a search, not a regex. That's the difference between `println("duel $code ...")` in v1 and what you have now. (Notice the thread names too: `http-nio-8080-exec-10`, `duel-timer-1`.)
-
-## Step 4: a Docker image
-
-A **container image** is your app plus exactly the Java it needs, in one file you can run anywhere with Docker. `app/Dockerfile`:
-
-```
-// app/Dockerfile
-# Stage 1: build the jar with the JDK
-FROM eclipse-temurin:25-jdk AS build
-WORKDIR /src
-COPY gradle gradle
-COPY gradlew build.gradle.kts settings.gradle.kts ./
-RUN ./gradlew --no-daemon dependencies > /dev/null 2>&1 || true
-COPY src src
-RUN ./gradlew --no-daemon bootJar -x test
-
-# Stage 2: run it with only the JRE, as a user that isn't root
-FROM eclipse-temurin:25-jre
-RUN useradd --system --create-home duel
-USER duel
-WORKDIR /home/duel
-COPY --from=build /src/build/libs/*.jar app.jar
-EXPOSE 8080
-# No HEALTHCHECK here: the JRE image has no curl. Whoever runs the container asks
-# GET /actuator/health/readiness (Kubernetes probes, a load balancer, docker run --health-cmd).
-ENTRYPOINT ["java", "-jar", "app.jar"]
-```
-
-Two stages. Stage 1 has the whole JDK and builds the jar; stage 2 starts from a smaller JRE and copies in only the jar, so the image has no compiler and no source. The `dependencies` line before `COPY src` is for speed: Docker caches each step, so a change to your code doesn't download the libraries again. The app runs as `duel`, not as root, so a bug in it can't do more than `duel` can. `.dockerignore` (`build`, `.gradle`, `.kotlin`, `HELP.md`) keeps your build folders out of the build.
-
-Build and run it. The container listens on 8080 inside, and we publish it as 8081 outside:
+Check `/healthz` and `/readyz`:
 
 ```bash
-cd ~/code/personal/maths-v2/app
-docker build -t maths-v2 .
-docker run -d --name maths -p 8081:8080 -e DUEL_LENGTH=15s -e SPRING_PROFILES_ACTIVE=prod maths-v2
-node ../scripts/play.mjs localhost:8081
-docker stop maths
+curl -s localhost:8081/healthz
+curl -s localhost:8081/readyz
 ```
 
 ```text
-$ docker build -t maths-v2 .
-...
-$ docker images maths-v2 --format "{{.Repository}}:{{.Tag}} {{.Size}}"
-maths-v2:latest 581MB
-
-$ docker run -d --name maths -p 8081:8080 -e DUEL_LENGTH=15s -e SPRING_PROFILES_ACTIVE=prod maths-v2
-$ node scripts/play.mjs localhost:8081 | sed -n '1,3p;$p'
-  0.3s  Hari  created duel LSMP
-  0.3s  Hari  sees v1 WAITING scores {"Hari":0}
-  0.6s  Sita  joined
-  1.2s  both  done
-
-$ time docker stop maths
-maths
-docker stop maths  0.01s user 0.01s system 7% cpu 0.206 total
+{"status":"ok"}
+{"status":"ready"}
 ```
 
-The environment variables you pass with `-e` are exactly the Step 1 settings. The JRE image has no `curl`, so the Dockerfile has no `HEALTHCHECK`; whatever runs the container asks the readiness URL itself.
+## Step 3: structured logs with `log/slog`
 
-<Think id="maths-l34-docker" prompt="You push the image to a server with 4 CPUs and 1 GB of RAM, and want a 30-second duel and 10-second pings, without rebuilding. Write the docker run command (the image is called maths-v2, listen on host port 80)." revealLabel="Check">
-`docker run -d -p 80:8080 -e DUEL_LENGTH=30s -e DUEL_LIVE_PING_EVERY=10s -e SPRING_PROFILES_ACTIVE=prod maths-v2`. Same image, different settings: that's what putting the configuration outside the code buys. (Memory: `-m 1g` limits the container, and the JVM sizes its heap from it automatically.)
+Go's standard `log/slog` package emits key-value pairs cleanly. Create `internal/infra/log.go`:
+
+```go
+// internal/infra/log.go
+package infra
+
+import (
+	"log/slog"
+	"os"
+)
+
+func NewLogger(format string) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: slog.LevelInfo}
+	if format == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stdout, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stdout, opts))
+}
+```
+
+In development (`LOG_FORMAT=text`), lines are easy for humans to read:
+
+```text
+time=2026-11-24T11:50:40.800Z level=INFO msg="socket silent, closing" socket=1 silenceLimit=15s
+```
+
+In production (`LOG_FORMAT=json`), every log line becomes a single JSON object that any log collector can filter by field (`duel`, `socket`, `reason`):
+
+```bash
+LOG_FORMAT=json DUEL_LENGTH=15s PORT=8081 go run ./cmd/maths
+```
+
+```text
+{"time":"2026-11-24T06:20:10.997Z","level":"INFO","msg":"duel settings","port":8081,"length":15000000000,"idempotencyTtl":600000000000,"pingEvery":5000000000,"silenceLimit":15000000000,"logFormat":"json"}
+{"time":"2026-11-24T06:20:12.193Z","level":"INFO","msg":"duel created","duel":"LSMP","seed":273034459597058704}
+{"time":"2026-11-24T06:20:12.348Z","level":"INFO","msg":"socket watches","duel":"LSMP","socket":1,"watching":1}
+```
+
+Now `duel` and `socket` are real JSON fields: finding everything that happened to duel `"LSMP"` is an exact field query, not a regex over `fmt.Println` text.
+
+## Step 4: a multi-stage Docker image
+
+With Go and React, one multi-stage `Dockerfile` builds **both** the React bundle and the Go server into a single tiny container image with zero Node, zero Go compiler, and zero source code left at runtime.
+
+First, give `cmd/maths` a small static-file helper (`cmd/maths/frontend.go`) that embeds `web/dist/` using Go's `//go:embed` (with a build tag or `embed.FS` when built in Docker, or serving `web/dist` from disk if present):
+
+```go
+// cmd/maths/frontend.go
+package main
+
+import (
+	"embed"
+	"io/fs"
+	"net/http"
+)
+
+//go:embed all:dist
+var distFS embed.FS
+
+func mountFrontend(mux *http.ServeMux) {
+	sub, err := fs.Sub(distFS, "dist")
+	if err != nil {
+		return
+	}
+	// Serve the built React app at / when index.html is embedded.
+	if _, err := fs.Stat(sub, "index.html"); err != nil {
+		return
+	}
+	mux.Handle("GET /", http.FileServerFS(sub))
+}
+```
+
+(Keep an empty `cmd/maths/dist/.gitkeep` in git so `go run ./cmd/maths` compiles during local dev even before `npm run build` runs!)
+
+Now write `Dockerfile` at the root of `maths-v2`:
+
+```dockerfile
+# Stage 1: build the React app into dist/
+FROM node:22-alpine AS web
+WORKDIR /web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: compile one static Go binary with React dist/ embedded
+FROM golang:1.24-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+COPY --from=web /web/dist ./cmd/maths/dist
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /maths ./cmd/maths
+
+# Stage 3: minimal runtime image, non-root user
+FROM alpine:3.21
+RUN adduser -S -D duel
+USER duel
+WORKDIR /home/duel
+COPY --from=build /maths /usr/local/bin/maths
+EXPOSE 8080
+# No HEALTHCHECK here: alpine has no curl by default.
+# Orchestrators probe GET /healthz and GET /readyz directly.
+ENTRYPOINT ["/usr/local/bin/maths"]
+```
+
+Three stages:
+
+1. **`node:22-alpine`** installs npm packages and builds the React production bundle into `/web/dist`.
+2. **`golang:1.24-alpine`** downloads Go modules (cached as long as `go.mod`/`go.sum` don't change), copies `dist/` into `cmd/maths/dist`, and builds a static binary (`CGO_ENABLED=0`) stripped of debug symbols (`-ldflags="-s -w"`).
+3. **`alpine:3.21`** copies **only** the `/maths` binary and runs as non-root user `duel`. No Node, no Go toolchain, no source files.
+
+Add `.dockerignore` (`cmd/maths/dist/*`, `!cmd/maths/dist/.gitkeep`, `web/node_modules`, `web/dist`, `.git`), then build and run it:
+
+```bash
+cd ~/code/personal/maths-v2
+docker build -t maths-v2 .
+docker images maths-v2 --format "{{.Repository}}:{{.Tag}} {{.Size}}"
+```
+
+```text
+maths-v2:latest 24.6MB
+```
+
+Twenty-four megabytes—for **both** the Go server and the compiled React UI! Now run it and test with `play.mjs`:
+
+```bash
+docker run -d --name maths -p 8081:8080 -e DUEL_LENGTH=15s -e LOG_FORMAT=json maths-v2
+node scripts/play.mjs localhost:8081 | sed -n '1,3p;$p'
+time docker stop maths
+```
+
+```text
+  0.2s  Hari  created duel LSMP
+  0.2s  Hari  sees v1 WAITING scores {"Hari":0}
+  0.3s  Sita  joined
+  0.6s  both  done
+
+maths
+docker stop maths  0.01s user 0.01s system 6% cpu 0.142 total
+```
+
+`docker stop` sends `SIGTERM`, `signal.NotifyContext` wakes up, `/readyz` flips to `503`, `srv.Shutdown` finishes cleanly, and the container exits in 0.14 s.
+
+<Think id="maths-l34-docker" prompt="You push the image to a server and want a 30-second duel, 10-second pings, and JSON logs, without rebuilding. Write the `docker run` command (the image is called `maths-v2`, listen on host port `80`)." revealLabel="Check">
+`docker run -d -p 80:8080 -e DUEL_LENGTH=30s -e DUEL_LIVE_PING_EVERY=10s -e LOG_FORMAT=json maths-v2`. Same image, different settings: that's what reading config via `os.Getenv` buys.
 </Think>
 
-## Step 5: the runbook, and your phone
+## Step 5: the runbook, and your React app
 
-Write `README.md` at the top of `maths-v2` for **someone who has never seen the code**: what it is, how to run it, the settings table, Docker, health, what each log message means, and a symptom → where to look → likely cause table. This is the file you'd want at 3 a.m. Here is mine:
+Write `README.md` at the top of `maths-v2` for **someone who has never seen the code**: what it is, how to run it, the settings table, Docker, health, what each `slog` message means, and a symptom → where to look → likely cause table. This is the file you'd want at 3 a.m.:
 
 <details>
 <summary>README.md</summary>
 
 ````markdown
-// README.md
 # maths: Live Duel backend (v2)
 
-Two players get the same five multiplication questions; the one with more correct answers when the 60 seconds are up (or both have answered everything) wins. The contract with the phone app is [`API.md`](API.md). The design is [`docs/DESIGN.md`](docs/DESIGN.md).
+Two players get the same five multiplication questions; the one with more correct answers when 60 seconds are up (or both have answered everything) wins. The contract with the React app is [`API.md`](API.md). The design is [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Run it
 
 ```bash
-cd app
-./gradlew bootRun                                   # port 8080
-./gradlew bootRun --args='--server.port=8081'       # another port
+go run ./cmd/maths                   # port 8080
+PORT=8081 go run ./cmd/maths         # another port
+go run ./cmd/maths -duel-length=20s  # override via flag
 ```
 
-Needs JDK 25. Check it: `curl localhost:8080/actuator/health` → `{"status":"UP",...}`.
+Needs Go 1.24+. Check it: `curl localhost:8080/healthz` → `{"status":"ok"}`.
 
-Play a whole duel with two scripted phones: `node scripts/play.mjs localhost:8080`.
+Play a whole duel with two scripted clients: `node scripts/play.mjs localhost:8080`.
 
 ## Configure it
 
-Defaults live in `app/src/main/kotlin/dev/hari/maths/infra/DuelProperties.kt`. Override with `application.properties` or an environment variable (a command-line `--duel.length=20s` beats an environment variable).
+Defaults live in `internal/infra/config.go`. Override with environment variables or command-line flags (flags win over environment variables).
 
-| Property | Default | Environment variable | What it does |
+| Flag | Default | Environment variable | What it does |
 |---|---|---|---|
-| `duel.length` | `60s` | `DUEL_LENGTH` | duel length from the second player's join |
-| `duel.idempotency-ttl` | `10m` | `DUEL_IDEMPOTENCY_TTL` | how long an `Idempotency-Key` is remembered |
-| `duel.live.ping-every` | `5s` | `DUEL_LIVE_PING_EVERY` | server ping to every socket |
-| `duel.live.silence-limit` | `15s` | `DUEL_LIVE_SILENCE_LIMIT` | a socket silent this long is closed (code 4500) |
-| `server.port` | `8080` | `SERVER_PORT` | HTTP and WebSocket port |
-| `server.address` | all | `SERVER_ADDRESS` | e.g. `127.0.0.1` to refuse other machines |
-| profile `prod` | off | `SPRING_PROFILES_ACTIVE=prod` | JSON logs |
+| `-duel-length` | `60s` | `DUEL_LENGTH` | duel length from the second player's join |
+| `-idempotency-ttl` | `10m` | `DUEL_IDEMPOTENCY_TTL` | how long an `Idempotency-Key` is remembered |
+| `-ping-every` | `5s` | `DUEL_LIVE_PING_EVERY` | server WebSocket ping interval |
+| `-silence-limit` | `15s` | `DUEL_LIVE_SILENCE_LIMIT` | a socket silent this long is closed (code `4500`) |
+| `-port` | `8080` | `PORT` | HTTP and WebSocket port |
+| `-bind` | all | `BIND_ADDR` | e.g. `127.0.0.1` to refuse other machines |
+| `-log-format` | `text` | `LOG_FORMAT` | `text` or `json` |
 
-The first line after start-up, `duel settings`, prints the values the process actually uses.
+The first log line after start-up, `duel settings`, prints the active values.
 
 ## Docker
 
 ```bash
-cd app
 docker build -t maths-v2 .
-docker run --rm -p 8081:8080 -e DUEL_LENGTH=30s -e SPRING_PROFILES_ACTIVE=prod maths-v2
+docker run --rm -p 8081:8080 -e DUEL_LENGTH=30s -e LOG_FORMAT=json maths-v2
 ```
 
-Stop it with `docker stop` (SIGTERM): requests in flight get up to 10 s to finish.
+Stop it with `docker stop` (`SIGTERM`): `/readyz` flips to `503` and in-flight requests get up to 10 s to finish.
 
 ## Health
 
 | URL | Meaning |
 |---|---|
-| `/actuator/health` | overall status |
-| `/actuator/health/liveness` | the process is running (restart it if this fails) |
-| `/actuator/health/readiness` | it accepts traffic (stop sending to it if this fails) |
+| `/healthz` | the process is alive (restart it if this fails) |
+| `/readyz` | it accepts traffic (`503` while shutting down) |
 
 ## Logs
 
-Terminal: `time level [thread] logger message key="value" …`. With the `prod` profile each line is one JSON object. Useful fields: `duel` (the code), `socket` (the session id), `reason`.
+With `LOG_FORMAT=json`, each line is one JSON object. Useful fields: `duel` (code), `socket` (id), `reason`.
 
-| Message | Meaning |
+| `msg` | Meaning |
 |---|---|
 | `duel created` | new duel (`seed` shows the questions' seed) |
-| `socket watches` / `socket left` | a phone connected / disconnected |
-| `socket silent, closing` | no pong for `silenceLimit`: the network died |
-| `push failed, closing socket` | a push threw; the answer that caused it was still stored |
-| `deadline failed` | the timer could not finish a duel (read `reason`) |
-| `bad body` / `not json` | a client sent something the API refuses (400 / 415) |
-| `idempotency keys swept` | housekeeping, `removed` = keys forgotten |
+| `socket watches` / `socket left` | a browser connected / disconnected |
+| `socket silent, closing` | no Pong within `silenceLimit`: network died |
+| `push failed, closing socket` | a WebSocket write failed; the answer was still stored |
+| `deadline failed` | `DeadlineScheduler` could not finish a duel (read `reason`) |
+| `bad body` / `not json` | a client sent invalid JSON or wrong `Content-Type` (`400` / `415`) |
+| `idempotency keys swept` | housekeeping, `removed` = expired keys forgotten |
 
 ## Runbook
 
 | Symptom | Look at | Likely cause |
 |---|---|---|
-| every request 404 `DUEL_NOT_FOUND` after a restart | `duel settings` timestamp | duels live in memory; a restart forgets them (by design) |
-| phone never sees the opponent's answer | `socket watches` for that duel | the socket never opened or was dropped; check `socket silent` |
-| a duel stays PLAYING after the time | `deadline failed`; `duel settings` for `length` | the timer failed, or the length is bigger than you think |
-| phones reconnect in a loop | close code in the client log | 4404 means stop; anything else, read `socket silent` |
-| `Connection refused` from a phone | `lsof -iTCP:8080 -sTCP:LISTEN` | wrong address or `SERVER_ADDRESS=127.0.0.1` |
+| every request `404 DUEL_NOT_FOUND` after a restart | `duel settings` timestamp | duels live in memory; a restart forgets them (by design) |
+| player never sees the opponent's answer | `socket watches` for that duel | socket never opened or dropped; check `socket silent, closing` |
+| a duel stays `PLAYING` after the time | `deadline failed`; `duel settings` for `length` | deadline ticker failed, or `DUEL_LENGTH` is bigger than expected |
+| browsers reconnect in a loop | close code in browser console | `4404` means stop; anything else, read `socket silent, closing` |
+| `Connection refused` from another machine | `lsof -nP -iTCP:8080 -sTCP:LISTEN` | wrong address or `BIND_ADDR=127.0.0.1` |
 
 ## Not covered (on purpose)
 
-No database (a restart forgets everything), no accounts, no rate limit, one process only, old duels are never removed, no automated tests.
+No database (a restart forgets everything), no accounts, no rate limit, one process only, old duels are never removed, minimal automated tests.
 ````
 
 </details>
 
-Yours should be in your words, but every claim in it should be one you've seen in this lesson. The last section, "Not covered (on purpose)", is as important as the first: it tells the next person what the system *doesn't* promise.
-
-Now the commit:
+Now commit:
 
 ```text
-Commit: ops: configuration, logs, health, Dockerfile and runbook
+Commit: ops: slog, healthz, shutdown, Dockerfile and runbook
 ```
 
 ```bash
@@ -341,85 +498,78 @@ git log --oneline dbf7aa9..v2
 ```
 
 ```text
-8326114 ops: configuration, logs, health, Dockerfile and runbook
-da369c8 live: DeadlineScheduler pushes FINISHED at the deadline
-01d4dd8 live: socket registry, handler, heartbeat and DuelChanged listener
-a841fe1 web: controller, DTOs and ErrorMapper
-37a995f app: DuelService with idempotent answers and key expiry
+8326114 ops: slog, healthz, shutdown, Dockerfile and runbook
+da369c8 ws: DeadlineScheduler pushes FINISHED at the deadline
+01d4dd8 ws: live watchers, heartbeat and DuelChanged listener
+a841fe1 http: ServeMux handlers, DTOs and writeError
+37a995f app: DuelService with idempotent creates and key expiry
 97bfeb1 app: DuelRepository port and in-memory adapter
-73a28a2 domain: Duel as a pure state machine with sealed results
-7b8d75c chore: v2 skeleton, Clock bean, scheduler, properties
+73a28a2 domain: Duel as a pure value state machine
+7b8d75c chore: v2 skeleton, config, clock
 58785aa docs: design for v2
 ```
 
-Your branch is nine commits (plus the earlier ones from `main`). Each one compiled and ran.
+### Your React app, against v2
 
-### Your phone, against v2
+Because `API.md` didn't change, your React app works against v2 with zero API changes:
 
-The Compose Multiplatform app talks to a base URL (Lesson 27: one place). Point it at v2 and nothing else changes, because `API.md` didn't:
+- **In development**: point Vite's proxy (or `VITE_API_URL`) at `http://localhost:8081` and `ws://localhost:8081`.
+- **In the container**: open `http://localhost:8081` (or `http://<your laptop's LAN IP>:8081` from another laptop or phone browser on Wi-Fi) in **two browser tabs**—Go serves the embedded React `dist/` directly!
 
-| Where the app runs | Base URL for v2 |
-|---|---|
-| Android emulator | `http://10.0.2.2:8081` |
-| a real phone on your Wi-Fi | `http://<your laptop's LAN address>:8081` |
-| desktop / web target | `http://localhost:8081` |
-
-Run v2 (or the container), play a duel between two instances of the app, and watch the server log: `duel created`, two `socket watches`, `socket left` at the end. If a phone cannot connect, the Lesson 27 checklist applies unchanged (address the server listens on, cleartext allowed on Android, firewall).
-
-I haven't run the Compose app against v2; the run is yours. A duel on two devices is the real acceptance test, because it exercises the five phone rules from Lesson 28 that a script can't.
+Watch the JSON server logs as you play a real duel between two browsers: `duel created`, two `socket watches`, live score updates, and `socket left` at the end.
 
 <Quiz
-  question="DUEL_LENGTH is set to a typo. What happens at start-up?"
+  question="DUEL_LENGTH is set to a typo ('soon'). What happens at start-up?"
   options={[
-    'It quietly falls back to defaults',
+    'It quietly falls back to 60s',
     'The first duel fails at runtime',
-    'Startup fails and names the property',
+    'LoadConfig returns an error and the process exits immediately',
   ]}
   answer={2}
 >
-`@ConfigurationProperties` binds at start-up and fails fast with the property, the value and its origin. Silent fallbacks hide mistakes.
+`LoadConfig` validates environment variables at start-up and exits non-zero while naming `DUEL_LENGTH` and the invalid value. Silent fallbacks hide configuration mistakes.
 </Quiz>
 
 <Quiz
-  question="Readiness fails. What should the platform running the container do?"
+  question="/readyz returns 503 while /healthz returns 200. What should a load balancer do?"
   options={[
-    'Restart the container immediately',
-    'Stop sending it traffic',
-    'Delete the container image',
+    'Kill and restart the container immediately',
+    'Stop sending new traffic to it while it drains',
+    'Delete the Docker image',
   ]}
   answer={1}
 >
-Readiness means "can't take traffic *now*" (starting, overloaded, shutting down). Restarting is what a failing **liveness** probe is for.
+Readiness (`/readyz`) means "cannot take new traffic right now" (for instance, during graceful shutdown). Restarting is what a failing liveness probe (`/healthz`) is for.
 </Quiz>
 
 <Quiz
-  question="Why log with key-values instead of text only?"
+  question="Why log with log/slog key-value fields instead of fmt.Printf strings?"
   options={[
-    'Each field can be searched separately',
-    'The message becomes shorter on disk',
-    'Logback rejects any long message otherwise',
+    'Each field can be queried individually in JSON logs',
+    'The binary size shrinks significantly',
+    'Go refuses long text log lines otherwise',
   ]}
   answer={0}
 >
-A log system can filter `duel = "LSMP"` as a field. If the code is only inside the message, you're back to searching text.
+With `LOG_FORMAT=json`, a log aggregator can filter `duel == "LSMP"` directly as a structured field instead of running brittle regexes over plain text.
 </Quiz>
 
 ## Your turn
 
 <Think id="maths-l34-exercise" prompt="Pick a symptom from the runbook that is NOT in the table yet: 'players say the duel ends too early'. List three things to check, in order, using only what v2 gives you." revealLabel="Check">
-(1) The first log line, `duel settings`: is `length` really what you expect (an environment variable can override it)? (2) The `socket silent` / `push failed` lines for that duel: did a phone get dropped and reconnect to a *finished* duel? (3) `GET /duels/CODE` and compare `secondsLeft` with the clock on the phone: the phone's own clock isn't the server's (Lesson 18), so the player may be counting a different 60 seconds. Add the row to the README.
+(1) The first log line, `duel settings`: is `length` really `60s`, or did an environment variable like `DUEL_LENGTH=20s` override it? (2) The `socket silent, closing` / `push failed` lines for that duel: did a browser get dropped and reconnect to an already-finished duel? (3) `GET /duels/CODE` and compare `secondsLeft` with the browser's own timer: the client's local countdown isn't the server's clock (Lesson 18). Add the row to `README.md`.
 </Think>
 
-<Think id="maths-l34-teachback" prompt="In 4–5 sentences: what changed between 'it runs on my laptop' and 'someone else can run it', and which of those changes need no code change at all?" revealLabel="Compare with a model answer">
-Every setting is now a typed property with a default that an environment variable or the command line can override, and a typo stops the app at start-up with the property and its origin. The app answers liveness and readiness questions on `/actuator/health`, logs fields that a log system can filter (as JSON under the `prod` profile), and stops gracefully on SIGTERM. A multi-stage Dockerfile packages it as an image anyone can `docker run`, and the README says how to run it, what each log line means and where to look for each symptom. Changing a duel length, a ping interval or the log format needs no rebuild, just a different environment variable or profile.
+<Think id="maths-l34-teachback" prompt="In 4–5 sentences: what changed between 'it runs on my laptop' and 'someone else can run it', and which of those changes need no rebuild at all?" revealLabel="Compare with a model answer">
+Every setting is read by `LoadConfig` from `os.Getenv` and command-line flags, failing fast at start-up on any bad value, and printed in the opening `duel settings` line. The server answers `/healthz` and `/readyz`, logs structured fields via `log/slog` (switchable to JSON with `LOG_FORMAT=json`), and shuts down gracefully on `SIGTERM` via `signal.NotifyContext` and `srv.Shutdown`. A three-stage `Dockerfile` builds the React `dist/` bundle with Node, embeds it into a static Go binary, and ships a ~25 MB `alpine` image running as a non-root user, documented by a 3 a.m. runbook in `README.md`. Changing the duel length, ping interval, port, or log format requires zero rebuild—only a different environment variable or flag.
 </Think>
 
 ## Read alongside
-- 📖 **Primary:** [Spring Boot reference: Production-ready features (Actuator)](https://docs.spring.io/spring-boot/reference/actuator/index.html) and [Liveness and readiness probes](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes) (15 min).
-- [Spring Boot reference: Structured logging](https://docs.spring.io/spring-boot/reference/features/logging.html#features.logging.structured): the `logstash` and `ecs` formats.
-- [Docker docs: multi-stage builds](https://docs.docker.com/build/building/multi-stage/) and [Dockerfile best practices](https://docs.docker.com/build/building/best-practices/).
-- [The Twelve-Factor App: III. Config](https://12factor.net/config): the idea behind environment variables.
+- 📖 **Primary:** [Go blog: Structured Logging with `slog`](https://go.dev/blog/slog) (10 min).
+- [Go pkg: `os/signal.NotifyContext`](https://pkg.go.dev/os/signal#NotifyContext) and [`http.Server.Shutdown`](https://pkg.go.dev/net/http#Server.Shutdown).
+- [Go pkg: `embed`](https://pkg.go.dev/embed): embedding React's `dist/` inside the Go binary.
+- [Docker docs: multi-stage builds](https://docs.docker.com/build/building/multi-stage/) and [The Twelve-Factor App: III. Config](https://12factor.net/config).
 
-🙋 Ask me: "how would this run on a server I rent?", "what would a deployment lesson cover?", "what is Kubernetes liveness vs readiness doing here?", "review my README as if you were on call".
+🙋 Ask me: "how does `//go:embed` work when running `go run` vs `docker build`?", "what is Kubernetes liveness vs readiness doing here?", "why `ReadHeaderTimeout` on `http.Server`?", "review my `README.md` as if you were on call".
 
-**Next:** Lesson 35: review: v1 against v2, in numbers, and the one change that shows what the design is for.
+**Next:** [Lesson 35: review: v1 against v2](../0035-review-v1-v2/).

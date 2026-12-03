@@ -1,6 +1,6 @@
 ---
 title: '29 · Design before code'
-description: You know every piece of the Live Duel backend now. Before writing it a second time, decide what goes where. Audit v1, set up the v2 worktree, draw the boundaries, list every failure and which module kills it, and commit one design doc.
+description: You know every piece of the Live Duel backend now. Before writing it a second time, decide what goes where. Audit v1, set up the v2 worktree, draw the boundaries, list every failure and which package kills it, and commit one design doc.
 sidebar:
   label: '29 · Design before code'
   order: 29
@@ -10,78 +10,78 @@ import Quiz from '../../../components/Quiz.astro';
 import Think from '../../../components/Think.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Aside type="tip" title="6 steps · ≈50 min · no Kotlin yet, one commit: docs/DESIGN.md">
-First an audit of v1 with real numbers. **Step 1:** a second checkout, `maths-v2`. **Step 2:** requirements and the boundaries. **Step 3:** the domain and its errors. **Step 4:** the two flows that change a duel. **Step 5:** every failure and its module. **Step 6:** the commit plan. Win: a one-page design you wrote, and a worktree where v1 and v2 run side by side.
+<Aside type="tip" title="6 steps · ≈50 min · no Go yet, one commit: docs/DESIGN.md">
+First an audit of v1 with real numbers. **Step 1:** a second checkout, `maths-v2`. **Step 2:** requirements and the boundaries. **Step 3:** the domain and its errors. **Step 4:** the two flows that change a duel. **Step 5:** every failure and its package. **Step 6:** the commit plan. Win: a one-page design you wrote, and a worktree where v1 and v2 run side by side.
 </Aside>
 
 ## Recall (from memory)
 
 <Think id="maths-l29-recall-1" prompt="Lesson 26: which close code means 'the duel does not exist, stop reconnecting', and which means 'the server dropped a silent connection, reconnect'?" revealLabel="Check">
-**4404** `DUEL_NOT_FOUND` means stop: retrying can't help. **4500** means the server dropped a silent connection (`SESSION_NOT_RELIABLE`): reconnect after the backoff.
+**4404** (`DUEL_NOT_FOUND`) means stop: retrying can't help. **4500** (`SESSION_NOT_RELIABLE`) means the server dropped a silent connection: reconnect after the backoff.
 </Think>
 
-<Think id="maths-l29-recall-2" prompt="Lesson 20: why does `repository.update(code) { … }` use `ConcurrentHashMap.compute` instead of find, change, save?" revealLabel="Check">
-find, change, save is **read → check → write** in three steps, so two threads can read the same duel and the later write erases the earlier one (Lesson 19's lost answer). `compute` runs the lambda for that key as **one step**: nobody else changes it in between.
+<Think id="maths-l29-recall-2" prompt="Lesson 20: why does `repo.Update(code, func(d Duel) ...)` hold a per-duel mutex around read, check, and write instead of separate `Find` and `Save` calls?" revealLabel="Check">
+Separate `Find`, check, and `Save` is **read → check → write** in three steps, so two goroutines can read the same duel and the later write erases the earlier one (Lesson 19's lost answer). Holding that duel's mutex runs the callback for that code as **one atomic step**: nobody else changes that duel in between.
 </Think>
 
 ## Why design first
 
-In Lessons 15–28 you built a backend by adding one concern per lesson. Each step was right. The result is that one class, `DuelService`, now carries everything. Count it in v1:
+In Lessons 15–28 you built a backend by adding one concern per lesson. Each step was right. The result is that one file, `service.go`, now carries everything. Count it in v1:
 
 ```bash
-cd app/src/main/kotlin/dev/hari/maths
-wc -l *.kt | sort -n | tail -4
+cd ~/code/personal/maths
+wc -l *.go | sort -n | tail -4
 ```
 
 ```text
-      80 ErrorHandler.kt
-     114 LiveDuels.kt
-     143 DuelController.kt
-     190 DuelService.kt
+      68 errors.go
+     112 live.go
+     145 handlers.go
+     194 service.go
 ```
 
-How many different reasons does `DuelService` have to change? Search it for each concern (counts of matching lines, real):
+How many different reasons does `service.go` have to change? Search it for each concern (counts of matching lines, real):
 
 ```bash
-for k in "DuelConflictException\|NotInDuelException\|DuelNotFound" "Instant.now\|DUEL_LENGTH" "liveDuels\|timer" "createOnce\|requestKey\|earlier" "version" "println" "randomCode\|Random"; do
-  printf "%-60s %s\n" "$k" "$(grep -c "$k" DuelService.kt)"
+for k in "ErrConflict\|ErrNotInDuel\|ErrNotFound" "time.Now\|duelLength" "liveDuels\|time.AfterFunc" "createOnce\|requestKey\|earlier" "Version" "log.Println\|fmt.Println" "rand"; do
+  printf "%-55s %s\n" "$k" "$(grep -c "$k" service.go)"
 done
 ```
 
 ```text
-DuelConflictException\|NotInDuelException\|DuelNotFound      6
-Instant.now\|DUEL_LENGTH                                     3
-liveDuels\|timer                                             4
-createOnce\|requestKey\|earlier                              8
-version                                                      2
-println                                                      3
-randomCode\|Random                                           4
+ErrConflict\|ErrNotInDuel\|ErrNotFound                  6
+time.Now\|duelLength                                    3
+liveDuels\|time.AfterFunc                               4
+createOnce\|requestKey\|earlier                         8
+Version                                                 2
+log.Println\|fmt.Println                                3
+rand                                                    4
 ```
 
-| Concern in `DuelService` | Why it will change |
+| Concern in `service.go` | Why it will change |
 |---|---|
 | game rules (join, answer, finish) | a new rule |
-| errors as strings (`"WRONG_QUESTION"`) | a typo compiles |
-| time (`Instant.now()`) | can't be faked |
-| sockets (`liveDuels`) and the timer thread | a new way to push |
+| errors as ad-hoc strings (`"WRONG_QUESTION"`) | a typo compiles |
+| time (`time.Now()`) | can't be faked |
+| sockets (`liveDuels`) and timers (`time.AfterFunc`) | a new way to push |
 | idempotency | keys that expire |
-| logging with `println` | structured logs |
+| logging with `log.Println` | structured logs |
 | code generation | a new code format |
 
 Seven reasons in one file. Two of them hurt you directly:
 
-- **Time can't be faked.** `Instant.now()` is hard-coded, so every deadline check in Lessons 18, 21 and 23 needed a **real 61-second wait**.
-- **The service knows about sockets.** `DuelService` takes `LiveDuels` as a constructor argument. A rule class that must know who is watching can't be read or changed alone.
+- **Time can't be faked.** `time.Now()` is hard-coded, so every deadline check in Lessons 18, 21 and 23 needed a **real 61-second wait**.
+- **The service knows about sockets.** `DuelService` takes `LiveDuels` as a dependency. A rule layer that must know who is watching can't be read or changed alone.
 
-A **design** is the answer to "what goes where, and who may know about whom", written before the code so the code has somewhere to go.
+A **design** is the answer to "what goes where, and who may import whom", written before the code so the code has somewhere to go.
 
-<Aside type="note" title="You already do this on Android">
-Your domain module doesn't import `android.*`; screens depend on it, never the other way round. v2 applies the same rule to a server: the game rules import nothing from Spring.
+<Aside type="note" title="You already do this in React">
+Your pure helper functions in React don't import JSX components or call `fetch`; components import helpers, never the other way round. v2 applies the same rule to a Go server: the game rules import nothing from `net/http` or `github.com/coder/websocket`.
 </Aside>
 
 ## Step 1: a second checkout
 
-v1 stays exactly as it is. v2 is built next to it so the **same** `API.md`, `play.mjs` and phone app can be pointed at either. A git **worktree** is a second folder with a different branch checked out, sharing one `.git`. Real output, on a scratch copy of your repo:
+v1 stays exactly as it is. v2 is built next to it so the **same** `API.md`, `play.mjs` and React client can be pointed at either. A git **worktree** is a second folder with a different branch checked out, sharing one `.git`.
 
 ```bash
 cd ~/code/personal/maths
@@ -97,279 +97,276 @@ git branch
 + v2
 ```
 
-The `+` means "checked out in another worktree". Both folders start from the same commit; from now on they diverge. Your untracked `client/` stays in `maths/` only, which is what we want.
+The `+` means "checked out in another worktree". Both folders start from the same commit; from now on they diverge. Your untracked `web/` or local experiments stay in `maths/` until you bring them over, which is what we want.
 
-Open `maths-v2` as a second project in IntelliJ. When you run v2, give it its own port so both run at once:
+Open `maths-v2` in a second editor window. When you run v2, give it its own port so both run at once:
 
 ```bash
 cd ~/code/personal/maths-v2
-./gradlew bootRun --args='--server.port=8081'
+PORT=8081 go run .
 ```
 
-Until the code exists this just runs the copied v1. It's the test that the folder works.
+Until the new code exists this just runs the copied v1. It's the test that the folder works.
 
-<Think id="maths-l29-predict" prompt="You run v1 on 8080 and v2 on 8081, and point the phone app at 8081. A friend asks: 'why not just a branch, and switch with git checkout?' Give two things the worktree lets you do that a branch alone doesn't." revealLabel="Check">
-(1) **Run both at the same time**, and compare their answers to the same `play.mjs` line by line. (2) **Keep v1 untouched** and running while you build: no half-finished files in the way, no rebuild when you switch. A branch gives you one working folder, so you'd stop one server to start the other.
+<Think id="maths-l29-predict" prompt="You run v1 on 8080 and v2 on 8081, and point the React app at 8081. A friend asks: 'why not just a branch, and switch with git checkout?' Give two things the worktree lets you do that a branch alone doesn't." revealLabel="Check">
+(1) **Run both at the same time**, and compare their answers to the same `play.mjs` or script line by line. (2) **Keep v1 untouched** and running while you build: no half-finished files in the way, no restart when you switch. A branch gives you one working folder, so you'd stop one server to start the other.
 </Think>
 
 ## Step 2: requirements and boundaries
 
-Functional requirements are **`API.md`, unchanged**: that is the contract with the phone app from Lesson 28. v2 changes everything behind it and nothing in front of it.
+Functional requirements are **`API.md`, unchanged**: that is the contract with the React app from Lesson 28. v2 changes everything behind it and nothing in front of it.
 
 Non-functional requirements, each one a Lesson you've lived:
 
 | Requirement | Came from | Test (by running) |
 |---|---|---|
-| two players at once never lose an answer | Lesson 19 | 1000 simultaneous join pairs → 0 doubles |
+| two players at once never lose an answer | Lesson 19 | 1,000 simultaneous join pairs → 0 doubles |
 | a retry never double-counts | Lesson 21 | `curl --max-time 1`, repeat → same result |
 | old messages never overwrite new ones | Lesson 22 | versions only go up |
 | a push can't be blocked by another push | Lesson 25 | 300 duels answered at once → all 600 delivered |
-| a silent phone is dropped | Lesson 26 | network cut → closed within `SILENCE_LIMIT + PING_EVERY` |
-| the duel ends at 60 s without a request | Lesson 25 exercise | v3 FINISHED pushed at 60 s |
-| settings change without rebuilding | Lesson 27 | `SERVER_PORT=8081` |
-| it runs in a container and tells you if it's alive | new | `docker run`, `GET /health` |
+| a silent browser tab is dropped | Lesson 26 | network cut → closed within `SILENCE_LIMIT + PING_EVERY` |
+| the duel ends at 60 s without a request | Lesson 25 exercise | v3 `FINISHED` pushed at 60 s |
+| settings change without rebuilding | Lesson 27 | `PORT=8081 DUEL_LENGTH=20s` |
+| it runs in a container and tells you if it's alive | new | `docker run`, `GET /healthz` |
 
-**Non-goals** (on purpose, so they don't sneak in): a database, accounts, rate limits, more than one server process, removing old duels, and automated tests, which you've chosen to leave for later. The design only has to **not block** a database later.
+**Non-goals** (on purpose, so they don't sneak in): a database, accounts, rate limits, more than one server process, removing old duels, and a full automated test suite, which you've chosen to leave for later. The design only has to **not block** a database later.
 
 <Aside type="caution" title="An assumption, stated plainly">
-One JVM, duels in memory, a few thousand live duels at most. That is a guess about the load, not a measurement. It's why one process is a legitimate design here, and it's the first sentence to revisit if the game gets popular.
+One Go process, duels in memory, a few thousand live duels at most. That is a guess about the load, not a measurement. It's why one process is a legitimate design here, and it's the first sentence to revisit if the game gets popular.
 </Aside>
 
-Now the shape. Arrows mean "knows about". Nothing points out of the domain.
+Now the shape. Arrows mean "imports / knows about". Nothing points out of `internal/domain`, and Go's `internal/` directory enforces package boundaries at compile time.
 
 ```mermaid
 flowchart LR
-    P["Phone"] -->|"HTTP"| W["duel.web<br/>controller · DTOs · ErrorMapper"]
-    P <-->|"WebSocket"| L["duel.live<br/>sockets · heartbeat · deadline timer"]
-    W --> A["duel.application<br/>DuelService · idempotency"]
-    W --> J["duel.api<br/>DuelDto: the shape in API.md"]
-    L --> J
+    B["React app (browser)"] -->|"HTTP"| H["internal/httpadapter<br/>ServeMux · JSON · writeError"]
+    B <-->|"WebSocket"| W["internal/wsadapter<br/>sockets · heartbeat · deadline ticker"]
+    H --> A["internal/app<br/>DuelService · idempotency"]
+    H --> J["internal/api<br/>DuelDTO: the shape in API.md"]
+    W --> J
     J --> D
-    L -->|"listens to DuelChanged"| A
-    A --> D["duel.domain<br/>Duel · DuelError · Questions"]
-    A --> R["DuelRepository<br/>(an interface: a port)"]
-    M["InMemoryDuelRepository<br/>(an adapter)"] -.->|"implements"| R
-    I["infra<br/>Clock · config · logging"] -.-> A
-    I -.-> L
+    W -->|"subscribes to DuelChanged"| A
+    A --> D["internal/domain<br/>Duel · errors · Questions"]
+    A --> R["DuelRepository<br/>(interface: a port)"]
+    M["InMemoryDuelRepository<br/>(adapter in internal/infra)"] -.->|"implements"| R
+    I["internal/infra<br/>Clock · Config · slog"] -.-> A
+    I -.-> W
 ```
 
 Two words you'll use from here on:
 
-- A **port** is an interface that the inside defines for something it needs (`DuelRepository`: "find a duel, update it atomically"). The inside never says how.
-- An **adapter** is code that plugs a port into a real thing: `InMemoryDuelRepository` plugs it into a `ConcurrentHashMap`. Controllers and the socket handler are adapters too: they plug HTTP and WebSocket into the service. Alistair Cockburn named the idea **hexagonal architecture**: the application in the middle, adapters around it.
+- A **port** is a small Go interface that the inside defines for something it needs (`DuelRepository`: "insert, find, update a duel atomically", and `Clock`: "tell me what time it is"). The inside never says how.
+- An **adapter** is code that plugs a port into a real thing: `InMemoryDuelRepository` plugs `DuelRepository` into a Go map with per-duel mutexes. `httpadapter` and `wsadapter` are adapters too: they plug `net/http` and WebSockets into the service. Alistair Cockburn named the idea **hexagonal architecture**: the application in the middle, adapters around it.
 
 The rule that makes it real, as a table you can check:
 
 | Package | May import | May **not** import |
 |---|---|---|
-| `duel.domain` | Kotlin, `java.time` | Spring, Jackson, sockets, every other package |
-| `duel.application` | `duel.domain`, Spring's `@Service` and events | `duel.web`, `duel.live`, any HTTP or WebSocket class |
-| `duel.api` | `duel.domain` | everything else (it is the one JSON shape that HTTP **and** WebSocket share) |
-| `duel.web` | `duel.application`, `duel.domain`, `duel.api`, Spring Web | `duel.live` |
-| `duel.live` | `duel.application` (events and service), `duel.domain`, `duel.api`, Spring WebSocket | `duel.web` |
-| `infra` | everything it configures | (it only wires) |
+| `internal/domain` | Go stdlib (`errors`, `fmt`, `math/rand/v2`, `maps`, `slices`, `time`) | `net/http`, `encoding/json`, `websocket`, any other `internal/` package |
+| `internal/app` | `internal/domain`, stdlib (`context`, `sync`, `time`, `log/slog`, `math/rand/v2`) | `httpadapter`, `wsadapter`, `infra`, any HTTP or WebSocket package |
+| `internal/api` | `internal/domain`, `time` | everything else (it is the one JSON shape HTTP **and** WebSocket share) |
+| `internal/httpadapter` | `internal/app`, `internal/domain`, `internal/api`, `net/http`, `encoding/json` | `internal/wsadapter` |
+| `internal/wsadapter` | `internal/app`, `internal/domain`, `internal/api`, `github.com/coder/websocket`, `net/http` | `internal/httpadapter` |
+| `internal/infra` | `internal/domain`, `internal/app`, stdlib (`os`, `sync`, `time`, `log/slog`) | `httpadapter`, `wsadapter` |
+| `cmd/maths` | everything it wires | (composition root only: builds pieces and starts the server) |
 
-You can check the first rule with one command, no test framework. In v2, when it holds, this prints nothing:
+You can check the first rule with one Go command, no test framework needed. In v2, when it holds, this prints only standard library packages:
 
 ```bash
-grep -rn "import org.springframework" app/src/main/kotlin/dev/hari/maths/duel/domain
+go list -f '{{.Imports}}' ./internal/domain
 ```
-
-In **v1** the same question over the whole app gives (real, number of Spring imports per file):
 
 ```text
-Duel.kt:0                 DuelController.kt:8     DuelRepository.kt:1    DuelService.kt:1
-DuelSocketHandler.kt:5    ErrorHandler.kt:7       LiveDuels.kt:5         WebSocketConfig.kt:4
+[errors fmt maps math/rand/v2 slices time]
 ```
 
-`Duel.kt` is already clean, which is why Lesson 30 will be a copy-and-improve, not a rewrite.
+And in Go, **circular imports are a compile error**, so the compiler itself stops adapters from leaking back into `internal/domain` or `internal/app`.
 
 Where everything from v1 goes:
 
 | v1 | v2 home |
 |---|---|
-| `Duel`, `DuelStatus`, `Questions.kt` | `domain` |
-| rules inside `answer`, `join`, `finish`, `finishIfTimeUp` | `domain`, as functions **on** `Duel` |
-| `DuelConflictException`, `NotInDuelException`, `DuelNotFoundException` | gone: `DuelError` (a sealed type) in `domain` |
-| `version` bump inside `repository.update` | `domain` (the duel bumps itself) |
-| `DuelRepository` (class) | `application`: the interface; `infra`: `InMemoryDuelRepository` |
-| `createdByKey` | `application`: an `IdempotencyStore`, with expiry |
-| `change()`, `create`, `join` orchestration | `application.DuelService` |
-| `LiveDuels`, `DuelSocketHandler`, ping/silence | `live` |
-| `timer.schedule({ get(code) }, …)` | `live.DeadlineScheduler` |
-| `ErrorHandler` | `web.ErrorMapper` |
-| `DuelResponse` + `toResponse()` | `api`: `DuelDto` (so sockets don't import `web`) |
-| `DUEL_LENGTH`, `PING_EVERY`, `SILENCE_LIMIT` constants | `infra`: `@ConfigurationProperties` |
+| `Duel`, `Status`, `Questions` | `internal/domain` |
+| rules inside `answer`, `join`, `finish`, `finishIfTimeUp` | `internal/domain`, as pure methods on `Duel` |
+| ad-hoc error variables & HTTP status panics/checks | `internal/domain` sentinel errors + `DuelError` value |
+| `version` bump inside `repo.Update` | `internal/domain` (the duel bumps itself) |
+| `DuelRepository` (concrete struct) | `internal/app` (the interface); `internal/infra` (`InMemoryDuelRepository`) |
+| `createdByKey` map | `internal/app` (`IdempotencyStore` with expiry) |
+| `change()`, `Create`, `Join` orchestration | `internal/app` (`DuelService`) |
+| `LiveDuels`, socket handler, ping/silence | `internal/wsadapter` |
+| `time.AfterFunc(..., get)` | `internal/wsadapter` (`DeadlineScheduler` with `time.NewTicker` + `context.Context`) |
+| `writeError` / per-handler status switches | `internal/httpadapter` (`writeError(w, err)`) |
+| `DuelResponse` + `toResponse()` | `internal/api` (`DuelDTO` + `ToDTO`, so `wsadapter` doesn't import `httpadapter`) |
+| `duelLength`, `pingEvery`, `silenceLimit` constants | `internal/infra` (`Config` loaded from `os.Getenv` + flags) |
 
 ## Step 3: the domain, as a sketch
 
-The domain's job: **given a duel and an event, return the next duel, or say why not.** Today your rules do that by *throwing*, and the controller's `@RestControllerAdvice` catches them far away. In v2 the rules **return** their refusals:
+The domain's job: **given a duel and an action, return the next duel, or say why not.** Today your rules either panic/throw or return ad-hoc errors scattered across service and handlers. In v2 every rule is a pure method returning `(Duel, error)` (or `(AnswerResult, error)`), and every refusal wraps a named sentinel error:
 
-```kotlin
-sealed interface DuelError {
-    data class NotWaiting(val code: String, val status: DuelStatus) : DuelError
-    data class NotPlaying(val code: String, val status: DuelStatus) : DuelError
-    data class NotInDuel(val code: String, val playerName: String) : DuelError
-    data class AlreadyAnswered(val playerName: String, val questionIndex: Int, val earlier: Int) : DuelError
-    data class WrongQuestion(val playerName: String, val expected: Int, val got: Int) : DuelError
-    data class NoQuestionsLeft(val playerName: String) : DuelError
-    data class DuelNotFound(val code: String) : DuelError
-}
+```go
+var (
+	ErrDuelNotFound    = errors.New("duel not found")
+	ErrNotWaiting      = errors.New("duel is not waiting")
+	ErrNotPlaying      = errors.New("duel is not playing")
+	ErrNotInDuel       = errors.New("player is not in duel")
+	ErrAlreadyAnswered = errors.New("question already answered")
+	ErrWrongQuestion   = errors.New("wrong question index")
+	ErrNoQuestionsLeft = errors.New("no questions left")
+)
 ```
 
-This is nearly the final code, but don't type it yet: Lesson 30 builds it. Each case carries what its message will need. A `sealed interface` lists every case in one place; a `when` over it must handle them all, and the compiler tells you if you forget one. With a string like `"WRONG_QUESTION"` nothing tells you.
+Don't type this yet: Lesson 30 builds `internal/domain/errors.go` and `internal/domain/duel.go`. Each refusal wraps one of those sentinels inside a `DuelError` that carries the human-readable message the API needs. Because every refusal is a named sentinel value instead of a raw string `"WRONG_QUESTION"`, `errors.Is(err, domain.ErrWrongQuestion)` is checked by the compiler.
 
-`DuelNotFound` is in the list so that one type covers every refusal, but the domain never makes it: the **repository** returns "nothing found", and the **service** turns that into this error. Two errors from `API.md` aren't `DuelError`s at all:
+`ErrDuelNotFound` is in the list so that one set of sentinel errors covers every game refusal, even though the domain never creates it: the **repository** returns `found = false`, and the **service** turns that into `ErrDuelNotFound`. Two errors from `API.md` aren't domain errors at all:
 
 | `API.md` error | Where it's born | Why |
 |---|---|---|
-| `BAD_BODY` (400), `NOT_JSON` (415) | `web` | the JSON never became a request; the game wasn't asked |
-| `DUEL_NOT_FOUND` (404) | `application` | the repository found nothing |
+| `BAD_BODY` (400), `NOT_JSON` (415) | `httpadapter` | the JSON never became a request; the game wasn't asked |
+| `DUEL_NOT_FOUND` (404) | `app` | the repository found nothing |
 | the other six cases | `domain` | a rule refused |
 
-One place, `web.ErrorMapper`, turns each into the `API.md` error shape: **one table**, so a status code can't drift between endpoints. Socket close codes (4404, 4500) are mapped in `live` the same way.
+One function, `httpadapter.writeError(w, err)`, maps every sentinel into the `API.md` status and JSON error shape: **one table**, so a status code can't drift between endpoints. Socket close codes (`4404`, `4500`) are mapped in `wsadapter` the same way.
 
-Time and randomness come **in**, they aren't reached for. Real output of why that matters, run in a scratch script (no server):
+Time and randomness come **in** as parameters or ports; they aren't reached for globally. Real output of why that matters, run in a small Go script (no server):
 
-```kotlin
-val clock = Clock.fixed(startedAt.plusSeconds(second), ZoneOffset.UTC)   // a clock that says exactly this
+```go
+fake := &fakeClock{now: startedAt.Add(second)} // a clock that says exactly this
 ```
 
 ```text
-at +0s  timeUp=false
-at +59s  timeUp=false
-at +60s  timeUp=true
+at +0s     timeUp=false
+at +59s    timeUp=false
+at +60s    timeUp=true
 at +3600s  timeUp=true
-took 28 ms, not 60 s
+took 1 ms, not 60 s
 ```
 
-`java.time.Clock` is the standard way: production gets `Clock.systemUTC()`, a script gets `Clock.fixed(…)`. A duel's deadline decision now takes 28 ms to *check* at any moment you like, instead of a 61 s wait. You still do the checking by running (no test framework); you're just no longer waiting.
+Passing a small `Clock` interface (`Now() time.Time`) is idiomatic Go: production gets `infra.SystemClock{}`, a script gets a `fakeClock` whose `now` you move by hand. A duel's deadline decision now takes 1 ms to *check* at any moment you like, instead of a 61 s wait.
 
-<Think id="maths-l29-time" prompt="v1's `isTimeUp(now: Instant)` already takes `now` as a parameter (Lesson 18). So why did the service still need `Instant.now()` and a real wait? What exactly does a `Clock` change?" revealLabel="Check">
-The **domain** was already clean: it took `now` as a parameter. The *service* produced it with `Instant.now()`, the hard-coded call you can't move. Injecting a `Clock` into the service (and the scheduler) moves **who decides what "now" is** to one bean you can replace, so any script or run can say "it's 10:01:00" without waiting.
+<Think id="maths-l29-time" prompt="v1's `IsTimeUp(now time.Time)` already takes `now` as a parameter (Lesson 18). So why did the service still need `time.Now()` and a real wait? What exactly does a `Clock` interface change?" revealLabel="Check">
+The **domain** was already clean: it took `now` as a parameter. The *service* produced it with `time.Now()`, the hard-coded call you can't intercept. Injecting a `Clock` interface into the service (and the deadline scheduler) moves **who decides what "now" is** to one dependency you can swap, so any script or test can say "it's 10:01:00" without waiting.
 </Think>
 
 ## Step 4: two flows that change a duel
 
-Every change to a duel, from any caller, goes down the **same** path. Two callers in v2: a request, and the deadline.
+Every change to a duel, from any caller, goes down the **same** path. Two callers in v2: an HTTP request, and the deadline ticker.
 
 ```mermaid
 sequenceDiagram
-    participant Ph as Phone
-    participant C as web.Controller
-    participant S as application.DuelService
+    participant B as React app
+    participant H as httpadapter
+    participant S as app.DuelService
     participant R as DuelRepository
     participant D as domain.Duel
-    participant E as DuelChanged event
-    participant L as live listener
-    Ph->>C: POST /duels/ABCD/answers
-    C->>S: answer(code, name, index, value)
-    S->>R: update(code) { duel -> duel.answer(...) }
-    R->>D: duel.answer(name, index, value, clock.instant())
-    D-->>R: next Duel, or a DuelError
-    R-->>S: the stored duel (version +1)
-    S->>E: publish DuelChanged(duel)
-    S-->>C: result
-    C-->>Ph: 200 + JSON (or the mapped error)
-    E->>L: DuelChanged
-    L-->>Ph: socket push, to both players
+    participant E as DuelChanged callback
+    participant W as wsadapter
+    B->>H: POST /duels/ABCD/answers
+    H->>S: Answer(code, name, index, value)
+    S->>R: Update(code, func(d) ...)
+    R->>D: d.Answer(name, index, value)
+    D-->>R: next Duel, or error
+    R-->>S: stored Duel (version +1)
+    S->>E: emit DuelChanged{Duel}
+    S-->>H: result
+    H-->>B: 200 + JSON (or writeError)
+    E->>W: DuelChanged
+    W-->>B: WebSocket push, to both players
 ```
 
 And the deadline:
 
 ```mermaid
 sequenceDiagram
-    participant T as live.DeadlineScheduler
-    participant S as application.DuelService
+    participant T as wsadapter.DeadlineScheduler
+    participant S as app.DuelService
     participant R as DuelRepository
-    T->>T: a DuelChanged says PLAYING: set a timer for endsAt
-    T->>S: finishIfTimeUp(code)
-    S->>R: update(code) { duel -> duel.finishIfTimeUp(now) }
+    T->>T: DuelChanged says PLAYING: record EndsAt
+    T->>S: Get(code) when clock passes EndsAt
+    S->>R: Update(code, func(d) d.FinishIfTimeUp(now))
     R-->>S: FINISHED, version +1
-    S->>S: publish DuelChanged
+    S->>S: emit DuelChanged
 ```
 
 Three things differ from v1:
 
-1. The service **doesn't call** `liveDuels.send`. It publishes `DuelChanged`, a **domain event**: a plain object meaning "this happened". Whoever listens (the live adapter) reacts. Nobody has to know who.
-2. The repository stays dumb and atomic: it runs a function on the stored duel and keeps the result. The **version bump** lives in the domain: the duel's own function does `copy(version = version + 1)`.
-3. A request and the scheduler call the **same** `finishIfTimeUp`, so the lazy finish (Lesson 18) and the timed finish (Lesson 25) are one rule, not two.
+1. The service **doesn't call** `liveDuels.Send`. It invokes registered `EventListener` callbacks with a `DuelChanged` value: a plain struct meaning "this happened". Whoever subscribes (`wsadapter`) reacts. Nobody in `app` knows who is listening.
+2. The repository stays dumb and atomic: it locks the duel, runs a function on the stored `Duel`, and keeps the result. The **version bump** lives in the domain: the duel's own method returns a copy with `Version: d.Version + 1`.
+3. A request and the deadline scheduler call the **same** `FinishIfTimeUp`, so the lazy finish (Lesson 18) and the timed finish (Lesson 25) are one rule, not two.
 
-Spring's own mechanism for events is `ApplicationEventPublisher`; Lesson 31 shows it.
-
-## Step 5: failures, and which module kills each
+## Step 5: failures, and which package kills each
 
 Every lesson from 19 to 26 was one failure. Write them as a table so none is forgotten:
 
-| Failure | Lesson | Killed by | In module |
+| Failure | Lesson | Killed by | In package |
 |---|---|---|---|
-| two threads, one duel, a lost update | 19–20 | `update` is atomic (`compute`) | repository adapter |
-| a timeout, then a retry | 21 | same answer → same result; `Idempotency-Key` | domain + application |
-| keys remembered forever | 21 caution | a store that forgets after `idempotency-ttl` | application |
-| a slow response overtakes a fast one | 22 | `version` only goes up; phone ignores older | domain |
-| two pushes to one socket at once | 25 | one lock per socket when sending | live |
-| a silent phone, forever in the watchers map | 26 | ping every `PING_EVERY`, drop after `SILENCE_LIMIT` | live |
-| nothing runs at 60 s | 25 | a timer per PLAYING duel fires `finishIfTimeUp` | live |
-| a broken socket turns a stored answer into a 500 | 25 | `sendTo` catches everything | live |
-| a reconnect to a duel that's gone loops forever | 26 | close 4404, the phone stops | live + web |
-| "now" that can't be faked | 18 | an injected `Clock` | infra |
-| a rule that throws deep in the stack | 13, 16 | rules **return** `DuelError` | domain |
+| two goroutines, one duel, a lost update | 19–20 | `Update` holds a `sync.Mutex` per duel | `internal/infra` |
+| a timeout, then a retry | 21 | same answer → same result; `Idempotency-Key` | `domain` + `app` |
+| keys remembered forever | 21 caution | a store that sweeps keys older than `IdempotencyTTL` | `app` |
+| a slow response overtakes a fast one | 22 | `Version` only goes up; React ignores older | `domain` |
+| two pushes to one socket at once | 25 | one `sync.Mutex` per WebSocket connection | `wsadapter` |
+| a silent browser, forever in watchers | 26 | `time.NewTicker` ping every `PingEvery`, drop after `SilenceLimit` | `wsadapter` |
+| nothing runs at 60 s | 25 | `DeadlineScheduler` ticker checks `EndsAt` and calls `Get` | `wsadapter` |
+| a broken socket turns a stored answer into a 500 | 25 | `SendTo` logs and closes the bad socket without returning an error | `wsadapter` |
+| a reconnect to a duel that's gone loops forever | 26 | close `4404`, the React app stops | `wsadapter` + `httpadapter` |
+| "now" that can't be faked | 18 | an injected `Clock` interface | `app` + `infra` |
+| a rule that leaks HTTP or panics deep in the stack | 13, 16 | rules **return** sentinel `error`s mapped in one place | `domain` + `httpadapter` |
 
-Settings go in one place. A `@ConfigurationProperties` class (built in Lesson 30) reads these, and the Spring `application.properties` plus environment variables set them:
+Settings go in one place. An `infra.Config` struct (built in Lesson 30) reads these from environment variables with sensible defaults, and optional command-line flags override them:
 
-| Property | Default | Environment variable |
+| Field | Default | Environment variable |
 |---|---|---|
-| `duel.length` | 60 s | `DUEL_LENGTH` |
-| `duel.live.ping-every` | 5 s | `DUEL_LIVE_PING_EVERY` |
-| `duel.live.silence-limit` | 15 s | `DUEL_LIVE_SILENCE_LIMIT` |
-| `duel.idempotency-ttl` | 10 min | `DUEL_IDEMPOTENCY_TTL` |
+| `Port` | `8080` | `PORT` |
+| `BindAddr` | `""` (all interfaces) | `BIND_ADDR` |
+| `DuelLength` | `60s` | `DUEL_LENGTH` |
+| `IdempotencyTTL` | `10m` | `DUEL_IDEMPOTENCY_TTL` |
+| `PingEvery` | `5s` | `DUEL_LIVE_PING_EVERY` |
+| `SilenceLimit` | `15s` | `DUEL_LIVE_SILENCE_LIMIT` |
+| `LogFormat` | `text` | `LOG_FORMAT` (`text` or `json`) |
 
-(The environment-variable form is Spring's *relaxed binding*: dots and dashes become underscores, capitals. You saw `SERVER_ADDRESS` do exactly this in Lesson 27.)
-
-<Think id="maths-l29-where" prompt="Where does each belong in v2, and why? (a) the check 'the player answered all 5 questions'; (b) turning `NotInDuel` into HTTP 403; (c) pinging every 5 s; (d) storing the `Idempotency-Key`; (e) `Clock.systemUTC()`. Name the package for each." revealLabel="Check">
-(a) **domain**: it's a game rule and returns `NoQuestionsLeft`. (b) **web**, in `ErrorMapper`: status codes are an HTTP idea. (c) **live**: a socket concern. (d) **application**: it decides *whether to run the same request twice*, which is neither a game rule nor storage. (e) **infra**: the one place that chooses real time; everyone else is handed a `Clock`.
+<Think id="maths-l29-where" prompt="Where does each belong in v2, and why? (a) the check 'the player answered all 5 questions'; (b) turning `ErrNotInDuel` into HTTP 403; (c) pinging every 5 s with `time.NewTicker`; (d) storing the `Idempotency-Key`; (e) `time.Now().UTC()`. Name the package for each." revealLabel="Check">
+(a) **`internal/domain`**: it's a game rule and returns `ErrNoQuestionsLeft`. (b) **`internal/httpadapter`**, in `writeError`: HTTP status codes are an HTTP idea. (c) **`internal/wsadapter`**: a WebSocket concern. (d) **`internal/app`**: it decides *whether to run the same creation twice*, which is neither a game rule nor storage. (e) **`internal/infra`**: `SystemClock` is the one place that chooses real time; everyone else is handed a `Clock`.
 </Think>
 
 ## Step 6: the commit plan
 
-Nine commits, each compiles and runs, each is one reviewable idea. The lessons from 30 to 34 give you the code for each.
+Nine commits, each compiles and runs, each is one reviewable idea. Lessons 30 to 34 give you the code for each.
 
 ```mermaid
 flowchart LR
-    c1["1 · design doc<br/>L29"] --> c2["2 · skeleton<br/>L30"] --> c3["3 · domain<br/>L30"]
+    c1["1 · design doc<br/>L29"] --> c2["2 · skeleton + config<br/>L30"] --> c3["3 · domain<br/>L30"]
     c3 --> c4["4 · repository port + adapter<br/>L31"] --> c5["5 · service + idempotency<br/>L31"]
-    c5 --> c6["6 · web + ErrorMapper<br/>L32"] --> c7["7 · live + heartbeat<br/>L33"]
-    c7 --> c8["8 · DeadlineScheduler<br/>L33"] --> c9["9 · ops<br/>L34"]
+    c5 --> c6["6 · httpadapter + writeError<br/>L32"] --> c7["7 · wsadapter + heartbeat<br/>L33"]
+    c7 --> c8["8 · DeadlineScheduler<br/>L33"] --> c9["9 · ops + Dockerfile<br/>L34"]
 ```
 
 | # | Commit | Check by running |
 |---|---|---|
 | 1 | `docs: design for v2` | none, you wrote it |
-| 2 | `chore: v2 skeleton, Clock bean, scheduler, properties` | app starts on 8081 |
-| 3 | `domain: Duel as a pure state machine with sealed results` | a scratch script plays a duel through the domain |
-| 4 | `app: DuelRepository port and in-memory adapter` | a scratch script, 1000 concurrent updates |
-| 5 | `app: DuelService with idempotent answers and key expiry` | a scratch script with a clock you move by hand |
-| 6 | `web: controller, DTOs and ErrorMapper` | one scripted sequence sent to v1 and v2, answers compared |
-| 7 | `live: socket registry, handler, heartbeat and DuelChanged listener` | two phones, a network cut |
-| 8 | `live: DeadlineScheduler pushes FINISHED at the deadline` | a silent duel, FINISHED pushed at the deadline; `play.mjs` |
-| 9 | `ops: configuration, logs, health, Dockerfile and runbook` | `docker run`, `play.mjs`, the Compose app |
+| 2 | `chore: v2 skeleton, config, clock` | server starts on `8081` |
+| 3 | `domain: Duel as a pure value state machine` | a `go run` script plays a duel through `domain` |
+| 4 | `app: DuelRepository port and in-memory adapter` | a `go run` script runs 1,000 concurrent joins |
+| 5 | `app: DuelService with idempotent creates and key expiry` | a `go run` script moves a fake clock by hand |
+| 6 | `http: ServeMux handlers, DTOs and writeError` | one scripted sequence sent to v1 and v2, answers compared |
+| 7 | `ws: live watchers, heartbeat and DuelChanged listener` | two browser tabs / `play.mjs`, plus a cut network |
+| 8 | `ws: DeadlineScheduler pushes FINISHED at the deadline` | a silent duel, `FINISHED` pushed at the deadline; `play.mjs` |
+| 9 | `ops: slog, healthz, shutdown, Dockerfile and runbook` | `docker run`, `play.mjs`, the React app |
 
-Commit 6 is the first time the app is **usable** again; 7 and 8 bring back the live part. That order is deliberate: after commit 6, v2 can already be played over HTTP, exactly like Lesson 23's polling phone. (`play.mjs` needs the sockets, so it joins in at commit 7.)
+Commit 6 is the first time the app is **usable** again; 7 and 8 bring back the live part. That order is deliberate: after commit 6, v2 can already be played over HTTP, exactly like Lesson 23's polling client. (`play.mjs` needs the WebSockets, so it joins in at commit 7.)
 
 <Quiz
-  question="Which package may import Spring's web classes?"
+  question="Which package may import Go's net/http package for handlers?"
   options={[
-    'duel.web, which adapts HTTP',
-    'duel.domain, for DTO types',
-    'duel.application, for HTTP statuses',
+    'internal/httpadapter, which adapts HTTP',
+    'internal/domain, for JSON tags and DTOs',
+    'internal/app, for HTTP status codes',
   ]}
   answer={0}
 >
-Only the adapters import the technology they adapt. The domain and application know nothing about HTTP, so they work unchanged whether a request comes from a controller, a socket or a script.
+Only the adapters import the technology they adapt. `internal/domain` and `internal/app` know nothing about HTTP, so they work unchanged whether a request comes from an HTTP handler, a WebSocket or a CLI script.
 </Quiz>
 
 <Quiz
-  question="Why does the service publish DuelChanged instead of calling the socket code?"
+  question="Why does DuelService emit a DuelChanged event instead of calling the WebSocket code?"
   options={[
     'It makes pushes much faster',
     'It stops pushes from failing',
@@ -377,19 +374,19 @@ Only the adapters import the technology they adapt. The domain and application k
   ]}
   answer={2}
 >
-Publishing is the same speed and doesn't prevent failures. What it buys is **direction**: the service doesn't import `live`, so you can change, test or remove the socket side without touching the rules.
+Calling a callback is the same speed and doesn't prevent network errors. What it buys is **direction**: `internal/app` doesn't import `internal/wsadapter`, so you can change, test or remove the WebSocket side without touching the rules.
 </Quiz>
 
 <Quiz
   question="Where does the version bump belong in v2?"
   options={[
-    'In the repository, on every save',
-    'In the duel, on every change',
-    'In the controller, once per response',
+    'In the repository adapter, on every save',
+    'In the domain Duel, on every accepted change',
+    'In the HTTP handler, once per response',
   ]}
   answer={1}
 >
-A version is part of **what the duel is**, so the duel bumps it in the same step as the change. In v1 the repository did it, which meant a different storage would have to remember to.
+A version is part of **what the duel is**, so the duel bumps it in the same step as the change. In v1 the repository did it, which meant a different storage adapter (like Postgres) would have to remember to.
 </Quiz>
 
 ## Your turn: write DESIGN.md (commit 1)
@@ -398,18 +395,18 @@ In `~/code/personal/maths-v2`, create `docs/DESIGN.md` with these headings, in *
 
 1. **Goal**: one paragraph. What v2 is for, and that `API.md` doesn't change.
 2. **Requirements and non-goals**: the table from Step 2.
-3. **Boundaries**: the diagram, and the package rule table.
-4. **Domain and errors**: the `DuelError` list and who maps each.
+3. **Boundaries**: the diagram, and the package import rule table.
+4. **Domain and errors**: the sentinel error list and who maps each.
 5. **Flows**: the two sequence diagrams.
 6. **Failures**: the table from Step 5.
-7. **Configuration**: the properties table.
+7. **Configuration**: the environment variable table.
 8. **Commit plan**: the table from Step 6.
 
 ```text
 Commit: docs: design for v2
 ```
 
-Then run it to check the worktree:
+Then check the worktree:
 
 ```bash
 cd ~/code/personal/maths-v2 && git add docs && git commit -m "docs: design for v2" && git log --oneline -1 && git branch --show-current
@@ -418,20 +415,19 @@ cd ~/code/personal/maths-v2 && git add docs && git commit -m "docs: design for v
 Don't push `v2` yet. We'll do that when you ask.
 
 <Think id="maths-l29-change" prompt="A new rule arrives: a player may take back (undo) their last answer within 3 seconds. Using your design only, list every package that changes, and say which ones do NOT. What does that tell you about the design?" revealLabel="Check">
-**Changes:** `domain` (a new operation, maybe a new `DuelError` for 'too late'), `application` (a method that calls it through `update`), `web` (an endpoint and its error mapping), and `API.md`. If the phone must see it, `live` needs **no change at all**: the service publishes `DuelChanged` like for every other change. `infra` changes only if the 3 seconds become a property. A design where a new rule touches exactly the layers that logically own it, and the socket code is not one of them, is the one working.
+**Changes:** `internal/domain` (a new `Undo` method, maybe `ErrTooLate`), `internal/app` (a service method that calls it through `change`), `internal/httpadapter` (a route like `POST /duels/{id}/undo` and its `writeError` branch), and `API.md`. If the React app must see it live, `internal/wsadapter` needs **no change at all**: the service emits `DuelChanged` like for every other change. `internal/infra` changes only if the 3 seconds become a configurable setting. A design where a new rule touches exactly the packages that own it, and the WebSocket code is not one of them, is the one working.
 </Think>
 
-<Think id="maths-l29-teachback" prompt="In 4–5 sentences, explain the v2 design to a teammate: what the domain does and refuses to know, what a port and an adapter are, why the service publishes an event, and why the clock is injected." revealLabel="Compare with a model answer">
-The domain is the game's rules as pure functions on an immutable duel: given a duel and an event it returns the next duel (with its version bumped) or a `DuelError`, and it knows nothing about Spring, JSON, HTTP or sockets. A port is an interface the inside defines for something it needs, like the repository, and an adapter plugs it into a real thing, like a `ConcurrentHashMap` or a WebSocket handler; the adapters sit around the application and only point inward. After a successful update the service publishes a `DuelChanged` event, so the socket adapter reacts without the service importing it, and a new way to push changes nothing in the rules. The clock is injected so there is one bean that decides what "now" is, which means a deadline can be checked at any moment without a 60-second wait.
+<Think id="maths-l29-teachback" prompt="In 4–5 sentences, explain the v2 design to a teammate: what the domain does and refuses to know, what a port and an adapter are, why the service emits an event, and why the clock is injected." revealLabel="Compare with a model answer">
+The domain holds the game's rules as pure functions on an immutable `Duel` value: given a duel and an action it returns the next duel (with its version bumped) or a sentinel error, and it imports nothing from `net/http`, JSON, or WebSockets. A port is a small Go interface defined by the inside—like `DuelRepository` or `Clock`—and an adapter in `internal/infra` plugs it into a real thing like an in-memory map with per-duel mutexes or the system clock. After a successful update the service emits a `DuelChanged` event to registered callbacks, so `internal/wsadapter` reacts without `internal/app` ever importing it. Injecting the clock means one component decides what "now" is, so a deadline can be tested in milliseconds without waiting 60 seconds.
 </Think>
 
 ## Read alongside
 - 📖 **Primary:** [Alistair Cockburn, "Hexagonal architecture"](https://alistair.cockburn.us/hexagonal-architecture/): the original statement of ports and adapters (15 min).
-- [Kotlin docs: Sealed classes and interfaces](https://kotlinlang.org/docs/sealed-classes.html): exhaustive `when`, which Lesson 30 uses.
-- [Java `Clock`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html): `systemUTC()`, `fixed(…)`, `offset(…)`.
-- [Spring Framework: Standard and Custom Events](https://docs.spring.io/spring-framework/reference/core/beans/context-introduction.html#context-functionality-events): what Lesson 31 builds on.
+- [Go blog: Organizing a Go module](https://go.dev/doc/modules/layout): why `cmd/` and `internal/` work this way.
+- [Go docs: `internal` packages](https://go.dev/doc/go1.4#internalpackages): how the Go compiler enforces package privacy.
 - [`git worktree`](https://git-scm.com/docs/git-worktree): the second folder.
 
-🙋 Ask me: "why not just use the Spring `@Transactional` instead of `compute`?", "is this really hexagonal, or just layered?", "what would change if the repository were Postgres?", "review my DESIGN.md".
+🙋 Ask me: "why does `internal/` enforce boundaries at compile time?", "is this really hexagonal, or just layered?", "what would change if the repository were Postgres?", "review my DESIGN.md".
 
-**Next:** Lesson 30: the skeleton and the pure domain, the first code of v2.
+**Next:** [Lesson 30: the skeleton and the pure domain](../0030-skeleton-and-domain/).

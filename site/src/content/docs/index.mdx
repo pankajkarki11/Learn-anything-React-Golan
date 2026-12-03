@@ -1,52 +1,57 @@
 ---
 title: Backend from First Principles
-description: A 100-session, Socratic backend engineering course in Kotlin + Spring Boot, built around a fintech wallet.
+description: A 100-session, Socratic backend & full-stack engineering course in Go (Golang) + React, built around a fintech wallet and a live duel game.
 template: splash
 hero:
-  tagline: 100 sessions. Earn every abstraction. Build a digital wallet that never loses a rupee, then run it in production.
+  tagline: React from scratch, Go from scratch, and 100 sessions to earn every abstraction. Build a digital wallet that never loses a rupee, then run it in production.
   actions:
     - text: How this course works
       link: start/overview/
       icon: right-arrow
+    - text: Start React from scratch
+      link: react/
+      icon: laptop
+    - text: Start Go from scratch
+      link: golang/
+      icon: seti:go
+      variant: minimal
     - text: See the roadmap
       link: roadmap/
       icon: list-format
-      variant: minimal
-    - text: My progress
-      link: progress/
-      icon: approve-check
       variant: minimal
 ---
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
 ```text
-  you, today                                                 you, session 100
-  ┌─────────────────┐                                        ┌──────────────────┐
-  │ Android dev     │      sockets → HTTP → SQL → ACID       │ backend engineer │
-  │ (Retrofit calls │ ─▶    Spring → security → Redis     ─▶ │ (you ARE the     │
-  │ the server)     │     Kafka → Docker → observability     │ server Retrofit  │
-  │                 │         → distributed systems          │ talks to)        │
-  └─────────────────┘                                        └──────────────────┘
+  you, today                                                  you, session 100
+  ┌──────────────────┐                                        ┌────────────────────┐
+  │ Starting from    │    React + Go → sockets → HTTP → SQL   │ Go + React         │
+  │ scratch (React   │ ─▶ → ACID → net/http → Redis → Kafka ─▶ │ engineer (you own  │
+  │ & Go basics)     │     → Docker → observability → dist.   │ client AND server) │
+  └──────────────────┘                                        └────────────────────┘
 ```
 
 <CardGrid stagger>
-  <Card title="First principles" icon="puzzle">
-    You build a crude version before using the real tool: an HTTP server from raw sockets, a DI container, a job queue, a JWT signed by hand. After that, Spring stops looking like magic.
+  <Card title="React & Go from scratch" icon="puzzle">
+    Start with JSX, `useState`, `useEffect`, and Vite components on the frontend, plus Go variables, structs, interfaces, `net/http`, and goroutines on the backend.
   </Card>
-  <Card title="A real fintech system" icon="star">
-    The flagship is an eSewa/Khalti-style digital wallet with a double-entry ledger, idempotent transfers, KYC limits, flaky bank partners, and reconciliation.
+  <Card title="First principles" icon="star">
+    Build a crude version before using the real tool: an HTTP server from raw TCP sockets, a router, a job queue, and a hand-signed JWT. Nothing stays magic.
   </Card>
-  <Card title="Socratic and spaced" icon="comment">
-    Every session opens with recall, every 7th session is review, and you answer a question before any concept is explained.
+  <Card title="A real fintech system" icon="comment">
+    The flagship is an eSewa/Khalti-style digital wallet in Go with a double-entry ledger, idempotent transfers, KYC limits, flaky bank partners, and reconciliation.
   </Card>
   <Card title="Ends in production" icon="rocket">
-    Docker, CI/CD, a Linux VPS, Prometheus/Grafana/OpenTelemetry, an incident drill, and a mock interview.
+    Multi-stage Go + React Docker builds, CI/CD, a Linux VPS, Prometheus/Grafana/OpenTelemetry, an incident drill, and a mock interview.
   </Card>
 </CardGrid>
 
 ## Where to go
 
+<LinkCard title="React: from scratch" description="JSX, props, useState, useEffect, Vite setup, and building interactive components step by step." href="react/" />
+<LinkCard title="Go (Golang): from scratch" description="Variables, slices, structs, pointers, interfaces, net/http JSON APIs, goroutines, and embedding React." href="golang/" />
+<LinkCard title="Maths: build a duel game" description="Build a live two-player maths duel server in Go + React, starting from raw TCP sockets." href="maths/" />
 <LinkCard title="Session 0 · Prologue: The Retry Problem" description="The question that started it all: what happens to the money when the response is lost?" href="sessions/s000-prologue/" />
-<LinkCard title="Everything we will touch" description="The full topic and tool inventory." href="start/topics/" />
+<LinkCard title="Everything we will touch" description="The full topic and Go + React tool inventory." href="start/topics/" />
 <LinkCard title="Sriniously notes map" description="Which session covers each chapter of the companion notes." href="resources/sriniously-map/" />

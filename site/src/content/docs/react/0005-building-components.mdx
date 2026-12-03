@@ -1,0 +1,379 @@
+---
+title: '5 · Building the duel UI components'
+description: Design a component tree for the Maths Duel UI, lift shared state up to App, pass callback props and children, compute derived state during render, and build a playable local duel in React.
+sidebar:
+  label: '5 · Duel UI components'
+  order: 5
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈40 min · 4 files in maths-web">
+**lifting state up** → **callback props & `children`** → **derived state**. Win: you'll split the Maths Duel screen into `LobbyForm`, `QuestionCard`, `ScoreBoard`, and `App`, and play a full 5-question local duel right in your browser at `localhost:5173`.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="react-l5-recall-1" prompt="Lesson 4: why can't a browser run src/App.jsx directly without Vite?" revealLabel="Check">
+Browsers only execute standard HTML, CSS, and JavaScript — they reject JSX tags like `<h2>` inside JS as a `SyntaxError`. Vite transforms JSX into plain JS calls (in dev via HMR, and into `dist/` for production).
+</Think>
+
+<Think id="react-l5-recall-2" prompt="Lesson 3: if you know scores.you and scores.opponent, should you create a third useState called leader?" revealLabel="Check">
+No! `leader` is **derived state** — compute it directly during render from the two scores so it can never fall out of sync.
+</Think>
+
+## Brick 1 · Thinking in components & lifting state up
+
+Before writing a single line of JSX, draw boxes around the screen and give each box **one job**:
+
+```text
+┌─────────────────────────── App (owns duel state) ───────────────────────────┐
+│                                                                             │
+│  When not started:                    When playing / finished:              │
+│  ┌─────────────────────────────┐      ┌──────────────────────────────────┐  │
+│  │        LobbyForm            │      │           ScoreBoard             │  │
+│  │  player name + Start button │      │  You: 3   Sita: 2   (Round 4/5)  │  │
+│  └─────────────────────────────┘      └──────────────────────────────────┘  │
+│                                       ┌──────────────────────────────────┐  │
+│                                       │          QuestionCard            │  │
+│                                       │     7 × 8 = [    ] [Submit]      │  │
+│                                       └──────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+Notice a crucial question: **`QuestionCard` collects your answer, and `ScoreBoard` displays your score. Where should `score` live?**
+
+If `QuestionCard` kept `score` in its own `useState`, `ScoreBoard` could never read it! Siblings cannot share state directly because props only flow **downward**.
+
+The fix is **lifting state up**: move `score` (and `questionIndex`, `playerName`, `status`) into their closest common parent — **`App`** — and pass pieces of it down as props.
+
+```mermaid
+flowchart TB
+    A["App<br/>(owns playerName, questionIndex, score, started)"]
+    L["LobbyForm<br/>prop: onStart(name)"]
+    S["ScoreBoard<br/>props: playerName, score, total, finished"]
+    Q["QuestionCard<br/>props: question, onAnswer(num)"]
+    A -- "props down" --> L
+    A -- "props down" --> S
+    A -- "props down" --> Q
+    L -. "onStart('Hari') up" .-> A
+    Q -. "onAnswer(56) up" .-> A
+```
+
+> 📖 **Primary source:** [React docs: Thinking in React](https://react.dev/learn/thinking-in-react) and [Sharing State Between Components](https://react.dev/learn/sharing-state-between-components).
+
+## Brick 2 · Callback props & `children`
+
+When a child needs to tell `App` that something happened ("the user clicked Start" or "the user submitted `56`"), `App` passes a **callback function** down as a prop:
+
+```jsx
+// In App:
+function handleAnswer(value) {
+  // update score & advance questionIndex
+}
+
+return <QuestionCard question={currentQuestion} onAnswer={handleAnswer} />;
+```
+
+Inside `QuestionCard`, the form submits and calls `onAnswer(Number(input))` — it never modifies `score` itself. Data flows **down** via props; events flow **up** via callbacks.
+
+### Composition with `children`
+
+What if several components share the same card box styling? Instead of repeating wrapper markup, pass JSX *inside* a component's opening and closing tags. React automatically hands everything inside to a special prop named **`children`**:
+
+```jsx
+function Card({ title, children }) {
+  return (
+    <section style={{ border: '1px solid #ccc', borderRadius: 12, padding: 16, marginBottom: 12 }}>
+      {title && <h3>{title}</h3>}
+      {children}
+    </section>
+  );
+}
+
+// Usage:
+<Card title="Scoreboard">
+  <p>Hari: 4 · Sita: 3</p>
+</Card>
+```
+
+> 📖 **Primary source:** [React docs: Passing JSX as children](https://react.dev/learn/passing-props-to-a-component#passing-jsx-as-children).
+
+## Brick 3 · Derived state in `App`
+
+In our duel UI, keep `useState` as minimal as possible. Store only what cannot be computed from anything else:
+- `playerName` (string)
+- `questionIndex` (number, `0` to `QUESTIONS.length`)
+- `score` (number)
+- `lastFeedback` (string, e.g. `"Correct!"` or `"7 × 8 was 56"`)
+
+Everything else is **derived during render**:
+- `const isPlaying = playerName !== '';`
+- `const isFinished = questionIndex >= QUESTIONS.length;`
+- `const currentQuestion = QUESTIONS[questionIndex];`
+
+Notice why this is clean: there is **zero** separate `isFinished` state that could accidentally stay `false` when `questionIndex` hits `5`!
+
+<Stepper
+  caption="Step through one complete answer cycle across App, QuestionCard, and ScoreBoard"
+  steps={[
+    {
+      title: '1. App renders Question #0 (7 × 8)',
+      art: `App state: { questionIndex: 0, score: 0 }\n  -> <ScoreBoard score={0} round={1} />\n  -> <QuestionCard question={{ text: "7 × 8", answer: 56 }} onAnswer={handleAnswer} />`,
+      note: 'round and currentQuestion are derived from questionIndex.',
+    },
+    {
+      title: '2. Player types 56 and submits QuestionCard',
+      art: `QuestionCard.handleSubmit(e):\n  e.preventDefault()\n  onAnswer(56)\n  setText('')`,
+      note: 'QuestionCard clears its local input state and notifies App via callback prop.',
+    },
+    {
+      title: '3. App checks answer and updates state',
+      art: `handleAnswer(56):\n  correct -> setScore(s => s + 1)\n  setQuestionIndex(i => i + 1)`,
+      note: 'In Lesson 6, the Go server will check correctness instead of local QUESTIONS.',
+    },
+    {
+      title: '4. App re-renders both children with new props',
+      art: `App state: { questionIndex: 1, score: 1 }\n  -> <ScoreBoard score={1} round={2} />\n  -> <QuestionCard question={{ text: "9 × 6", answer: 54 }} ... />`,
+      note: 'ScoreBoard and QuestionCard stay perfectly in sync because App owns the truth.',
+    },
+  ]}
+/>
+
+## Hands-on: build the playable local duel UI
+
+Work inside your `maths-web/` project from Lesson 4. Let's build the four files step by step.
+
+<Steps>
+
+1. **Create `src/components/LobbyForm.jsx`.** It uses a controlled input (`useState`) for the player's name and calls `onStart(cleanName)` when submitted.
+
+   ```jsx
+   import { useState } from 'react';
+
+   export default function LobbyForm({ onStart }) {
+     const [name, setName] = useState('');
+
+     function handleSubmit(e) {
+       e.preventDefault();
+       const clean = name.trim();
+       if (!clean) return;
+       onStart(clean);
+     }
+
+     return (
+       <form onSubmit={handleSubmit}>
+         <h2>Join Maths Duel</h2>
+         <label htmlFor="player-name">Your name </label>
+         <input
+           id="player-name"
+           type="text"
+           value={name}
+           onChange={(e) => setName(e.target.value)}
+           placeholder="e.g. Hari"
+           autoFocus
+         />
+         <button type="submit" disabled={!name.trim()}>
+           Start Duel
+         </button>
+       </form>
+     );
+   }
+   ```
+
+2. **Create `src/components/ScoreBoard.jsx`.** A pure presentation component — zero `useState`, driven entirely by props (plus a local `Panel` wrapper using `children`).
+
+   ```jsx
+   function Panel({ children }) {
+     return (
+       <div style={{ border: '1px solid #888', borderRadius: 10, padding: '0.8rem 1rem', marginBottom: '1rem' }}>
+         {children}
+       </div>
+     );
+   }
+
+   export default function ScoreBoard({ playerName, score, round, total, isFinished }) {
+     return (
+       <Panel>
+         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+           <strong>{playerName}: {score} pts</strong>
+           <span>{isFinished ? 'Finished!' : `Question ${round} of ${total}`}</span>
+         </div>
+       </Panel>
+     );
+   }
+   ```
+
+3. **Create `src/components/QuestionCard.jsx`.** Uses controlled input state for the typed answer *plus* Lesson 3's `useRef` + `useEffect` so the input automatically re-focuses whenever `question.index` changes.
+
+   ```jsx
+   import { useEffect, useRef, useState } from 'react';
+
+   export default function QuestionCard({ question, onAnswer }) {
+     const [text, setText] = useState('');
+     const inputRef = useRef(null);
+
+     useEffect(() => {
+       inputRef.current?.focus();
+     }, [question.index]);
+
+     function handleSubmit(e) {
+       e.preventDefault();
+       if (!text.trim()) return;
+       onAnswer(Number(text));
+       setText('');
+     }
+
+     return (
+       <form onSubmit={handleSubmit} style={{ border: '1px solid #888', borderRadius: 10, padding: '1rem' }}>
+         <h2 style={{ marginTop: 0 }}>{question.text} = ?</h2>
+         <input
+           ref={inputRef}
+           type="number"
+           value={text}
+           onChange={(e) => setText(e.target.value)}
+           placeholder="Your answer"
+         />
+         <button type="submit">Submit</button>
+       </form>
+     );
+   }
+   ```
+
+4. **Wire everything together in `src/App.jsx`.** Notice how `App` holds all shared state, derives `isStarted`, `isFinished`, and `currentQuestion` during render, and passes callbacks down.
+
+   ```jsx
+   import { useState } from 'react';
+   import LobbyForm from './components/LobbyForm';
+   import QuestionCard from './components/QuestionCard';
+   import ScoreBoard from './components/ScoreBoard';
+
+   const QUESTIONS = [
+     { index: 0, text: '7 × 8', answer: 56 },
+     { index: 1, text: '9 × 6', answer: 54 },
+     { index: 2, text: '63 ÷ 9', answer: 7 },
+     { index: 3, text: '12 × 4', answer: 48 },
+     { index: 4, text: '15 + 27', answer: 42 },
+   ];
+
+   export default function App() {
+     const [playerName, setPlayerName] = useState('');
+     const [questionIndex, setQuestionIndex] = useState(0);
+     const [score, setScore] = useState(0);
+     const [feedback, setFeedback] = useState('');
+
+     // Derived state — computed on render, never duplicated in useState
+     const isStarted = playerName !== '';
+     const isFinished = questionIndex >= QUESTIONS.length;
+     const currentQuestion = QUESTIONS[questionIndex];
+
+     function handleStart(name) {
+       setPlayerName(name);
+       setQuestionIndex(0);
+       setScore(0);
+       setFeedback('');
+     }
+
+     function handleAnswer(guess) {
+       const correct = guess === currentQuestion.answer;
+       if (correct) {
+         setScore((prev) => prev + 1);
+         setFeedback(`Correct! ${currentQuestion.text} = ${currentQuestion.answer}`);
+       } else {
+         setFeedback(`Not quite — ${currentQuestion.text} = ${currentQuestion.answer}`);
+       }
+       setQuestionIndex((prev) => prev + 1);
+     }
+
+     function handleReset() {
+       setPlayerName('');
+       setQuestionIndex(0);
+       setScore(0);
+       setFeedback('');
+     }
+
+     return (
+       <main style={{ maxWidth: 460, margin: '3rem auto', fontFamily: 'system-ui, sans-serif' }}>
+         <h1>Maths Duel</h1>
+
+         {!isStarted ? (
+           <LobbyForm onStart={handleStart} />
+         ) : (
+           <>
+             <ScoreBoard
+               playerName={playerName}
+               score={score}
+               round={Math.min(questionIndex + 1, QUESTIONS.length)}
+               total={QUESTIONS.length}
+               isFinished={isFinished}
+             />
+
+             {isFinished ? (
+               <div>
+                 <h2>Final score: {score} / {QUESTIONS.length}</h2>
+                 <button onClick={handleReset}>Play Again</button>
+               </div>
+             ) : (
+               <QuestionCard question={currentQuestion} onAnswer={handleAnswer} />
+             )}
+
+             {feedback && <p>{feedback}</p>}
+           </>
+         )}
+       </main>
+     );
+   }
+   ```
+
+5. **Play a round!** Ensure `npm run dev` is running, open `http://localhost:5173`, enter your name, and answer all 5 questions. Watch `ScoreBoard` and `QuestionCard` stay in sync, and check that the input automatically stays focused between questions.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why does App own score and questionIndex instead of QuestionCard?"
+  options={[
+    'React forbids useState inside files in src/components/',
+    'Both ScoreBoard and QuestionCard need that state, so lifting it to their closest common parent keeps them in sync',
+    'App is the only file Vite compiles with HMR',
+  ]}
+  answer={1}
+>
+Props only flow downward. Placing shared state in `App` lets `App` pass `score` to `ScoreBoard` and pass `currentQuestion` + `onAnswer` to `QuestionCard`.
+</Quiz>
+
+<Quiz
+  question="In <Panel><strong>Hari: 3</strong></Panel>, how does Panel access the <strong> element?"
+  options={[
+    'Via props.content',
+    'Via the special props.children prop',
+    'Via document.querySelector',
+  ]}
+  answer={1}
+>
+React automatically passes any JSX placed between `<Panel>` and `</Panel>` as the `children` prop.
+</Quiz>
+
+<Quiz
+  question="In App.jsx above, why is isFinished a const computed during render instead of a separate useState(false)?"
+  options={[
+    'useState only supports strings and numbers',
+    'Because it can be derived directly from questionIndex >= QUESTIONS.length, avoiding redundant state that could get out of sync',
+    'Derived constants survive page reloads automatically',
+  ]}
+  answer={1}
+>
+Every extra `useState` is a chance for two variables to disagree. Deriving `isFinished` from `questionIndex` guarantees it is always 100% consistent.
+</Quiz>
+
+## Your turn
+
+<Think id="react-l5-teachback" prompt="In 3–4 sentences, explain how 'data flows down, events flow up' works between App, ScoreBoard, and QuestionCard in your duel UI." revealLabel="Compare with a model answer">
+*Model answer:* `App` is the single source of truth for the duel state (`playerName`, `questionIndex`, `score`). It derives `isFinished` and `currentQuestion` during render and passes read-only `props` down to `ScoreBoard` and `QuestionCard`. When the player submits an answer, `QuestionCard` does not mutate `score`; instead it calls the `onAnswer` callback prop passed from `App`, which updates state and causes React to re-render both children consistently.
+</Think>
+
+**Next:** [Lesson 6 · Connecting React to Go (HTTP & WebSocket)](../0006-talking-to-the-go-server/). Right now `QUESTIONS` and answer checking live inside `App.jsx` — which means a player could cheat in DevTools! Next, we move the truth to your Go server.

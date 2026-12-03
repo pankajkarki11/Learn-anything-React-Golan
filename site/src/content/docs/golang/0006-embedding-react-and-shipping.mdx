@@ -1,0 +1,317 @@
+---
+title: '6 · Embedding React in Go and building binaries'
+description: Bundle a built React dist/ folder into your Go binary with //go:embed and fs.Sub, serve an SPA fallback alongside /api/, cross-compile static binaries, and preview multi-stage Docker builds.
+sidebar:
+  label: '6 · Embedding React & shipping'
+  order: 6
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈25 min">
+**`//go:embed` & `fs.Sub`** → **SPA fallback handler** → **cross-compilation & multi-stage Docker**. Win: you'll embed a `dist/` web folder inside a single Go binary, verify `/api/` and client-side routes with `curl`, and cross-compile a static Linux binary.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="go-l6-recall-1" prompt="How do you wait for whichever happens first: a message arriving on `events`, or a 2-second timeout?" revealLabel="Check">
+Use a `select` block with `case msg := <-events:` and `case <-time.After(2 * time.Second):`.
+</Think>
+
+<Think id="go-l6-recall-2" prompt="During graceful shutdown, why do we pass `context.WithTimeout(..., 5*time.Second)` to `srv.Shutdown` instead of `context.Background()`?" revealLabel="Check">
+If a client holds a connection open indefinitely, `srv.Shutdown(context.Background())` would wait forever. A timeout context bounds how long the server waits for in-flight requests before forcing shutdown.
+</Think>
+
+## Brick 1 · `//go:embed all:dist` and `fs.Sub`
+
+When Vite builds your React app (`npm run build`), it outputs static HTML, JS, and CSS files into a `dist/` folder. Instead of shipping a separate Nginx container or worrying about missing asset folders on a server, Go can bake the entire `dist/` directory **straight into the compiled executable** using the `embed` package:
+
+```go
+package main
+
+import (
+	"embed"
+	"io/fs"
+)
+
+//go:embed all:dist
+var embeddedDist embed.FS
+```
+
+Two details matter here:
+
+1. **The `//go:embed` comment is a compiler directive** (no space between `//` and `go:embed`). Using `all:dist` ensures files starting with `.` or `_` inside `dist/` are also included if Vite generates any.
+2. **`fs.Sub(embeddedDist, "dist")` strips the `"dist"` prefix.** Inside `embeddedDist`, files live at `"dist/index.html"` and `"dist/assets/app.js"`. Calling `fs.Sub(embeddedDist, "dist")` gives you an `fs.FS` rooted at `"index.html"` and `"assets/app.js"`, which `http.FileServerFS` expects!
+
+> 📖 **Primary source:** [Go standard library: `embed`](https://pkg.go.dev/embed) and [`io/fs`](https://pkg.go.dev/io/fs).
+
+## Brick 2 · Serving `/api/` and the React SPA fallback together
+
+In a React Single Page Application (SPA), routes like `/duels/d1` don't exist as files on disk—React Router renders them in the browser after loading `index.html`. If a user refreshes `/duels/d1`, the server needs a **three-way router**:
+
+```text
+  Incoming request
+   ├── /api/...          ──▶ Go JSON API handlers (never fall back to HTML!)
+   ├── /assets/app.js    ──▶ exists in embedded dist/ → serve the static file
+   └── /duels/d1         ──▶ not a file in dist/ → serve index.html so React boots
+```
+
+Here is the clean Go handler for the React side:
+
+```go
+func spaHandler(distFS fs.FS) http.Handler {
+	fileServer := http.FileServerFS(distFS)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if cleanPath == "" {
+			cleanPath = "index.html"
+		}
+
+		// If the file exists in embedded dist/, serve it directly (JS, CSS, icons).
+		if info, err := fs.Stat(distFS, cleanPath); err == nil && !info.IsDir() {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+
+		// Otherwise serve index.html so React handles the client-side route.
+		indexBytes, err := fs.ReadFile(distFS, "index.html")
+		if err != nil {
+			http.Error(w, "index.html missing", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(indexBytes)
+	})
+}
+```
+
+And on your `http.ServeMux`:
+
+```go
+mux.HandleFunc("GET /api/health", healthHandler)
+mux.Handle("/", spaHandler(distFS))
+```
+
+Because `/api/...` routes are more specific than `/`, `ServeMux` sends API requests to your Go handlers and everything else to `spaHandler`. Even better: for `/api/unknown`, register a catch-all `" /api/"` handler returning JSON `404` so missing API endpoints never accidentally return React's `index.html`!
+
+## Brick 3 · Cross-compiling and multi-stage Docker builds
+
+Because Go compiles straight to machine code, you can build a Linux server binary right from your Windows or macOS laptop using environment variables:
+
+```powershell
+# PowerShell: build a static Linux ARM64 binary from Windows
+$env:GOOS="linux"
+$env:GOARCH="arm64"
+$env:CGO_ENABLED="0"
+go build -o server ./cmd/maths
+```
+
+```bash
+# macOS / Linux equivalent
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o server ./cmd/maths
+```
+
+What each flag does:
+- **`GOOS=linux`** targets the Linux kernel.
+- **`GOARCH=arm64`** (or `amd64`) picks the CPU architecture of your cloud VM.
+- **`CGO_ENABLED=0`** disables C dynamic linking so the binary has **zero external library dependencies**.
+
+That makes **multi-stage Dockerfiles** extraordinarily small (~15 MB instead of 1 GB):
+
+```dockerfile
+# Stage 1: build React UI into dist/
+FROM node:22-alpine AS frontend
+WORKDIR /web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/ .
+RUN npm run build
+
+# Stage 2: embed dist/ and compile static Go binary
+FROM golang:1.24-alpine AS backend
+WORKDIR /app
+COPY go.mod ./
+RUN go mod download
+COPY . .
+COPY --from=frontend /web/dist ./cmd/maths/dist
+RUN CGO_ENABLED=0 GOOS=linux go build -o /server ./cmd/maths
+
+# Stage 3: tiny runtime image with ONLY the single binary
+FROM gcr.io/distroless/static-debian12
+COPY --from=backend /server /server
+EXPOSE 8080
+ENTRYPOINT ["/server"]
+```
+
+No Node.js, no Go compiler, no source code in the final image—just one self-contained executable serving both React and your Go API!
+
+> 📖 **Primary source:** [Go Docs: Installing Go / Cross-compilation environment variables](https://pkg.go.dev/cmd/go#hdr-Environment_variables).
+
+## Hands-on: embed a mock React `dist/` and ship one binary
+
+<Steps>
+
+1. **Create a workspace with a fake Vite `dist/` folder next to `main.go`.**
+
+   ```powershell
+   mkdir maths-embed
+   cd maths-embed
+   go mod init example.com/maths-embed
+   mkdir dist\assets
+   ```
+
+   Create `dist/index.html`:
+
+   ```html
+   <!doctype html>
+   <html>
+     <body>
+       <h1>Maths Duel React App</h1>
+       <script src="/assets/app.js"></script>
+     </body>
+   </html>
+   ```
+
+   Create `dist/assets/app.js`:
+
+   ```javascript
+   console.log("React bundle loaded from inside the Go binary!");
+   ```
+
+2. **Write `main.go` combining `/api/health`, `/api/` JSON 404, and `spaHandler`.**
+
+   ```go
+   package main
+
+   import (
+   	"embed"
+   	"io/fs"
+   	"log"
+   	"net/http"
+   	"path"
+   	"strings"
+   )
+
+   //go:embed all:dist
+   var embeddedDist embed.FS
+
+   func spaHandler(distFS fs.FS) http.Handler {
+   	fileServer := http.FileServerFS(distFS)
+   	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+   		if cleanPath == "" {
+   			cleanPath = "index.html"
+   		}
+   		if info, err := fs.Stat(distFS, cleanPath); err == nil && !info.IsDir() {
+   			fileServer.ServeHTTP(w, r)
+   			return
+   		}
+   		indexBytes, err := fs.ReadFile(distFS, "index.html")
+   		if err != nil {
+   			http.Error(w, "missing index.html", http.StatusInternalServerError)
+   			return
+   		}
+   		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+   		_, _ = w.Write(indexBytes)
+   	})
+   }
+
+   func main() {
+   	distFS, err := fs.Sub(embeddedDist, "dist")
+   	if err != nil {
+   		log.Fatal(err)
+   	}
+
+   	mux := http.NewServeMux()
+   	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+   		w.Header().Set("Content-Type", "application/json")
+   		_, _ = w.Write([]byte(`{"status":"ok"}`))
+   	})
+   	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+   		w.Header().Set("Content-Type", "application/json")
+   		w.WriteHeader(http.StatusNotFound)
+   		_, _ = w.Write([]byte(`{"error":"endpoint not found"}`))
+   	})
+   	mux.Handle("/", spaHandler(distFS))
+
+   	log.Println("Listening on :8080")
+   	log.Fatal(http.ListenAndServe(":8080", mux))
+   }
+   ```
+
+3. **Build one binary, move it out, and prove it needs no external files.**
+
+   ```powershell
+   go build -o app.exe .
+   .\app.exe
+   ```
+
+   Wait—even cooler: temporarily rename `dist` to `dist-backup` (after compiling `app.exe`) and run `.\app.exe`! Then test all four routes from another terminal:
+
+   ```bash
+   curl -i http://localhost:8080/api/health
+   curl -i http://localhost:8080/api/unknown
+   curl -i http://localhost:8080/assets/app.js
+   curl -i http://localhost:8080/duels/42
+   ```
+
+   Every single response comes straight out of `app.exe`: JSON for `/api/*`, JavaScript for `/assets/app.js`, and React's `index.html` fallback for `/duels/42`!
+
+4. **Cross-compile a Linux binary.**
+
+   ```powershell
+   $env:GOOS="linux"; $env:GOARCH="amd64"; $env:CGO_ENABLED="0"; go build -o app-linux-amd64 .
+   ```
+
+   Remember to reset `$env:GOOS=""` / `$env:GOARCH=""` afterward if you stay in the same shell.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question={'Why do we call fs.Sub(embeddedDist, "dist") before passing the filesystem to http.FileServerFS?'}
+  options={[
+    '`//go:embed all:dist` keeps the `dist/` folder prefix in every path, and `fs.Sub` strips it so `/` maps to `index.html`',
+    '`fs.Sub` compresses JavaScript files with gzip',
+    '`http.FileServerFS` refuses to read `embed.FS` directly',
+  ]}
+  answer={0}
+>
+Because `//go:embed all:dist` stores files under `"dist/index.html"` and `"dist/assets/..."`, `fs.Sub` returns a subtree rooted at `"dist"`, letting `/assets/app.js` resolve directly.
+</Quiz>
+
+<Quiz
+  question="Why should `/api/` have its own catch-all 404 JSON handler instead of letting unknown `/api/...` routes fall through to `spaHandler`?"
+  options={[
+    'Because `spaHandler` crashes on URLs containing `/api/`',
+    'So a typo like `GET /api/duelz` returns a clear JSON 404 error instead of silently returning HTML `index.html` with 200 OK',
+    'Because `ServeMux` requires at least two `/api/` routes',
+  ]}
+  answer={1}
+>
+If `/api/duelz` fell back to `spaHandler`, the server would return `200 OK` with React's HTML, causing confusing `JSON.parse` errors in `fetch()`. An explicit `/api/` fallback keeps API errors honest.
+</Quiz>
+
+<Quiz
+  question="What does setting `CGO_ENABLED=0 GOOS=linux GOARCH=amd64` during `go build` produce?"
+  options={[
+    'A Docker container image file',
+    'A statically linked Linux x86-64 executable binary with no external C library dependencies',
+    'A WebAssembly bundle for the browser',
+  ]}
+  answer={1}
+>
+`GOOS` and `GOARCH` select the target OS and CPU, while `CGO_ENABLED=0` produces a pure-Go static binary that runs even inside a minimal `scratch` or `distroless/static` container.
+</Quiz>
+
+## Your turn
+
+<Think id="go-l6-teachback" prompt="Trace how a single multi-stage Docker build turns a React frontend + Go backend repository into a ~15 MB production container, naming each stage and explaining what `//go:embed` and `spaHandler` do at runtime." revealLabel="Compare with a model answer">
+*Model answer:* Stage 1 (`node`) runs `npm run build` to produce static React assets in `dist/`. Stage 2 (`golang`) copies `dist/` into the Go source tree and runs `CGO_ENABLED=0 GOOS=linux go build`, baking `dist/` directly into the compiled static binary via `//go:embed all:dist`. Stage 3 (`distroless/static`) copies only that single binary. At runtime, `/api/...` routes hit Go JSON handlers while static assets serve from the embedded `fs.Sub` tree and unknown UI routes fall back to `index.html`.
+</Think>
+
+**You're ready!** Head straight into **[Maths Lesson 1: Why the game needs a server](../../maths/0001-what-is-a-server/)** to build the two-player Maths Duel server and connect it to React from raw TCP sockets all the way up.

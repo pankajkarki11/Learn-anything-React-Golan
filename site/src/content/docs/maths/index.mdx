@@ -1,6 +1,6 @@
 ---
 title: 'Maths: build a duel game from zero'
-description: A two-player maths duel server in Kotlin + Spring Boot, built by hand from absolute basics, one small lesson at a time.
+description: A two-player maths duel server in Go (Golang) with a React client, built by hand from absolute basics, one small lesson at a time.
 sidebar:
   label: Start here
   order: 0
@@ -9,27 +9,27 @@ sidebar:
 import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="The mission">
-Build **maths**, a game where two friends race each other at maths on their phones, **by your own hand**, starting from "what is a server?". By the end you'll be able to draw how it works, rebuild its core without looking, and beat your friends at it.
+Build **maths**, a game where two friends race each other at maths in their browsers, **by your own hand**, starting from "what is a server?". By the end you'll be able to draw how the **Go** server and **React** client work together, rebuild the core without looking, and beat your friends at it.
 </Aside>
 
 ## The game
 
 <CardGrid>
   <Card title="Live Duel" icon="rocket">
-    Two players get the **same questions in the same order** (`7 × 8`, `63 ÷ 9`, …). You have **60 seconds**, and the most correct answers wins. You can watch your opponent's score climb live.
+    Two players get the **same questions in the same order** (`7 × 8`, `63 ÷ 9`, …). You have **60 seconds**, and the most correct answers wins. You can watch your opponent's score climb live in React.
   </Card>
 </CardGrid>
 
 ```text
  ┌──────────────┐                        ┌──────────────┐
- │ phone: You   │                        │ phone: Sita  │
+ │ React: You   │                        │ React: Sita  │
  │  7 × 8 = ▢   │                        │  7 × 8 = ▢   │
  │  you:  4     │                        │  you:  3     │
  │  them: 3     │                        │  them: 4     │
  └──────┬───────┘                        └───────┬──────┘
         │                                        │
         │         ┌──────────────────────┐       │
-        └────────▶│     maths server     │◀──────┘
+        └────────▶│   maths Go server    │◀──────┘
                   │  (the umpire: you    │
                   │     build this)      │
                   └──────────────────────┘
@@ -37,21 +37,21 @@ Build **maths**, a game where two friends race each other at maths on their phon
 
 ## How the lessons work
 - **Short.** Each lesson takes 15–30 minutes and ends with **one tangible win**: something you ran, built or drew yourself.
-- **Knowledge first, then practice.** A small piece of theory, then you *do* it, with quick feedback from quizzes, your terminal, and me.
-- **Absolute basics.** No step is too small. If something is unclear, **ask me in the chat**. That's what I'm here for.
+- **Knowledge first, then practice.** A small piece of theory, then you *do* it, with quick feedback from quizzes and your terminal.
+- **Absolute basics.** No step is too small. New to React or Go? Start with the [React: from scratch](../../react/) and [Go (Golang): from scratch](../../golang/) sidebar tracks first.
 - **Recall before new material.** Each lesson opens with questions on the previous ones, answered from memory. Struggling a bit is the point: that's what makes it stick.
-- **You write the server code.** I explain, ask, and review; I don't write it for you. The phone app can be AI-built later.
+- **You write both sides.** You build the Go server piece by piece and connect the React duel UI to it.
 - **Every claim links to a trusted source**, so you don't have to take my word for it.
 
-## The road (rough; it will adjust to how you're doing)
+## The road
 
 | Part | You'll learn | You'll have |
 |---|---|---|
-| **1 · Foundations** | what a server is, HTTP by hand, ports, what Spring Boot does for you | a Spring Boot app answering `curl` |
-| **2 · The duel** | modelling the game, seeded questions, JSON, endpoints, errors | a duel playable with `curl` |
-| **3 · Two players at once** | threads, race conditions, locks, the server's clock, safe retries | a duel that's fair under pressure |
-| **4 · Live** | polling vs WebSocket, push, disconnects, heartbeats | opponent's score updating live |
-| **5 · Play** | wiring the (AI-built) app to *your* server | a real duel on two phones 🎮 |
+| **1 · Foundations** | what a server is, HTTP by hand, ports, Go `net/http` | a Go HTTP server answering `curl` |
+| **2 · The duel** | modelling the game in Go, seeded questions, JSON, endpoints, errors | a duel playable with `curl` |
+| **3 · Two players at once** | goroutines, race conditions, mutex locks, the server's clock, safe retries | a duel that's fair under pressure |
+| **4 · Live** | polling vs WebSocket, push from Go, disconnects, heartbeats | opponent's score updating live |
+| **5 · Play** | wiring the React app to *your* Go server | a real duel in two browsers 🎮 |
 
 ## Lessons
 Every concept, what it rests on, and when it's taught: **[the knowledge map](./map/)**.
@@ -65,25 +65,25 @@ Every concept, what it rests on, and when it's taught: **[the knowledge map](./m
 7. [A server is a loop](./0007-a-server-is-a-loop/)
 8. [Reading a request, byte by byte](./0008-reading-a-request/)
 9. [Deciding and responding](./0009-deciding-and-responding/)
-10. [Threads: serving you and Sita at once](./0010-threads/)
-11. [Spring Boot: your server, already written](./0011-spring-boot/)
-12. [Controllers and DTOs: JSON in, JSON out](./0012-controllers-and-dtos/)
+10. [Goroutines: serving you and Sita at once](./0010-threads/)
+11. [Go `net/http`: your server, already written](./0011-go-http-server/)
+12. [Handlers and JSON structs: JSON in, JSON out](./0012-controllers-and-dtos/)
 13. [Errors you design: status codes and an error body](./0013-errors-you-design/)
-14. [Layers and dependency injection](./0014-layers-and-di/)
+14. [Layers and interfaces](./0014-layers-and-di/)
 15. [State in memory: duels in a map](./0015-state-in-memory/)
 16. [The duel as a state machine](./0016-state-machine/)
 17. [Seeds: same questions for both players](./0017-seeds/)
 18. [The server's clock: a 60-second duel](./0018-the-servers-clock/)
-19. [Race conditions: two threads, one duel](./0019-race-conditions/)
-20. [Locks: one thread at a time inside a duel](./0020-locks/)
+19. [Race conditions: two goroutines, one duel](./0019-race-conditions/)
+20. [Mutexes: one goroutine at a time inside a duel](./0020-locks/)
 21. [Retries: did it happen or not?](./0021-retries/)
 22. [Versions: which response is newer?](./0022-versions/)
 23. [Polling: why HTTP can't push](./0023-polling/)
 24. [WebSocket: the server speaks first](./0024-websocket/)
-25. [WebSockets in Spring: push on change](./0025-websockets-in-spring/)
+25. [WebSockets in Go: push on change](./0025-websockets-in-go/)
     - 25.1 [One socket, end to end](./0025a-one-socket-end-to-end/)
 26. [Disconnects: heartbeats and reconnecting](./0026-disconnects/)
-27. [Phone to laptop: reaching your server](./0027-phone-to-laptop/)
+27. [Browser to server: reaching your Go app](./0027-phone-to-laptop/)
 28. [The API contract](./0028-api-contract/)
 29. [Design before code](./0029-design-doc/)
 30. [The skeleton and the pure domain](./0030-skeleton-and-domain/)

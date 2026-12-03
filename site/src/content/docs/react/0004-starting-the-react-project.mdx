@@ -1,0 +1,180 @@
+---
+title: '4 · Starting a React project with Vite'
+description: Understand why browsers cannot run JSX directly, scaffold a React app with Vite, trace the chain from index.html to createRoot to App.jsx, and see how dev HMR differs from a production build.
+sidebar:
+  label: '4 · Vite & React setup'
+  order: 4
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 1 big brick · ≈25 min · real commands in your terminal">
+**Vite & project entry**. Win: you'll scaffold `maths-web`, start the live dev server on `localhost:5173`, edit `App.jsx` and watch it update without losing state (HMR), and inspect the compiled `dist/` production bundle.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="react-l4-recall-1" prompt="Lesson 3: what are the three ways to pass the dependency array to useEffect, and when does each run?" revealLabel="Check">
+1. `[]` — runs once after mount (plus cleanup on unmount; double-invoked in dev `StrictMode`).
+2. `[a, b]` — runs after mount and whenever `a` or `b` changes.
+3. Omitted — runs after every single render.
+</Think>
+
+<Think id="react-l4-recall-2" prompt="Lesson 3: how do you focus an <input> element cleanly in React without document.getElementById?" revealLabel="Check">
+Create `const inputRef = useRef(null)`, attach `ref={inputRef}` to the `<input />`, and call `inputRef.current?.focus()` inside a `useEffect` (or an event handler).
+</Think>
+
+## Why browsers need Vite
+
+Open your browser's JavaScript console and paste `return <h2>Hello</h2>;`. The browser immediately throws **`SyntaxError: Unexpected token '<'`**.
+
+Browsers only execute standard HTML, CSS, and JavaScript — they do not understand JSX syntax, and they can't import `.css` files into `.js` files on their own.
+
+**Vite** solves this in two modes:
+1. **In development (`npm run dev`):** Vite runs a local dev server on port **`5173`**. When your browser asks for `App.jsx`, Vite transforms JSX into plain JS on the fly in milliseconds and sends **Hot Module Replacement (HMR)** updates when you save a file — updating the screen without a full page reload.
+2. **For production (`npm run build`):** Vite bundles, minifies, and hashes all your JS and CSS into static files inside `dist/`, ready for any web server (including Go's `http.FileServer` or Nginx) to serve with zero Node.js required at runtime.
+
+> 📖 **Primary source:** [Vite docs: Why Vite](https://vite.dev/guide/why.html) and [React docs: Build a React App from Scratch](https://react.dev/learn/build-a-react-app-from-scratch).
+
+## Anatomy of a Vite + React project
+
+When you scaffold a React project with Vite, four files form the startup chain:
+
+```text
+maths-web/
+├── package.json         ← scripts ("dev", "build") + react, react-dom, vite
+├── vite.config.js       ← Vite plugins (@vitejs/plugin-react) & dev proxy settings
+├── index.html           ← the single HTML page with <div id="root"></div>
+└── src/
+    ├── main.jsx         ← finds #root and mounts <App /> with createRoot
+    └── App.jsx          ← your top-level React component
+```
+
+<Stepper
+  caption="Step through how the browser boots your React app from index.html"
+  steps={[
+    {
+      title: '1. Browser loads index.html',
+      art: `<div id="root"></div>\n<script type="module" src="/src/main.jsx"></script>`,
+      note: 'One empty div and one ES module script tag.',
+    },
+    {
+      title: '2. Vite transforms src/main.jsx on the fly',
+      art: `import { StrictMode } from 'react';\nimport { createRoot } from 'react-dom/client';\nimport App from './App.jsx';\n\ncreateRoot(document.getElementById('root')).render(\n  <StrictMode>\n    <App />\n  </StrictMode>\n);`,
+      note: 'createRoot hands control of <div id="root"> over to React.',
+    },
+    {
+      title: '3. React renders <App /> into #root',
+      art: `App() returns JSX -> React builds DOM nodes inside <div id="root">`,
+      note: 'From here on, every state change in App re-renders the UI automatically.',
+    },
+    {
+      title: '4. You save App.jsx -> HMR patches the page',
+      art: `Vite sends only the updated App.jsx module over WebSocket -> React Fast Refresh swaps it live`,
+      note: 'Your existing component state stays intact while the edited UI updates instantly.',
+    },
+  ]}
+/>
+
+Look closely at `src/main.jsx`:
+- `react` contains the core component/hook primitives (`useState`, `useEffect`, `useRef`).
+- `react-dom/client` contains the browser renderer (`createRoot`) that turns React elements into real DOM nodes inside `#root`. (React stays split into two packages because the same core `react` also targets React Native on phones!)
+
+> 📖 **Primary source:** [React docs: `createRoot`](https://react.dev/reference/react-dom/client/createRoot) and [Vite docs: Getting Started](https://vite.dev/guide/).
+
+## Hands-on: create and inspect `maths-web`
+
+Make sure you have **Node.js 20+** installed (`node -v`).
+
+<Steps>
+
+1. **Scaffold the project.** In the folder where you want your frontend code to live, run:
+
+   ```bash
+   npm create vite@latest maths-web -- --template react
+   cd maths-web
+   npm install
+   ```
+
+   (`create vite` creates the files; `npm install` downloads `react`, `react-dom`, and `vite` into `node_modules/`.)
+
+2. **Read `package.json` and `index.html`.** Open `package.json` and notice how tiny it is: only `react` and `react-dom` in `dependencies`, and `vite` + `@vitejs/plugin-react` in `devDependencies`. Open `index.html` and find `<div id="root"></div>` and `<script type="module" src="/src/main.jsx"></script>`.
+
+3. **Start the dev server (`:5173`).**
+
+   ```bash
+   npm run dev
+   ```
+
+   Open `http://localhost:5173` in your browser. Click the counter button a few times so `count` is `4`.
+
+4. **Test HMR live.** Open `src/App.jsx`, change the heading text to `<h1>Maths Duel</h1>`, and save the file. Look at your browser: the heading changed **immediately** — and notice whether `count` stayed `4` or reset to `0`!
+
+   <Think id="react-l4-hmr" prompt="When you edited the heading in App.jsx and saved, what happened to the counter value (4), and why?" revealLabel="Check">
+   The counter stayed at **`4`**! Vite's React Fast Refresh (HMR) replaces the edited component function in place while preserving its `useState` values, instead of reloading the entire browser tab.
+   </Think>
+
+5. **Build for production and inspect `dist/`.** Stop the dev server (`Ctrl+C`) or open a second terminal and run:
+
+   ```bash
+   npm run build
+   ```
+
+   Look inside `dist/`. You'll see a plain `index.html` and `dist/assets/index-<hash>.js` + `.css`. There is zero JSX left anywhere in `dist/`; every `<App />` has been compiled into plain JavaScript calls that any browser can run directly.
+
+   You can preview that static production build locally with:
+
+   ```bash
+   npm run preview
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why does index.html in a Vite React app only have an empty <div id='root'></div>?"
+  options={[
+    'Vite deletes HTML elements during build',
+    'src/main.jsx calls createRoot(...) on #root and React renders the entire UI inside it',
+    'React cannot render inside <body> directly',
+  ]}
+  answer={1}
+>
+`index.html` is the shell document. `src/main.jsx` attaches React to `#root` via `createRoot(document.getElementById('root')).render(<App />)`.
+</Quiz>
+
+<Quiz
+  question="What is the difference between npm run dev and npm run build?"
+  options={[
+    'npm run dev starts a live HMR dev server on :5173; npm run build compiles static JS/CSS/HTML into dist/ for production',
+    'npm run dev compiles JSX, while npm run build leaves JSX untouched for browsers',
+    'npm run build requires Vite to run in production forever',
+  ]}
+  answer={0}
+>
+In dev, Vite transforms files on demand for instant HMR. In production, `npm run build` outputs plain static files in `dist/` with no Vite or Node server needed to serve them.
+</Quiz>
+
+<Quiz
+  question="Why are react and react-dom two separate packages in package.json?"
+  options={[
+    'react-dom is only used during npm run build',
+    'react holds platform-agnostic hooks/components, while react-dom renders them specifically to a browser DOM',
+    'react is for CSS and react-dom is for JSX',
+  ]}
+  answer={1}
+>
+The core `react` package defines components, `useState`, `useEffect`, and `useRef`; `react-dom/client` (`createRoot`) connects that core to browser HTML DOM elements.
+</Quiz>
+
+## Your turn
+
+<Think id="react-l4-teachback" prompt="Trace what happens from the moment you run npm run dev and open http://localhost:5173 until your <App /> JSX appears on screen. Mention Vite, index.html, main.jsx, and createRoot." revealLabel="Compare with a model answer">
+*Model answer:* `npm run dev` starts Vite on port `5173`. When the browser visits `http://localhost:5173`, Vite serves `index.html`, which contains `<div id="root"></div>` and loads `/src/main.jsx` as an ES module. Vite transforms JSX in `main.jsx` and `App.jsx` into browser-ready JavaScript on the fly, and `main.jsx` calls `createRoot(document.getElementById('root')).render(<App />)` so React builds and manages the DOM inside `#root`.
+</Think>
+
+**Next:** [Lesson 5 · Building the duel UI components](../0005-building-components/). Now that `maths-web` runs live on `:5173`, let's build the actual Maths Duel UI out of clean, focused components.

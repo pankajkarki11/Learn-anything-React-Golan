@@ -1,0 +1,285 @@
+---
+title: '3 · Side effects, useEffect and useRef'
+description: Separate pure rendering from side effects, master useEffect's three dependency modes and cleanup (timers, AbortController, StrictMode), stop misusing effects for derived state, and use useRef for DOM focus and mutable values.
+sidebar:
+  label: '3 · useEffect & useRef'
+  order: 3
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈35 min">
+**pure render vs effect** → **`useEffect` dependencies** → **cleanup & `StrictMode`** → **derived state (no effect!)** → **`useRef`**. Win: you'll build a leak-free countdown timer, focus the answer input automatically, and know why React runs effects twice in dev mode.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="react-l3-recall-1" prompt="Lesson 2: why does calling setScore(score + 1) three times inside one click handler only add 1, and how do you make it add 3?" revealLabel="Check">
+Because `score` is a frozen snapshot for that render, so all three calls read the same `score` and queue `score + 1`. Use the functional updater `setScore((prev) => prev + 1)` so each call builds on the latest queued result.
+</Think>
+
+<Think id="react-l3-recall-2" prompt="Lesson 2: how do you add an item to an array in state without mutating it?" revealLabel="Check">
+Create a new array with spread: `setItems((prev) => [...prev, newItem])` instead of `items.push(newItem)`.
+</Think>
+
+## Brick 1 · Pure rendering vs side effects
+
+A React component's job during **render** is simple and pure: take `props` and `state`, compute JSX, and return it. Nothing else.
+
+If you start a `setInterval`, call `fetch(...)`, open a `WebSocket`, or focus an `<input>` directly inside the component body, trouble follows immediately:
+- That code runs on **every single re-render** (every keystroke!).
+- Starting a timer on every keystroke creates dozens of overlapping timers.
+- Changing state inside render causes an infinite loop.
+
+Anything that reaches *outside* React's pure calculation — timers, network requests, WebSockets, `document.title`, DOM `.focus()` — is a **side effect**. React gives you **`useEffect`** to run side effects *after* React commits the DOM to the screen, synchronized with the data that triggered them.
+
+> 📖 **Primary source:** [React docs: Synchronizing with Effects](https://react.dev/learn/synchronizing-with-effects).
+
+## Brick 2 · `useEffect` and its three dependency modes
+
+`useEffect(setup, dependencies)` takes a function (`setup`) and an optional dependency array:
+
+```jsx
+import { useEffect } from 'react';
+
+useEffect(() => {
+  document.title = `Duel ${duelCode} · Score ${score}`;
+}, [duelCode, score]);
+```
+
+The second argument controls **when** React re-runs the effect after a render:
+
+| Dependency array | When `setup` runs | Typical use |
+|---|---|---|
+| `[]` (empty array) | **Once** after initial mount only | Subscribe on mount, initial load with no props/state deps |
+| `[a, b]` | After mount, **and** whenever `a` or `b` changed (`Object.is`) | Fetch duel when `duelCode` changes; open WebSocket for `duelCode` |
+| *omitted* (no 2nd arg) | After **every single render** | Rare! Almost always a bug if you meant `[]` or `[dep]` |
+
+<Aside type="caution" title="Never lie to the dependency array">
+Every reactive value (`props`, `state`, or variables derived from them) read inside `useEffect` belongs in `[deps]`. Leaving a dependency out causes your effect to read stale snapshots from an old render.
+</Aside>
+
+## Brick 3 · Cleanup (`clearInterval`, `AbortController`, and `<StrictMode>`)
+
+Suppose you start a 1-second countdown timer or a `fetch` inside `useEffect`, and then either:
+- the user leaves the duel screen (component **unmounts**), or
+- `duelCode` changes from `"JHVE"` to `"KLMN"`.
+
+Without cleanup, the old interval keeps ticking forever or the slow `fetch` for `"JHVE"` resolves late and overwrites `"KLMN"` on screen!
+
+Return a **cleanup function** from `useEffect`. React calls the previous cleanup right before re-running the effect (and once more when the component unmounts):
+
+```jsx
+// 1. Timer cleanup
+useEffect(() => {
+  const id = setInterval(() => {
+    setSecondsLeft((prev) => Math.max(0, prev - 1));
+  }, 1000);
+
+  return () => clearInterval(id); // stops the old timer!
+}, []);
+```
+
+```jsx
+// 2. Network fetch cleanup with AbortController
+useEffect(() => {
+  const controller = new AbortController();
+
+  fetch(`/api/duels/${duelCode}`, { signal: controller.signal })
+    .then((res) => res.json())
+    .then((data) => setDuel(data))
+    .catch((err) => {
+      if (err.name !== 'AbortError') setError(err.message);
+    });
+
+  return () => controller.abort(); // cancels in-flight request if duelCode changes or unmounts
+}, [duelCode]);
+```
+
+<Stepper
+  caption="Step through how React runs cleanup + setup, and why StrictMode tests it in development"
+  steps={[
+    {
+      title: '1. Mount in development (<StrictMode>)',
+      art: `Mount <DuelScreen code="JHVE" />\n  -> setup() runs: starts fetch("JHVE") / timer #1`,
+      note: 'In dev, React wraps your app in <StrictMode> to catch missing cleanups early.',
+    },
+    {
+      title: '2. StrictMode simulates an immediate unmount',
+      art: `  -> cleanup() runs: aborts fetch("JHVE") / clearInterval(#1)`,
+      note: 'If you forgot cleanup, timer #1 would keep running right next to timer #2!',
+    },
+    {
+      title: '3. StrictMode remounts cleanly',
+      art: `  -> setup() runs again: starts fetch("JHVE") / timer #2`,
+      note: 'In production (npm run build), React runs setup once. Dev double-runs expose bugs fast.',
+    },
+    {
+      title: '4. Later, code changes to "KLMN"',
+      art: `  -> cleanup() for "JHVE" runs first\n  -> setup() for "KLMN" runs`,
+      note: 'Old sockets/requests/timers always shut down before new ones open.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [React docs: Synchronizing with Effects — Step 3: Add cleanup](https://react.dev/learn/synchronizing-with-effects#step-3-add-cleanup-if-needed) and [MDN: AbortController](https://developer.mozilla.org/en-US/docs/Web/API/AbortController).
+
+## Brick 4 · When NOT to use `useEffect` (derived state)
+
+One of the most common mistakes in React is storing a computed value in `useState` and syncing it with `useEffect`:
+
+```jsx
+// ❌ Unnecessary state + effect (causes an extra stale render!)
+function ScoreSummary({ score, total }) {
+  const [accuracy, setAccuracy] = useState(0);
+
+  useEffect(() => {
+    setAccuracy(total === 0 ? 0 : Math.round((score / total) * 100));
+  }, [score, total]);
+
+  return <p>Accuracy: {accuracy}%</p>;
+}
+```
+
+When `score` changes, React renders once with the *old* `accuracy`, runs the effect, calls `setAccuracy`, and renders a *second* time. Instead, **compute derived values directly during render**:
+
+```jsx
+// ✅ Simple, fast, always in sync, zero effects
+function ScoreSummary({ score, total }) {
+  const accuracy = total === 0 ? 0 : Math.round((score / total) * 100);
+  return <p>Accuracy: {accuracy}%</p>;
+}
+```
+
+Also don't use `useEffect` to handle a button click or form submit — put that directly in the `onClick` / `onSubmit` event handler!
+
+> 📖 **Primary source:** [React docs: You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect).
+
+## Brick 5 · `useRef` (DOM access & mutable boxes without re-renders)
+
+Sometimes you need to remember a value across renders *without* triggering a re-render when it changes — or grab a real browser DOM element (like calling `.focus()` on an answer box). That is what **`useRef`** is for:
+
+```jsx
+import { useEffect, useRef } from 'react';
+
+function AnswerBox({ questionIndex, onSubmit }) {
+  const inputRef = useRef(null);
+
+  // Focus the input automatically whenever a new question appears
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, [questionIndex]);
+
+  return <input ref={inputRef} type="number" placeholder="Answer..." />;
+}
+```
+
+`useRef(initialValue)` returns `{ current: initialValue }` — one plain object that stays identical across every render:
+- **Pass `ref={inputRef}` to a JSX element** and React sets `inputRef.current` to the real `<input>` DOM node after mount.
+- **Store mutable IDs** like `const timerRef = useRef(null)` (`timerRef.current = setTimeout(...)`) so an event handler can cancel a pending timeout later without causing extra renders.
+- **State vs Ref:** Changing `useState` triggers a re-render (use for anything displayed on screen). Mutating `ref.current` does *not* trigger a re-render (use for DOM handles, timer IDs, or previous non-visual flags).
+
+> 📖 **Primary source:** [React docs: Referencing Values with Refs](https://react.dev/learn/referencing-values-with-refs) and [Manipulating the DOM with Refs](https://react.dev/learn/manipulating-the-dom-with-refs).
+
+## Hands-on: trace and spot the bug
+
+<Steps>
+
+1. **Trace the timer bug.** In `<StrictMode>` (development), what happens when this component mounts, and why does the clock tick twice every second?
+
+   ```jsx
+   function BrokenClock() {
+     const [seconds, setSeconds] = useState(60);
+
+     useEffect(() => {
+       setInterval(() => {
+         setSeconds((s) => s - 1);
+       }, 1000);
+     }, []);
+
+     return <p>{seconds}s</p>;
+   }
+   ```
+
+   <Think id="react-l3-timer-bug" prompt="Why does BrokenClock jump down by 2 every second in development, and what one line fixes it?" revealLabel="Check">
+   `<StrictMode>` runs mount → cleanup → mount in dev. Because `useEffect` returned no cleanup function, the first `setInterval` kept running when the second one started — two intervals both subtract 1 every second! Returning `() => clearInterval(id)` stops the first timer cleanly.
+   </Think>
+
+2. **Delete the redundant effect.** Rewrite `DuelHeader` below so it needs zero `useState` and zero `useEffect`:
+
+   ```jsx
+   function DuelHeader({ playerScore, opponentScore }) {
+     const [statusText, setStatusText] = useState('Tied');
+
+     useEffect(() => {
+       if (playerScore > opponentScore) setStatusText('Winning');
+       else if (playerScore < opponentScore) setStatusText('Behind');
+       else setStatusText('Tied');
+     }, [playerScore, opponentScore]);
+
+     return <h2>{statusText}</h2>;
+   }
+   ```
+
+   <Think id="react-l3-derived" prompt="Write the simplified DuelHeader without useState or useEffect." revealLabel="Check">
+   Compute `statusText` directly during render:
+   ```jsx
+   function DuelHeader({ playerScore, opponentScore }) {
+     const statusText =
+       playerScore > opponentScore ? 'Winning' :
+       playerScore < opponentScore ? 'Behind' : 'Tied';
+     return <h2>{statusText}</h2>;
+   }
+   ```
+   </Think>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="When does a useEffect with an empty dependency array [] run in production?"
+  options={[
+    'Before every render',
+    'Once after the component mounts, and its cleanup runs when the component unmounts',
+    'Never, because there are no dependencies',
+  ]}
+  answer={1}
+>
+An empty dependency array `[]` tells React the effect depends on no changing props or state, so it runs once on mount and cleans up once on unmount.
+</Quiz>
+
+<Quiz
+  question="Why should you abort a fetch inside useEffect's cleanup function?"
+  options={[
+    'Browsers forbid two fetches in the same tab',
+    'To prevent a slow response from an old request (or unmounted component) from overwriting newer state',
+    'Because fetch throws if AbortController is missing',
+  ]}
+  answer={1}
+>
+If a user switches from duel A to duel B and duel A's response arrives last, without `controller.abort()` the old response could call `setDuel` and overwrite duel B on screen.
+</Quiz>
+
+<Quiz
+  question="When should you choose useRef over useState?"
+  options={[
+    'Whenever you want to display a counter on screen',
+    'When you need a DOM node (like focusing an input) or a mutable value (like a timer ID) that should not trigger re-renders',
+    'Whenever an effect needs a dependency',
+  ]}
+  answer={1}
+>
+`useState` is for data rendered into JSX; changing it schedules a re-render. `useRef` holds `.current` across renders silently without re-rendering — ideal for DOM refs and timer/socket handles.
+</Quiz>
+
+## Your turn
+
+<Think id="react-l3-teachback" prompt="Explain in 3–4 sentences: (1) why side effects belong in useEffect instead of the render body, (2) what the cleanup function prevents, and (3) one case where useEffect is the wrong tool." revealLabel="Compare with a model answer">
+*Model answer:* Rendering must stay a pure calculation of JSX from props and state, because React can re-run a component on every state change or keystroke; side effects like timers, network calls, and DOM focus belong in `useEffect` so they run after commit and only when their `[deps]` change. Returning a cleanup function (`clearInterval`, `controller.abort()`, `ws.close()`) shuts down old work before a new effect runs or when a component unmounts, preventing leaks and stale responses. When a value can be computed directly from existing props or state (like `isWinning` or `fullName`), calculate it during render instead of syncing extra state with `useEffect`.
+</Think>
+
+**Next:** [Lesson 4 · Starting a React project with Vite](../0004-starting-the-react-project/). Up to now we've read JSX on paper — next we boot a real React project on your machine.

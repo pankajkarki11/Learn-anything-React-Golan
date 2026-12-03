@@ -1,0 +1,274 @@
+---
+title: '1 · Packages, variables, types and loops'
+description: Compile your first Go module from zero—package main, := vs var, zero values, exported identifiers, for loops, slices, and comma-ok maps.
+sidebar:
+  label: '1 · Basics & types'
+  order: 1
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈25 min">
+**compiled binary & modules** → **variables & visibility** → **control flow** → **slices & maps**. Win: you'll create a real Go module from scratch and run a duel score counter that tracks players in a `map` and slices of answers.
+</Aside>
+
+## Why start with Go's building blocks?
+
+When you write a React app, the browser executes JavaScript inside a runtime. When you write a Go backend, the Go compiler turns your source files directly into **native machine code**—a single executable binary your operating system runs straight on the CPU.
+
+Before we build servers that talk over sockets and HTTP, you need to know how Go names data, repeats work, and stores collections. Go is deliberately tiny: only **25 keywords**, no classes, and no hidden runtime surprises.
+
+## Brick 1 · Compiled binaries, `package main`, and `go mod init`
+
+Every Go file starts by declaring which **package** it belongs to. A package is just a folder of `.go` files that share scope.
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("Maths server booting...")
+}
+```
+
+Three rules govern every Go program you'll ever run:
+
+1. **`package main` + `func main()`** marks an executable program. Libraries use descriptive package names (like `fmt` or `domain`) and have no `main()`.
+2. **Every module starts with `go.mod`.** Running `go mod init example.com/duel` creates a `go.mod` file that names your project's module path and records the Go version and dependencies.
+3. **`go run .` vs `go build`.** `go run .` compiles to a temporary binary and executes it immediately. `go build -o duel .` writes a standalone executable binary you can copy and run anywhere on the same OS/architecture without installing Go.
+
+<Aside type="note" title="Unused imports and variables are compile errors">
+Go refuses to compile if you leave an unused `import` or an unused local variable lying around. That feels strict for the first ten minutes, then saves you from dead code forever.
+</Aside>
+
+> 📖 **Primary source:** [A Tour of Go: Packages, variables, and functions](https://go.dev/tour/basics/1) and [Go Tutorial: Getting started](https://go.dev/doc/tutorial/getting-started).
+
+## Brick 2 · Variables, zero values, and visibility
+
+Go is **statically typed**: every variable has a fixed type known at compile time (`int`, `string`, `bool`, `float64`). You have two ways to declare one, plus `const` for compile-time constants:
+
+```go
+const maxRounds = 10
+
+var host string = "127.0.0.1" // explicit type (package-level or local)
+var port int                  // no initializer → zero value (0)
+
+score := 0                    // short declaration (inside functions only): type inferred as int
+player := "Sita"              // inferred as string
+```
+
+Two rules make Go look unusual at first and crystal clear later:
+
+- **Zero values instead of `undefined`.** If you declare `var count int`, `var name string`, or `var ready bool` without an initial value, Go initializes them predictably: `0`, `""`, and `false` (and `nil` for slices, maps, and pointers). Nothing is ever uninitialized garbage.
+- **Case controls visibility.** There are no `public` or `private` keywords in Go. An identifier starting with an **Uppercase** letter (like `fmt.Println` or `MaxRounds`) is **exported**—visible to other packages. Anything starting with a **lowercase** letter (like `maxRounds` or `score`) is **unexported**—private to its package.
+
+<Think id="go-l1-visibility" prompt="In another package, you try to read `duel.roundLimit` and `duel.Winner`. Which one compiles, and why?">
+Only `duel.Winner` compiles. In Go, identifiers starting with an uppercase letter are exported across package boundaries, while lowercase identifiers stay package-private.
+</Think>
+
+## Brick 3 · Control flow: `if`, `for`, and `switch`
+
+Go trims control flow down to three clean constructs—no parentheses around conditions, and curly braces `{ }` are always required.
+
+1. **`if` can run a short setup statement first.** You'll see this everywhere in Go for error checking and map lookups:
+
+```go
+if points := 10; points > 5 {
+	fmt.Println("Bonus round:", points)
+}
+// points is out of scope here!
+```
+
+2. **`for` is Go's *only* loop.** There is no `while` or `do-while` keyword—just three shapes of `for`:
+
+```go
+// 1. Classic C-style loop
+for i := 0; i < 3; i++ {
+	fmt.Println("tick", i)
+}
+
+// 2. While-style loop (condition only)
+secondsLeft := 3
+for secondsLeft > 0 {
+	secondsLeft--
+}
+
+// 3. Forever loop (classic server accept loop)
+// for { ... }
+```
+
+To walk over collections, combine `for` with `range`, which yields `(index, value)` for slices or `(key, value)` for maps. Use `_` (the blank identifier) to discard a value you don't need:
+
+```go
+players := []string{"You", "Sita"}
+for idx, name := range players {
+	fmt.Println(idx, name)
+}
+for _, name := range players { // discard index
+	fmt.Println(name)
+}
+```
+
+3. **`switch` does not fall through by default.** Unlike C or JavaScript, Go exits a `switch` case automatically when it finishes—no `break` needed.
+
+```go
+switch status := "PLAYING"; status {
+case "WAITING":
+	fmt.Println("Waiting for opponent")
+case "PLAYING", "OVERTIME":
+	fmt.Println("Clock is running")
+default:
+	fmt.Println("Match over")
+}
+```
+
+## Brick 4 · Slices (`[]T`) and maps (`map[K]V`)
+
+Arrays in Go have a fixed compile-time length (like `[3]int`), so in real programs you almost always use **slices** (`[]T`) and **maps** (`map[K]V`).
+
+- **Slices (`[]T`)** are dynamic views over a backing array. Build one with a literal, pre-allocate with `make`, and grow it with `append`:
+
+```go
+answers := []int{56, 42}           // slice literal
+answers = append(answers, 72)      // returns the updated slice header
+
+buffer := make([]string, 0, 16)    // length 0, capacity 16
+buffer = append(buffer, "7x8=56")
+```
+
+Notice `append` returns a slice—you *always* assign it back (`answers = append(answers, 72)`), because appending past capacity allocates a new backing array.
+
+- **Maps (`map[K]V`)** are Go's built-in hash tables. Always initialize a map with a literal or `make` before writing to it (writing to a `nil` map panics!):
+
+```go
+scores := make(map[string]int)
+scores["You"] = 3
+scores["Sita"] = 4
+```
+
+What happens when you read a key that isn't in the map? Go returns the value type's **zero value** (`0` for `int`). To tell "Sita has `0` points" apart from "Sita isn't in this duel", use the **comma-ok idiom**:
+
+```go
+score, ok := scores["Sita"]
+if !ok {
+	fmt.Println("Player not found")
+} else {
+	fmt.Println("Sita's score:", score)
+}
+```
+
+> 📖 **Primary source:** [Go by Example / Effective Go: Slices and Maps](https://go.dev/doc/effective_go#slices).
+
+## Hands-on: build and run your first Go module
+
+Let's put all four bricks together into a runnable round scorer.
+
+<Steps>
+
+1. **Create a workspace folder and initialize a Go module.**
+
+   ```powershell
+   mkdir go-duel-basics
+   cd go-duel-basics
+   go mod init example.com/duel
+   ```
+
+   Inspect the `go.mod` file it wrote—it has your module name and Go version.
+
+2. **Predict before running.** Read `main.go` below and write down what it will print for `"You"`, `"Sita"`, and `"Rohan"`.
+
+   ```go
+   package main
+
+   import "fmt"
+
+   func main() {
+   	answers := []string{"You", "Sita", "You", "You"}
+   	scores := make(map[string]int)
+
+   	for _, player := range answers {
+   		scores[player]++
+   	}
+
+   	for _, name := range []string{"You", "Sita", "Rohan"} {
+   		if pts, ok := scores[name]; ok {
+   			fmt.Printf("%s: %d points\n", name, pts)
+   		} else {
+   			fmt.Printf("%s: not in duel\n", name)
+   		}
+   	}
+   }
+   ```
+
+   <Think id="go-l1-predict" prompt="What three lines will this program print, and why doesn't Rohan print `0 points`?" />
+
+3. **Save `main.go` and run it.**
+
+   ```powershell
+   go run .
+   ```
+
+   You should see:
+
+   ```text
+   You: 3 points
+   Sita: 1 points
+   Rohan: not in duel
+   ```
+
+   Notice how `scores[player]++` works even on the first occurrence of `"You"`, because reading a missing key from an `int` map starts at the zero value `0`!
+
+4. **Compile a binary and break a rule on purpose.**
+
+   Build a binary with `go build -o duel.exe .` (or `./duel` on macOS/Linux) and run it directly. Then add an unused variable `unused := 42` inside `main()` and run `go run .` to watch the compiler reject dead variables. Remove it afterward.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="What is the initial value of score after `var score int` in Go?"
+  options={[
+    'undefined / garbage memory',
+    'nil',
+    '0 (the zero value for int)',
+  ]}
+  answer={2}
+>
+Every declared variable in Go gets its type's zero value automatically: `0` for numbers, `""` for strings, `false` for booleans, and `nil` for slices, maps, and pointers.
+</Quiz>
+
+<Quiz
+  question="How do you distinguish a missing key from a key whose value is 0 in `scores := map[string]int{...}`?"
+  options={[
+    'Check `if scores[name] == nil`',
+    'Use the comma-ok lookup: `pts, ok := scores[name]`',
+    'Call `scores.contains(name)`',
+  ]}
+  answer={1}
+>
+Reading a missing key from `map[string]int` returns `0` without error. The two-value form `pts, ok := scores[name]` sets `ok` to `true` only if the key actually exists in the map.
+</Quiz>
+
+<Quiz
+  question={'Why does Go refuse to compile when you write scores["You"] = 1 on var scores map[string]int (without make or literal)?'}
+  options={[
+    'Actually, it compiles—and panics at runtime when writing to a nil map',
+    'Because map keys cannot be strings',
+    'Because var only works outside functions',
+  ]}
+  answer={0}
+>
+`var scores map[string]int` creates a `nil` map. Reading from a `nil` map returns the zero value safely, but **writing** to a `nil` map panics at runtime—always initialize maps with `make(map[K]V)` or a literal like `map[string]int{}`.
+</Quiz>
+
+## Your turn
+
+<Think id="go-l1-teachback" prompt="Without looking back, explain: (1) how Go controls whether a symbol is visible outside its package, (2) why you always write `s = append(s, x)`, and (3) what `v, ok := m[k]` tells you that `v := m[k]` does not." revealLabel="Compare with a model answer">
+*Model answer:* (1) An uppercase first letter exports an identifier to other packages; lowercase keeps it package-private. (2) If appending exceeds the slice's capacity, `append` allocates a new backing array and returns a new slice header, so you must assign the result back. (3) `v, ok := m[k]` separates a missing key (`ok == false`) from a key present with a zero value (`ok == true`, `v == 0`).
+</Think>
+
+**Next:** [Lesson 2: functions, structs, pointers and errors](../0002-functions-structs-pointers-errors/). Now that you have basic types and maps, let's model a real `Duel`, mutate it without accidental copies, and handle failures the Go way.

@@ -1,0 +1,270 @@
+---
+title: '4 · Building an HTTP JSON API with net/http'
+description: Build a real JSON HTTP API using only Go's standard library—http.Handler, Go 1.22+ ServeMux method/path routing, encoding/json, and logging middleware.
+sidebar:
+  label: '4 · net/http JSON API'
+  order: 4
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈30 min">
+**`http.Handler` & request/response** → **Go 1.22+ `ServeMux` routing** → **JSON + logging middleware**. Win: you'll run a Go HTTP server on `:8080`, create and answer a duel with `curl`, and see structured logs for every request.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="go-l4-recall-1" prompt="What single method does a type need to satisfy `io.Writer`, and why does that matter for HTTP servers?" revealLabel="Check">
+`Write(p []byte) (int, error)`. Because `http.ResponseWriter` implements `io.Writer`, `json.NewEncoder(w).Encode(...)` can stream JSON straight into the HTTP response!
+</Think>
+
+<Think id="go-l4-recall-2" prompt="Why can't an external Go module import `example.com/maths/internal/domain`?" revealLabel="Check">
+Because the Go compiler enforces `internal/` as a module-private directory: only packages sharing the same parent module root can import it.
+</Think>
+
+## Brick 1 · `http.Handler`, `http.ResponseWriter`, and `*http.Request`
+
+You don't need an external web framework to build production HTTP APIs in Go. The standard library's `net/http` centers on one tiny interface:
+
+```go
+type Handler interface {
+	ServeHTTP(w ResponseWriter, r *Request)
+}
+```
+
+Look closely at the two arguments:
+
+- **`w http.ResponseWriter`** is an interface (which embeds `io.Writer`). You set headers (`w.Header().Set(...)`), write a status code (`w.WriteHeader(http.StatusCreated)`), and write the body (`w.Write(...)` or `json.NewEncoder(w).Encode(...)`).
+- **`r *http.Request`** is a pointer to the parsed incoming request: HTTP method (`r.Method`), URL/path (`r.URL.Path`), path parameters (`r.PathValue("id")`), headers, and streaming request body (`r.Body`).
+
+Notice a subtle rule about `w.Header()` and `w.WriteHeader(...)`: **set all headers before calling `w.WriteHeader`, and call `w.WriteHeader` before writing any body bytes.** Once the first body byte goes out, the HTTP status line and headers are already on the wire!
+
+```go
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+```
+
+> 📖 **Primary source:** [Go standard library: `net/http`](https://pkg.go.dev/net/http).
+
+## Brick 2 · Go 1.22+ `http.ServeMux` method and path routing
+
+Since Go 1.22, the built-in router `http.ServeMux` supports **HTTP methods** and **path parameters** right out of the box:
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /api/duels", listDuels)
+mux.HandleFunc("POST /api/duels", createDuel)
+mux.HandleFunc("POST /api/duels/{id}/answer", submitAnswer)
+```
+
+Inside `submitAnswer`, reading the `{id}` segment takes one call:
+
+```go
+id := r.PathValue("id")
+```
+
+And if a client sends `GET /api/duels/d1/answer` when only `POST` is registered, `ServeMux` automatically replies **`405 Method Not Allowed`** with the right `Allow` header—zero boilerplate from you!
+
+> 📖 **Primary source:** [Go Blog: Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements).
+
+## Brick 3 · `encoding/json` and `http.Handler` middleware
+
+To read JSON from a client request body without loading megabytes into memory blindly, wrap `r.Body` with `http.MaxBytesReader` (optional safety) and stream it through `json.NewDecoder`:
+
+```go
+var req struct {
+	Player string `json:"player"`
+	Value  int    `json:"value"`
+}
+if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+	return
+}
+```
+
+And because every router and handler implements `http.Handler`, **middleware** is simply a function that takes an `http.Handler` and returns a wrapped `http.Handler`:
+
+```go
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		slog.Info("http request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"duration", time.Since(start),
+		)
+	})
+}
+```
+
+`http.HandlerFunc` is an adapter in `net/http` that turns any `func(http.ResponseWriter, *http.Request)` into an `http.Handler`. When you pass `loggingMiddleware(mux)` to `http.ListenAndServe(":8080", loggingMiddleware(mux))`, every request passes through the logger before and after reaching `mux`.
+
+<Aside type="note" title="Connect this to React">
+In React, `fetch('/api/duels/d1/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ player: 'You', value: 56 }) })` hits this exact `POST /api/duels/{id}/answer` handler and parses the JSON response from `writeJSON`.
+</Aside>
+
+> 📖 **Primary source:** [Go standard library: `encoding/json`](https://pkg.go.dev/encoding/json) and [`log/slog`](https://pkg.go.dev/log/slog).
+
+## Hands-on: build and test a JSON API with `curl`
+
+Let's stand up a runnable duel HTTP server (for now in one `main.go` so you can focus on `net/http`; in Lesson 5 we'll make its map concurrency-safe!).
+
+<Steps>
+
+1. **Create a fresh module and add `main.go`.**
+
+   ```powershell
+   mkdir maths-http
+   cd maths-http
+   go mod init example.com/maths-http
+   ```
+
+   ```go
+   package main
+
+   import (
+   	"encoding/json"
+   	"log/slog"
+   	"net/http"
+   	"os"
+   	"time"
+   )
+
+   type Duel struct {
+   	ID     string         `json:"id"`
+   	Answer int            `json:"-"`
+   	Scores map[string]int `json:"scores"`
+   }
+
+   type AnswerReq struct {
+   	Player string `json:"player"`
+   	Value  int    `json:"value"`
+   }
+
+   var duels = map[string]*Duel{
+   	"d1": {ID: "d1", Answer: 56, Scores: map[string]int{}},
+   }
+
+   func writeJSON(w http.ResponseWriter, status int, v any) {
+   	w.Header().Set("Content-Type", "application/json")
+   	w.WriteHeader(status)
+   	_ = json.NewEncoder(w).Encode(v)
+   }
+
+   func loggingMiddleware(next http.Handler) http.Handler {
+   	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		start := time.Now()
+   		next.ServeHTTP(w, r)
+   		slog.Info("request", "method", r.Method, "path", r.URL.Path, "ms", time.Since(start).Milliseconds())
+   	})
+   }
+
+   func main() {
+   	mux := http.NewServeMux()
+
+   	mux.HandleFunc("GET /api/duels", func(w http.ResponseWriter, r *http.Request) {
+   		writeJSON(w, http.StatusOK, duels)
+   	})
+
+   	mux.HandleFunc("POST /api/duels/{id}/answer", func(w http.ResponseWriter, r *http.Request) {
+   		id := r.PathValue("id")
+   		duel, ok := duels[id]
+   		if !ok {
+   			writeJSON(w, http.StatusNotFound, map[string]string{"error": "duel not found"})
+   			return
+   		}
+
+   		var req AnswerReq
+   		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+   			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+   			return
+   		}
+   		if req.Value == duel.Answer {
+   			duel.Scores[req.Player]++
+   		}
+   		writeJSON(w, http.StatusOK, duel)
+   	})
+
+   	slog.Info("listening", "addr", ":8080")
+   	if err := http.ListenAndServe(":8080", loggingMiddleware(mux)); err != nil {
+   		slog.Error("server stopped", "err", err)
+   		os.Exit(1)
+   	}
+   }
+   ```
+
+2. **Start the server in Terminal 1.**
+
+   ```powershell
+   go run .
+   ```
+
+3. **Send requests from Terminal 2 using `curl`.**
+
+   First list duels, then submit a right answer and a wrong route/method:
+
+   ```bash
+   curl -i http://localhost:8080/api/duels
+   curl -i -X POST http://localhost:8080/api/duels/d1/answer -H "Content-Type: application/json" -d '{"player":"You","value":56}'
+   curl -i http://localhost:8080/api/duels/d1/answer
+   ```
+
+   Watch what the third `curl` returns: `405 Method Not Allowed` with `Allow: POST`, automatically handled by `ServeMux`. And watch Terminal 1 print structured `slog` entries for each call!
+
+4. **Spot the hidden bug before Lesson 5.**
+
+   `net/http` runs each incoming HTTP request concurrently, and `duels` is a plain Go `map`. What happens if You and Sita `POST` answers at the exact same microsecond? Keep that thought for Lesson 5!
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question={'Why must w.Header().Set("Content-Type", "application/json") run BEFORE w.WriteHeader(status) and Encode(...)?'}
+  options={[
+    'Headers added after `WriteHeader` or writing body bytes are ignored because the HTTP headers are already sent',
+    '`net/http` panics if you call `Header()` before `WriteHeader`',
+    '`Encode` clears all response headers first',
+  ]}
+  answer={0}
+>
+HTTP sends the status line and headers first, followed by an empty line and the body. Once `WriteHeader` or the first body write sends the headers onto the socket, header changes no longer take effect.
+</Quiz>
+
+<Quiz
+  question={'In Go 1.22+, how do you extract the {id} segment from a route registered as "POST /api/duels/{id}/answer"?'}
+  options={[
+    '`strings.Split(r.URL.Path, "/")[3]` is still the only way',
+    '`r.PathValue("id")`',
+    '`r.URL.Query().Get("id")`',
+  ]}
+  answer={1}
+>
+Go 1.22 added wildcard path parameters to `http.ServeMux` along with `r.PathValue("id")` on `*http.Request`.
+</Quiz>
+
+<Quiz
+  question="What makes `loggingMiddleware(mux)` work seamlessly with `http.ListenAndServe`?"
+  options={[
+    '`loggingMiddleware` registers a global reflection hook inside `net/http`',
+    '`mux` and the wrapped function returned by `http.HandlerFunc(...)` both satisfy `http.Handler`',
+    '`ListenAndServe` only accepts middleware functions, not `ServeMux`',
+  ]}
+  answer={1}
+>
+Because `http.ServeMux` is an `http.Handler` and `http.HandlerFunc` turns a handler function into an `http.Handler`, wrappers compose cleanly around any router or endpoint.
+</Quiz>
+
+## Your turn
+
+<Think id="go-l4-teachback" prompt="Walk through what happens inside Go's `net/http` server from the moment `curl -X POST http://localhost:8080/api/duels/d1/answer` arrives until the JSON response returns, naming `loggingMiddleware`, `ServeMux`, `PathValue`, `NewDecoder`, and `ResponseWriter`." revealLabel="Compare with a model answer">
+*Model answer:* `ListenAndServe` passes the request to `loggingMiddleware`, which records the start time and delegates via `next.ServeHTTP(w, r)` to `ServeMux`. `ServeMux` matches `POST /api/duels/{id}/answer` and calls our handler, which extracts `d1` with `r.PathValue("id")`, decodes the JSON body via `json.NewDecoder(r.Body)`, updates the duel, sets `Content-Type: application/json`, and writes the status and JSON payload to `w` (`http.ResponseWriter`). Finally, control returns to `loggingMiddleware`, which logs the method, path, and elapsed duration with `slog`.
+</Think>
+
+**Next:** [Lesson 5: concurrency—goroutines, channels and mutexes](../0005-concurrency-goroutines-channels-mutex/). Right now our `duels` map has a ticking data race under concurrent requests. Let's catch it with `go test -race` and fix it properly.
