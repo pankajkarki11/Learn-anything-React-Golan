@@ -1,0 +1,506 @@
+---
+title: '9 · Caching (Redis), File Uploads & External APIs'
+description: Implement cache-aside with Redis and TTL jitter, spot cache invalidation traps and why financial balances stay in Postgres, configure safe outbound HTTP clients with bounded retries, and validate file uploads by magic bytes or presigned S3 URLs.
+sidebar:
+  label: '9 · Redis, Files & HTTP Clients'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 3 bricks · ≈35 min">
+**Redis cache-aside & invalidation traps** → **safe external `*http.Client` & bounded retries** → **magic-byte file uploads & presigned S3 URLs**. Win: you'll build a Go service that caches profiles in Redis with jittered TTLs, calls an external FX API without hanging goroutines, and rejects fake `.png` uploads by reading raw magic bytes.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l09-recall-1" prompt={'Why must a wallet transfer update two rows inside a single PostgreSQL transaction (e.g. SELECT ... FOR UPDATE) instead of reading the balance in Go, doing math, and sending two separate UPDATEs?'} revealLabel="Check">
+Without a transaction and row lock (`SELECT ... FOR UPDATE` or `SERIALIZABLE` isolation), two concurrent transfer requests can read the same starting balance and both succeed—causing a classic **race condition / double-spend** or leaving money half-deducted if the server crashes between the two `UPDATE`s.
+</Think>
+
+<Think id="goback-l09-recall-2" prompt={'What happens to an incoming HTTP handler if it ignores r.Context() when calling a slow database query after the client has already closed their browser tab?'} revealLabel="Check">
+The database query keeps running and holding a connection-pool slot even though nobody is listening for the response. Passing `r.Context()` down lets Postgres cancel the in-flight query the moment the client disconnects or a deadline expires.
+</Think>
+
+## Brick 1 · Cache-aside with Redis (`go-redis`) & invalidation traps
+
+Every Postgres query hits disk, indexes, and connection-pool limits. When 5,000 users open the app and fetch the same public profile, feature flags, or FX rate list, hitting Postgres 5,000 times wastes your scarcest resource.
+
+The most common fix is **cache-aside**:
+
+```mermaid
+sequenceDiagram
+    participant C as React Client
+    participant G as Go API
+    participant R as Redis (in-memory)
+    participant P as PostgreSQL
+
+    C->>G: GET /profiles/42
+    G->>R: GET profile:42
+    alt Cache Hit
+        R-->>G: JSON bytes (~0.3 ms)
+        G-->>C: 200 OK
+    else Cache Miss (redis.Nil)
+        R-->>G: redis.Nil
+        G->>P: SELECT ... WHERE id = 42
+        P-->>G: Profile row (~5–20 ms)
+        G->>R: SET profile:42 JSON EX (300s + jitter)
+        G-->>C: 200 OK
+    end
+```
+
+In Go, the standard Redis client is `github.com/redis/go-redis/v9`:
+
+```go
+package cache
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type Profile struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Avatar   string `json:"avatar"`
+}
+
+type ProfileRepo interface {
+	FindProfile(ctx context.Context, id string) (Profile, error)
+}
+
+type ProfileService struct {
+	rdb  *redis.Client
+	repo ProfileRepo
+}
+
+func (s *ProfileService) GetProfile(ctx context.Context, id string) (Profile, error) {
+	key := "profile:" + id
+
+	// 1. Check Redis first.
+	raw, err := s.rdb.Get(ctx, key).Bytes()
+	if err == nil {
+		var p Profile
+		if err := json.Unmarshal(raw, &p); err == nil {
+			return p, nil // Cache hit!
+		}
+	} else if !errors.Is(err, redis.Nil) {
+		// Real Redis failure (network down, timeout). Log it and fall back to Postgres!
+		// Never fail a read endpoint just because the cache is unreachable.
+	}
+
+	// 2. Cache miss: query PostgreSQL.
+	p, err := s.repo.FindProfile(ctx, id)
+	if err != nil {
+		return Profile{}, err
+	}
+
+	// 3. Populate Redis with base TTL + random jitter to prevent cache stampede.
+	if b, err := json.Marshal(p); err == nil {
+		ttl := 5*time.Minute + rand.N(60*time.Second)
+		_ = s.rdb.Set(ctx, key, b, ttl).Err()
+	}
+	return p, nil
+}
+```
+
+Notice three production habits in those 30 lines:
+
+1. **Distinguish `redis.Nil` from a real error.** `errors.Is(err, redis.Nil)` means "key not found" (normal miss). Any other error means Redis is unreachable—degrade gracefully to Postgres instead of returning `500` to users.
+2. **Always add TTL jitter (`+ rand.N(60*time.Second)`).** If you warm 10,000 keys at boot with an exact `5*time.Minute` TTL, all 10,000 keys expire on the exact same second—sending a **cache stampede (thundering herd)** straight into Postgres.
+3. **Invalidate on writes (`DEL profile:<id>`).** Whenever `UpdateProfile` succeeds in Postgres, delete the Redis key right after the DB commit (`s.rdb.Del(ctx, "profile:"+id)`). Never leave old data sitting until TTL expires if users expect immediate updates.
+
+<Aside type="caution" title="Why you NEVER cache financial balances naively">
+Caching a user's profile bio for 5 minutes is fine; a stale avatar hurts nobody. **Caching a wallet balance for reads used by business logic—or serving stale balances during transfers—is dangerous.** If a user spends $50 and a stale cache still shows $100, they see fake funds or trigger failed checkouts. Worse, if authorization checks ever read from Redis instead of a locked PostgreSQL transaction, attackers can race two requests and double-spend. **Rule:** source of truth for money is *always* the relational ledger inside a DB transaction; reserve Redis for read-heavy, non-transactional data (profiles, rate limits, leaderboards, session revocations).
+</Aside>
+
+> 📖 **Primary source:** [go-redis Documentation](https://redis.uptrace.dev/) and [Go `math/rand/v2`](https://pkg.go.dev/math/rand/v2).
+
+## Brick 2 · Calling external APIs safely (`*http.Client` & bounded retries)
+
+Look at the most common beginner bug in Go backends:
+
+```go
+// NEVER DO THIS IN PRODUCTION:
+resp, err := http.Get("https://api.fx.example.com/rates")
+```
+
+Why is `http.Get` (which uses `http.DefaultClient`) dangerous? **Because `http.DefaultClient` has `Timeout: 0`—meaning NO timeout at all!** If the third-party API hangs and never sends a byte back, your goroutine blocks forever, holding memory and a socket. After a few hundred hung requests, your server stalls or runs out of file descriptors.
+
+Instead, build **one shared `*http.Client`** at startup with explicit timeouts and connection-pool limits:
+
+```go
+fxClient := &http.Client{
+	Timeout: 5 * time.Second, // Total deadline: dial + TLS + headers + body
+	Transport: &http.Transport{
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   3 * time.Second,
+		ResponseHeaderTimeout: 3 * time.Second,
+	},
+}
+```
+
+Why share one `*http.Client` instead of creating `&http.Client{}` inside every handler? Because `http.Transport` owns the **TCP/TLS keep-alive connection pool**. Creating a new `http.Client` per request forces a fresh TCP + TLS handshake every time and leaks idle sockets!
+
+When making a request, always pair three safeguards:
+1. **`http.NewRequestWithContext(ctx, ...)`** so caller cancellation stops the outbound call immediately.
+2. **`defer resp.Body.Close()`** (on `err == nil`) so the underlying TCP connection can return to the pool for reuse.
+3. **`io.LimitReader(resp.Body, 1<<20)`** (1 MiB cap) so a misbehaving external server can't stream gigabytes into `json.NewDecoder` and OOM your container.
+
+### Bounded retries with exponential backoff + jitter
+
+Network blips happen, so retrying can improve reliability—*if* you obey strict guardrails:
+
+| Rule | Why |
+|---|---|
+| **Max 3 attempts** | Unbounded retries turn a small slowdown into a self-inflicted outage |
+| **Only retry idempotent ops** | Retry `GET`, `PUT`, `DELETE`, or `POST` *with* an `Idempotency-Key` header. Never blindly retry a payment charge `POST`! |
+| **Only retry transient errors** | Retry network errors, `429 Too Many Requests`, and `502`/`503`/`504` (`5xx`). Never retry `400`, `401`, `403`, or `404`! |
+| **Exponential backoff + jitter** | Wait `100ms`, `200ms`, `400ms` + random jitter so retrying clients don't synchronize into a thundering herd |
+| **Respect `ctx.Done()`** | Sleep inside a `select` so shutdown or user disconnect aborts the retry loop immediately |
+
+```go
+func getWithRetry(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+	const maxAttempts = 3
+	baseDelay := 100 * time.Millisecond
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			jitter := rand.N(50 * time.Millisecond)
+			wait := baseDelay<<(attempt-1) + jitter
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err // Invalid URL: don't retry
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue // Network/timeout error: retry
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return body, readErr
+		}
+		lastErr = fmt.Errorf("upstream status %d", resp.StatusCode)
+
+		// Do not retry 4xx client errors (except 429 Too Many Requests).
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return nil, lastErr
+		}
+	}
+	return nil, fmt.Errorf("failed after %d attempts: %w", maxAttempts, lastErr)
+}
+```
+
+> 📖 **Primary source:** [Go standard library: `net/http` Client](https://pkg.go.dev/net/http#Client).
+
+## Brick 3 · File uploads: magic bytes & presigned S3/MinIO URLs
+
+Suppose your React app lets users upload a profile avatar (`POST /users/me/avatar`). What can go wrong?
+
+1. **Unbounded upload size:** someone sends a 4 GB file and crashes your Go server's RAM.
+2. **Spoofed extension or `Content-Type`:** someone renames `evil.html` or an executable to `avatar.png` and sets `Content-Type: image/png` in their HTTP request.
+
+Both are easy to stop in Go:
+
+<Stepper
+  caption="Step through safe avatar upload validation in Go"
+  steps={[
+    {
+      title: '1. Cap total request body BEFORE reading',
+      art: `r.Body = http.MaxBytesReader(w, r.Body, 5<<20) // 5 MiB hard cap
+if err := r.ParseMultipartForm(5 << 20); err != nil {
+    http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+    return
+}`,
+      note: 'http.MaxBytesReader stops reading the TCP stream the instant the client exceeds 5 MiB—protecting RAM and disk.',
+    },
+    {
+      title: '2. Read the first 512 bytes and inspect magic bytes',
+      art: `head := make([]byte, 512)
+n, err := io.ReadFull(file, head)
+if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+    http.Error(w, "read failed", http.StatusBadRequest)
+    return
+}
+mimeType := http.DetectContentType(head[:n])`,
+      note: 'http.DetectContentType ignores the filename and header—it inspects the actual binary signature (e.g. PNG starts with 89 50 4E 47).',
+    },
+    {
+      title: '3. Reassemble the stream without losing the first 512 bytes',
+      art: `if mimeType != "image/png" && mimeType != "image/jpeg" {
+    http.Error(w, "only PNG or JPEG allowed", http.StatusUnsupportedMediaType)
+    return
+}
+fullStream := io.MultiReader(bytes.NewReader(head[:n]), file)`,
+      note: 'io.MultiReader stitches the 512 sniffed bytes back in front of the rest of the file so you can stream the whole image to storage!',
+    },
+  ]}
+/>
+
+If you don't need the whole multipart form buffered, you can also wrap a reader with `io.LimitReader(part, maxBytes+1)` while streaming via `r.MultipartReader()`. And notice we **never** trust `header.Filename` for the saved path—always generate a fresh UUID or content hash on the server (e.g. `avatars/<user_id>/<uuid>.png`).
+
+### Presigned S3 / MinIO upload URLs (for large files)
+
+What if users upload 200 MB videos or PDFs? Proxying 200 MB *through* your Go API wastes server bandwidth, memory, and request workers.
+
+Instead, use **presigned URLs** with S3 (in production) or **MinIO** (S3-compatible Docker container locally):
+
+1. React asks Go: `POST /uploads/presign` (`{ "filename": "receipt.pdf", "size": 420000 }`).
+2. Go checks auth & size limits, then uses `aws-sdk-go-v2` (`s3.NewPresignClient(s3Client).PresignPutObject(...)`) to mint a **60-second signed `PUT` URL** scoped to one exact object key (`receipts/<userID>/<uuid>.pdf`).
+3. Go returns `{ "uploadUrl": "https://s3.../receipts/...", "key": "receipts/..." }` to React.
+4. React uploads the file **directly** to S3/MinIO: `await fetch(uploadUrl, { method: 'PUT', body: file })`.
+
+Your Go API never touches a single byte of the file payload, yet S3 only accepts that exact object key before the signature expires!
+
+> 📖 **Primary source:** [Go standard library: `http.DetectContentType`](https://pkg.go.dev/net/http#DetectContentType) and [`http.MaxBytesReader`](https://pkg.go.dev/net/http#MaxBytesReader).
+
+## Hands-on: safe HTTP client, upload inspector, and cache-aside service
+
+Let's build a runnable Go program that exercises all three bricks locally (using an in-memory map as a Redis-like fake so you can run it immediately without needing a Redis server first, plus a real `httptest` flaky upstream and magic-byte check).
+
+<Steps>
+
+1. **Create a new module.**
+
+   ```powershell
+   mkdir lesson09-demo
+   cd lesson09-demo
+   go mod init example.com/lesson09
+   ```
+
+2. **Create `main.go` with cache-aside + jitter, bounded retry HTTP client, and magic-byte upload handler.**
+
+   ```go
+   package main
+
+   import (
+   	"bytes"
+   	"context"
+   	"errors"
+   	"fmt"
+   	"io"
+   	"math/rand/v2"
+   	"net/http"
+   	"net/http/httptest"
+   	"sync"
+   	"sync/atomic"
+   	"time"
+   )
+
+   // --- 1. Minimal Redis-like cache interface (swap with *redis.Client in prod) ---
+   var errCacheMiss = errors.New("cache miss")
+
+   type MiniCache struct {
+   	mu   sync.RWMutex
+   	data map[string]cacheEntry
+   }
+   type cacheEntry struct {
+   	val       string
+   	expiresAt time.Time
+   }
+
+   func NewMiniCache() *MiniCache {
+   	return &MiniCache{data: make(map[string]cacheEntry)}
+   }
+
+   func (c *MiniCache) Get(key string) (string, error) {
+   	c.mu.RLock()
+   	e, ok := c.data[key]
+   	c.mu.RUnlock()
+   	if !ok || time.Now().After(e.expiresAt) {
+   		return "", errCacheMiss
+   	}
+   	return e.val, nil
+   }
+
+   func (c *MiniCache) Set(key, val string, ttl time.Duration) {
+   	c.mu.Lock()
+   	c.data[key] = cacheEntry{val: val, expiresAt: time.Now().Add(ttl)}
+   	c.mu.Unlock()
+   }
+
+   // --- 2. Bounded retry GET client with exponential backoff + jitter ---
+   func getWithRetry(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+   	const maxAttempts = 3
+   	base := 50 * time.Millisecond
+
+   	var lastErr error
+   	for attempt := 0; attempt < maxAttempts; attempt++ {
+   		if attempt > 0 {
+   			wait := base<<(attempt-1) + rand.N(25*time.Millisecond)
+   			select {
+   			case <-ctx.Done():
+   				return nil, ctx.Err()
+   			case <-time.After(wait):
+   			}
+   		}
+
+   		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+   		if err != nil {
+   			return nil, err
+   		}
+   		resp, err := client.Do(req)
+   		if err != nil {
+   			lastErr = err
+   			continue
+   		}
+   		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+   		resp.Body.Close()
+
+   		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+   			return body, readErr
+   		}
+   		lastErr = fmt.Errorf("status %d", resp.StatusCode)
+   		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
+   			return nil, lastErr
+   		}
+   	}
+   	return nil, lastErr
+   }
+
+   // --- 3. Magic-byte inspector ---
+   func validateImageHeader(r io.Reader) (string, io.Reader, error) {
+   	head := make([]byte, 512)
+   	n, err := io.ReadFull(r, head)
+   	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+   		return "", nil, err
+   	}
+   	mime := http.DetectContentType(head[:n])
+   	if mime != "image/png" && mime != "image/jpeg" {
+   		return mime, nil, fmt.Errorf("rejected content type %q", mime)
+   	}
+   	return mime, io.MultiReader(bytes.NewReader(head[:n]), r), nil
+   }
+
+   func main() {
+   	// Demo A: Flaky external API that returns 503 twice, then 200 OK
+   	var calls atomic.Int32
+   	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		n := calls.Add(1)
+   		if n <= 2 {
+   			http.Error(w, "temporary overload", http.StatusServiceUnavailable)
+   			return
+   		}
+   		fmt.Fprint(w, `{"USD_EUR":0.92}`)
+   	}))
+   	defer srv.Close()
+
+   	client := &http.Client{Timeout: 2 * time.Second}
+   	cache := NewMiniCache()
+
+   	key := "fx:USD_EUR"
+   	for i := 1; i <= 2; i++ {
+   		val, err := cache.Get(key)
+   		if errors.Is(err, errCacheMiss) {
+   			body, err := getWithRetry(context.Background(), client, srv.URL)
+   			if err != nil {
+   				panic(err)
+   			}
+   			val = string(body)
+   			ttl := 30*time.Second + rand.N(10*time.Second)
+   			cache.Set(key, val, ttl)
+   			fmt.Printf("Call %d [MISS → fetched after %d HTTP tries]: %s\n", i, calls.Load(), val)
+   		} else {
+   			fmt.Printf("Call %d [CACHE HIT]: %s\n", i, val)
+   		}
+   	}
+
+   	// Demo B: Fake PNG (HTML disguised as avatar.png) vs real PNG magic bytes
+   	fakePNG := bytes.NewReader([]byte("<html><script>alert(1)</script></html>"))
+   	realPNG := bytes.NewReader([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00})
+
+   	for name, r := range map[string]io.Reader{"fake.png": fakePNG, "real.png": realPNG} {
+   		mime, full, err := validateImageHeader(r)
+   		if err != nil {
+   			fmt.Printf("%s → BLOCKED (%v)\n", name, err)
+   			continue
+   		}
+   		all, _ := io.ReadAll(full)
+   		fmt.Printf("%s → ALLOWED (%s, %d bytes intact)\n", name, mime, len(all))
+   	}
+   }
+   ```
+
+3. **Before running `go run .`, predict the output!**
+
+   <Think id="goback-l09-hands-on" prompt={'What will print for Call 1 vs Call 2, and why are all 9 bytes of real.png still intact after validateImageHeader reads from the reader?'} revealLabel="Compare with output">
+   Call 1 misses the cache, retries through the two `503` responses, succeeds on attempt 3, and caches the JSON. Call 2 hits the cache immediately with 0 extra HTTP requests. `fake.png` is blocked as `text/html; charset=utf-8`, while `real.png` is allowed as `image/png` with all 9 bytes preserved because `io.MultiReader(bytes.NewReader(head[:n]), r)` prepends the sniffed bytes back onto the remainder of `r`.
+   </Think>
+
+4. **Run it.**
+
+   ```powershell
+   go run .
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why should you add random jitter to Redis cache TTLs (e.g. `5*time.Minute + rand.N(60*time.Second)`)?"
+  options={[
+    'Redis rejects keys that share the same exact TTL',
+    'To spread out expirations so thousands of keys do not expire simultaneously and stampede PostgreSQL',
+    'Jitter automatically encrypts cached JSON payloads',
+  ]}
+  answer={1}
+>
+When many cached keys expire at the exact same timestamp, concurrent requests miss at once and hammer the database (a cache stampede). Jitter spreads expirations smoothly over time.
+</Quiz>
+
+<Quiz
+  question="What is the primary bug with calling `http.Get(url)` in a production Go backend?"
+  options={[
+    '`http.Get` cannot parse HTTPS URLs',
+    '`http.DefaultClient` has `Timeout: 0` (no timeout), so a hung upstream server can leak goroutines and sockets indefinitely',
+    '`http.Get` automatically retries `POST` requests',
+  ]}
+  answer={1}
+>
+`http.DefaultClient` defaults to an infinite timeout (`0`). Production services should always instantiate a shared `&http.Client{Timeout: ...}` and pass request contexts with `http.NewRequestWithContext`.
+</Quiz>
+
+<Quiz
+  question="A user uploads `avatar.png` with HTTP header `Content-Type: image/png`, but the file actually contains `<script>` HTML tags. What stops it in Go?"
+  options={[
+    'Checking `strings.HasSuffix(header.Filename, ".png")`',
+    'Reading `r.Header.Get("Content-Type")`',
+    'Sniffing the first 512 bytes with `http.DetectContentType` to verify real binary magic bytes',
+  ]}
+  answer={2}
+>
+Filenames and HTTP headers are completely attacker-controlled. `http.DetectContentType` inspects the actual file header bytes (magic numbers) to determine the true MIME type.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l09-teachback" prompt="Explain in your own words: (1) why you should never cache a wallet balance for authorization decisions, and (2) why presigned S3/MinIO URLs scale better than proxying large uploads through Go." revealLabel="Compare with a model answer">
+*Model answer:* (1) A cache can lag behind writes; reading a stale balance during a withdrawal or transfer lets two concurrent requests spend money that isn't there. Money checks must read inside an ACID database transaction (`SELECT ... FOR UPDATE`). (2) Presigned URLs let Go validate permissions and issue a short-lived signed upload URL, after which the browser streams the large payload straight to object storage—saving Go's memory, CPU, and network bandwidth.
+</Think>
+
+**Next:** [Lesson 10: Testing, `httptest`, Benchmarks, Fuzzing & Testcontainers](../10-testing-mocking-benchmarks-and-fuzzing/). Let's learn how Go proves caching, retries, SQL transactions, and parsers actually hold up under fire.

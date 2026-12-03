@@ -1,0 +1,440 @@
+---
+title: '5 · SQL & PostgreSQL (database/sql, pgx & sqlc)'
+description: Learn relational databases from zero—tables, constraints, B-tree indexes, EXPLAIN ANALYZE, SQL injection vs parameterized queries, pgxpool tuning, schema migrations, and compile-time safe Go queries with sqlc.
+sidebar:
+  label: '5 · SQL & PostgreSQL'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**Relational tables & B-tree indexes** → **`$1, $2` parameters & `pgxpool`** → **SQL migrations (`goose` / `golang-migrate`)** → **compile-time safe Go queries with `sqlc`**. Win: you'll design a PostgreSQL wallet schema with `CHECK` constraints, run a pooled Go API, and inspect a real `EXPLAIN ANALYZE` plan.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l05-recall-1" prompt="If our Go server stores wallet balances in an in-memory map guarded by sync.RWMutex, what still goes wrong the moment the server restarts or you run two server instances?" revealLabel="Check">
+RAM vanishes when a process restarts or crashes, so every balance resets to zero. Worse, two server instances each hold their own separate map in memory—a deposit handled by Instance A is invisible to Instance B.
+</Think>
+
+<Think id="goback-l05-recall-2" prompt="Why should Go database helpers accept ctx context.Context as their first parameter instead of creating context.Background() inside every query?" revealLabel="Check">
+Passing `r.Context()` lets PostgreSQL and the Go driver cancel slow queries the moment the HTTP client disconnects or a request deadline expires, freeing database CPU and pool connections immediately.
+</Think>
+
+## Brick 1 · Why maps vanish, and how Postgres stores truth
+
+When your React frontend sends a transfer request, the user expects that balance to survive a server deploy, a power cut, and ten server replicas running behind a load balancer. That requires a dedicated database engine like **PostgreSQL** writing durable pages to disk.
+
+From zero, a relational database organizes data into **tables** (like structs in Go), **rows** (one record per instance), and **columns** (typed fields). Every table should have a **primary key** (`id`) that uniquely identifies each row, and related tables link to it via **foreign keys** (`account_id REFERENCES accounts(id)`).
+
+The real superpower is **constraints**—rules enforced *inside Postgres itself* so buggy code can never corrupt your data:
+
+- **`NOT NULL`**: rejects missing required fields at the database boundary.
+- **`UNIQUE`**: guarantees two users can never register the same email or reuse an idempotency key.
+- **`CHECK (balance_cents >= 0)`**: makes negative wallet balances physically impossible, no matter which service writes to the table.
+- **Store money as `BIGINT` cents**, never floating-point (`FLOAT` / `REAL`). `0.1 + 0.2` in binary floating point is `0.30000000000000004`, which breaks accounting ledgers; integer cents (`1050` for `$10.50`) are exact.
+
+As tables grow from 100 rows to 10,000,000 rows, reading every row to find one email (`Seq Scan`) slows from microseconds to seconds. Adding a **B-tree index** (`CREATE INDEX idx_ledger_account_id ON ledger_entries(account_id)`) builds a balanced sorted tree pointing directly to matching disk pages—turning `O(N)` full scans into `O(log N)` lookups. You verify whether Postgres actually uses your index with **`EXPLAIN ANALYZE`**:
+
+```sql
+EXPLAIN ANALYZE
+SELECT id, amount_cents, created_at
+FROM ledger_entries
+WHERE account_id = 42
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+<Stepper
+  caption="What Postgres actually does when you run a query with vs without an index"
+  steps={[
+    {
+      title: '1. Without an index: Seq Scan (O(N))',
+      art: `Query: WHERE account_id = 42
+┌──────────┬──────────┬──────────┬──────────┐
+│ Page 1   │ Page 2   │ Page 3   │ ... 50k  │
+│ scan all │ scan all │ scan all │ scan all │
+└──────────┴──────────┴──────────┴──────────┘
+EXPLAIN ANALYZE -> "Seq Scan on ledger_entries ... Execution Time: 142.8 ms"`,
+      note: 'Postgres reads every heap page from disk/cache and throws away 99.9% of the rows.',
+    },
+    {
+      title: '2. Create a composite B-tree index',
+      art: `CREATE INDEX idx_ledger_acct_created
+  ON ledger_entries (account_id, created_at DESC);`,
+      note: 'Rows for each account_id are already grouped and sorted newest-first inside the B-tree.',
+    },
+    {
+      title: '3. With the index: Index Scan (O(log N))',
+      art: `B-tree Root -> [acct 1..50] -> [acct 42, newest first]
+                                      │
+                                      ▼
+                            Fetch only 20 rows!
+EXPLAIN ANALYZE -> "Index Scan using idx_ledger_acct_created ... Execution Time: 0.14 ms"`,
+      note: 'Postgres walks 3-4 tree nodes, reads 20 matching entries, and stops at LIMIT 20.',
+    },
+  ]}
+/>
+
+> 📖 **Primary sources:** [PostgreSQL: Constraints](https://www.postgresql.org/docs/current/ddl-constraints.html), [Indexes](https://www.postgresql.org/docs/current/indexes.html), and [Using `EXPLAIN`](https://www.postgresql.org/docs/current/using-explain.html).
+
+## Brick 2 · SQL injection vs `$1, $2` parameters, `database/sql` vs `pgxpool`
+
+Never build SQL by gluing user input into a string:
+
+```go
+// CATASTROPHIC BUG: SQL injection!
+q := fmt.Sprintf("SELECT id, email FROM users WHERE email = '%s'", email)
+```
+
+If an attacker submits `email = "' OR '1'='1"`, Postgres parses that input as SQL syntax and returns every user in the table—or worse, executes stacked statements.
+
+Instead, pass **parameterized queries** using Postgres `$1, $2` placeholders:
+
+```go
+const q = `SELECT id, email FROM users WHERE email = $1`
+row := pool.QueryRow(ctx, q, email)
+```
+
+With `$1`, the SQL statement is parsed and planned *separately* from the data values. Even if `email` contains quotes or semicolons, Postgres treats it strictly as a literal text value.
+
+In Go, you have two main ways to talk to Postgres:
+
+1. **`database/sql`** (standard library): a driver-agnostic interface (`sql.DB`, `QueryContext`, `ExecContext`) covered in Go's official tutorial. Great when you might swap databases or want stdlib types.
+2. **`github.com/jackc/pgx/v5` + `pgxpool`**: the de facto production Postgres driver for Go. It speaks PostgreSQL's native binary wire protocol directly (faster, supports `COPY`, Postgres arrays, listen/notify, and rich error codes like `*pgconn.PgError`) and also ships a `stdlib` adapter if you need `database/sql`.
+
+Opening a brand-new TCP connection + TLS handshake + Postgres backend process on every HTTP request takes milliseconds and will quickly hit Postgres's `max_connections` limit under load. **`pgxpool.Pool`** keeps a healthy pool of warm, reusable connections—and you should tune it deliberately:
+
+- **`MaxConns`**: upper bound on open connections (e.g., `25` per API instance, staying safely below Postgres's `max_connections` across all replicas).
+- **`MinConns`**: warm connections kept ready so sudden traffic spikes don't pay handshake latency.
+- **`MaxConnLifetime`**: recycles long-lived connections periodically (e.g., `30 * time.Minute`) to spread load across restarts/proxies and reclaim memory.
+
+And whenever you iterate multi-row results with `Query`, obey **two non-negotiable rules**:
+
+```go
+rows, err := pool.Query(ctx, `SELECT id, owner, balance_cents FROM accounts ORDER BY id LIMIT $1`, limit)
+if err != nil {
+	return nil, fmt.Errorf("query accounts: %w", err)
+}
+defer rows.Close() // 1. ALWAYS close rows so the connection returns to the pool
+
+var out []Account
+for rows.Next() {
+	var a Account
+	if err := rows.Scan(&a.ID, &a.Owner, &a.BalanceCents); err != nil {
+		return nil, fmt.Errorf("scan account: %w", err)
+	}
+	out = append(out, a)
+}
+if err := rows.Err(); err != nil { // 2. ALWAYS check rows.Err() after the loop
+	return nil, fmt.Errorf("iterate accounts: %w", err)
+}
+```
+
+If you forget `defer rows.Close()`, an early `return` leaks a connection until your pool freezes. If you forget `rows.Err()`, a mid-stream network drop looks like an empty list instead of an error!
+
+> 📖 **Primary sources:** [Go Tutorial: Accessing a relational database](https://go.dev/doc/tutorial/database-access), [`database/sql`](https://pkg.go.dev/database/sql), [`pgxpool`](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool), and [OWASP SQL Injection Prevention](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html).
+
+## Brick 3 · Schema migrations (`goose` / `golang-migrate`)
+
+Putting `CREATE TABLE IF NOT EXISTS ...` inside `main()` works on day one—and breaks on day two when you need to add a column, create an index `CONCURRENTLY`, or rename a constraint across staging and production.
+
+Instead, every schema change lives in a numbered, immutable **migration file** managed by a tool such as **`goose`** or **`golang-migrate`**. Each migration has an **up** step (apply the change) and a **down** step (revert it), and the tool records applied version numbers in a `schema_migrations` (or `goose_db_version`) table so each migration runs **exactly once**.
+
+```sql
+-- migrations/00001_create_accounts.sql
+-- +goose Up
+CREATE TABLE accounts (
+    id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    owner         TEXT NOT NULL,
+    balance_cents BIGINT NOT NULL CHECK (balance_cents >= 0),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- +goose Down
+DROP TABLE accounts;
+```
+
+With `golang-migrate`, the same step is split into two files: `000001_create_accounts.up.sql` and `000001_create_accounts.down.sql`. Either way, schema changes become peer-reviewed, repeatable, version-controlled code.
+
+## Brick 4 · Type-safe SQL in Go with `sqlc`
+
+Writing `rows.Scan(&a.ID, &a.Owner, &a.BalanceCents)` by hand has a sneaky flaw: if you add a column in SQL and forget to update `Scan` in one handler, `go build` succeeds and your app crashes at runtime. Heavy ORMs try to fix that by hiding SQL behind structs and magic method chains—which often generate slow N+1 queries and obscure `EXPLAIN` plans.
+
+**`sqlc`** takes the best of both worlds: **you write pure PostgreSQL SQL, and `sqlc` compiles it into fast, type-safe Go code.**
+
+```yaml
+# sqlc.yaml
+version: "2"
+sql:
+  - engine: "postgresql"
+    queries: "db/query.sql"
+    schema: "db/migrations"
+    gen:
+      go:
+        package: "db"
+        out: "internal/db"
+        sql_package: "pgx/v5"
+```
+
+```sql
+-- db/query.sql
+-- name: GetAccount :one
+SELECT id, owner, balance_cents, created_at
+FROM accounts
+WHERE id = $1;
+
+-- name: CreateAccount :one
+INSERT INTO accounts (owner, balance_cents)
+VALUES ($1, $2)
+RETURNING id, owner, balance_cents, created_at;
+```
+
+Run `sqlc generate`, and `sqlc` parses your migrations and queries against a real PostgreSQL AST, generating `internal/db/query.sql.go` with strongly typed methods:
+
+```go
+acct, err := queries.GetAccount(r.Context(), id)
+```
+
+If a column name or parameter type doesn't match the migration schema, **`sqlc generate` fails before your Go code even compiles**—zero reflection, zero N+1 surprises, and 100% visible SQL.
+
+> 📖 **Primary source:** [`sqlc` Documentation](https://docs.sqlc.dev/en/latest/).
+
+## Hands-on: Postgres schema, `pgxpool` API, and `EXPLAIN ANALYZE`
+
+<Steps>
+
+1. **Start PostgreSQL locally with Docker.**
+
+   ```powershell
+   docker run --name pg-wallet -e POSTGRES_PASSWORD=secret -e POSTGRES_DB=wallet -p 5432:5432 -d postgres:17
+   ```
+
+2. **Apply your first migration (`00001_create_accounts.sql`).**
+
+   ```powershell
+   docker exec -i pg-wallet psql -U postgres -d wallet -c "
+   CREATE TABLE accounts (
+     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+     owner TEXT NOT NULL UNIQUE,
+     balance_cents BIGINT NOT NULL CHECK (balance_cents >= 0),
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   CREATE TABLE ledger_entries (
+     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+     account_id BIGINT NOT NULL REFERENCES accounts(id),
+     amount_cents BIGINT NOT NULL,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   CREATE INDEX idx_ledger_acct_created ON ledger_entries(account_id, created_at DESC);
+   INSERT INTO accounts (owner, balance_cents) VALUES ('Asha', 15000), ('Sita', 22000);
+   "
+   ```
+
+3. **Create a Go module and run the `pgxpool` HTTP server.**
+
+   ```powershell
+   mkdir wallet-pg
+   cd wallet-pg
+   go mod init example.com/wallet-pg
+   go get github.com/jackc/pgx/v5
+   ```
+
+   Save this as `main.go`:
+
+   ```go
+   package main
+
+   import (
+   	"context"
+   	"encoding/json"
+   	"errors"
+   	"log/slog"
+   	"net/http"
+   	"os"
+   	"strconv"
+   	"time"
+
+   	"github.com/jackc/pgx/v5"
+   	"github.com/jackc/pgx/v5/pgxpool"
+   )
+
+   type Account struct {
+   	ID           int64     `json:"id"`
+   	Owner        string    `json:"owner"`
+   	BalanceCents int64     `json:"balance_cents"`
+   	CreatedAt    time.Time `json:"created_at"`
+   }
+
+   func writeJSON(w http.ResponseWriter, status int, v any) {
+   	w.Header().Set("Content-Type", "application/json")
+   	w.WriteHeader(status)
+   	_ = json.NewEncoder(w).Encode(v)
+   }
+
+   func newPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+   	cfg, err := pgxpool.ParseConfig(dsn)
+   	if err != nil {
+   		return nil, err
+   	}
+   	cfg.MaxConns = 25
+   	cfg.MinConns = 5
+   	cfg.MaxConnLifetime = 30 * time.Minute
+   	cfg.MaxConnIdleTime = 5 * time.Minute
+
+   	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+   	if err != nil {
+   		return nil, err
+   	}
+   	if err := pool.Ping(ctx); err != nil {
+   		pool.Close()
+   		return nil, err
+   	}
+   	return pool, nil
+   }
+
+   func main() {
+   	dsn := os.Getenv("DATABASE_URL")
+   	if dsn == "" {
+   		dsn = "postgres://postgres:secret@localhost:5432/wallet?sslmode=disable"
+   	}
+
+   	ctx := context.Background()
+   	pool, err := newPool(ctx, dsn)
+   	if err != nil {
+   		slog.Error("db connect failed", "err", err)
+   		os.Exit(1)
+   	}
+   	defer pool.Close()
+
+   	mux := http.NewServeMux()
+
+   	mux.HandleFunc("GET /accounts", func(w http.ResponseWriter, r *http.Request) {
+   		rows, err := pool.Query(r.Context(),
+   			`SELECT id, owner, balance_cents, created_at FROM accounts ORDER BY id LIMIT $1`, 50)
+   		if err != nil {
+   			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
+   			return
+   		}
+   		defer rows.Close()
+
+   		accounts := make([]Account, 0)
+   		for rows.Next() {
+   			var a Account
+   			if err := rows.Scan(&a.ID, &a.Owner, &a.BalanceCents, &a.CreatedAt); err != nil {
+   				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "scan error"})
+   				return
+   			}
+   			accounts = append(accounts, a)
+   		}
+   		if err := rows.Err(); err != nil {
+   			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "rows error"})
+   			return
+   		}
+   		writeJSON(w, http.StatusOK, accounts)
+   	})
+
+   	mux.HandleFunc("GET /accounts/{id}", func(w http.ResponseWriter, r *http.Request) {
+   		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+   		if err != nil {
+   			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+   			return
+   		}
+
+   		var a Account
+   		err = pool.QueryRow(r.Context(),
+   			`SELECT id, owner, balance_cents, created_at FROM accounts WHERE id = $1`, id,
+   		).Scan(&a.ID, &a.Owner, &a.BalanceCents, &a.CreatedAt)
+   		if errors.Is(err, pgx.ErrNoRows) {
+   			writeJSON(w, http.StatusNotFound, map[string]string{"error": "account not found"})
+   			return
+   		}
+   		if err != nil {
+   			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
+   			return
+   		}
+   		writeJSON(w, http.StatusOK, a)
+   	})
+
+   	slog.Info("listening", "addr", ":8080")
+   	if err := http.ListenAndServe(":8080", mux); err != nil {
+   		slog.Error("server stopped", "err", err)
+   		os.Exit(1)
+   	}
+   }
+   ```
+
+4. **Run the server, test with `curl`, and inspect `EXPLAIN ANALYZE`.**
+
+   ```powershell
+   go run .
+   ```
+
+   In a second terminal:
+
+   ```bash
+   curl -i http://localhost:8080/accounts
+   curl -i http://localhost:8080/accounts/1
+   ```
+
+   And verify index usage in `psql`:
+
+   ```powershell
+   docker exec -i pg-wallet psql -U postgres -d wallet -c "EXPLAIN ANALYZE SELECT id, amount_cents FROM ledger_entries WHERE account_id = 1 ORDER BY created_at DESC LIMIT 10;"
+   ```
+
+</Steps>
+
+<Think id="goback-l05-hands-on" prompt="What happens if a buggy service tries to execute INSERT INTO accounts (owner, balance_cents) VALUES ('Ravi', -500), and what happens in Go if you omit defer rows.Close() inside GET /accounts?" revealLabel="Predict">
+Postgres immediately rejects the `INSERT` with a constraint violation because of `CHECK (balance_cents >= 0)`—negative balances never enter the table. Meanwhile, omitting `defer rows.Close()` means any early error inside `rows.Next()` leaks an active pool connection; after `MaxConns` (25) leaks, every future request blocks forever waiting for a connection.
+</Think>
+
+## Check yourself
+
+<Quiz
+  question="Why does passing parameters with $1 and $2 prevent SQL injection where fmt.Sprintf fails?"
+  options={[
+    'Because $1 automatically strips all punctuation characters from the string',
+    'Because Postgres parses and plans the SQL syntax separately from the bound parameter values',
+    'Because pgxpool encrypts $1 values with TLS before parsing SQL',
+  ]}
+  answer={1}
+>
+Parameterized queries separate the SQL command structure from the user-supplied data. Quotes or semicolons inside `$1` are always treated as literal data, never executable SQL syntax.
+</Quiz>
+
+<Quiz
+  question="After calling rows, err := pool.Query(...) and looping with for rows.Next(), why must you check rows.Err() at the end?"
+  options={[
+    'Because rows.Next() returns false both when rows finish normally AND when a mid-stream network/cursor error occurs',
+    'Because rows.Err() automatically closes the database connection',
+    'Because pgx does not return an error from pool.Query()',
+  ]}
+  answer={0}
+>
+When `rows.Next()` stops returning `true`, you only know the loop ended. Checking `rows.Err()` distinguishes "reached the end cleanly" from "the connection dropped halfway through."
+</Quiz>
+
+<Quiz
+  question="What problem does sqlc solve compared to hand-written rows.Scan calls and reflection-based ORMs?"
+  options={[
+    'It eliminates the need to write SQL migrations',
+    'It generates compile-time type-safe Go code directly from plain .sql queries checked against your schema',
+    'It automatically creates B-tree indexes in PostgreSQL at runtime',
+  ]}
+  answer={1}
+>
+With `sqlc`, you keep full control of your SQL and `EXPLAIN` plans while getting compile-time verification that your Go structs and parameters match your PostgreSQL schema.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l05-teachback" prompt="Explain to a teammate how an HTTP GET /accounts/{id} request travels safely through pgxpool to PostgreSQL—covering why we store money in BIGINT cents with CHECK constraints, why $1 prevents SQL injection, and how an index + EXPLAIN ANALYZE keeps reads fast at 10 million rows." revealLabel="Compare with a model answer">
+*Model answer:* First, the handler parses the integer `id` and borrows an existing warm connection from `pgxpool` (bounded by `MaxConns` and recycled by `MaxConnLifetime`) instead of opening a fresh TCP/TLS connection. It sends `WHERE id = $1` with `id` bound separately as a parameter so Postgres never parses user input as SQL. Postgres uses the primary-key B-tree index (`O(log N)` instead of a full `Seq Scan`, verifiable with `EXPLAIN ANALYZE`) to fetch the row, where `balance_cents` is stored as an exact `BIGINT` protected by `CHECK (balance_cents >= 0)`. Finally, passing `r.Context()` cancels abandoned queries cleanly, and `defer rows.Close()` + `rows.Err()` ensures connections are never leaked or errors swallowed on multi-row queries.
+</Think>
+
+**Next:** [Lesson 6: Transactions, ACID & Concurrency in Postgres](../06-transactions-acid-and-data-integrity/). Now that single queries are fast and safe, let's make multi-step money transfers atomic and race-free.

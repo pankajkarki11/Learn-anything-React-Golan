@@ -1,0 +1,547 @@
+---
+title: '10 · Testing, httptest, Benchmarks, Fuzzing & Testcontainers'
+description: Master table-driven tests with t.Helper, t.Parallel, and t.Cleanup, write clean handmade fakes via consumer-side interfaces, test HTTP handlers and external APIs with httptest, verify real PostgreSQL queries with testcontainers-go, and catch edge cases with Benchmarks and Go Fuzzing.
+sidebar:
+  label: '10 · Testing, Fuzzing & Containers'
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**`testing` mastery (`t.Helper`, `t.Parallel`, `t.Cleanup`)** → **small interfaces & handmade fakes** → **`httptest.NewRecorder` & `httptest.NewServer`** → **`testcontainers-go`, `Benchmark*`, and `Fuzz*`**. Win: you'll build a test suite with sub-millisecond unit tests, fake HTTP upstreams, memory-allocation benchmarks, and an automatic fuzzer.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l10-recall-1" prompt={'Why should you pass -race to go test in CI (go test -race ./...) even when all your unit tests already pass without it?'} revealLabel="Check">
+Without `-race`, concurrent map reads/writes or unsynchronized struct mutations often pass by luck on fast test runs. `-race` turns on Go's runtime data-race detector, failing the test the instant two goroutines access the same memory unsafely.
+</Think>
+
+<Think id="goback-l10-recall-2" prompt={'What happens when a table-driven test uses t.Parallel() inside a loop in Go 1.22+ compared to older Go versions?'} revealLabel="Check">
+In Go 1.22+, `for _, tc := range tests` creates a fresh `tc` variable per iteration, so `t.Parallel()` subtests safely capture their own row without needing the old `tc := tc` shadowing workaround.
+</Think>
+
+## Brick 1 · Unit testing mastery (`testing`)
+
+Go's built-in `testing` package gives you everything needed for clean, fast unit tests without third-party assertion frameworks. Five helpers separate messy test suites from maintainable ones:
+
+| Helper / Flag | What it does | When to reach for it |
+|---|---|---|
+| `t.Run(tc.name, ...)` | Runs each table row as a named subtest | Every table-driven test so you can run `-run TestX/case_name` |
+| `t.Helper()` | Marks a function as a test helper | Always put at top of custom assertion/setup helpers so failures report the *caller's* line number |
+| `t.Parallel()` | Runs the test/subtest concurrently with other parallel tests | Pure CPU / isolated tests—slashes suite runtime |
+| `t.Cleanup(fn)` | Registers teardown that runs after all subtests finish, even on `t.Fatal` | Closing temp files, fake servers, or Postgres containers |
+| `go test -race -cover ./...` | Detects data races and prints statement coverage | Every local check and CI pipeline |
+
+```go
+func assertStatus(t *testing.T, got, want int) {
+	t.Helper() // Failure points to the line calling assertStatus, not here!
+	if got != want {
+		t.Fatalf("status = %d, want %d", got, want)
+	}
+}
+
+func TestParseCents(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		input   string
+		want    int64
+		wantErr bool
+	}{
+		{name: "whole dollars", input: "12.00", want: 1200},
+		{name: "single digit cents", input: "5.50", want: 550},
+		{name: "negative rejected", input: "-1.00", wantErr: true},
+		{name: "three decimals rejected", input: "1.999", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ParseCents(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ParseCents(%q) err = %v, wantErr=%v", tc.input, err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("ParseCents(%q) = %d, want %d", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+```
+
+Notice `t.Cleanup`: unlike `defer` inside a setup helper function (which runs as soon as the helper returns!), `t.Cleanup(func() { ... })` waits until the *entire test (including all parallel subtests)* completes.
+
+> 📖 **Primary source:** [Go standard library: `testing`](https://pkg.go.dev/testing).
+
+## Brick 2 · Consumer-defined interfaces & handmade fakes
+
+In some languages, developers pull in heavy reflection mocking libraries just to test a service method. Go avoids that trap because **interfaces are implicit and small**.
+
+Define a 1- or 2-method interface right next to the **consumer** that needs it:
+
+```go
+// internal/wallet/service.go (consumer package)
+package wallet
+
+import "context"
+
+type BalanceStore interface {
+	GetBalance(ctx context.Context, userID string) (int64, error)
+}
+
+type Service struct {
+	store BalanceStore
+}
+```
+
+Now in `service_test.go`, write a 12-line **handmade fake** instead of any mocking framework:
+
+```go
+type fakeStore struct {
+	balances map[string]int64
+	err      error // Inject DB outages cleanly!
+}
+
+func (f *fakeStore) GetBalance(_ context.Context, userID string) (int64, error) {
+	if f.err != nil {
+		return 0, f.err
+	}
+	return f.balances[userID], nil
+}
+```
+
+Why do Go teams prefer handmade fakes over generated or reflection mocks?
+- **Compile-time checked:** if `BalanceStore` changes, your fake fails to compile immediately.
+- **Zero magic:** anyone reading the test sees the exact behavior without learning a mock DSL.
+- **Test real behavior, not call counts:** verify what the service *returned or stored*, not brittle internal call sequences.
+
+## Brick 3 · Testing HTTP handlers & external APIs (`net/http/httptest`)
+
+Stdlib `net/http/httptest` gives you two complementary tools—one for testing **your** handlers, and one for faking **external** APIs:
+
+```mermaid
+flowchart LR
+    subgraph YourHandler["1. Testing YOUR handler (in-memory)"]
+        R1["httptest.NewRequest"] --> H["mux.ServeHTTP(rec, req)"] --> W1["httptest.NewRecorder()"]
+    end
+    subgraph OutboundClient["2. Testing YOUR outbound client (local TCP)"]
+        C["fxClient.Get(srv.URL)"] --> S["httptest.NewServer(fakeAPI)"]
+    end
+```
+
+1. **`httptest.NewRecorder()`** captures headers, status code, and response body in memory with zero TCP overhead:
+
+```go
+req := httptest.NewRequest(http.MethodGet, "/wallets/u1", nil)
+rec := httptest.NewRecorder()
+
+handler.ServeHTTP(rec, req)
+
+if rec.Code != http.StatusOK {
+	t.Fatalf("got %d, want 200", rec.Code)
+}
+```
+
+2. **`httptest.NewServer()`** starts a real HTTP server on an ephemeral loopback port (`127.0.0.1:<port>`). Pass `srv.URL` into your Lesson 9 `*http.Client` to verify retries, timeouts, headers, and error decoding over real TCP:
+
+```go
+srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusBadGateway) // Simulate flaky payment gateway
+}))
+t.Cleanup(srv.Close)
+
+_, err := fxClient.FetchRate(t.Context(), srv.URL)
+// Assert err triggers retry / surfaces clean upstream error!
+```
+
+Notice `t.Context()` (added in Go 1.24): `t.Context()` returns a `context.Context` that automatically cancels right before `t.Cleanup` runs!
+
+> 📖 **Primary source:** [Go standard library: `net/http/httptest`](https://pkg.go.dev/net/http/httptest).
+
+## Brick 4 · Real Postgres (`testcontainers-go`), Benchmarks & Fuzzing
+
+### Real PostgreSQL integration tests with `testcontainers-go`
+
+Handmade fakes are perfect for business logic, **but never mock SQL queries!** A fake map won't catch a typo in `SELECT ... FOR UPDATE`, a `UNIQUE` constraint violation, or a `NULL` column scan panic.
+
+With **`testcontainers-go`**, your Go test spins up a real, disposable PostgreSQL container in Docker, runs your migrations, executes real SQL against it, and destroys the container in `t.Cleanup`:
+
+```go
+//go:build integration
+
+package store_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+func TestWalletTransfer_Postgres(t *testing.T) {
+	ctx := t.Context()
+
+	pgContainer, err := postgres.Run(ctx, "postgres:17-alpine",
+		postgres.WithDatabase("wallet_test"),
+		postgres.WithUsername("postgres"),
+		postgres.WithPassword("postgres"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).
+				WithStartupTimeout(30*time.Second),
+		),
+	)
+	if err != nil {
+		t.Fatalf("start postgres container: %v", err)
+	}
+	t.Cleanup(func() { _ = pgContainer.Terminate(t.Context()) })
+
+	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
+	// Run migrations + test real concurrent transfers with pgxpool here!
+}
+```
+
+Using `//go:build integration` (or checking `if testing.Short() { t.Skip("skipping container test") }`) keeps `go test -short ./...` instantaneous while running full Postgres tests whenever Docker is available!
+
+### Performance Benchmarks (`Benchmark*`)
+
+Want to know how fast `ParseCents` runs—and how many heap allocations it triggers per call? Add a `Benchmark*` function using Go 1.24's `b.Loop()`:
+
+```go
+func BenchmarkParseCents(b *testing.B) {
+	for b.Loop() {
+		_, _ = ParseCents("149.95")
+	}
+}
+```
+
+Run with `-bench=. -benchmem`:
+
+```text
+BenchmarkParseCents-8    42000000    27.4 ns/op    0 B/op    0 allocs/op
+```
+
+`0 B/op` and `0 allocs/op` means zero garbage-collector pressure!
+
+### Built-in Fuzzing (`Fuzz*`)
+
+Unit tests only check inputs *you* thought to write down. **Fuzzing** generates thousands of weird strings (`""`, `"999999999999999999999"`, `"12.3.4"`, `"\x00$1"`) automatically to hunt down panics, integer overflows, and broken invariants:
+
+```go
+func FuzzParseCents(f *testing.F) {
+	// Seed corpus with known valid and edge-case inputs
+	f.Add("0.00")
+	f.Add("12.34")
+	f.Add("-5.00")
+	f.Add("abc")
+
+	f.Fuzz(func(t *testing.T, input string) {
+		cents, err := ParseCents(input)
+		if err == nil && cents < 0 {
+			t.Fatalf("ParseCents(%q) returned negative cents %d without error", input, cents)
+		}
+	})
+}
+```
+
+Run `go test -fuzz=FuzzParseCents -fuzztime=10s`. If Go finds an input that crashes or fails `t.Fatalf`, it saves that exact failing input into `testdata/fuzz/FuzzParseCents/` so `go test ./...` replays it forever as a regression test!
+
+<Stepper
+  caption="Choosing the right test tool for each layer"
+  steps={[
+    {
+      title: '1. Pure logic & parsers → Table-driven unit tests + Fuzz*',
+      art: `Fastest (~1 ms) · No network · No Docker
+Tests: domain rules, ParseCents, validation, benchmarks (-benchmem)`,
+      note: 'Run on every save. Fuzzing finds edge cases humans miss.',
+    },
+    {
+      title: '2. HTTP handlers & outbound clients → httptest',
+      art: `Fast (~2 ms) · In-memory Recorder or localhost Server
+Tests: JSON status codes, auth middleware, retry backoff on 503`,
+      note: 'Verifies routing, headers, and error mapping without external services.',
+    },
+    {
+      title: '3. SQL transactions & constraints → testcontainers-go',
+      art: `Real Postgres (~2–4 s startup) · Zero mocked SQL
+Tests: migrations, UNIQUE errors, SELECT ... FOR UPDATE concurrency`,
+      note: 'Proves your actual SQL works against real PostgreSQL.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [Go Docs: Fuzzing Tutorial](https://go.dev/doc/tutorial/fuzz) and [Testcontainers for Go](https://golang.testcontainers.org/).
+
+## Hands-on: build a tested, benchmarked & fuzzed wallet handler
+
+<Steps>
+
+1. **Create the module and `wallet.go`.**
+
+   ```powershell
+   mkdir lesson10-testing
+   cd lesson10-testing
+   go mod init example.com/lesson10
+   ```
+
+   Create `wallet.go`:
+
+   ```go
+   package wallet
+
+   import (
+   	"context"
+   	"encoding/json"
+   	"errors"
+   	"net/http"
+   	"strconv"
+   	"strings"
+   )
+
+   var ErrInvalidAmount = errors.New("invalid dollar amount")
+
+   // ParseCents converts "12.34" into 1234 without floating-point rounding bugs.
+   func ParseCents(s string) (int64, error) {
+   	if s == "" || strings.HasPrefix(s, "-") {
+   		return 0, ErrInvalidAmount
+   	}
+   	wholeStr, fracStr, hasDot := strings.Cut(s, ".")
+   	if wholeStr == "" {
+   		return 0, ErrInvalidAmount
+   	}
+   	whole, err := strconv.ParseInt(wholeStr, 10, 64)
+   	if err != nil || whole < 0 {
+   		return 0, ErrInvalidAmount
+   	}
+   	if !hasDot {
+   		if whole > (1<<62)/100 {
+   			return 0, ErrInvalidAmount
+   		}
+   		return whole * 100, nil
+   	}
+   	if len(fracStr) != 2 {
+   		return 0, ErrInvalidAmount
+   	}
+   	frac, err := strconv.ParseInt(fracStr, 10, 64)
+   	if err != nil || frac < 0 || frac > 99 {
+   		return 0, ErrInvalidAmount
+   	}
+   	if whole > (1<<62-99)/100 {
+   		return 0, ErrInvalidAmount
+   	}
+   	return whole*100 + frac, nil
+   }
+
+   type BalanceReader interface {
+   	Balance(ctx context.Context, userID string) (int64, error)
+   }
+
+   func BalanceHandler(store BalanceReader) http.HandlerFunc {
+   	return func(w http.ResponseWriter, r *http.Request) {
+   		userID := r.PathValue("id")
+   		bal, err := store.Balance(r.Context(), userID)
+   		if err != nil {
+   			http.Error(w, "lookup failed", http.StatusInternalServerError)
+   			return
+   		}
+   		w.Header().Set("Content-Type", "application/json")
+   		_ = json.NewEncoder(w).Encode(map[string]any{"user_id": userID, "cents": bal})
+   	}
+   }
+   ```
+
+2. **Write `wallet_test.go` with table-driven tests, `t.Helper`, `httptest.NewRecorder`, `BenchmarkParseCents`, and `FuzzParseCents`.**
+
+   ```go
+   package wallet_test
+
+   import (
+   	"context"
+   	"encoding/json"
+   	"errors"
+   	"net/http"
+   	"net/http/httptest"
+   	"testing"
+
+   	"example.com/lesson10"
+   )
+
+   type fakeStore struct {
+   	balances map[string]int64
+   	err      error
+   }
+
+   func (f *fakeStore) Balance(_ context.Context, userID string) (int64, error) {
+   	if f.err != nil {
+   		return 0, f.err
+   	}
+   	return f.balances[userID], nil
+   }
+
+   func assertCode(t *testing.T, got, want int) {
+   	t.Helper()
+   	if got != want {
+   		t.Fatalf("HTTP status = %d, want %d", got, want)
+   	}
+   }
+
+   func TestParseCents(t *testing.T) {
+   	t.Parallel()
+   	tests := []struct {
+   		name    string
+   		in      string
+   		want    int64
+   		wantErr bool
+   	}{
+   		{name: "exact dollars", in: "10", want: 1000},
+   		{name: "dollars and cents", in: "42.05", want: 4205},
+   		{name: "negative", in: "-1.00", wantErr: true},
+   		{name: "one decimal digit", in: "1.5", wantErr: true},
+   		{name: "plus sign rejected", in: "+1.00", wantErr: true},
+   	}
+   	for _, tc := range tests {
+   		t.Run(tc.name, func(t *testing.T) {
+   			t.Parallel()
+   			got, err := wallet.ParseCents(tc.in)
+   			if (err != nil) != tc.wantErr {
+   				t.Fatalf("err = %v, wantErr=%v", err, tc.wantErr)
+   			}
+   			if got != tc.want {
+   				t.Errorf("got %d, want %d", got, tc.want)
+   			}
+   		})
+   	}
+   }
+
+   func TestBalanceHandler(t *testing.T) {
+   	mux := http.NewServeMux()
+   	store := &fakeStore{balances: map[string]int64{"u1": 7500}}
+   	mux.HandleFunc("GET /wallets/{id}", wallet.BalanceHandler(store))
+
+   	t.Run("success", func(t *testing.T) {
+   		req := httptest.NewRequest(http.MethodGet, "/wallets/u1", nil)
+   		rec := httptest.NewRecorder()
+   		mux.ServeHTTP(rec, req)
+
+   		assertCode(t, rec.Code, http.StatusOK)
+   		var body struct {
+   			UserID string `json:"user_id"`
+   			Cents  int64  `json:"cents"`
+   		}
+   		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+   			t.Fatal(err)
+   		}
+   		if body.Cents != 7500 {
+   			t.Errorf("cents = %d, want 7500", body.Cents)
+   		}
+   	})
+
+   	t.Run("store error returns 500", func(t *testing.T) {
+   		store.err = errors.New("db down")
+   		t.Cleanup(func() { store.err = nil })
+
+   		req := httptest.NewRequest(http.MethodGet, "/wallets/u1", nil)
+   		rec := httptest.NewRecorder()
+   		mux.ServeHTTP(rec, req)
+
+   		assertCode(t, rec.Code, http.StatusInternalServerError)
+   	})
+   }
+
+   func BenchmarkParseCents(b *testing.B) {
+   	for b.Loop() {
+   		_, _ = wallet.ParseCents("149.95")
+   	}
+   }
+
+   func FuzzParseCents(f *testing.F) {
+   	f.Add("10")
+   	f.Add("12.34")
+   	f.Add("-5.00")
+   	f.Fuzz(func(t *testing.T, input string) {
+   		cents, err := wallet.ParseCents(input)
+   		if err == nil && cents < 0 {
+   			t.Fatalf("negative cents %d for %q", cents, input)
+   		}
+   	})
+   }
+   ```
+
+3. **Before running the fuzzer, notice a subtle bug hunt!**
+
+   <Think id="goback-l10-hands-on" prompt={'In ParseCents above, look at fracStr: what happens if the fuzzer passes "12.+5" or "12.-5"? Does strconv.ParseInt("+5", 10, 64) succeed?'} revealLabel="Check">
+   Yes! `strconv.ParseInt("+5", 10, 64)` returns `5` with `nil` error—meaning `"12.+5"` would quietly parse as `1205` cents! A fuzzer or strict byte check (`fracStr[0] < '0' || fracStr[0] > '9'`) catches sneaky inputs like `+` or `-` signs inside strings right away.
+   </Think>
+
+4. **Run tests with `-race -cover`, benchmark allocations, and fuzz for 5 seconds.**
+
+   ```powershell
+   go test -v -race -cover ./...
+   go test -bench=. -benchmem ./...
+   go test -fuzz=FuzzParseCents -fuzztime=5s ./...
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="What is the difference between `httptest.NewRecorder()` and `httptest.NewServer()`?"
+  options={[
+    '`NewRecorder` tests your own HTTP handler in memory; `NewServer` opens a real local HTTP port to fake an external API for your outbound `*http.Client`',
+    '`NewRecorder` only works for `POST` requests while `NewServer` only handles `GET`',
+    '`NewServer` replaces PostgreSQL in integration tests',
+  ]}
+  answer={0}
+>
+`NewRecorder` acts as a fake `http.ResponseWriter` so you can invoke `handler.ServeHTTP(rec, req)` directly in memory. `NewServer` binds a real localhost port so an outbound `*http.Client` can make genuine HTTP calls against test handlers.
+</Quiz>
+
+<Quiz
+  question="Why should you call `t.Helper()` at the top of custom assertion or setup functions?"
+  options={[
+    'It runs the helper in a separate goroutine automatically',
+    'It tells `go test` to print the calling test line number instead of the line inside the helper when an assertion fails',
+    'It skips the function when `-short` is passed',
+  ]}
+  answer={1}
+>
+Without `t.Helper()`, every failure points inside `assertCode`, making it harder to see which test row failed. `t.Helper()` unwinds the stack frame in test failure output.
+</Quiz>
+
+<Quiz
+  question="When should you reach for `testcontainers-go` instead of an in-memory map fake?"
+  options={[
+    'For testing pure math helpers like `ParseCents`',
+    'For verifying real SQL queries, database constraints, migrations, and row-locking transactions against genuine PostgreSQL',
+    'For replacing `go test -race`',
+  ]}
+  answer={1}
+>
+In-memory fakes cannot verify SQL syntax, foreign keys, unique constraints, or `SELECT ... FOR UPDATE` isolation. `testcontainers-go` runs those tests against a real disposable Postgres container.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l10-teachback" prompt="Explain in your own words: (1) why Go developers prefer small consumer-defined interfaces with handmade fakes over heavy mocking libraries, and (2) what Go's built-in fuzzer does with a failing input once it discovers one." revealLabel="Compare with a model answer">
+*Model answer:* (1) Because Go interfaces are satisfied implicitly, a service can declare a tiny 1–2 method interface right where it's used; a 10-line struct in `_test.go` satisfies it with compile-time type safety and zero reflection magic. (2) When `go test -fuzz` finds an input that panics or fails `t.Fatalf`, it minimizes and writes that input into `testdata/fuzz/<FuzzName>/` so every future `go test ./...` automatically replays it as a regression test.
+</Think>
+
+**Next:** [Lesson 11: Logging (`slog`), Metrics, `pprof` & Graceful Shutdown](../11-logging-metrics-profiling-and-production-ops/). Once your code is tested, you need to see what it's doing in production—and shut it down without dropping a single request.

@@ -1,0 +1,414 @@
+---
+title: '11 · Logging (slog), Metrics, pprof & Graceful Shutdown'
+description: Emit structured JSON logs with log/slog and redact secrets using slog.LogValuer, measure Prometheus RED metrics and OpenTelemetry traces, separate /healthz from /readyz, profile CPU and goroutine leaks with net/http/pprof, and drain traffic cleanly with graceful shutdown.
+sidebar:
+  label: '11 · slog, Metrics, pprof & Shutdown'
+  order: 11
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**`log/slog` JSON & `LogValuer` redaction** → **Prometheus RED metrics & OpenTelemetry** → **`/healthz`, `/readyz` & `pprof`** → **12-factor config & graceful shutdown**. Win: you'll build an observable Go server that masks secrets automatically, exposes liveness/readiness probes and `pprof` on an internal port, and drains in-flight requests cleanly on `Ctrl+C`.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l11-recall-1" prompt={'Why should every HTTP middleware wrap an http.Handler instead of duplicating request ID, auth, or timing logic inside every endpoint?'} revealLabel="Check">
+Middleware (`func(http.Handler) http.Handler`) centralizes cross-cutting concerns—like request IDs, logging, metrics, and auth—in one place so every route gets consistent observability without copy-pasting boilerplate.
+</Think>
+
+<Think id="goback-l11-recall-2" prompt={'What happens if you pass a request body or header straight into fmt.Println without sanitization or redaction?'} revealLabel="Check">
+Sensitive credentials (passwords, JWTs, API keys, PII) end up sitting in plain text in stdout log aggregators—creating a security breach if anyone with read-only log access views them.
+</Think>
+
+## Brick 1 · Structured logging with `log/slog` & secret redaction
+
+`fmt.Println("user 42 failed transfer")` is fine during local debugging, and unusable at 10,000 requests per second. Log aggregators (Datadog, Grafana Loki, CloudWatch) need **structured JSON** so you can query `request_id="req-91a"` or `level="ERROR" AND user_id="u_42"`.
+
+Go's standard library includes `log/slog` (`slog.NewJSONHandler`):
+
+```go
+logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	Level: slog.LevelInfo, // Debug < Info < Warn < Error
+}))
+slog.SetDefault(logger)
+```
+
+### Child loggers for `request_id` and `user_id`
+
+Instead of repeating `"request_id", reqID` on 12 log lines per handler, build a **child logger** once in middleware with `logger.With(...)` and attach it to `r.Context()`:
+
+```go
+reqLogger := baseLogger.With("request_id", reqID, "method", r.Method, "path", r.URL.Path)
+// Later, after auth middleware verifies the JWT:
+reqLogger = reqLogger.With("user_id", userID)
+```
+
+Every log written with `reqLogger.Info("transfer completed", "amount_cents", 5000)` automatically includes `"request_id"`, `"method"`, `"path"`, and `"user_id"` as top-level JSON fields!
+
+### Never leak passwords or JWTs: `slog.LogValuer`
+
+What if a teammate accidentally writes `slog.Info("login attempt", "req", loginReq)` and `loginReq` contains a `Password` or `JWT` field?
+
+Implement **`slog.LogValuer`** on sensitive types so `slog` replaces the secret with `"[REDACTED]"` automatically at serialization time:
+
+```go
+type Secret string
+
+func (s Secret) LogValue() slog.Value {
+	return slog.StringValue("[REDACTED]")
+}
+
+type LoginInput struct {
+	Email    string `json:"email"`
+	Password Secret `json:"password"`
+}
+```
+
+Even if someone logs the entire `LoginInput` struct (`slog.Info("login", "input", input)`), the JSON line prints `"password":"[REDACTED]"`—the raw password can never hit stdout!
+
+> 📖 **Primary source:** [Go standard library: `log/slog`](https://pkg.go.dev/log/slog).
+
+## Brick 2 · Observability pillars: RED metrics & OpenTelemetry
+
+Logs tell you *why* one request failed. When CPU hits 95% or p99 latency jumps from 12 ms to 2 s, you don't grep a million log lines—you look at **Metrics** and **Traces**:
+
+| Pillar | What it answers | Go tool |
+|---|---|---|
+| **Logs** | "What happened on request `req-91a`?" | `log/slog` (JSON to stdout) |
+| **Metrics** | "What is our error rate and p99 latency right now?" | Prometheus (`/metrics`) |
+| **Traces** | "Which downstream hop (Auth → Postgres → Redis) took 1.8 s?" | OpenTelemetry (`otelhttp`, W3C `traceparent`) |
+
+### Prometheus RED metrics
+
+The **RED** method tracks three numbers for every HTTP service:
+
+1. **R**ate: requests per second (`http_requests_total` Counter).
+2. **E**rrors: failed requests per second (`status=~"5.."`).
+3. **D**uration: latency distribution (`http_request_duration_seconds` Histogram for p50 / p95 / p99).
+
+```go
+var (
+	httpRequests = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "http_requests_total",
+			Help: "Total HTTP requests processed.",
+		},
+		[]string{"method", "route", "status"},
+	)
+	httpDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "http_request_duration_seconds",
+			Help:    "HTTP request latency distribution.",
+			Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
+		},
+		[]string{"method", "route"},
+	)
+)
+```
+
+<Aside type="caution" title="The #1 Prometheus mistake: cardinality explosion">
+Always set the `"route"` label to the **route pattern** (like `"/wallets/{id}"` from `r.Pattern` in Go 1.23+), **never** the raw URL (`"/wallets/user_89214"`). Putting user IDs or UUIDs inside Prometheus labels creates millions of unique time-series and crashes Prometheus memory!
+</Aside>
+
+### OpenTelemetry tracing overview
+
+In Go, OpenTelemetry (`go.opentelemetry.io/otel`) wraps your router with `otelhttp.NewHandler` and propagates a `traceparent` HTTP header to outbound `*http.Client` calls and `pgx` queries. One trace ID links the browser call, Go handler, Redis cache check, and Postgres transaction onto a single waterfall timeline.
+
+> 📖 **Primary source:** [Prometheus Go Guide](https://prometheus.io/docs/guides/go-application/) and [OpenTelemetry Go](https://opentelemetry.io/docs/languages/go/).
+
+## Brick 3 · Health probes (`/healthz` vs `/readyz`) & `net/http/pprof`
+
+### `/healthz` (Liveness) vs `/readyz` (Readiness)
+
+Load balancers and Kubernetes ask your Go server two very different questions:
+
+1. **`GET /healthz` (Liveness — "Is the process alive?")**
+   - Returns `200 OK` immediately as long as the Go HTTP server responds.
+   - **Never** ping Postgres or Redis inside `/healthz`! If Postgres blips for 3 seconds and `/healthz` returns `503`, Kubernetes will *kill and restart every healthy Go pod* at the worst possible moment.
+2. **`GET /readyz` (Readiness — "Should traffic be routed to me right now?")**
+   - Runs `pool.Ping(ctx)` (with a tight 1-second timeout) and checks `shuttingDown` state.
+   - Returns `200 OK` when ready, or `503 Service Unavailable` when the DB is unreachable or the server is draining during a deploy—so the load balancer quietly routes traffic to other pods without restarting this one.
+
+### Hunting spikes and leaks with `net/http/pprof`
+
+Go includes a world-class profiler directly in the standard library: `net/http/pprof`.
+
+```go
+import _ "net/http/pprof" // Registers /debug/pprof/* on http.DefaultServeMux
+```
+
+<Aside type="caution" title="Security rule: NEVER mount pprof on your public mux!">
+Because `_ "net/http/pprof"` registers on `http.DefaultServeMux`, always bind your public API to your own `mux := http.NewServeMux()` on `:8080`, and run `pprof` on a **localhost-only admin port** (`127.0.0.1:6060`) inside your private network!
+</Aside>
+
+When production CPU spikes or memory climbs steadily, run `go tool pprof`:
+
+```powershell
+# Sample 15 seconds of live CPU usage and open an interactive flamegraph in browser
+go tool pprof -http=:9090 http://127.0.0.1:6060/debug/pprof/profile?seconds=15
+
+# Inspect heap memory allocations
+go tool pprof http://127.0.0.1:6060/debug/pprof/heap
+
+# Dump stack traces of every goroutine to spot leaked/blocked goroutines
+curl "http://127.0.0.1:6060/debug/pprof/goroutine?debug=2"
+```
+
+> 📖 **Primary source:** [Go standard library: `net/http/pprof`](https://pkg.go.dev/net/http/pprof) and [Go Diagnostics](https://go.dev/doc/diagnostics).
+
+## Brick 4 · 12-factor config & graceful shutdown
+
+A 12-factor Go service reads all environment configuration (`PORT`, `DATABASE_URL`, `REDIS_URL`, `LOG_LEVEL`) from environment variables at boot—failing fast with a clear log message if a required secret is missing.
+
+And when you deploy a new container, Kubernetes or systemd sends `SIGTERM`. If your process exits abruptly, active transfers or HTTP responses get cut off mid-flight (`502 Bad Gateway`).
+
+<Stepper
+  caption="Step through a zero-drop graceful shutdown sequence"
+  steps={[
+    {
+      title: '1. OS sends SIGTERM (or Ctrl+C / SIGINT)',
+      art: `ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+<-ctx.Done() // Unblocks immediately on SIGTERM`,
+      note: 'signal.NotifyContext cancels ctx the instant a shutdown signal arrives.',
+    },
+    {
+      title: '2. Flip readiness flag → /readyz returns 503',
+      art: `isReady.Store(false)
+// Load balancer stops sending NEW requests to this pod`,
+      note: 'Existing TCP connections continue, while health probes warn the load balancer away.',
+    },
+    {
+      title: '3. srv.Shutdown(shutdownCtx) drains active HTTP requests',
+      art: `shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+if err := srv.Shutdown(shutdownCtx); err != nil { ... }`,
+      note: 'Shutdown stops accepting new connections and waits up to 10s for in-flight handlers to finish.',
+    },
+    {
+      title: '4. Close DB & Redis pools cleanly',
+      art: `pool.Close()
+rdb.Close()
+slog.Info("clean shutdown complete")`,
+      note: 'Only after all HTTP handlers return do we close PostgreSQL and Redis pools, guaranteeing zero canceled mid-flight transactions.',
+    },
+  ]}
+/>
+
+## Hands-on: build a `slog`-instrumented server with probes, `pprof`, and graceful shutdown
+
+<Steps>
+
+1. **Create the module.**
+
+   ```powershell
+   mkdir lesson11-ops
+   cd lesson11-ops
+   go mod init example.com/lesson11
+   ```
+
+2. **Create `main.go` combining JSON `slog`, `LogValuer` redaction, child logger middleware, `/healthz`, `/readyz`, private `pprof` on `127.0.0.1:6060`, and graceful shutdown.**
+
+   ```go
+   package main
+
+   import (
+   	"context"
+   	"encoding/json"
+   	"errors"
+   	"log/slog"
+   	"net/http"
+   	_ "net/http/pprof" // Registers on DefaultServeMux ONLY
+   	"os"
+   	"os/signal"
+   	"sync/atomic"
+   	"syscall"
+   	"time"
+   )
+
+   // Secret implements slog.LogValuer so raw passwords/tokens never hit logs.
+   type Secret string
+
+   func (s Secret) LogValue() slog.Value {
+   	return slog.StringValue("[REDACTED]")
+   }
+
+   type ctxKey string
+
+   const loggerKey ctxKey = "reqLogger"
+
+   func loggerFrom(ctx context.Context) *slog.Logger {
+   	if l, ok := ctx.Value(loggerKey).(*slog.Logger); ok {
+   		return l
+   	}
+   	return slog.Default()
+   }
+
+   func loggingMiddleware(base *slog.Logger, next http.Handler) http.Handler {
+   	var seq atomic.Uint64
+   	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		start := time.Now()
+   		reqID := seq.Add(1)
+   		reqLog := base.With("request_id", reqID, "method", r.Method, "path", r.URL.Path)
+
+   		ctx := context.WithValue(r.Context(), loggerKey, reqLog)
+   		next.ServeHTTP(w, r.WithContext(ctx))
+
+   		reqLog.Info("request completed", "duration_ms", time.Since(start).Milliseconds())
+   	})
+   }
+
+   func main() {
+   	// 12-factor config from environment
+   	port := os.Getenv("PORT")
+   	if port == "" {
+   		port = "8080"
+   	}
+
+   	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+   		Level: slog.LevelInfo,
+   	}))
+   	slog.SetDefault(logger)
+
+   	var ready atomic.Bool
+   	ready.Store(true)
+
+   	mux := http.NewServeMux()
+   	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+   		w.WriteHeader(http.StatusOK)
+   		_, _ = w.Write([]byte("ok\n"))
+   	})
+   	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+   		if !ready.Load() {
+   			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+   			return
+   		}
+   		// In production: call pool.Ping(r.Context()) with a 1s timeout here!
+   		w.WriteHeader(http.StatusOK)
+   		_, _ = w.Write([]byte("ready\n"))
+   	})
+   	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+   		var body struct {
+   			Email    string `json:"email"`
+   			Password Secret `json:"password"`
+   		}
+   		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+   			http.Error(w, "bad json", http.StatusBadRequest)
+   			return
+   		}
+   		loggerFrom(r.Context()).Info("login attempt", "email", body.Email, "password", body.Password)
+   		w.WriteHeader(http.StatusOK)
+   		_, _ = w.Write([]byte(`{"status":"ok"}`))
+   	})
+
+   	// Start private pprof server on localhost-only port 6060
+   	go func() {
+   		logger.Info("pprof admin server listening", "addr", "127.0.0.1:6060")
+   		if err := http.ListenAndServe("127.0.0.1:6060", nil); err != nil && !errors.Is(err, http.ErrServerClosed) {
+   			logger.Error("pprof error", "err", err)
+   		}
+   	}()
+
+   	srv := &http.Server{
+   		Addr:              ":" + port,
+   		Handler:           loggingMiddleware(logger, mux),
+   		ReadHeaderTimeout: 5 * time.Second,
+   	}
+
+   	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+   	defer stop()
+
+   	go func() {
+   		logger.Info("api server listening", "addr", srv.Addr)
+   		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+   			logger.Error("listen error", "err", err)
+   			os.Exit(1)
+   		}
+   	}()
+
+   	<-ctx.Done()
+   	logger.Info("shutdown signal received, failing readiness probe")
+   	ready.Store(false)
+
+   	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+   	defer cancel()
+   	if err := srv.Shutdown(shutdownCtx); err != nil {
+   		logger.Error("forced shutdown", "err", err)
+   	}
+   	logger.Info("server stopped cleanly")
+   }
+   ```
+
+3. **Before sending `POST /login` and pressing `Ctrl+C`, predict the logs!**
+
+   <Think id="goback-l11-hands-on" prompt={'When you POST {"email":"ada@example.com","password":"hunter2"} to /login, what JSON log line appears on stdout, and why does hitting http://localhost:8080/debug/pprof/ return 404 while http://127.0.0.1:6060/debug/pprof/ works?'} revealLabel="Check">
+   Stdout emits JSON with `"email":"ada@example.com"`, `"password":"[REDACTED]"` (thanks to `Secret.LogValue()`), plus `"request_id"` and `"duration_ms"`. Port `:8080` uses our custom `mux` (which has no `/debug/pprof/` routes → `404`), whereas `:6060` passes `nil` to `ListenAndServe` so it serves `http.DefaultServeMux` where `_ "net/http/pprof"` registered!
+   </Think>
+
+4. **Run the server and test `/login`, `/readyz`, `pprof`, and `Ctrl+C`.**
+
+   ```powershell
+   go run .
+   ```
+
+   In another terminal:
+
+   ```powershell
+   curl.exe -X POST http://localhost:8080/login -H "Content-Type: application/json" -d "{\"email\":\"ada@example.com\",\"password\":\"hunter2\"}"
+   curl.exe http://localhost:8080/readyz
+   curl.exe "http://127.0.0.1:6060/debug/pprof/goroutine?debug=1"
+   ```
+
+   Then press `Ctrl+C` in the server terminal and watch the graceful shutdown sequence log out.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why should `/healthz` (liveness) NOT ping PostgreSQL?"
+  options={[
+    '`pool.Ping` is only available in the `database/sql` package',
+    'If Postgres has a brief 3-second blip, failing liveness causes Kubernetes to kill and restart all your healthy Go pods simultaneously—check Postgres in `/readyz` instead',
+    'Liveness probes only support UDP connections',
+  ]}
+  answer={1}
+>
+Liveness answers "is my Go process deadlocked?" Readiness (`/readyz`) answers "can I serve traffic right now?" Checking Postgres in `/readyz` pauses traffic during a DB blip without triggering cascading pod restarts.
+</Quiz>
+
+<Quiz
+  question={'Why must Prometheus HTTP metric labels use `r.Pattern` ("/wallets/{id}") instead of `r.URL.Path` ("/wallets/9812")?'}
+  options={[
+    '`r.URL.Path` is always empty in Go `net/http`',
+    'High-cardinality user IDs in metric labels create millions of distinct time-series and exhaust Prometheus memory',
+    '`r.Pattern` automatically encrypts URL parameters',
+  ]}
+  answer={1}
+>
+Every unique label combination allocates a new time-series in Prometheus. Using bounded route patterns keeps label cardinality small and safe.
+</Quiz>
+
+<Quiz
+  question="What is the cleanest way in Go's `log/slog` to ensure a `Token` or `Password` type can never be logged in plain text?"
+  options={[
+    'Implement `LogValue() slog.Value` returning `slog.StringValue("[REDACTED]")` on that type',
+    'Remember to manually wrap every `slog.Info` call with `strings.ReplaceAll`',
+    'Use `fmt.Printf` instead of `slog`',
+  ]}
+  answer={0}
+>
+Implementing `slog.LogValuer` guarantees `slog` automatically substitutes `[REDACTED]` whenever that value—or any struct containing it—is logged.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l11-teachback" prompt="Explain in your own words: (1) why `pprof` belongs on a private localhost/admin listener rather than the public API router, and (2) the exact order of steps during graceful shutdown so neither HTTP requests nor DB transactions are dropped." revealLabel="Compare with a model answer">
+*Model answer:* (1) `pprof` exposes heap contents, goroutine stacks, and allows triggering CPU profiles (which can spike CPU); exposing it publicly leaks internals and invites DoS attacks. (2) On `SIGINT`/`SIGTERM` via `signal.NotifyContext`, mark `/readyz` unready (`503`), call `srv.Shutdown(shutdownCtx)` to stop accepting new connections and drain in-flight HTTP handlers, and only *after* `Shutdown` returns, close the PostgreSQL and Redis connection pools.
+</Think>
+
+**Next:** [Lesson 12: Docker, CI/CD, Deployment & Junior Dev Capstone](../12-docker-cicd-deployment-and-capstone/). Let's package your Go API into a ~15 MB non-root container, wire `docker-compose.yml` + GitHub Actions CI, and walk through the full capstone checklist!

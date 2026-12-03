@@ -1,0 +1,351 @@
+---
+title: '1 · How Backends Work & Go Project Setup'
+description: Understand the full browser-to-database request lifecycle from zero, master go.mod and go.sum, and organize a real production Go backend with cmd/, internal/, and a Makefile toolchain.
+sidebar:
+  label: '1 · Backend Basics & Setup'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈35 min">
+**Browser-to-Postgres lifecycle** → **Go modules & `go.mod`/`go.sum`** → **Production `cmd/` & `internal/` layout** → **`go fmt`, `go vet`, `golangci-lint` & `Makefile`**. Win: you'll scaffold a production-structured Go backend, pass `go vet`, and inspect an HTTP health endpoint live.
+</Aside>
+
+## Recall (from memory)
+
+Before writing code, test what you already know (or guess honestly—guessing activates recall!).
+
+<Think id="goback-l01-recall-1" prompt="If a React app runs in the user's browser, why can't it connect directly to your PostgreSQL database using a connection string inside React?" revealLabel="Check">
+Because any code, API key, or database password shipped to a browser can be read in DevTools by anyone on the internet. A backend server sits between the browser and PostgreSQL so credentials, permission checks, and business rules stay on a machine you control.
+</Think>
+
+<Think id="goback-l01-recall-2" prompt="What does `go mod init` create, and what happens if a directory inside your Go project is named `internal/`?" revealLabel="Check">
+`go mod init` creates `go.mod`, which defines your module's import path, Go version, and dependencies. The Go compiler forbids any external module from importing packages under `internal/`—only packages inside the same module root can use them.
+</Think>
+
+## Brick 1 · What happens when React calls an API?
+
+Imagine a user opens your React app and clicks **Create Task**. From the user's point of view, a spinner spins for 40 milliseconds and a new card appears. Under the hood, seven distinct handoffs just happened across the network and inside your backend process.
+
+<Stepper
+  caption="Step through one complete API call from a React browser to PostgreSQL and back"
+  steps={[
+    {
+      title: '1. React calls fetch() and the browser resolves DNS',
+      art: `React (Browser)                         DNS Resolver
+  fetch("https://api.app.dev/v1/tasks") ──▶ "Where is api.app.dev?"
+                                        ◀── 203.0.113.42 (IP address)`,
+      note: 'DNS turns a human domain name into the server IP address where your Go binary is listening.',
+    },
+    {
+      title: '2. TCP (+ TLS) handshake opens a socket',
+      art: `Browser (203.0.113.9:51432)             Go Server (203.0.113.42:443)
+  ── SYN ──────────────────────────────▶
+  ◀─ SYN-ACK ───────────────────────────
+  ── ACK (+ TLS encrypted tunnel) ─────▶  accept() returns net.Conn`,
+      note: 'TCP guarantees bytes arrive reliably and in order. TLS encrypts the pipe so nobody on Wi-Fi can read tokens or JSON.',
+    },
+    {
+      title: '3. HTTP request bytes arrive at Go net/http',
+      art: `POST /v1/tasks HTTP/1.1\r\nHost: api.app.dev\r\nAuthorization: Bearer eyJ...\r\nContent-Type: application/json\r\n\r\n{"title":"Ship v1"}`,
+      note: 'net/http spawns a lightweight goroutine for the request, parses headers, and passes (w, r) to your router and handler.',
+    },
+    {
+      title: '4. Go validates, runs logic, and queries PostgreSQL',
+      art: `Handler ──▶ Service ──▶ Store ──▶ PostgreSQL (TCP :5432)
+  validate    check       INSERT INTO tasks ... RETURNING id, created_at`,
+      note: 'Your Go server opens or reuses a pooled connection to PostgreSQL, persists the row safely on disk, and gets the new row back.',
+    },
+    {
+      title: '5. Go encodes JSON and sends the HTTP response',
+      art: `HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n\r\n{"id":"tsk_101","title":"Ship v1","done":false}`,
+      note: 'React receives 201 Created, calls res.json(), updates state, and renders the new task card.',
+    },
+  ]}
+/>
+
+Notice why **Go** fits this job so well: `net/http` handles concurrent connections on lightweight goroutines without needing an external application server, and the whole program compiles to one static native executable.
+
+> 📖 **Primary source:** [Go documentation: How to Write Go Code](https://go.dev/doc/code).
+
+## Brick 2 · Modules, `go.mod`, `go.sum`, and SemVer
+
+Every Go backend project starts as a **module**: a tree of Go packages rooted at a `go.mod` file.
+
+```text
+module github.com/acme/taskforge
+
+go 1.24.0
+
+require (
+	github.com/go-chi/chi/v5 v5.2.1
+)
+```
+
+Here is what each piece of Go's dependency system does:
+
+- **`go.mod`** declares your module's canonical import path, minimum Go toolchain version, and required dependencies with their **semantic versions** (`vMAJOR.MINOR.PATCH`).
+- **Semantic Versioning (`v1.2.3`)**:
+  - **PATCH (`3`)**: backwards-compatible bug fixes.
+  - **MINOR (`2`)**: new backwards-compatible features.
+  - **MAJOR (`1`)**: breaking changes. In Go, `v2` and above must include `/v2` in the import path (like `github.com/jackc/pgx/v5`) so old and new major versions never collide silently.
+- **`go.sum`** records cryptographic SHA-256 checksums of every downloaded module version. If anyone tampers with a cached or mirrored dependency zip, `go build` refuses to compile.
+- **`go get pkg@v1.2.3`** adds or updates a dependency in `go.mod` and verifies its hash in `go.sum`.
+- **`go mod tidy`** scans your `.go` imports, adds missing dependencies, and removes unused ones from `go.mod` and `go.sum`.
+
+<Aside type="note" title="Always commit both go.mod and go.sum">
+Never add `go.sum` to `.gitignore`. Your CI pipeline and teammates rely on `go.sum` to prove they are compiling the exact same third-party bytes you tested locally.
+</Aside>
+
+> 📖 **Primary source:** [Go Modules Reference](https://go.dev/ref/mod).
+
+## Brick 3 · Production Go backend folder layout
+
+Small tutorials put everything into a single `main.go`. Real backends split responsibilities into clear packages so handlers stay thin, business rules are testable without HTTP, and database queries stay isolated:
+
+```text
+taskforge/
+├── cmd/
+│   └── api/
+│       └── main.go          # Wiring only: load config, connect DB, start HTTP server
+├── internal/
+│   ├── config/
+│   │   └── config.go        # Environment variables & defaults
+│   ├── handler/
+│   │   └── health.go        # HTTP parsing, JSON encoding, status codes
+│   ├── service/
+│   │   └── task.go          # Business rules (no net/http, no SQL)
+│   └── store/
+│       └── postgres.go      # SQL queries & database transactions
+├── migrations/
+│   └── 0001_create_tasks.sql
+├── go.mod
+├── go.sum
+└── Makefile
+```
+
+Why does this layout work so well in Go?
+
+1. **`cmd/api/main.go` is small and boring.** It reads config, creates a store, passes it to a service, passes that to handlers, and listens on a port. You can add `cmd/worker/main.go` later sharing the exact same `internal/service` and `internal/store`.
+2. **`internal/` is compiler-enforced privacy.** Any package under `internal/` can **only** be imported by code inside the `taskforge` module. An outside repository cannot accidentally couple itself to your private structs or handlers.
+3. **One-way dependency arrows.** `cmd/api` → `handler` → `service` → `store`. `service` never imports `handler`, preventing circular import compile errors (which Go strictly forbids).
+
+> 📖 **Primary source:** [Organizing a Go module](https://go.dev/doc/modules/layout).
+
+## Brick 4 · Your daily Go backend toolchain (`Makefile`)
+
+Professional Go teams automate formatting, static analysis, race testing, and running the server inside a `Makefile` so every developer and CI job runs identical commands:
+
+| Tool | Command | What it catches |
+|---|---|---|
+| **`gofmt` / `go fmt`** | `go fmt ./...` | Eliminates all style debates—tabs, spacing, import sorting |
+| **`go vet`** | `go vet ./...` | Suspicious constructs: wrong `Printf` verbs, copied mutexes, unreachable code |
+| **`golangci-lint`** | `golangci-lint run` | Runs dozens of fast linters (`errcheck`, `staticcheck`, `ineffassign`, `revive`) in one pass |
+| **`go test -race`** | `go test -race ./...` | Runs your tests with Go's dynamic data-race detector enabled |
+
+```makefile
+.PHONY: run fmt vet lint test
+
+run:
+	go run ./cmd/api
+
+fmt:
+	go fmt ./...
+
+vet:
+	go vet ./...
+
+lint:
+	golangci-lint run ./...
+
+test:
+	go test -race -v ./...
+```
+
+<Aside type="note" title="On Windows PowerShell without make">
+You can install `make` via `winget install GnuWin32.Make` or run each `go fmt ./...`, `go vet ./...`, and `go run ./cmd/api` command directly—the underlying Go CLI commands are identical on Windows, macOS, and Linux.
+</Aside>
+
+## Hands-on: scaffold a production-layout Go API
+
+Let's build the starter skeleton of **TaskForge**—the real Go backend you will evolve across all 12 modules.
+
+<Steps>
+
+1. **Create the module and folder structure.**
+
+   ```powershell
+   mkdir taskforge
+   cd taskforge
+   go mod init github.com/acme/taskforge
+   mkdir cmd\api, internal\config, internal\handler, internal\service, internal\store, migrations
+   ```
+
+2. **Add `internal/config/config.go` to load runtime configuration.**
+
+   ```go
+   package config
+
+   import "os"
+
+   type Config struct {
+   	Addr string
+   	Env  string
+   }
+
+   func Load() Config {
+   	addr := os.Getenv("PORT")
+   	if addr == "" {
+   		addr = ":8080"
+   	} else if addr[0] != ':' {
+   		addr = ":" + addr
+   	}
+
+   	env := os.Getenv("APP_ENV")
+   	if env == "" {
+   		env = "development"
+   	}
+
+   	return Config{
+   		Addr: addr,
+   		Env:  env,
+   	}
+   }
+   ```
+
+3. **Add `internal/handler/health.go` with a health check endpoint.**
+
+   ```go
+   package handler
+
+   import (
+   	"encoding/json"
+   	"net/http"
+   	"time"
+   )
+
+   type HealthResponse struct {
+   	Status    string    `json:"status"`
+   	Env       string    `json:"env"`
+   	Timestamp time.Time `json:"timestamp"`
+   }
+
+   func Health(env string) http.HandlerFunc {
+   	return func(w http.ResponseWriter, r *http.Request) {
+   		w.Header().Set("Content-Type", "application/json")
+   		w.WriteHeader(http.StatusOK)
+   		_ = json.NewEncoder(w).Encode(HealthResponse{
+   			Status:    "ok",
+   			Env:       env,
+   			Timestamp: time.Now().UTC(),
+   		})
+   	}
+   }
+   ```
+
+4. **Wire everything cleanly in `cmd/api/main.go`.**
+
+   ```go
+   package main
+
+   import (
+   	"log/slog"
+   	"net/http"
+   	"os"
+   	"time"
+
+   	"github.com/acme/taskforge/internal/config"
+   	"github.com/acme/taskforge/internal/handler"
+   )
+
+   func main() {
+   	cfg := config.Load()
+
+   	mux := http.NewServeMux()
+   	mux.HandleFunc("GET /healthz", handler.Health(cfg.Env))
+
+   	srv := &http.Server{
+   		Addr:         cfg.Addr,
+   		Handler:      mux,
+   		ReadTimeout:  5 * time.Second,
+   		WriteTimeout: 10 * time.Second,
+   		IdleTimeout:  60 * time.Second,
+   	}
+
+   	slog.Info("starting server", "addr", cfg.Addr, "env", cfg.Env)
+   	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+   		slog.Error("server crashed", "err", err)
+   		os.Exit(1)
+   	}
+   }
+   ```
+
+5. **Format, vet, run, and test with `curl`.**
+
+   <Think id="goback-l01-hands-on" prompt="Before running `go vet ./...` and calling `GET /healthz`, predict: what HTTP status code and JSON fields will `curl -i http://localhost:8080/healthz` print, and why did `main.go` use `http.Server{...}` instead of bare `http.ListenAndServe`?" revealLabel="Check prediction">
+   `curl` will print `200 OK` with `Content-Type: application/json` and JSON containing `"status":"ok"`, `"env":"development"`, and an RFC 3339 `"timestamp"`. Using `&http.Server{ReadTimeout: ..., WriteTimeout: ...}` protects the server from slow-client attacks where a client opens a TCP socket and never finishes sending bytes.
+   </Think>
+
+   ```powershell
+   go fmt ./...
+   go vet ./...
+   go run ./cmd/api
+   ```
+
+   In a second terminal:
+
+   ```bash
+   curl -i http://localhost:8080/healthz
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="In the React-to-backend request lifecycle, why must you never store PostgreSQL credentials inside your React frontend code?"
+  options={[
+    'React only supports JSON, not TCP sockets or database passwords',
+    'Anything shipped to the browser is readable by any user in DevTools, exposing your database to the entire internet',
+    'PostgreSQL refuses connections from browsers automatically',
+  ]}
+  answer={1}
+>
+Frontend code runs on the user's machine. Any secret embedded in JavaScript can be inspected or extracted, which is why the backend server holds database credentials and enforces access control.
+</Quiz>
+
+<Quiz
+  question="What is the specific role of `go.sum` alongside `go.mod`?"
+  options={[
+    'It stores cryptographic checksums of downloaded dependencies so builds fail if module contents are ever altered',
+    'It lists unused files that `go build` should skip',
+    'It acts as a Makefile alternative for running `go vet`',
+  ]}
+  answer={0}
+>
+`go.mod` declares the dependency versions you want, while `go.sum` stores cryptographic hashes of every module version to verify supply-chain integrity across machines and CI.
+</Quiz>
+
+<Quiz
+  question="Why do production Go backends place `handler`, `service`, and `store` under `internal/` rather than at the repository root?"
+  options={[
+    'Packages inside `internal/` run faster because the compiler skips bounds checking',
+    'Go forbids `cmd/` from importing packages outside `internal/`',
+    'The Go compiler blocks external modules from importing packages under `internal/`, keeping internal architecture private',
+  ]}
+  answer={2}
+>
+`internal/` is a compiler-enforced boundary in Go: any module outside `github.com/acme/taskforge` gets a compile error if it tries to import `github.com/acme/taskforge/internal/store`.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l01-teachback" prompt="Explain to a frontend teammate (who has never built a backend) what happens from the moment they call `fetch('/healthz')` in React until the JSON response returns, and why we split our Go repo into `cmd/api`, `internal/handler`, `internal/service`, and `internal/store`." revealLabel="Compare with a model answer">
+*Model answer:* When React calls `fetch('/healthz')`, the browser resolves DNS to the server's IP, opens a TCP/TLS connection, and sends an HTTP request to our Go binary. `net/http` routes `GET /healthz` to our handler, which validates input, calls a service/store if database work is needed, sets `Content-Type: application/json`, and writes an HTTP status code plus JSON body back over the socket. We keep `cmd/api` for wiring only, `internal/handler` for HTTP/JSON, `internal/service` for business logic, and `internal/store` for SQL—and putting them inside `internal/` lets the Go compiler prevent outside modules from coupling to our private implementation details.
+</Think>
+
+**Next:** [Module 2: Generics, Embedding & Idiomatic Go](../02-generics-composition-and-idiomatic-go/)—write type-safe `Page[T any]` API envelopes, compose behavior without inheritance, stream data with `io.Reader`/`io.Writer`, and dodge Go's three classic runtime traps.

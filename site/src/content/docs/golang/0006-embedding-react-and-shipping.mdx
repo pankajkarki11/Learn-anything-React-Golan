@@ -314,4 +314,4 @@ If `/api/duelz` fell back to `spaHandler`, the server would return `200 OK` with
 *Model answer:* Stage 1 (`node`) runs `npm run build` to produce static React assets in `dist/`. Stage 2 (`golang`) copies `dist/` into the Go source tree and runs `CGO_ENABLED=0 GOOS=linux go build`, baking `dist/` directly into the compiled static binary via `//go:embed all:dist`. Stage 3 (`distroless/static`) copies only that single binary. At runtime, `/api/...` routes hit Go JSON handlers while static assets serve from the embedded `fs.Sub` tree and unknown UI routes fall back to `index.html`.
 </Think>
 
-**You're ready!** Head straight into **[Maths Lesson 1: Why the game needs a server](../../maths/0001-what-is-a-server/)** to build the two-player Maths Duel server and connect it to React from raw TCP sockets all the way up.
+**Next:** Continue into **[Go Backend Mastery: Zero to Pro](../backend-mastery/)** (databases, REST, auth, concurrency, testing, Redis, observability, Docker & CI — explained assuming zero prior backend experience), or jump straight into **[Maths Lesson 1: Why the game needs a server](../../maths/0001-what-is-a-server/)**.

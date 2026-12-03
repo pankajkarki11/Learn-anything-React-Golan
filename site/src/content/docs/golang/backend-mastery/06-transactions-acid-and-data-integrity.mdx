@@ -1,0 +1,506 @@
+---
+title: '6 · Transactions, ACID & Concurrency in Postgres'
+description: Prevent lost money and race conditions in PostgreSQL—ACID guarantees, isolation anomalies, Go WithTx helpers, SELECT FOR UPDATE lock ordering, optimistic locking, and idempotency keys.
+sidebar:
+  label: '6 · Transactions & ACID'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**Why two `UPDATE`s lose money & ACID** → **Isolation levels & anomalies** → **Go `WithTx` helper** → **Pessimistic (`FOR UPDATE` + lock ordering), Optimistic (`version`), & `Idempotency-Key`**. Win: you'll build a deadlock-free, crash-safe, idempotent wallet transfer endpoint.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l06-recall-1" prompt="Why does storing CHECK (balance_cents >= 0) inside PostgreSQL protect your wallet better than checking if balance >= amount only in Go?" revealLabel="Check">
+Checks in Go only inspect what your process saw a millisecond ago; concurrent requests or another service writing to the database can race past a Go `if` check. A PostgreSQL `CHECK` constraint enforces the invariant atomically at commit/update time for every writer.
+</Think>
+
+<Think id="goback-l06-recall-2" prompt="What happens in Go if you use pool.Query(...) without both defer rows.Close() and rows.Err()?" revealLabel="Check">
+Without `defer rows.Close()`, an early error return leaks the pooled connection until `MaxConns` is exhausted. Without `rows.Err()`, a mid-stream network failure silently looks like a truncated result set.
+</Think>
+
+## Brick 1 · Why two `UPDATE` queries lose money (and what ACID guarantees)
+
+Suppose Asha sends `$50.00` (`5000` cents) to Sita. Naive backend code executes two separate SQL statements on the pool:
+
+```go
+// BUGGY: two separate autocommit statements!
+_, err = pool.Exec(ctx, `UPDATE accounts SET balance_cents = balance_cents - $1 WHERE id = $2`, 5000, ashaID)
+// 💥 Imagine a server crash, timeout, or constraint error right here!
+_, err = pool.Exec(ctx, `UPDATE accounts SET balance_cents = balance_cents + $1 WHERE id = $2`, 5000, sitaID)
+```
+
+Two disasters happen without a transaction:
+
+1. **Crash or failure halfway through:** Asha's `$50` is debited and committed immediately, the server crashes before the second `Exec`, and Sita never gets the `$50`. Money vanished!
+2. **Concurrent race condition (Lost Update):** Two simultaneous transfers from Asha read `balance_cents = 10000` in Go, both pass `if balance >= 8000`, and both run `UPDATE`—or overwrite a computed balance—corrupting the ledger.
+
+```mermaid
+sequenceDiagram
+  participant ReqA as Request A (Withdraw 8000)
+  participant ReqB as Request B (Withdraw 8000)
+  participant DB as Postgres (balance = 10000)
+  ReqA->>DB: SELECT balance_cents (sees 10000)
+  ReqB->>DB: SELECT balance_cents (sees 10000)
+  Note over ReqA,ReqB: Both Go handlers think 10000 >= 8000!
+  ReqA->>DB: UPDATE SET balance_cents = 2000
+  ReqB->>DB: UPDATE SET balance_cents = 2000
+  Note over DB: Lost update! 16000 withdrawn, balance still 2000!
+```
+
+Wrapping the entire transfer in a **database transaction** (`BEGIN ... COMMIT`) gives us **ACID**:
+
+- **A — Atomicity:** All statements inside `BEGIN ... COMMIT` succeed together or roll back together. Either both Asha and Sita update, or neither does.
+- **C — Consistency:** Every constraint (`CHECK`, `FOREIGN KEY`, `UNIQUE`) holds before the transaction starts and after it commits.
+- **I — Isolation:** Concurrent transactions don't trample on each other's half-finished changes.
+- **D — Durability:** Once `COMMIT` returns `nil`, Postgres has flushed the change to its Write-Ahead Log (WAL) on disk—even a power cut one millisecond later won't undo it.
+
+## Brick 2 · Isolation levels and concurrency anomalies
+
+Why doesn't every database run all transactions one-by-one in a single line? Because throughput would collapse. Instead, SQL defines **isolation levels** that trade strictness for concurrency, defending against four classic anomalies:
+
+1. **Dirty Read:** Reading uncommitted changes from another transaction that might later `ROLLBACK`. *(PostgreSQL never allows dirty reads, even at its lowest level.)*
+2. **Non-Repeatable Read:** Reading row X twice inside one transaction and getting two different values because another transaction committed an `UPDATE` in between.
+3. **Lost Update:** Two transactions read the same value, compute a new value in application memory, and overwrite each other's work.
+4. **Write Skew:** Two transactions read an overlapping condition (e.g., "at least one doctor is on call"), then each updates a *different* row ("Dr. A goes off call", "Dr. B goes off call"), leaving zero doctors on call!
+
+In PostgreSQL:
+
+- **`READ COMMITTED`** (default): Every individual SQL statement sees a fresh snapshot of already-committed data. It stops dirty reads, but two `SELECT`s in the same transaction can see different numbers (non-repeatable read).
+- **`REPEATABLE READ`**: The entire transaction shares one frozen snapshot from its first query. If another transaction modified a row you try to update, Postgres aborts yours with SQLSTATE `40001` (`serialization_failure`) so your code can safely retry.
+- **`SERIALIZABLE`**: Tracks predicate/read-write dependencies to block even **write skew**, behaving as if transactions ran sequentially.
+
+<Stepper
+  caption="Step through READ COMMITTED vs REPEATABLE READ on two concurrent transactions"
+  steps={[
+    {
+      title: '1. Both transactions start when balance = 10000',
+      art: `Tx A: BEGIN;                    Tx B: BEGIN;
+Tx A: SELECT balance -> 10000`,
+      note: 'Both transactions are open at the same time.',
+    },
+    {
+      title: '2. Tx B updates and commits first',
+      art: `                                Tx B: UPDATE accounts SET balance = 2000;
+                                Tx B: COMMIT;  (now 2000 on disk)`,
+      note: 'Tx B finishes and commits 2000.',
+    },
+    {
+      title: '3. How READ COMMITTED vs REPEATABLE READ behave in Tx A',
+      art: `Under READ COMMITTED:
+  Tx A runs SELECT balance again -> sees 2000 (non-repeatable read!)
+
+Under REPEATABLE READ:
+  Tx A runs SELECT balance again -> still sees 10000 (frozen snapshot)
+  Tx A tries UPDATE accounts ... -> ERROR 40001: could not serialize access`,
+      note: 'In REPEATABLE READ, Postgres catches the conflict and tells Tx A to retry cleanly from scratch.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [PostgreSQL: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html).
+
+## Brick 3 · The clean `WithTx` helper in Go
+
+Writing `Begin`, `if err != nil`, `Rollback`, `Commit` inside every service method is noisy and error-prone—if you return early on a validation check and forget `tx.Rollback(ctx)`, that transaction holds locks and pins a pool connection open.
+
+Write one **`WithTx`** helper and reuse it everywhere:
+
+```go
+func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		// Safe even after Commit(): pgx returns pgx.ErrTxClosed, which we ignore.
+		_ = tx.Rollback(ctx)
+	}()
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+```
+
+Look at why this pattern is rock-solid:
+- If `fn(tx)` returns an error **or panics**, `defer` runs `tx.Rollback(ctx)` automatically before leaving `WithTx`.
+- If `fn(tx)` returns `nil`, `tx.Commit(ctx)` commits the transaction; the deferred `tx.Rollback(ctx)` afterward sees the transaction is already closed and becomes a harmless no-op.
+
+> 📖 **Primary sources:** [`pgx.Tx`](https://pkg.go.dev/github.com/jackc/pgx/v5#Tx) and [Go Doc: Executing transactions (`database/sql`)](https://go.dev/doc/database/execute-transactions).
+
+## Brick 4 · Pessimistic locking, Optimistic locking, and `Idempotency-Key`
+
+How do you pick the right concurrency control tool in Postgres?
+
+### 1. Pessimistic Locking (`SELECT ... FOR UPDATE` + lock ordering)
+When contention is high (hot wallet accounts!), lock the rows inside your transaction before computing:
+
+```sql
+SELECT id, balance_cents FROM accounts WHERE id = $1 FOR UPDATE;
+```
+
+Any other transaction trying `FOR UPDATE` on that row waits cleanly until you `COMMIT` or `ROLLBACK`.
+
+**Watch out for deadlocks!** If Request 1 transfers `Account 1 → Account 2` (locks `1`, waits for `2`) while Request 2 transfers `Account 2 → Account 1` (locks `2`, waits for `1`), both wait forever until Postgres kills one with `40P01 deadlock detected`.
+
+**The cure is simple:** always lock accounts in **deterministic ascending ID order** (`firstID := min(fromID, toID)`, `secondID := max(fromID, toID)`). When every transaction acquires locks from smallest ID to largest ID, a cycle—and therefore a deadlock—is mathematically impossible!
+
+### 2. Optimistic Locking (`version` column)
+When conflicts are rare (for example, editing a user profile or updating a duel match), avoid holding row locks across long operations. Add a `version BIGINT NOT NULL DEFAULT 1` column and verify it in the `WHERE` clause:
+
+```sql
+UPDATE accounts
+SET balance_cents = balance_cents - $1, version = version + 1
+WHERE id = $2 AND version = $3;
+```
+
+Check `tag.RowsAffected()`: if it's `0`, someone else updated the row after you read it—return `409 Conflict` or retry!
+
+### 3. DB-backed `Idempotency-Key` (`UNIQUE` constraint)
+Imagine a mobile or React client sends `POST /transfers`, your Go server commits the transfer, and the Wi-Fi drops before the HTTP `200` reaches the browser. The client retries the same request! Without idempotency, you just paid Sita twice.
+
+Require an `Idempotency-Key` header (e.g., a UUID generated per user click) and record it **inside the exact same database transaction** using a `UNIQUE` key:
+
+```sql
+CREATE TABLE idempotency_keys (
+    key             TEXT PRIMARY KEY,
+    response_status INT NOT NULL,
+    response_body   JSONB NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+Inside `WithTx`, insert the key first (`INSERT INTO idempotency_keys ... ON CONFLICT (key) DO NOTHING` or inspect `pgconn.PgError` code `23505`). If the key already exists, roll back/skip the transfer and return the saved `response_body`! Because the idempotency record and the balance updates share one ACID transaction, it is impossible to charge the user without recording the key.
+
+> 📖 **Primary source:** [PostgreSQL: Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html).
+
+## Hands-on: atomic, deadlock-free, idempotent wallet transfer
+
+<Steps>
+
+1. **Add `transfers` and `idempotency_keys` tables to your `wallet` Postgres database.**
+
+   ```powershell
+   docker exec -i pg-wallet psql -U postgres -d wallet -c "
+   ALTER TABLE accounts ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
+   CREATE TABLE IF NOT EXISTS transfers (
+     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+     from_account_id BIGINT NOT NULL REFERENCES accounts(id),
+     to_account_id BIGINT NOT NULL REFERENCES accounts(id),
+     amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   CREATE TABLE IF NOT EXISTS idempotency_keys (
+     key TEXT PRIMARY KEY,
+     response_status INT NOT NULL,
+     response_body JSONB NOT NULL,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+   );
+   "
+   ```
+
+2. **Write `main.go` with `WithTx`, deterministic lock ordering, and `Idempotency-Key`.**
+
+   ```go
+   package main
+
+   import (
+   	"context"
+   	"encoding/json"
+   	"errors"
+   	"fmt"
+   	"log/slog"
+   	"net/http"
+   	"os"
+   	"sync"
+
+   	"github.com/jackc/pgx/v5"
+   	"github.com/jackc/pgx/v5/pgxpool"
+   )
+
+   var (
+   	errInsufficientFunds = errors.New("insufficient funds")
+   	errSameAccount       = errors.New("from and to accounts must differ")
+   	errAccountNotFound   = errors.New("account not found")
+   )
+
+   type TransferReq struct {
+   	FromID      int64 `json:"from_id"`
+   	ToID        int64 `json:"to_id"`
+   	AmountCents int64 `json:"amount_cents"`
+   }
+
+   type TransferResp struct {
+   	TransferID int64 `json:"transfer_id"`
+   	FromID     int64 `json:"from_id"`
+   	ToID       int64 `json:"to_id"`
+   	Amount     int64 `json:"amount_cents"`
+   }
+
+   func WithTx(ctx context.Context, pool *pgxpool.Pool, fn func(pgx.Tx) error) error {
+   	tx, err := pool.Begin(ctx)
+   	if err != nil {
+   		return fmt.Errorf("begin tx: %w", err)
+   	}
+   	defer func() { _ = tx.Rollback(ctx) }()
+
+   	if err := fn(tx); err != nil {
+   		return err
+   	}
+   	if err := tx.Commit(ctx); err != nil {
+   		return fmt.Errorf("commit tx: %w", err)
+   	}
+   	return nil
+   }
+
+   func Transfer(ctx context.Context, pool *pgxpool.Pool, idemKey string, req TransferReq) (TransferResp, bool, error) {
+   	if req.FromID == req.ToID {
+   		return TransferResp{}, false, errSameAccount
+   	}
+   	if req.AmountCents <= 0 {
+   		return TransferResp{}, false, errors.New("amount must be positive")
+   	}
+
+   	var result TransferResp
+   	var replayed bool
+
+   	err := WithTx(ctx, pool, func(tx pgx.Tx) error {
+   		// 1. Check / claim idempotency key inside the transaction.
+   		tag, err := tx.Exec(ctx,
+   			`INSERT INTO idempotency_keys (key, response_status, response_body)
+   			 VALUES ($1, 200, '{}'::jsonb)
+   			 ON CONFLICT (key) DO NOTHING`, idemKey)
+   		if err != nil {
+   			return err
+   		}
+   		if tag.RowsAffected() == 0 {
+   			var raw []byte
+   			if err := tx.QueryRow(ctx, `SELECT response_body FROM idempotency_keys WHERE key = $1`, idemKey).Scan(&raw); err != nil {
+   				return err
+   			}
+   			replayed = true
+   			return json.Unmarshal(raw, &result)
+   		}
+
+   		// 2. Lock both accounts in ascending ID order to prevent deadlocks.
+   		firstID, secondID := req.FromID, req.ToID
+   		if firstID > secondID {
+   			firstID, secondID = secondID, firstID
+   		}
+
+   		rows, err := tx.Query(ctx,
+   			`SELECT id, balance_cents FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE`,
+   			firstID, secondID)
+   		if err != nil {
+   			return err
+   		}
+   		defer rows.Close()
+
+   		balances := make(map[int64]int64, 2)
+   		for rows.Next() {
+   			var id, bal int64
+   			if err := rows.Scan(&id, &bal); err != nil {
+   				return err
+   			}
+   			balances[id] = bal
+   		}
+   		if err := rows.Err(); err != nil {
+   			return err
+   		}
+   		fromBal, okFrom := balances[req.FromID]
+   		_, okTo := balances[req.ToID]
+   		if !okFrom || !okTo {
+   			return errAccountNotFound
+   		}
+   		if fromBal < req.AmountCents {
+   			return errInsufficientFunds
+   		}
+
+   		// 3. Move money and record immutable transfer entry.
+   		if _, err := tx.Exec(ctx,
+   			`UPDATE accounts SET balance_cents = balance_cents - $1, version = version + 1 WHERE id = $2`,
+   			req.AmountCents, req.FromID); err != nil {
+   			return err
+   		}
+   		if _, err := tx.Exec(ctx,
+   			`UPDATE accounts SET balance_cents = balance_cents + $1, version = version + 1 WHERE id = $2`,
+   			req.AmountCents, req.ToID); err != nil {
+   			return err
+   		}
+   		var transferID int64
+   		if err := tx.QueryRow(ctx,
+   			`INSERT INTO transfers (from_account_id, to_account_id, amount_cents)
+   			 VALUES ($1, $2, $3) RETURNING id`,
+   			req.FromID, req.ToID, req.AmountCents).Scan(&transferID); err != nil {
+   			return err
+   		}
+
+   		result = TransferResp{TransferID: transferID, FromID: req.FromID, ToID: req.ToID, Amount: req.AmountCents}
+   		body, _ := json.Marshal(result)
+   		_, err = tx.Exec(ctx, `UPDATE idempotency_keys SET response_body = $1 WHERE key = $2`, body, idemKey)
+   		return err
+   	})
+   	return result, replayed, err
+   }
+
+   func writeJSON(w http.ResponseWriter, status int, v any) {
+   	w.Header().Set("Content-Type", "application/json")
+   	w.WriteHeader(status)
+   	_ = json.NewEncoder(w).Encode(v)
+   }
+
+   func main() {
+   	dsn := os.Getenv("DATABASE_URL")
+   	if dsn == "" {
+   		dsn = "postgres://postgres:secret@localhost:5432/wallet?sslmode=disable"
+   	}
+   	pool, err := pgxpool.New(context.Background(), dsn)
+   	if err != nil {
+   		slog.Error("connect failed", "err", err)
+   		os.Exit(1)
+   	}
+   	defer pool.Close()
+
+   	// Quick concurrent stress test: 10 parallel transfers in opposite directions!
+   	if len(os.Args) > 1 && os.Args[1] == "stress" {
+   		var wg sync.WaitGroup
+   		for i := range 10 {
+   			wg.Add(1)
+   			go func(n int) {
+   				defer wg.Done()
+   				req := TransferReq{FromID: 1, ToID: 2, AmountCents: 100}
+   				if n%2 == 1 {
+   					req = TransferReq{FromID: 2, ToID: 1, AmountCents: 100}
+   				}
+   				_, _, err := Transfer(context.Background(), pool, fmt.Sprintf("stress-%d", n), req)
+   				if err != nil {
+   					slog.Error("transfer failed", "n", n, "err", err)
+   				}
+   			}(i)
+   		}
+   		wg.Wait()
+   		slog.Info("stress test finished with zero deadlocks")
+   		return
+   	}
+
+   	mux := http.NewServeMux()
+   	mux.HandleFunc("POST /transfers", func(w http.ResponseWriter, r *http.Request) {
+   		idemKey := r.Header.Get("Idempotency-Key")
+   		if idemKey == "" {
+   			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Idempotency-Key header required"})
+   			return
+   		}
+   		var req TransferReq
+   		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+   			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+   			return
+   		}
+   		resp, replayed, err := Transfer(r.Context(), pool, idemKey, req)
+   		if errors.Is(err, errInsufficientFunds) {
+   			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+   			return
+   		}
+   		if errors.Is(err, errAccountNotFound) {
+   			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+   			return
+   		}
+   		if err != nil {
+   			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+   			return
+   		}
+   		if replayed {
+   			w.Header().Set("X-Idempotent-Replay", "true")
+   		}
+   		writeJSON(w, http.StatusOK, resp)
+   	})
+
+   	slog.Info("listening", "addr", ":8080")
+   	_ = http.ListenAndServe(":8080", mux)
+   }
+   ```
+
+3. **Run the stress test and test idempotent replay with `curl`.**
+
+   ```powershell
+   go run . stress
+   go run .
+   ```
+
+   Send the exact same `Idempotency-Key` twice:
+
+   ```bash
+   curl -i -X POST http://localhost:8080/transfers \
+     -H "Content-Type: application/json" \
+     -H "Idempotency-Key: req-uuid-001" \
+     -d '{"from_id":1,"to_id":2,"amount_cents":500}'
+
+   curl -i -X POST http://localhost:8080/transfers \
+     -H "Content-Type: application/json" \
+     -H "Idempotency-Key: req-uuid-001" \
+     -d '{"from_id":1,"to_id":2,"amount_cents":500}'
+   ```
+
+   Notice the second response returns the same `transfer_id` with `X-Idempotent-Replay: true`—and Asha was only charged once!
+
+</Steps>
+
+<Think id="goback-l06-hands-on" prompt="During go run . stress, 5 goroutines transfer from Account 1 to 2 while 5 transfer from Account 2 to 1 at the exact same moment. Why doesn't Postgres throw a deadlock error?" revealLabel="Predict">
+Because `ORDER BY id FOR UPDATE` (plus swapping `firstID, secondID`) guarantees every goroutine locks Account 1 *before* Account 2. No goroutine can ever hold Account 2 while waiting for Account 1, so a lock cycle cannot form.
+</Think>
+
+## Check yourself
+
+<Quiz
+  question="In WithTx, why do we put defer func() { _ = tx.Rollback(ctx) }() BEFORE calling fn(tx) and tx.Commit(ctx)?"
+  options={[
+    'Because Commit() automatically deletes the database rows if Rollback() is not deferred',
+    'So any early error return or panic inside fn automatically rolls back the transaction, while a successful Commit() causes the deferred Rollback() to be a harmless no-op',
+    'Because PostgreSQL requires Rollback() to run after every Commit()',
+  ]}
+  answer={1}
+>
+`defer` guarantees cleanup on every exit path. If `fn` fails or panics, `Rollback` undoes partial writes and frees locks; if `Commit` succeeds, `Rollback` returns `pgx.ErrTxClosed` and changes nothing.
+</Quiz>
+
+<Quiz
+  question="How do you eliminate deadlocks when two concurrent transactions lock the same pair of accounts with SELECT ... FOR UPDATE?"
+  options={[
+    'Switch the database isolation level to READ UNCOMMITTED',
+    'Acquire row locks in a consistent deterministic order, such as ascending account ID',
+    'Remove the foreign key constraints from the transfers table',
+  ]}
+  answer={1}
+>
+Deadlocks happen when Tx A locks `1 -> 2` while Tx B locks `2 -> 1`. Locking in ascending ID order (`1` then `2` for both) makes circular waits impossible.
+</Quiz>
+
+<Quiz
+  question="Why should the Idempotency-Key insert happen inside the SAME database transaction as the wallet transfer?"
+  options={[
+    'Because HTTP headers can only be read inside a pgx.Tx',
+    'So the idempotency record and the balance updates commit or roll back atomically—preventing double charges on client retries',
+    'Because PostgreSQL rejects UNIQUE constraints outside transactions',
+  ]}
+  answer={1}
+>
+If you saved the idempotency key in a separate call after committing the transfer and crashed in between, a client retry would charge the user a second time. Sharing one transaction guarantees atomicity.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l06-teachback" prompt="Compare pessimistic locking (SELECT ... FOR UPDATE), optimistic locking (WHERE version = $2), and DB-backed Idempotency-Key—when would you choose each one in a Go + PostgreSQL backend?" revealLabel="Compare with a model answer">
+*Model answer:* I use **pessimistic locking (`SELECT ... FOR UPDATE`)** with ascending ID lock ordering for high-contention operations like wallet transfers, so competing writers queue cleanly without failing and deadlocks are impossible. I use **optimistic locking (`WHERE id = $1 AND version = $2`)** for low-contention updates (like profile or settings edits) where holding a row lock is unnecessary and a `409 Conflict` on rare collision is fine. And I combine them with a **DB-backed `Idempotency-Key` (`UNIQUE`)** inside the same `WithTx` transaction on money-moving endpoints so network retries from React or mobile clients never execute the same payment twice.
+</Think>
+
+**Next:** [Lesson 7: Authentication, Passwords, JWT & RBAC](../07-authentication-passwords-jwt-and-rbac/). Right now anyone can pass any `from_id` to `POST /transfers`—let's lock down identity, tokens, roles, and row ownership.

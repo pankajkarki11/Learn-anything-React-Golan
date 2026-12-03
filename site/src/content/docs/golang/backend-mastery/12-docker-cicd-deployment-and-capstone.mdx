@@ -1,0 +1,375 @@
+---
+title: '12 · Docker, CI/CD, Deployment & Junior Dev Capstone'
+description: Package a Go backend into a ~15 MB non-root multi-stage Docker image, wire Postgres, Redis, and migrations in docker-compose.yml, automate go test -race, go vet, golangci-lint, and Docker builds in GitHub Actions, and complete the Junior Go Backend Developer Capstone & interview checklist.
+sidebar:
+  label: '12 · Docker, CI/CD & Capstone'
+  order: 12
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**multi-stage `Dockerfile` (~15 MB non-root)** → **`docker-compose.yml` with healthchecks & migrations** → **GitHub Actions CI (`.github/workflows/ci.yml`)** → **Capstone & Go Interview Checklist**. Win: you'll containerize a Go service from ~850 MB down to ~15 MB, orchestrate Postgres + Redis + migrations in one command, and graduate with a portfolio-ready full-stack project plan.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l12-recall-1" prompt={'Why must a Go container fail /readyz while PostgreSQL is unreachable, instead of failing /healthz?'} revealLabel="Check">
+`/healthz` checks whether the Go process itself is alive; failing `/healthz` during a temporary Postgres blip causes the orchestrator to kill and restart healthy containers. `/readyz` pauses incoming traffic until `pool.Ping(ctx)` succeeds again.
+</Think>
+
+<Think id="goback-l12-recall-2" prompt={'What happens when Docker or Kubernetes sends SIGTERM to stop your Go container during a deployment?'} revealLabel="Check">
+`signal.NotifyContext` cancels the root context, `/readyz` flips to `503`, `srv.Shutdown(shutdownCtx)` stops accepting new connections and lets active HTTP handlers finish, and then database/Redis pools close cleanly before the binary exits `0`.
+</Think>
+
+## Brick 1 · Containerizing Go: multi-stage `Dockerfile` (~15 MB)
+
+If you write a naive `Dockerfile` starting from `FROM golang:1.24` and run `CMD ["go", "run", "./cmd/api"]`, your image is **~850 MB** and ships the Go compiler, source code, git, and a Linux shell into production—slowing deploys and giving attackers tools if they ever compromise a process.
+
+Go compiles to a single **static native binary**, so we split the build into two stages:
+
+<Stepper
+  caption="Single-stage (~850 MB) vs Multi-stage Distroless (~15 MB)"
+  steps={[
+    {
+      title: '1. Stage 1 (builder): download modules first for Docker layer caching',
+      art: `FROM golang:1.24-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download`,
+      note: 'Docker caches RUN go mod download as long as go.mod and go.sum do not change—saving 30–60s on every code rebuild!',
+    },
+    {
+      title: '2. Compile a stripped, static Linux binary',
+      art: `COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/api ./cmd/api`,
+      note: 'CGO_ENABLED=0 removes libc dependencies; -ldflags="-s -w" strips debug symbol tables, shrinking the binary by ~25–30%.',
+    },
+    {
+      title: '3. Stage 2 (runtime): copy ONLY the binary onto distroless non-root',
+      art: `FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /out/api /api
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["/api"]`,
+      note: 'Final image: ~15 MB total! No shell (/bin/sh), no Go compiler, no package manager, and running as non-root user.',
+    },
+  ]}
+/>
+
+Don't forget a `.dockerignore` file next to your `Dockerfile` so `COPY . .` never copies `.git/`, `node_modules/`, or local `.env` secrets into the build context:
+
+```text
+.git
+.env
+node_modules
+bin/
+testdata/
+```
+
+<Aside type="note" title="Distroless vs Alpine runtime">
+`gcr.io/distroless/static-debian12:nonroot` already includes root CA certificates (needed for outbound HTTPS calls!) and a non-root user, with zero shell. If you ever need `curl` or `sh` for debugging inside a staging container, use `alpine:3.21`, install `ca-certificates`, and add `RUN adduser -D appuser` + `USER appuser`.
+</Aside>
+
+> 📖 **Primary source:** [Docker Docs: Build your Go image](https://docs.docker.com/guides/golang/build-images/).
+
+## Brick 2 · `docker-compose.yml` (API + Postgres + Redis + Migrations)
+
+Manually starting Postgres, creating databases, remembering Redis ports, and running migrations every morning wastes time. Put the entire stack in `docker-compose.yml` so one command—`docker compose up --build`—starts everything in the right order:
+
+```yaml
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: wallet
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d wallet"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    image: migrate/migrate:v4.18.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      - "-path=/migrations"
+      - "-database=postgres://app:secret@postgres:5432/wallet?sslmode=disable"
+      - "up"
+
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgres://app:secret@postgres:5432/wallet?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:
+```
+
+Notice how `depends_on` uses **`condition: service_healthy`** for Postgres/Redis and **`condition: service_completed_successfully`** for `migrate`. Your Go `api` container only starts *after* Postgres is accepting connections and all SQL schema migrations have finished!
+
+> 📖 **Primary source:** [Docker Compose Reference](https://docs.docker.com/compose/compose-file/).
+
+## Brick 3 · GitHub Actions CI (`.github/workflows/ci.yml`)
+
+Every push and pull request should automatically verify formatting, static checks, race-free tests, linting, and that your Docker image builds cleanly:
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race -cover ./...
+
+      - name: Lint with golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test-and-lint
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production Docker image
+        run: docker build -t wallet-api:ci .
+```
+
+Look at why this pipeline catches real bugs before merge:
+- `go vet ./...` catches `fmt.Printf` format mismatches, copied `sync.Mutex` values, and unreachable code.
+- `go test -race -cover ./...` verifies every unit and `httptest` test passes under the data-race detector.
+- `golangci-lint` catches unchecked errors (`errcheck`), unused variables, and subtle context/nil bugs.
+- `needs: test-and-lint` builds the multi-stage `Dockerfile` only after tests pass—verifying your production container compiles cleanly.
+
+> 📖 **Primary source:** [GitHub Actions: Building and testing Go](https://docs.github.com/en/actions/use-cases-and-examples/building-and-testing/building-and-testing-go).
+
+## Brick 4 · Junior Go Backend Developer Capstone & Interview Readiness
+
+You now have every building block of a production Go + React engineer. To stand out in junior/mid backend interviews, build and ship **one complete, deployed full-stack capstone**—a **Digital Wallet & Task/Escrow API with a React 19 UI**:
+
+### Capstone Portfolio Checklist
+
+| Area | Must-Have Implementation |
+|---|---|
+| **Architecture** | `cmd/api/main.go` + `internal/` (`domain`, `store/postgres`, `cache/redis`, `httpapi`); consumer-defined interfaces |
+| **Database & ACID** | PostgreSQL with versioned migrations (`golang-migrate` or `goose`), `pgxpool`, `SELECT ... FOR UPDATE` wallet transfers + idempotency keys |
+| **Auth & Security** | Password hashing (`bcrypt`/`argon2id`), JWT access + refresh rotation, RBAC middleware, rate limiting, `http.MaxBytesReader` + magic-byte validation |
+| **Caching & Clients** | Redis `go-redis` cache-aside with TTL jitter (for non-ledger profiles/catalog) + shared `*http.Client` with timeouts & bounded retries |
+| **Observability & Ops** | JSON `log/slog` with `request_id` & `slog.LogValuer` redaction, `/healthz` + `/readyz`, Prometheus RED metrics, `signal.NotifyContext` graceful shutdown |
+| **Testing** | Table-driven unit tests, `httptest.NewRecorder`/`NewServer`, `testcontainers-go` Postgres integration tests, `-race` + a `Benchmark*` or `Fuzz*` test |
+| **Shipping** | React 19 + Vite frontend, multi-stage non-root `Dockerfile` (~15 MB), `docker-compose.yml`, green GitHub Actions CI badge, clear `README.md` with architecture diagram |
+
+### Top Go Backend Interview Topics (Quick Review)
+
+1. **Implicit interfaces & the `nil` interface trap:** an interface holds `(type, value)`; returning a typed `nil` pointer (`var err *MyErr = nil`) inside an `error` interface makes `err != nil` evaluate to `true`!
+2. **Slices vs arrays & backing arrays:** appending past `cap` allocates a new array; slicing shares the underlying backing array unless you copy or use full-slice expression `s[a:b:b]`.
+3. **Goroutines, channels, `select` & leaks:** always ensure every spawned goroutine can exit via `ctx.Done()` or a closed channel—never block forever on an unbuffered send with no receiver.
+4. **`sync.Mutex` / `sync.RWMutex` vs channels:** use mutexes to guard shared state (`map` / structs); use channels to transfer ownership or signal events/cancellation.
+5. **SQL concurrency:** `SELECT ... FOR UPDATE` (pessimistic lock) vs `WHERE version = $1` (optimistic locking), and why monetary balances stay in Postgres ACID transactions—never in Redis alone.
+6. **HTTP production safety:** always set `http.Server` timeouts (`ReadHeaderTimeout`), always set outbound `*http.Client{Timeout: ...}`, always propagate `r.Context()`, and drain requests with `srv.Shutdown`.
+
+## Hands-on: build & verify your multi-stage Go container
+
+<Steps>
+
+1. **Create a minimal API project (`cmd/api/main.go`) if you want a fresh build target.**
+
+   ```powershell
+   mkdir lesson12-docker
+   cd lesson12-docker
+   go mod init example.com/lesson12
+   mkdir cmd\api
+   ```
+
+   Create `cmd/api/main.go`:
+
+   ```go
+   package main
+
+   import (
+   	"context"
+   	"errors"
+   	"log/slog"
+   	"net/http"
+   	"os"
+   	"os/signal"
+   	"syscall"
+   	"time"
+   )
+
+   func main() {
+   	port := os.Getenv("PORT")
+   	if port == "" {
+   		port = "8080"
+   	}
+   	mux := http.NewServeMux()
+   	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+   		_, _ = w.Write([]byte("ok\n"))
+   	})
+
+   	srv := &http.Server{
+   		Addr:              ":" + port,
+   		Handler:           mux,
+   		ReadHeaderTimeout: 5 * time.Second,
+   	}
+
+   	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+   	defer stop()
+
+   	go func() {
+   		slog.Info("listening", "addr", srv.Addr)
+   		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+   			slog.Error("server error", "err", err)
+   			os.Exit(1)
+   		}
+   	}()
+
+   	<-ctx.Done()
+   	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+   	defer cancel()
+   	_ = srv.Shutdown(shutdownCtx)
+   }
+   ```
+
+2. **Add `.dockerignore` and `Dockerfile`.**
+
+   ```dockerfile
+   # syntax=docker/dockerfile:1
+   FROM golang:1.24-alpine AS builder
+   WORKDIR /src
+
+   COPY go.mod ./
+   # If you have external dependencies, also copy go.sum and run:
+   # COPY go.mod go.sum ./
+   # RUN go mod download
+
+   COPY . .
+   RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/api ./cmd/api
+
+   FROM gcr.io/distroless/static-debian12:nonroot
+   COPY --from=builder /out/api /api
+   EXPOSE 8080
+   USER nonroot:nonroot
+   ENTRYPOINT ["/api"]
+   ```
+
+3. **Before running `docker build`, predict what happens when you inspect the image!**
+
+   <Think id="goback-l12-hands-on" prompt={'Roughly how big will wallet-api:local be, and what happens if someone runs docker exec -it ... sh inside the running container?'} revealLabel="Check">
+   The built image will be roughly **7–15 MB** (only the static Go binary + distroless base CA certs). Running `docker exec ... sh` fails with an executable-not-found error because `distroless` deliberately contains no shell (`/bin/sh`) or OS utilities—dramatically shrinking your attack surface!
+   </Think>
+
+4. **Build and test the container locally (requires Docker Desktop / Engine running).**
+
+   ```powershell
+   docker build -t wallet-api:local .
+   docker images wallet-api:local
+   docker run --rm -p 8080:8080 wallet-api:local
+   ```
+
+   In another terminal:
+
+   ```powershell
+   curl.exe http://localhost:8080/healthz
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why does a Go `Dockerfile` copy `go.mod` and `go.sum` and run `go mod download` BEFORE `COPY . .`?"
+  options={[
+    'Docker requires `go.mod` to be in the root layer only',
+    'So Docker caches the downloaded dependency layer and skips re-downloading modules whenever only `.go` source files change',
+    '`go build` cannot find `go.mod` otherwise',
+  ]}
+  answer={1}
+>
+Docker invalidates all subsequent layers once a `COPY` input changes. Copying `go.mod`/`go.sum` first keeps the expensive `go mod download` layer cached across normal code edits.
+</Quiz>
+
+<Quiz
+  question={'What do `CGO_ENABLED=0` and `-ldflags="-s -w"` achieve during `go build`?'}
+  options={[
+    'They compile a standalone static binary with zero C-library dependencies and stripped debug symbols, allowing it to run in a ~15 MB distroless container',
+    'They enable the race detector inside production containers',
+    'They automatically generate a `docker-compose.yml` file',
+  ]}
+  answer={0}
+>
+`CGO_ENABLED=0` produces a pure static binary that needs no glibc/musl at runtime, and `-s -w` strips DWARF/symbol tables to trim binary size.
+</Quiz>
+
+<Quiz
+  question="In `docker-compose.yml`, why should the `api` service depend on `postgres` with `condition: service_healthy` rather than plain `depends_on: [postgres]`?"
+  options={[
+    'Plain `depends_on` only waits for the container to start, not for PostgreSQL to finish initializing and accept TCP connections',
+    '`service_healthy` automatically creates database tables without migrations',
+    'Docker refuses to bind port 8080 otherwise',
+  ]}
+  answer={0}
+>
+A newly created Postgres container takes 1–3 seconds to initialize before port 5432 is ready. Using `healthcheck` (`pg_isready`) + `condition: service_healthy` prevents the Go API and migration runner from crashing on startup.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l12-teachback" prompt="Summarize your architecture pitch as if an interviewer asked: 'Walk me through how you structure, test, observe, and deploy a production Go + React backend.'" revealLabel="Compare with a model answer">
+*Model answer:* I organize the Go module with `cmd/api` wiring `internal/` packages (`domain`, Postgres `store` via `pgxpool` and `SELECT ... FOR UPDATE`, Redis `go-redis` cache-aside with TTL jitter for non-ledger reads), bound outbound `*http.Client` calls with timeouts and idempotent retries, validate uploads with `http.MaxBytesReader` and magic bytes, verify behavior using table-driven tests, `httptest`, `testcontainers-go`, `-race`, and fuzzing, expose JSON `log/slog` (redacting secrets via `slog.LogValuer`), `/healthz`/`/readyz`, RED metrics, private `pprof`, and `signal.NotifyContext` graceful shutdown, and ship via a ~15 MB non-root distroless multi-stage `Dockerfile` gated by `go vet`, `go test -race`, and `golangci-lint` in GitHub Actions.
+</Think>
+
+**Congratulations!** You've completed the Go Backend Mastery track. Go build your flagship capstone, push it with a green GitHub Actions CI run, and review the [React curriculum](../../../react/) to connect the full-stack UI!

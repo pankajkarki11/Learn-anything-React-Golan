@@ -53,6 +53,7 @@ Go is the language that powers both the **Maths Duel** backend and the **digital
 | **4 · `net/http` JSON API** | `http.Handler`, Go 1.22+ `ServeMux`, `encoding/json`, middleware | an HTTP API tested live with `curl` |
 | **5 · Concurrency** | goroutines, data races, `sync.RWMutex`, channels, `context`, graceful shutdown | a race caught and fixed with `go test -race` |
 | **6 · Embedding React & shipping** | `//go:embed all:dist`, SPA fallback, cross-compiling, multi-stage Docker | a single binary serving both React and `/api/` |
+| **Go Backend Mastery (12 modules)** | REST design, middleware, `context`, PostgreSQL (`pgx`, `sqlc`, migrations), ACID, JWT/RBAC, worker pools, Redis, `httptest`/Testcontainers/fuzzing, `slog`/`pprof`, Docker & CI | full **Junior Go Backend Developer** readiness from zero |
 
 ## Lessons
 
@@ -64,5 +65,18 @@ Every concept, what it rests on, and when it's taught: **[the knowledge map](./m
 4. [Building an HTTP JSON API with `net/http`](./0004-http-server-and-json-api/)
 5. [Concurrency: goroutines, channels and mutexes](./0005-concurrency-goroutines-channels-mutex/)
 6. [Embedding React in Go and building binaries](./0006-embedding-react-and-shipping/)
+7. **[Go Backend Mastery: Zero to Pro (12-module track)](./backend-mastery/)** — everything you need to go from zero backend knowledge to a job-ready Junior Go Backend Developer:
+   - [1 · How Backends Work & Go Project Setup](./backend-mastery/01-how-the-backend-works-and-project-setup/)
+   - [2 · Generics, Embedding & Idiomatic Go](./backend-mastery/02-generics-composition-and-idiomatic-go/)
+   - [3 · REST API Design, Routing & Validation](./backend-mastery/03-rest-api-design-routing-and-validation/)
+   - [4 · Middleware, Context & Error Architecture](./backend-mastery/04-middleware-context-and-error-architecture/)
+   - [5 · SQL & PostgreSQL (`database/sql`, `pgx` & `sqlc`)](./backend-mastery/05-sql-and-postgresql-from-zero/)
+   - [6 · Transactions, ACID & Concurrency in Postgres](./backend-mastery/06-transactions-acid-and-data-integrity/)
+   - [7 · Authentication, Passwords, JWT & RBAC](./backend-mastery/07-authentication-passwords-jwt-and-rbac/)
+   - [8 · Production Concurrency: Workers, `errgroup` & Rate Limits](./backend-mastery/08-concurrency-patterns-and-background-workers/)
+   - [9 · Caching (Redis), File Uploads & External APIs](./backend-mastery/09-caching-redis-files-and-external-apis/)
+   - [10 · Testing, `httptest`, Benchmarks, Fuzzing & Testcontainers](./backend-mastery/10-testing-mocking-benchmarks-and-fuzzing/)
+   - [11 · Logging (`slog`), Metrics, `pprof` & Graceful Shutdown](./backend-mastery/11-logging-metrics-profiling-and-production-ops/)
+   - [12 · Docker, CI/CD, Deployment & Junior Dev Capstone](./backend-mastery/12-docker-cicd-deployment-and-capstone/)
 
-**After Lesson 6:** jump straight into **[Maths Lesson 1: Why the game needs a server](../../maths/0001-what-is-a-server/)**.
+**Ready to practice or go deeper?** Continue into **[Go Backend Mastery (Zero to Pro)](./backend-mastery/)** or build the live duel game in **[Maths Lesson 1: Why the game needs a server](../../maths/0001-what-is-a-server/)**.

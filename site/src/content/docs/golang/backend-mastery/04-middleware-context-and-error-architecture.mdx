@@ -1,0 +1,396 @@
+---
+title: '4 · Middleware, Context & Error Architecture'
+description: Build a production Go HTTP middleware onion (Request ID, panic recovery, structured logging, CORS, auth), master context.Context cancellation and values, and centralize error handling with sentinel errors, fmt.Errorf %w, and errors.Is/errors.As.
+sidebar:
+  label: '4 · Middleware, Context & Errors'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**Onion middleware chain** → **`context.Context` timeouts & values** → **Sentinel, custom & wrapped errors (`%w`)** → **Central `writeError(w, r, err)` mapper**. Win: you'll wrap TaskForge in a production middleware stack, verify panic recovery and CORS headers live, and map domain errors cleanly to HTTP Problem Details.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l04-recall-1" prompt="What HTTP `Content-Type` header and status code do we send when returning an RFC 9457 validation failure?" revealLabel="Check">
+`Content-Type: application/problem+json` and `422 Unprocessable Content` (or `400 Bad Request` for malformed JSON syntax), with `type`, `title`, `status`, `detail`, and an optional `errors` map of field messages.
+</Think>
+
+<Think id="goback-l04-recall-2" prompt="Name two protections our `DecodeJSON` helper added on top of `json.NewDecoder(r.Body).Decode(&dst)`." revealLabel="Check">
+1) `http.MaxBytesReader` to prevent oversized body memory/CPU DoS, 2) `dec.DisallowUnknownFields()` to catch misspelled or unexpected JSON keys, and 3) a second `dec.Decode` check expecting `io.EOF` to reject trailing garbage after the first JSON object.
+</Think>
+
+## Brick 1 · The Middleware Onion (Request ID → Recover → Log → CORS → Auth)
+
+In a real backend, you don't copy-paste panic recovery, request logging, CORS headers, or JWT verification into 40 different handlers. You wrap your router in **middleware**—layers of `func(http.Handler) http.Handler` nested like an onion.
+
+```mermaid
+flowchart LR
+    REQ["Incoming HTTP Request"] --> RID["1. Request ID<br/>X-Request-ID"]
+    RID --> REC["2. Panic Recovery<br/>defer recover() → 500"]
+    REC --> LOG["3. Structured Logger<br/>slog + status + latency"]
+    LOG --> CORS["4. CORS<br/>React origin & preflight"]
+    CORS --> AUTH["5. Auth<br/>Verify token / attach user"]
+    AUTH --> H["Your Handler"]
+    H --> AUTH --> CORS --> LOG --> REC --> RID --> RES["HTTP Response"]
+```
+
+Notice why **order matters**:
+
+1. **Request ID outermost**: Generates or forwards `X-Request-ID`, so *every* layer inside it (recovery, logger, handler, store) can attach the same correlation ID to logs and errors.
+2. **Panic Recovery right inside Request ID**: If a handler or third-party library panics on a nil pointer, `defer recover()` catches it, logs the stack trace + Request ID, and returns a clean `500` Problem Detail instead of crashing the entire Go server process!
+3. **Structured Request Logging**: Wraps `http.ResponseWriter` to capture the written HTTP status code and logs method, path, status, latency, and `request_id` after `next.ServeHTTP` returns.
+4. **CORS (Cross-Origin Resource Sharing)**: When your React dev server runs on `http://localhost:5173` and your Go API runs on `http://localhost:8080`, browsers block cross-origin calls unless Go replies with `Access-Control-Allow-Origin` and handles `OPTIONS` preflight requests with `204 No Content`.
+5. **Auth innermost** (before business handlers): Reads `Authorization: Bearer ...`, attaches the authenticated user to `r.Context()`, or aborts early with `401`.
+
+> 📖 **Primary source:** [Go standard library: `net/http`](https://pkg.go.dev/net/http).
+
+## Brick 2 · `context.Context`: Cancellation, timeouts & values
+
+Every incoming `*http.Request` carries a **`context.Context`** (`r.Context()`). Think of `ctx` as a **cancellation wire and deadline clock** threaded through every layer of a request:
+
+```text
+React closes tab / 3s timeout expires
+       │
+       ▼
+  r.Context() cancels (ctx.Done() closes)
+       │
+       ├──▶ Service checks ctx.Err()
+       ├──▶ Postgres driver aborts the slow SQL query immediately!
+       └──▶ External HTTP client cancels in-flight TCP request!
+```
+
+Three non-negotiable rules for `context.Context`:
+
+1. **Always pass `ctx` as the first parameter**: `func (s *Service) CreateTask(ctx context.Context, ...)`—and **never store `context.Context` inside a struct** (like `type Service struct { ctx context.Context }`), because contexts belong to *one* request, not a long-lived service.
+2. **Always `defer cancel()` after `context.WithTimeout`**:
+   ```go
+   ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+   defer cancel() // releases internal timer even if query finishes in 10ms
+   ```
+3. **Use unexported struct keys for `context.WithValue`**:
+   Never pass plain strings like `context.WithValue(ctx, "requestID", id)`—two packages could collide on `"requestID"`. Define a zero-byte unexported type:
+   ```go
+   type ctxKeyRequestID struct{}
+
+   func WithRequestID(ctx context.Context, id string) context.Context {
+   	return context.WithValue(ctx, ctxKeyRequestID{}, id)
+   }
+
+   func RequestIDFrom(ctx context.Context) string {
+   	id, _ := ctx.Value(ctxKeyRequestID{}).(string)
+   	return id
+   }
+   ```
+
+> 📖 **Primary source:** [Go standard library: `context`](https://pkg.go.dev/context).
+
+## Brick 3 · Sentinel errors, custom structs & `%w` wrapping
+
+In clean architecture, `internal/service` and `internal/store` must **never** return HTTP status codes—they don't even know HTTP exists! Instead, domain packages define **sentinel errors** and **custom error structs**, wrap underlying failures with `fmt.Errorf("...: %w", err)`, and let one HTTP mapper translate them.
+
+```go
+package apperr
+
+import (
+	"errors"
+	"fmt"
+)
+
+var (
+	ErrNotFound     = errors.New("resource not found")
+	ErrConflict     = errors.New("resource conflict")
+	ErrUnauthorized = errors.New("unauthorized")
+	ErrForbidden    = errors.New("forbidden")
+)
+
+type ValidationError struct {
+	Fields map[string]string
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("validation failed on %d field(s)", len(e.Fields))
+}
+```
+
+When `store` fails to find a row, it returns `fmt.Errorf("fetch task %s: %w", id, apperr.ErrNotFound)`. The `%w` verb wraps `ErrNotFound` inside a contextual message while keeping the original error inspectable through any number of layers!
+
+- **`errors.Is(err, apperr.ErrNotFound)`**: Unwraps the error chain and checks equality against a sentinel error value.
+- **`errors.As(err, &valErr)`**: Unwraps the chain and extracts a matching custom error struct so you can read `valErr.Fields`.
+
+<Aside type="caution" title="Never use == err or type assertions on wrapped errors">
+`err == apperr.ErrNotFound` breaks the moment any layer wraps it with `fmt.Errorf("...: %w", err)`. Always use `errors.Is` and `errors.As`.
+</Aside>
+
+> 📖 **Primary source:** [Go Blog: Working with Errors in Go 1.13](https://go.dev/blog/go1.13-errors).
+
+## Brick 4 · Central `writeError(w, r, err)` HTTP mapper
+
+Instead of repeating `if errors.Is(err, ...)` in every handler, put one `WriteError(w, r, err)` helper in `internal/handler`:
+
+```go
+func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	var valErr *apperr.ValidationError
+	switch {
+	case errors.As(err, &valErr):
+		WriteProblem(w, r, ProblemDetail{
+			Type:   "https://api.taskforge.dev/problems/validation-error",
+			Title:  "Validation Failed",
+			Status: http.StatusUnprocessableEntity,
+			Detail: valErr.Error(),
+			Errors: valErr.Fields,
+		})
+	case errors.Is(err, apperr.ErrNotFound):
+		WriteProblem(w, r, ProblemDetail{
+			Title:  "Not Found",
+			Status: http.StatusNotFound,
+			Detail: err.Error(),
+		})
+	case errors.Is(err, apperr.ErrConflict):
+		WriteProblem(w, r, ProblemDetail{
+			Title:  "Conflict",
+			Status: http.StatusConflict,
+			Detail: err.Error(),
+		})
+	default:
+		slog.Error("unhandled server error",
+			"request_id", middleware.RequestIDFrom(r.Context()),
+			"err", err,
+		)
+		WriteProblem(w, r, ProblemDetail{
+			Title:  "Internal Server Error",
+			Status: http.StatusInternalServerError,
+			Detail: "An unexpected error occurred.",
+		})
+	}
+}
+```
+
+Notice the security boundary in `default`: we log the full internal error (`err`) along with `request_id` on the server, and send only a safe generic message to the client so SQL queries or file paths never leak!
+
+## Hands-on: build the onion middleware & central error mapper
+
+Let's add `internal/apperr`, `internal/middleware`, and wire the full onion chain into `cmd/api/main.go`.
+
+<Steps>
+
+1. **Create `internal/apperr/errors.go`.**
+
+   ```powershell
+   mkdir internal\apperr, internal\middleware
+   ```
+
+   ```go
+   package apperr
+
+   import (
+   	"errors"
+   	"fmt"
+   )
+
+   var (
+   	ErrNotFound = errors.New("resource not found")
+   	ErrConflict = errors.New("resource conflict")
+   )
+
+   type ValidationError struct {
+   	Fields map[string]string
+   }
+
+   func (e *ValidationError) Error() string {
+   	return fmt.Sprintf("validation failed on %d field(s)", len(e.Fields))
+   }
+   ```
+
+2. **Create `internal/middleware/chain.go` with Request ID, Panic Recovery, Logging, and CORS.**
+
+   ```go
+   package middleware
+
+   import (
+   	"context"
+   	"crypto/rand"
+   	"encoding/hex"
+   	"log/slog"
+   	"net/http"
+   	"runtime/debug"
+   	"time"
+   )
+
+   type ctxKeyRequestID struct{}
+
+   func RequestIDFrom(ctx context.Context) string {
+   	id, _ := ctx.Value(ctxKeyRequestID{}).(string)
+   	return id
+   }
+
+   func newID() string {
+   	var b [8]byte
+   	_, _ = rand.Read(b[:])
+   	return hex.EncodeToString(b[:])
+   }
+
+   func RequestID(next http.Handler) http.Handler {
+   	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		id := r.Header.Get("X-Request-ID")
+   		if id == "" {
+   			id = newID()
+   		}
+   		w.Header().Set("X-Request-ID", id)
+   		ctx := context.WithValue(r.Context(), ctxKeyRequestID{}, id)
+   		next.ServeHTTP(w, r.WithContext(ctx))
+   	})
+   }
+
+   func Recover(next http.Handler) http.Handler {
+   	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		defer func() {
+   			if rec := recover(); rec != nil {
+   				slog.Error("panic recovered",
+   					"request_id", RequestIDFrom(r.Context()),
+   					"panic", rec,
+   					"stack", string(debug.Stack()),
+   				)
+   				w.Header().Set("Content-Type", "application/problem+json")
+   				w.WriteHeader(http.StatusInternalServerError)
+   				_, _ = w.Write([]byte(`{"title":"Internal Server Error","status":500,"detail":"unexpected server failure"}`))
+   			}
+   		}()
+   		next.ServeHTTP(w, r)
+   	})
+   }
+
+   type statusRecorder struct {
+   	http.ResponseWriter
+   	status int
+   }
+
+   func (sr *statusRecorder) WriteHeader(code int) {
+   	sr.status = code
+   	sr.ResponseWriter.WriteHeader(code)
+   }
+
+   func Logger(next http.Handler) http.Handler {
+   	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   		start := time.Now()
+   		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+   		next.ServeHTTP(rec, r)
+   		slog.Info("http request",
+   			"request_id", RequestIDFrom(r.Context()),
+   			"method", r.Method,
+   			"path", r.URL.Path,
+   			"status", rec.status,
+   			"ms", time.Since(start).Milliseconds(),
+   		)
+   	})
+   }
+
+   func CORS(allowedOrigin string) func(http.Handler) http.Handler {
+   	return func(next http.Handler) http.Handler {
+   		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+   			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+   			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID")
+   			if r.Method == http.MethodOptions {
+   				w.WriteHeader(http.StatusNoContent)
+   				return
+   			}
+   			next.ServeHTTP(w, r)
+   		})
+   	}
+   }
+   ```
+
+3. **Add a `/panic-test` route temporarily and wrap `mux` in the middleware onion in `cmd/api/main.go`.**
+
+   ```go
+   mux.HandleFunc("GET /panic-test", func(w http.ResponseWriter, r *http.Request) {
+   	panic("simulated bug")
+   })
+
+   var root http.Handler = mux
+   root = middleware.CORS("http://localhost:5173")(root)
+   root = middleware.Logger(root)
+   root = middleware.Recover(root)
+   root = middleware.RequestID(root)
+
+   srv := &http.Server{
+   	Addr:         cfg.Addr,
+   	Handler:      root,
+   	ReadTimeout:  5 * time.Second,
+   	WriteTimeout: 10 * time.Second,
+   	IdleTimeout:  60 * time.Second,
+   }
+   ```
+
+4. **Test the onion layers in action.**
+
+   <Think id="goback-l04-hands-on" prompt="When `curl -i http://localhost:8080/panic-test` hits the server, why does the Go process stay alive AND still log the request with `X-Request-ID`?" revealLabel="Check prediction">
+   Because `RequestID` runs outermost (attaching the ID to `r.Context()` and the response header), `Recover` catches the panic inside `defer recover()` and writes a `500` response instead of crashing the goroutine/process, and control still unwinds cleanly back out through `RequestID`.
+   </Think>
+
+   ```powershell
+   go vet ./...
+   go run ./cmd/api
+   ```
+
+   ```bash
+   curl -i http://localhost:8080/healthz
+   curl -i -X OPTIONS http://localhost:8080/api/v1/tasks -H "Origin: http://localhost:5173"
+   curl -i http://localhost:8080/panic-test
+   ```
+
+   (Remove `/panic-test` once you've verified panic recovery works!)
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why should `RequestID` sit OUTSIDE `Recover` and `Logger` in the middleware onion?"
+  options={[
+    'So `Recover` and `Logger` can read the generated `X-Request-ID` from `r.Context()` for every log line—including panics',
+    'Because `net/http` panics if `Recover` runs first',
+    'Because `CORS` deletes `X-Request-ID` otherwise',
+  ]}
+  answer={0}
+>
+Middleware wraps outside-in on the request path. Putting `RequestID` outermost ensures every inner middleware and handler shares the same correlation ID.
+</Quiz>
+
+<Quiz
+  question="Why is storing `context.Context` as a field on a long-lived `TaskService` struct an anti-pattern in Go?"
+  options={[
+    '`context.Context` cannot be garbage collected unless passed as a function argument',
+    'A `context.Context` represents one request lifetime/deadline, not the service lifetime; pass `ctx` as the first parameter of each method instead',
+    'Go forbids structs from holding interface fields',
+  ]}
+  answer={1}
+>
+If you attach one request's context to a shared service struct, unrelated requests inherit stale timeouts, wrong user values, or already-cancelled contexts.
+</Quiz>
+
+<Quiz
+  question="Why does `WriteError` use `errors.Is(err, apperr.ErrNotFound)` instead of `err == apperr.ErrNotFound`?"
+  options={[
+    '`errors.Is` automatically logs the error to `slog`',
+    'When lower layers wrap errors with `fmt.Errorf("...: %w", err)`, direct `==` fails while `errors.Is` unwraps the chain to find `ErrNotFound`',
+    '`==` does not compile on `error` interfaces',
+  ]}
+  answer={1}
+>
+`fmt.Errorf("%w", err)` wraps errors with useful context. `errors.Is` and `errors.As` walk the wrapped chain so central HTTP error mapping still recognizes the root sentinel or custom error struct.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l04-teachback" prompt="Trace what happens when a React client calls `GET /api/v1/tasks/missing-id` through our middleware onion and `TaskService` returns `fmt.Errorf('get task: %w', apperr.ErrNotFound)`—naming `RequestID`, `Logger`, `r.Context()`, `errors.Is`, and `WriteProblem`." revealLabel="Compare with a model answer">
+*Model answer:* `RequestID` assigns an `X-Request-ID` into `r.Context()` and the response header, `Recover` arms `defer recover()`, `Logger` records the start time, and `CORS` sets origin headers. The handler passes `r.Context()` to `TaskService`, which returns a wrapped `apperr.ErrNotFound`. The handler calls `WriteError(w, r, err)`, which unwraps the error with `errors.Is(err, apperr.ErrNotFound)` and calls `WriteProblem` to return `404 Not Found` (`application/problem+json`). Finally, `Logger` captures status `404` and logs the request duration and `request_id` with `slog`.
+</Think>
+
+**Next:** [Module 5: SQL & PostgreSQL from Zero](../05-sql-and-postgresql-from-zero/)—leave in-memory maps behind and persist tasks in real PostgreSQL with `pgx/v5`, `sqlc`, connection pooling, and schema migrations!

@@ -1,0 +1,413 @@
+---
+title: '3 · REST API Design, Routing & Validation'
+description: Design clean REST APIs from zero—HTTP methods, idempotency, status codes, Go 1.22+ ServeMux vs Chi and Gin, safe JSON decoding against DoS payloads, RFC 9457 Problem Details, and cursor vs offset pagination.
+sidebar:
+  label: '3 · REST APIs & Validation'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**REST methods & status codes** → **Go 1.22+ `ServeMux` vs Chi & Gin** → **Safe JSON decoding (`MaxBytesReader` + strict decoder)** → **RFC 9457 Problem Details & pagination**. Win: you'll build a strict task creation endpoint that rejects oversized/unknown-field payloads and returns machine-readable per-field validation errors.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l03-recall-1" prompt="Why does `slices.Clone` or a full slice expression (`s[:n:n]`) protect your API against slice aliasing bugs?" revealLabel="Check">
+Because sub-slicing (`s[:n]`) shares the original backing array. Calling `append` on that sub-slice can overwrite elements past `n` in the original slice. Cloning or capping capacity with `s[:n:n]` forces `append` to allocate a separate backing array.
+</Think>
+
+<Think id="goback-l03-recall-2" prompt="Why should Go backend handlers stream `r.Body` with `json.NewDecoder` instead of calling `io.ReadAll(r.Body)`?" revealLabel="Check">
+`io.ReadAll` buffers the entire payload into RAM at once, allowing large concurrent requests to exhaust server memory. `json.NewDecoder` reads progressively from the `io.Reader` stream.
+</Think>
+
+## Brick 1 · REST, resources, idempotency, and status codes
+
+If you have never designed an API before, **REST** (Representational State Transfer) simply means treating your app's data as **nouns (resources)** in the URL and using **HTTP verbs** for the action:
+
+- **URLs are nouns, plural**: `/api/v1/tasks`, `/api/v1/tasks/{id}` (never `/api/v1/createTask` or `/api/v1/deleteTask`).
+- **HTTP methods are verbs**:
+
+| Method | Meaning | Idempotent? | Typical Example |
+|---|---|---|---|
+| `GET` | Read resource(s), zero side effects | Yes | `GET /api/v1/tasks/tsk_1` |
+| `POST` | Create a new resource or trigger action | **No** | `POST /api/v1/tasks` |
+| `PUT` | Replace the entire resource | Yes | `PUT /api/v1/tasks/tsk_1` |
+| `PATCH` | Partially update fields | Depends (usually designed idempotent) | `PATCH /api/v1/tasks/tsk_1` |
+| `DELETE` | Remove a resource | Yes | `DELETE /api/v1/tasks/tsk_1` |
+
+**Idempotent** means: *"If a flaky Wi-Fi connection retries the exact same request 3 times, does the server end up in the same state as if it ran once?"* `DELETE /tasks/42` is idempotent (task 42 is gone either way). `POST /tasks` is **not** idempotent—retrying creates 3 duplicate tasks unless you add an idempotency key (Module 6!).
+
+### The 11 HTTP status codes every Go backend dev must know
+
+| Code | Meaning | When to return it |
+|---|---|---|
+| `200 OK` | Success with body | Successful `GET`, `PUT`, `PATCH` |
+| `201 Created` | New resource created | Successful `POST` (include `Location` header!) |
+| `204 No Content` | Success, empty body | Successful `DELETE` |
+| `400 Bad Request` | Malformed syntax | Broken JSON, invalid query param type |
+| `401 Unauthorized` | Missing or invalid identity | Missing/expired JWT or bad login |
+| `403 Forbidden` | Authenticated, not allowed | Logged in as User A, editing User B's task |
+| `404 Not Found` | Resource does not exist | Task ID not in database |
+| `409 Conflict` | State or uniqueness conflict | Duplicate email on signup, stale version |
+| `422 Unprocessable Content` | Valid JSON, failed domain validation | Empty `title`, negative `amount` |
+| `429 Too Many Requests` | Rate limit exceeded | Client exceeded requests/minute |
+| `500 Internal Server Error` | Unexpected server bug/failure | DB crash, panic recovered—never leak stack traces! |
+
+## Brick 2 · Go 1.22+ `http.ServeMux` vs Chi & Gin
+
+Before Go 1.22, `http.ServeMux` could not match HTTP methods or `{id}` path parameters, so nearly everyone reached for third-party routers like **Chi** or **Gin**. Today, Go's standard library handles most APIs cleanly:
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /api/v1/tasks", h.ListTasks)
+mux.HandleFunc("POST /api/v1/tasks", h.CreateTask)
+mux.HandleFunc("GET /api/v1/tasks/{id}", h.GetTask)
+mux.HandleFunc("PATCH /api/v1/tasks/{id}", h.UpdateTask)
+mux.HandleFunc("DELETE /api/v1/tasks/{id}", h.DeleteTask)
+```
+
+Inside `GetTask`, `id := r.PathValue("id")` extracts the wildcard segment, and mismatched methods automatically return `405 Method Not Allowed`.
+
+So when should you pick **stdlib `ServeMux`**, **Chi**, or **Gin**?
+
+- **Stdlib `http.ServeMux` (Go 1.22+)**: Zero dependencies, standard `http.Handler` signatures everywhere, great for small-to-medium microservices and clean teams who want no framework lock-in.
+- **[Chi](https://github.com/go-chi/chi)**: Thin layer built 100% on standard `http.Handler`! Choose Chi when you want route groups (`r.Route("/api/v1", ...)`), per-group middleware (`r.Use(authMiddleware)`), and cleaner mounting without giving up stdlib compatibility.
+- **[Gin](https://go.dev/doc/tutorial/web-service-gin)**: Full web framework using its own `*gin.Context` instead of `(w, r)`. Very fast and popular in Go tutorials and companies with existing Gin codebases, though handlers become coupled to Gin's API.
+
+> 📖 **Primary source:** [Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements) and [Go Tutorial: Developing a RESTful API with Go and Gin](https://go.dev/doc/tutorial/web-service-gin).
+
+## Brick 3 · Safe JSON decoding (DoS & strict field protection)
+
+Calling bare `json.NewDecoder(r.Body).Decode(&req)` in production leaves three security and correctness holes open:
+
+1. **Unbounded body DoS**: An attacker sends a 2 GB JSON body and crashes your server's RAM/CPU.
+   **Fix:** Wrap `r.Body = http.MaxBytesReader(w, r.Body, 1<<20)` (1 MB limit).
+2. **Silent typos (`{"tltle": "Buy milk"}`)**: By default, `encoding/json` ignores unknown fields! Your client misspells a field and wonders why it was ignored.
+   **Fix:** `dec.DisallowUnknownFields()`.
+3. **Trailing garbage (`{"title":"ok"}{"hack":true}`)**: `Decode` stops after the first JSON value!
+   **Fix:** Call `dec.Decode(&struct{}{})` a second time and require `errors.Is(err, io.EOF)`.
+
+<Stepper
+  caption="Step through how a production Go decodeJSON helper inspects every incoming request body"
+  steps={[
+    {
+      title: '1. Cap body bytes with http.MaxBytesReader',
+      art: `r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // max 1 MiB
+// If client sends >1 MiB, Read() stops and returns *http.MaxBytesError (413)`,
+      note: 'Stops oversized payloads at the socket reader before decoding wastes CPU.',
+    },
+    {
+      title: '2. Enable DisallowUnknownFields and Decode(&dst)',
+      art: `dec := json.NewDecoder(r.Body)
+dec.DisallowUnknownFields()
+err := dec.Decode(&dst)`,
+      note: 'Catches *json.SyntaxError (400), *json.UnmarshalTypeError (400), io.EOF (empty body), and "json: unknown field ...".',
+    },
+    {
+      title: '3. Reject trailing JSON values',
+      art: `var extra any
+if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+    return errors.New("body must contain a single JSON object")
+}`,
+      note: 'Guarantees the body contains exactly one JSON object and no smuggled trailing data.',
+    },
+  ]}
+/>
+
+## Brick 4 · Validation, RFC 9457 Problem Details & Pagination
+
+### RFC 9457 Problem Details (`application/problem+json`)
+
+Never invent inconsistent error shapes like `{"err": "..."}` on one endpoint and `{"message": "..."}` on another. **RFC 9457** (updating RFC 7807) defines a clean standard JSON error format with `Content-Type: application/problem+json`:
+
+```json
+{
+  "type": "https://api.taskforge.dev/problems/validation-error",
+  "title": "Validation Failed",
+  "status": 422,
+  "detail": "One or more request fields failed validation.",
+  "instance": "/api/v1/tasks",
+  "errors": {
+    "title": "must be between 3 and 120 characters",
+    "priority": "must be one of: low, medium, high"
+  }
+}
+```
+
+Your React frontend can read `problem.detail` for a toast banner and `problem.errors.title` directly under the Title input!
+
+### Offset vs. Cursor Pagination
+
+Never return an unbounded `SELECT * FROM tasks` list—100,000 rows will freeze both Postgres and the user's browser. You have two pagination choices:
+
+| Style | Query Parameters | Pros | Cons |
+|---|---|---|---|
+| **Offset** | `?page=3&limit=20` (`OFFSET 40 LIMIT 20`) | Easy jump to page 7 in admin tables | Slow on deep pages (`OFFSET 500000` scans & discards 500k rows); rows shift/duplicate if new items arrive |
+| **Cursor (Keyset)** | `?cursor=2026-12-01T10:00Z_tsk_99&limit=20` | Fast `O(log N)` index seek at any depth; stable in infinite-scroll feeds | Cannot jump directly to arbitrary "Page 42" |
+
+> 📖 **Primary source:** [RFC 9457: Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457).
+
+## Hands-on: build a strict `POST /api/v1/tasks` endpoint
+
+Let's add strict JSON decoding, validation, RFC 9457 Problem Details responses, and `http.ServeMux` routing to **TaskForge**.
+
+<Steps>
+
+1. **Create `internal/handler/json.go` with safe decoding and RFC 9457 Problem Details helpers.**
+
+   ```go
+   package handler
+
+   import (
+   	"encoding/json"
+   	"errors"
+   	"fmt"
+   	"io"
+   	"net/http"
+   	"strings"
+   )
+
+   type ProblemDetail struct {
+   	Type     string            `json:"type"`
+   	Title    string            `json:"title"`
+   	Status   int               `json:"status"`
+   	Detail   string            `json:"detail"`
+   	Instance string            `json:"instance,omitempty"`
+   	Errors   map[string]string `json:"errors,omitempty"`
+   }
+
+   func WriteJSON(w http.ResponseWriter, status int, v any) {
+   	w.Header().Set("Content-Type", "application/json")
+   	w.WriteHeader(status)
+   	_ = json.NewEncoder(w).Encode(v)
+   }
+
+   func WriteProblem(w http.ResponseWriter, r *http.Request, p ProblemDetail) {
+   	if p.Type == "" {
+   		p.Type = "about:blank"
+   	}
+   	if p.Instance == "" {
+   		p.Instance = r.URL.Path
+   	}
+   	w.Header().Set("Content-Type", "application/problem+json")
+   	w.WriteHeader(p.Status)
+   	_ = json.NewEncoder(w).Encode(p)
+   }
+
+   func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
+   	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+   	dec := json.NewDecoder(r.Body)
+   	dec.DisallowUnknownFields()
+
+   	if err := dec.Decode(dst); err != nil {
+   		var syntaxErr *json.SyntaxError
+   		var typeErr *json.UnmarshalTypeError
+   		var maxBytesErr *http.MaxBytesError
+
+   		switch {
+   		case errors.As(err, &syntaxErr):
+   			return fmt.Errorf("malformed JSON at byte %d", syntaxErr.Offset)
+   		case errors.As(err, &typeErr):
+   			return fmt.Errorf("field %q has wrong type (expected %s)", typeErr.Field, typeErr.Type)
+   		case errors.As(err, &maxBytesErr):
+   			return fmt.Errorf("request body exceeds %d bytes", maxBytesErr.Limit)
+   		case errors.Is(err, io.EOF):
+   			return errors.New("request body must not be empty")
+   		case strings.HasPrefix(err.Error(), "json: unknown field "):
+   			field := strings.TrimPrefix(err.Error(), "json: unknown field ")
+   			return fmt.Errorf("unknown JSON field %s", field)
+   		default:
+   			return err
+   		}
+   	}
+
+   	var trailing any
+   	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+   		return errors.New("request body must contain only one JSON object")
+   	}
+   	return nil
+   }
+   ```
+
+2. **Create `internal/handler/task.go` with input validation and `http.ServeMux` handlers.**
+
+   ```go
+   package handler
+
+   import (
+   	"fmt"
+   	"net/http"
+   	"strings"
+   	"sync"
+   	"time"
+   )
+
+   type Task struct {
+   	ID        string    `json:"id"`
+   	Title     string    `json:"title"`
+   	Priority  string    `json:"priority"`
+   	CreatedAt time.Time `json:"created_at"`
+   }
+
+   type CreateTaskRequest struct {
+   	Title    string `json:"title"`
+   	Priority string `json:"priority"`
+   }
+
+   func (req CreateTaskRequest) Validate() map[string]string {
+   	errs := map[string]string{}
+   	title := strings.TrimSpace(req.Title)
+   	if len(title) < 3 || len(title) > 120 {
+   		errs["title"] = "must be between 3 and 120 characters"
+   	}
+   	switch req.Priority {
+   	case "low", "medium", "high":
+   	default:
+   		errs["priority"] = "must be one of: low, medium, high"
+   	}
+   	return errs
+   }
+
+   type TaskHandler struct {
+   	mu    sync.RWMutex
+   	tasks map[string]Task
+   	seq   int
+   }
+
+   func NewTaskHandler() *TaskHandler {
+   	return &TaskHandler{tasks: map[string]Task{}}
+   }
+
+   func (h *TaskHandler) Create(w http.ResponseWriter, r *http.Request) {
+   	var req CreateTaskRequest
+   	if err := DecodeJSON(w, r, &req, 1<<20); err != nil {
+   		WriteProblem(w, r, ProblemDetail{
+   			Type:   "https://api.taskforge.dev/problems/bad-json",
+   			Title:  "Bad Request",
+   			Status: http.StatusBadRequest,
+   			Detail: err.Error(),
+   		})
+   		return
+   	}
+
+   	if fieldErrs := req.Validate(); len(fieldErrs) > 0 {
+   		WriteProblem(w, r, ProblemDetail{
+   			Type:   "https://api.taskforge.dev/problems/validation-error",
+   			Title:  "Validation Failed",
+   			Status: http.StatusUnprocessableEntity,
+   			Detail: "One or more fields failed validation.",
+   			Errors: fieldErrs,
+   		})
+   		return
+   	}
+
+   	h.mu.Lock()
+   	h.seq++
+   	id := fmt.Sprintf("tsk_%d", h.seq)
+   	task := Task{
+   		ID:        id,
+   		Title:     strings.TrimSpace(req.Title),
+   		Priority:  req.Priority,
+   		CreatedAt: time.Now().UTC(),
+   	}
+   	h.tasks[id] = task
+   	h.mu.Unlock()
+
+   	w.Header().Set("Location", "/api/v1/tasks/"+id)
+   	WriteJSON(w, http.StatusCreated, task)
+   }
+
+   func (h *TaskHandler) GetByID(w http.ResponseWriter, r *http.Request) {
+   	id := r.PathValue("id")
+   	h.mu.RLock()
+   	task, ok := h.tasks[id]
+   	h.mu.RUnlock()
+   	if !ok {
+   		WriteProblem(w, r, ProblemDetail{
+   			Type:   "https://api.taskforge.dev/problems/not-found",
+   			Title:  "Task Not Found",
+   			Status: http.StatusNotFound,
+   			Detail: fmt.Sprintf("Task %q does not exist.", id),
+   		})
+   		return
+   	}
+   	WriteJSON(w, http.StatusOK, task)
+   }
+   ```
+
+3. **Register the routes in `cmd/api/main.go`.**
+
+   ```go
+   tasks := handler.NewTaskHandler()
+   mux.HandleFunc("POST /api/v1/tasks", tasks.Create)
+   mux.HandleFunc("GET /api/v1/tasks/{id}", tasks.GetByID)
+   ```
+
+4. **Test valid, unknown-field, and validation-error requests with `curl`.**
+
+   <Think id="goback-l03-hands-on" prompt="What HTTP status code will the server return for (a) `{'title':'x','priority':'urgent'}` vs (b) `{'title':'Ship API','priority':'high','extra':1}`?" revealLabel="Check prediction">
+   (a) returns `422 Unprocessable Entity` with `Content-Type: application/problem+json` and per-field errors for both `title` and `priority`. (b) returns `400 Bad Request` because `dec.DisallowUnknownFields()` rejects `"extra"`.
+   </Think>
+
+   ```powershell
+   go run ./cmd/api
+   ```
+
+   ```bash
+   curl -i -X POST http://localhost:8080/api/v1/tasks -H "Content-Type: application/json" -d '{"title":"Ship API","priority":"high"}'
+   curl -i -X POST http://localhost:8080/api/v1/tasks -H "Content-Type: application/json" -d '{"title":"x","priority":"urgent"}'
+   curl -i -X POST http://localhost:8080/api/v1/tasks -H "Content-Type: application/json" -d '{"title":"Ship API","priority":"high","extra":1}'
+   ```
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Which HTTP status code best represents a request whose JSON syntax is valid, but whose business fields fail validation (for example, `title` is too short)?"
+  options={[
+    '`401 Unauthorized`',
+    '`422 Unprocessable Content` (with an RFC 9457 `application/problem+json` body)',
+    '`500 Internal Server Error`',
+  ]}
+  answer={1}
+>
+`400` indicates malformed syntax (broken JSON), whereas `422` indicates well-formed JSON whose field values violate semantic validation rules.
+</Quiz>
+
+<Quiz
+  question="What problem do `http.MaxBytesReader` and `dec.DisallowUnknownFields()` solve together?"
+  options={[
+    'They prevent unbounded body memory exhaustion (DoS) and catch unexpected/misspelled JSON keys loudly',
+    'They automatically save decoded structs into PostgreSQL',
+    'They replace TLS encryption for JSON payloads',
+  ]}
+  answer={0}
+>
+`MaxBytesReader` caps how many bytes a client can send on a request, and `DisallowUnknownFields` refuses unknown JSON properties instead of silently ignoring client typos.
+</Quiz>
+
+<Quiz
+  question="Why does cursor (keyset) pagination scale better than offset pagination (`OFFSET 100000 LIMIT 20`) on large tables?"
+  options={[
+    'Cursor pagination skips SQL indexes completely',
+    'Offset pagination forces PostgreSQL to scan and discard 100,000 rows first, whereas cursor pagination seeks directly via an index',
+    'Cursor pagination automatically caches every row in React',
+  ]}
+  answer={1}
+>
+Deep `OFFSET` values get linearly slower as tables grow and can duplicate/skip items when rows are inserted. Cursor pagination uses a `WHERE (created_at, id) < (...)` index seek in `O(log N)` time.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l03-teachback" prompt="Explain why Go 1.22+ `http.ServeMux` reduced the need for third-party routers for simple APIs, when Chi or Gin still helps, and how `DecodeJSON` + RFC 9457 Problem Details work together in a handler." revealLabel="Compare with a model answer">
+*Model answer:* Go 1.22+ added HTTP method matching (`"POST /api/v1/tasks"`) and path parameters (`r.PathValue("id")`) directly to `http.ServeMux`, which covers most standard REST APIs with zero dependencies. Chi adds clean route grouping and per-group stdlib middleware, while Gin offers a framework-centric `*gin.Context` API if a team prefers it. In handlers, `DecodeJSON` protects against oversized payloads (`MaxBytesReader`), misspelled fields (`DisallowUnknownFields`), and trailing JSON, while RFC 9457 `application/problem+json` returns consistent, machine-readable per-field error responses for React to display.
+</Think>
+
+**Next:** [Module 4: Middleware, Context & Error Architecture](../04-middleware-context-and-error-architecture/)—build an onion middleware stack (Request ID, panic recovery, structured logs, CORS, auth), master `context.Context` deadlines, and unify all handler errors through a central `writeError` mapper.

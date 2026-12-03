@@ -1,0 +1,449 @@
+---
+title: '8 · Production Concurrency: Workers, errgroup & Rate Limits'
+description: Build resilient concurrent Go backends—avoiding unbounded goroutine crashes and leaks, bounded worker pools with graceful drain, errgroup fan-out/fan-in, singleflight cache stampede protection, sync.Once, and token-bucket rate limiting.
+sidebar:
+  label: '8 · Production Concurrency'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min">
+**Why unbounded `go` crashes servers & leaks** → **Bounded worker pools + graceful drain** → **`errgroup`, `singleflight`, & `sync.Once`** → **Token-bucket rate limiting (`429` + `Retry-After`)**. Win: you'll run a Go server with a draining email worker pool, `errgroup` fan-out, stampede-proof caching, and per-IP rate limits.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="goback-l08-recall-1" prompt="When should an HTTP API return 401 Unauthorized vs 403 Forbidden, and why do we compare password/token digests with crypto/subtle.ConstantTimeCompare?" revealLabel="Check">
+Return `401` when credentials or tokens are missing/invalid (AuthN failed), and `403` when the caller is authenticated but lacks permission (AuthZ failed). `ConstantTimeCompare` takes identical CPU time regardless of where bytes mismatch, preventing timing side-channel leaks.
+</Think>
+
+<Think id="goback-l08-recall-2" prompt="Why does auth middleware attach AuthUser to r.Context() using an unexported struct key, and how does SQL WHERE id = $1 AND user_id = $2 prevent BOLA?" revealLabel="Check">
+An unexported `type contextKey struct{}` cannot collide with string keys from other packages. Scoping the SQL query with `AND user_id = $2` ensures an authenticated user can only read or mutate rows they own, blocking Broken Object Level Authorization.
+</Think>
+
+## Brick 1 · Why `go sendEmail()` crashes servers & leaks goroutines
+
+A goroutine starts with roughly 2 KB of stack, so writing `go sendReceiptEmail(txID)` inside an HTTP handler feels free—until production hits a 50,000-request spike or your SMTP provider slows down:
+
+1. **Unbounded resource exhaustion:** 50,000 concurrent `go sendReceiptEmail()` calls all open sockets, allocate buffers, and slam Postgres (`MaxConns` exhausted) and SMTP at the exact same moment—crashing your container with Out-Of-Memory (OOM) or dropping live HTTP traffic!
+2. **Fire-and-forget drops work on deploy:** When Kubernetes or systemd sends `SIGTERM`, `main()` exits and kills every in-flight `go sendEmail()` goroutine before the email leaves.
+3. **Goroutine leaks:** Suppose a helper spawns a goroutine that writes `ch <- result` to an unbuffered channel, while the caller already returned early because `r.Context()` timed out:
+
+```go
+// LEAK: if ctx cancels first, nobody ever reads from ch,
+// so this goroutine stays blocked in memory forever!
+ch := make(chan string)
+go func() {
+	ch <- slowWork()
+}()
+select {
+case res := <-ch:
+	return res, nil
+case <-ctx.Done():
+	return "", ctx.Err()
+}
+```
+
+Making `ch` buffered with capacity `1` (`make(chan string, 1)`)—or selecting on `<-ctx.Done()` inside the sender—lets the goroutine finish and be garbage-collected instead of leaking forever.
+
+```mermaid
+flowchart LR
+  Req["50,000 HTTP Requests"] -->|"Unbounded go fn()"| Boom["50,000 Goroutines -> DB/SMTP/RAM Exhaustion"]
+  Req2["50,000 HTTP Requests"] -->|"Buffered Channel (cap 256)"| Pool["Fixed Worker Pool (N=8)"]
+  Pool -->|"Bounded Concurrency"| Healthy["Stable DB & SMTP Load + 503 Backpressure"]
+```
+
+> 📖 **Primary source:** [Effective Go: Concurrency](https://go.dev/doc/effective_go#concurrency).
+
+## Brick 2 · Bounded Worker Pool + Graceful Drain
+
+Instead of spawning one goroutine per task, run a **fixed number of worker goroutines** reading from a **bounded buffered channel**, tracked by a `sync.WaitGroup`:
+
+- **Bounded backpressure:** Enqueue with a non-blocking `select { case jobs <- job: default: return ErrQueueFull }` so overloaded callers get an immediate `503 Service Unavailable` instead of consuming infinite RAM.
+- **Graceful drain on shutdown:** When your server shuts down, stop accepting new HTTP requests, call `close(jobs)`, and call `wg.Wait()`. Workers finish every job already sitting in the channel buffer, then exit cleanly!
+
+<Stepper
+  caption="Bounded worker pool lifecycle from enqueue to graceful drain"
+  steps={[
+    {
+      title: '1. Steady state: N workers pull from buffered jobs channel',
+      art: `HTTP Handlers ──(enqueue)──▶ [ job4 | job3 | job2 | job1 ] ──▶ Worker 1..N
+                                 buffered chan (cap 64)            (wg.Add(N))`,
+      note: 'No matter how many HTTP requests arrive, at most N workers run concurrently.',
+    },
+    {
+      title: '2. Backpressure when queue is full',
+      art: `select {
+case p.jobs <- job:
+    return nil
+default:
+    return ErrQueueFull // Caller returns 503 immediately!
+}`,
+      note: 'Memory stays strictly bounded instead of growing until OOM.',
+    },
+    {
+      title: '3. Graceful Shutdown: close(jobs) + wg.Wait()',
+      art: `1. Stop HTTP server
+2. close(p.jobs)   ──▶ Workers drain remaining [job4, job3], then range exits
+3. p.wg.Wait()     ──▶ Main exits only after all queued receipts are sent!`,
+      note: 'Zero dropped jobs on deploy or restart.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [Go standard library: `sync`](https://pkg.go.dev/sync).
+
+## Brick 3 · Fan-out / fan-in with `errgroup`, `singleflight`, and `sync.Once`
+
+Three standard tools solve 90% of production Go coordination problems:
+
+### 1. `golang.org/x/sync/errgroup` (Fan-out / Fan-in with automatic cancellation)
+Suppose `GET /dashboard` needs to fetch **account balance**, **recent transfers**, and **active duel score** in parallel. Running them sequentially sums all three latencies (`80ms + 90ms + 70ms = 240ms`). Using `errgroup.WithContext(ctx)` runs all three concurrently (`~90ms`), collects errors safely, and **cancels the shared `gctx` the moment ANY single branch fails**, aborting slower sibling DB queries immediately! You can also call `g.SetLimit(10)` to cap concurrency inside a fan-out loop over 1,000 items.
+
+```go
+g, gctx := errgroup.WithContext(r.Context())
+g.Go(func() error {
+	var err error
+	bal, err = fetchBalance(gctx, userID)
+	return err
+})
+g.Go(func() error {
+	var err error
+	duelScore, err = fetchDuelScore(gctx, userID)
+	return err
+})
+if err := g.Wait(); err != nil {
+	return err // Returns the first non-nil error; siblings already received gctx.Done()
+}
+```
+
+### 2. `golang.org/x/sync/singleflight` (Stopping cache stampedes)
+Imagine a hot cache key like `fx:USD:INR` expires at 12:00:00, and 500 concurrent requests ask for it in the same millisecond. Without protection, all 500 miss the cache and slam your database or upstream FX API simultaneously—a **cache stampede**.
+
+With `singleflight.Group`, calling `sf.Do("fx:USD:INR", func() (any, error) { ... })` executes that loader function **exactly once** for all concurrent callers sharing the same key, and broadcasts the single result (and `shared` flag) to all 500 waiting goroutines!
+
+### 3. `sync.Once` (Thread-safe one-time initialization)
+Need to lazily load a TLS/JWT public key or compile an expensive regex once across concurrent requests? `var once sync.Once` (or `sync.OnceValue` / `sync.OnceValues` in modern Go!) guarantees the initializer executes **at most once**, and all concurrent callers block cleanly until that single initialization finishes.
+
+> 📖 **Primary sources:** [`golang.org/x/sync/errgroup`](https://pkg.go.dev/golang.org/x/sync/errgroup) and [`golang.org/x/sync/singleflight`](https://pkg.go.dev/golang.org/x/sync/singleflight).
+
+## Brick 4 · Token-Bucket Rate Limiting (`golang.org/x/time/rate`)
+
+Even with bounded worker pools, one misbehaving client (or retry storm) can starve everyone else. A **token bucket** (`golang.org/x/time/rate`) models a bucket holding up to `burst` tokens that refills steadily at `r` tokens per second:
+
+- Each incoming request tries to take 1 token with `limiter.Allow()`.
+- Short legitimate bursts (e.g., loading 5 dashboard widgets at once) succeed immediately using banked tokens.
+- Sustained traffic above `r` requests/sec runs out of tokens: your middleware sets **`Retry-After: 1`** and responds with **`429 Too Many Requests`**.
+
+In multi-tenant APIs, track one `*rate.Limiter` per client IP or authenticated user ID inside a mutex-guarded map (and periodically evict stale entries that haven't been seen recently so the map doesn't grow forever).
+
+> 📖 **Primary source:** [`golang.org/x/time/rate`](https://pkg.go.dev/golang.org/x/time/rate).
+
+## Hands-on: Worker pool, `errgroup`, `singleflight`, and `429` rate limiter
+
+<Steps>
+
+1. **Create a fresh module and install `x/sync` and `x/time`.**
+
+   ```powershell
+   mkdir prod-concurrency
+   cd prod-concurrency
+   go mod init example.com/prod-concurrency
+   go get golang.org/x/sync golang.org/x/time
+   ```
+
+2. **Create `main.go` combining all four patterns.**
+
+   ```go
+   package main
+
+   import (
+   	"context"
+   	"encoding/json"
+   	"errors"
+   	"log/slog"
+   	"net"
+   	"net/http"
+   	"os"
+   	"os/signal"
+   	"sync"
+   	"sync/atomic"
+   	"syscall"
+   	"time"
+
+   	"golang.org/x/sync/errgroup"
+   	"golang.org/x/sync/singleflight"
+   	"golang.org/x/time/rate"
+   )
+
+   // --- 1. Bounded Worker Pool with Graceful Drain ---
+
+   var ErrQueueFull = errors.New("worker queue full")
+
+   type EmailJob struct {
+   	To      string
+   	Subject string
+   }
+
+   type EmailPool struct {
+   	jobs chan EmailJob
+   	wg   sync.WaitGroup
+   }
+
+   func NewEmailPool(workers, capacity int) *EmailPool {
+   	p := &EmailPool{jobs: make(chan EmailJob, capacity)}
+   	for i := range workers {
+   		p.wg.Add(1)
+   		go func(workerID int) {
+   			defer p.wg.Done()
+   			for job := range p.jobs {
+   				time.Sleep(40 * time.Millisecond) // simulate SMTP work
+   				slog.Info("email sent", "worker", workerID, "to", job.To, "subject", job.Subject)
+   			}
+   		}(i + 1)
+   	}
+   	return p
+   }
+
+   func (p *EmailPool) Enqueue(job EmailJob) error {
+   	select {
+   	case p.jobs <- job:
+   		return nil
+   	default:
+   		return ErrQueueFull
+   	}
+   }
+
+   func (p *EmailPool) Shutdown() {
+   	close(p.jobs)
+   	p.wg.Wait()
+   }
+
+   // --- 2. Per-IP Token-Bucket Rate Limiter ---
+
+   type clientLimiter struct {
+   	limiter  *rate.Limiter
+   	lastSeen time.Time
+   }
+
+   type IPRateLimiter struct {
+   	mu      sync.Mutex
+   	clients map[string]*clientLimiter
+   	rate    rate.Limit
+   	burst   int
+   }
+
+   func NewIPRateLimiter(r rate.Limit, burst int) *IPRateLimiter {
+   	return &IPRateLimiter{
+   		clients: make(map[string]*clientLimiter),
+   		rate:    r,
+   		burst:   burst,
+   	}
+   }
+
+   func (l *IPRateLimiter) allow(ip string) bool {
+   	l.mu.Lock()
+   	defer l.mu.Unlock()
+   	c, ok := l.clients[ip]
+   	if !ok {
+   		c = &clientLimiter{limiter: rate.NewLimiter(l.rate, l.burst)}
+   		l.clients[ip] = c
+   	}
+   	c.lastSeen = time.Now()
+   	return c.limiter.Allow()
+   }
+
+   func rateLimitMiddleware(rl *IPRateLimiter) func(http.Handler) http.Handler {
+   	return func(next http.Handler) http.Handler {
+   		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+   			ip, _, err := net.SplitHostPort(r.RemoteAddr)
+   			if err != nil {
+   				ip = r.RemoteAddr
+   			}
+   			if !rl.allow(ip) {
+   				w.Header().Set("Retry-After", "1")
+   				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+   				return
+   			}
+   			next.ServeHTTP(w, r)
+   		})
+   	}
+   }
+
+   // --- 3. singleflight FX rate + sync.Once config ---
+
+   var (
+   	sfGroup     singleflight.Group
+   	upstreamHit atomic.Int64
+   	loadBanner  = sync.OnceValue(func() string {
+   		slog.Info("initializing banner once")
+   		return "Wallet + Duel API v1"
+   	})
+   )
+
+   func getFXRate(ctx context.Context, pair string) (float64, bool, error) {
+   	v, err, shared := sfGroup.Do(pair, func() (any, error) {
+   		upstreamHit.Add(1)
+   		select {
+   		case <-time.After(60 * time.Millisecond):
+   			return 83.45, nil
+   		case <-ctx.Done():
+   			return 0.0, ctx.Err()
+   		}
+   	})
+   	if err != nil {
+   		return 0, shared, err
+   	}
+   	return v.(float64), shared, nil
+   }
+
+   func writeJSON(w http.ResponseWriter, status int, v any) {
+   	w.Header().Set("Content-Type", "application/json")
+   	w.WriteHeader(status)
+   	_ = json.NewEncoder(w).Encode(v)
+   }
+
+   func main() {
+   	emailPool := NewEmailPool(4, 32)
+   	limiter := NewIPRateLimiter(rate.Limit(2), 3) // 2 req/sec steady, burst of 3
+
+   	mux := http.NewServeMux()
+
+   	// Fan-out / fan-in dashboard using errgroup.WithContext + singleflight
+   	mux.HandleFunc("GET /dashboard", func(w http.ResponseWriter, r *http.Request) {
+   		g, gctx := errgroup.WithContext(r.Context())
+   		var balanceCents int64
+   		var fxRate float64
+   		var shared bool
+
+   		g.Go(func() error {
+   			select {
+   			case <-time.After(30 * time.Millisecond):
+   				balanceCents = 15000
+   				return nil
+   			case <-gctx.Done():
+   				return gctx.Err()
+   			}
+   		})
+   		g.Go(func() error {
+   			var err error
+   			fxRate, shared, err = getFXRate(gctx, "USD:INR")
+   			return err
+   		})
+
+   		if err := g.Wait(); err != nil {
+   			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+   			return
+   		}
+   		writeJSON(w, http.StatusOK, map[string]any{
+   			"banner":        loadBanner(),
+   			"balance_cents": balanceCents,
+   			"fx_usd_inr":    fxRate,
+   			"fx_shared":     shared,
+   			"fx_calls":      upstreamHit.Load(),
+   		})
+   	})
+
+   	mux.HandleFunc("POST /notify", func(w http.ResponseWriter, r *http.Request) {
+   		err := emailPool.Enqueue(EmailJob{To: "asha@example.com", Subject: "Transfer receipt"})
+   		if errors.Is(err, ErrQueueFull) {
+   			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "busy, try again"})
+   			return
+   		}
+   		writeJSON(w, http.StatusAccepted, map[string]string{"status": "queued"})
+   	})
+
+   	srv := &http.Server{
+   		Addr:    ":8080",
+   		Handler: rateLimitMiddleware(limiter)(mux),
+   	}
+
+   	go func() {
+   		slog.Info("listening", "addr", srv.Addr)
+   		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+   			slog.Error("server error", "err", err)
+   		}
+   	}()
+
+   	stop := make(chan os.Signal, 1)
+   	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+   	<-stop
+
+   	slog.Info("shutting down gracefully")
+   	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+   	defer cancel()
+   	_ = srv.Shutdown(ctx) // Stop accepting new HTTP requests first
+   	emailPool.Shutdown()  // Drain remaining queued emails cleanly
+   	slog.Info("shutdown complete")
+   }
+   ```
+
+3. **Run the server and trigger burst rate limits + graceful drain.**
+
+   ```powershell
+   go run .
+   ```
+
+   In a second terminal, fire 6 rapid requests to watch burst `3` allow the first 3 and reject the rest with `429 Too Many Requests` + `Retry-After: 1`:
+
+   ```powershell
+   1..6 | ForEach-Object { curl.exe -s -o NUL -w "req $_ -> HTTP %{http_code}`n" http://localhost:8080/dashboard }
+   ```
+
+   Then queue notifications (`POST /notify`) and press `Ctrl+C` in Terminal 1 to watch `srv.Shutdown` + `emailPool.Shutdown()` drain queued emails before exiting!
+
+</Steps>
+
+<Think id="goback-l08-hands-on" prompt="Inside GET /dashboard, suppose the balance query fails after 5ms while getFXRate takes 60ms. What happens to the getFXRate goroutine because we used errgroup.WithContext(r.Context())?" revealLabel="Predict">
+The moment the balance goroutine returns a non-nil error at 5ms, `errgroup` cancels `gctx`. Inside `getFXRate`, `<-ctx.Done()` fires immediately instead of waiting the full 60ms, and `g.Wait()` returns the first error as soon as both goroutines unwind.
+</Think>
+
+## Check yourself
+
+<Quiz
+  question="Why does spawning an unbounded go sendEmail() inside an HTTP handler risk crashing a busy production server?"
+  options={[
+    'Go refuses to run more than 100 goroutines per process',
+    'Under a traffic spike, tens of thousands of concurrent goroutines exhaust memory, file descriptors, and DB/SMTP connections simultaneously',
+    'Goroutines run sequentially on one CPU core unless wrapped in errgroup',
+  ]}
+  answer={1}
+>
+Goroutines are cheap individually, not free under unbounded fan-out. A bounded worker pool caps active work and applies fast backpressure (`503`) when the queue fills.
+</Quiz>
+
+<Quiz
+  question="What problem does golang.org/x/sync/singleflight solve when a popular cache entry expires?"
+  options={[
+    'It limits each user IP to 2 requests per second',
+    'It deduplicates concurrent requests for the same key so only one caller fetches from Postgres/upstream while others share that result',
+    'It cancels sibling goroutines when one returns an error',
+  ]}
+  answer={1}
+>
+`singleflight.Group.Do` prevents cache stampedes by coalescing concurrent in-flight loads for the same key into a single backend call.
+</Quiz>
+
+<Quiz
+  question="In a clean graceful shutdown of a worker pool serving HTTP handlers, what is the right order?"
+  options={[
+    'Call close(jobs) first, wait for HTTP requests later',
+    'Call srv.Shutdown(ctx) to stop new HTTP requests and wait for active handlers, then close(jobs) and wg.Wait() to drain workers',
+    'Kill workers immediately with os.Exit(0) so srv.Shutdown finishes faster',
+  ]}
+  answer={1}
+>
+Closing `jobs` while active HTTP handlers are still calling `Enqueue` causes a panic ("send on closed channel"). Shutting down the HTTP server first guarantees no new jobs arrive before `close(jobs)` and `wg.Wait()`.
+</Quiz>
+
+## Your turn
+
+<Think id="goback-l08-teachback" prompt="Explain how bounded worker pools, errgroup.WithContext, singleflight, and token-bucket rate limiting work together to keep a Go backend healthy during a 10x traffic spike." revealLabel="Compare with a model answer">
+*Model answer:* First, **token-bucket rate limiting** (`x/time/rate`) sheds abusive or runaway per-IP bursts at the HTTP edge with `429 Too Many Requests` + `Retry-After`. For requests that enter, **`singleflight`** coalesces duplicate cache-miss lookups (like FX rates) so a hot key triggers one database/upstream call instead of thousands. Inside handlers that fan out to multiple services, **`errgroup.WithContext`** runs branches in parallel and cancels siblings immediately if any fails or the client disconnects. Finally, slow side effects like emails go into a **bounded worker pool** with backpressure (`503` if full) and graceful drain (`srv.Shutdown` → `close(jobs)` → `wg.Wait()`) so memory and DB pools stay stable and zero queued jobs are lost on deploy.
+</Think>
+
+**Where next?** Review [Lesson 5: SQL & PostgreSQL](../05-sql-and-postgresql-from-zero/) or jump back to the [Go knowledge map](../../map/) to tie your database, transactions, auth, and concurrency skills into a complete production service.

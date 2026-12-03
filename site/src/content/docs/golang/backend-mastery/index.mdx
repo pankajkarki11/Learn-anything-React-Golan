@@ -1,0 +1,98 @@
+---
+title: 'Go Backend Mastery (Zero to Pro)'
+description: Go from zero backend knowledge to a job-ready Junior Go Backend Developer—HTTP, REST, generics, middleware, PostgreSQL, ACID transactions, JWT auth, concurrency, Redis, testing, observability, and Docker deployment.
+sidebar:
+  label: Overview & roadmap
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Zero backend experience assumed">
+If you have only ever built React components—or only written small CLI scripts—and wondered *what actually happens on a server* after a browser clicks **Save**, this 12-module track explains every piece from scratch in plain Go.
+</Aside>
+
+## What does a backend server actually do?
+
+When you open a web app in React, your browser only downloads HTML, CSS, and JavaScript. Those files run on **the user's laptop or phone**. They cannot safely hold your company's database password, verify whether a user actually paid, or keep two people from buying the last concert ticket at the exact same millisecond.
+
+A **backend server** is a program running 24/7 on a computer you control (a cloud VM or container). Every time a React app, mobile app, or another service needs real data or secure action, it sends a network request to your Go server. A production backend has seven core jobs:
+
+<CardGrid>
+  <Card title="1. Accept HTTP requests" icon="laptop">
+    Listen on a TCP port (like `:8080`), parse incoming URLs, headers, and JSON payloads, and send back structured JSON with the right HTTP status code.
+  </Card>
+  <Card title="2. Validate & protect" icon="approve-check-circle">
+    Never trust data coming from the internet. Reject oversized bodies, unknown JSON fields, missing required inputs, and broken formats before they touch your business rules.
+  </Card>
+  <Card title="3. Run business logic" icon="puzzle">
+    Enforce the real rules of your app: *"Can Alice edit this task?"*, *"Does this wallet have enough balance?"*, or *"Should this order transition from pending to paid?"*
+  </Card>
+  <Card title="4. Store & query data" icon="document">
+    Persist data in PostgreSQL using SQL, migrations, indexes, and ACID transactions so data survives restarts and stays consistent under concurrent users.
+  </Card>
+  <Card title="5. Authenticate & authorize" icon="seti:lock">
+    Hash passwords safely (Argon2id/bcrypt), verify who the caller is (JWT/sessions), and check what role or resource permissions they hold (RBAC).
+  </Card>
+  <Card title="6. Work in the background & cache" icon="rocket">
+    Cache hot reads in Redis, call external APIs with timeouts and retries, upload files safely, and run background worker pools without blocking user requests.
+  </Card>
+</CardGrid>
+
+Plus one more job that turns code into a real product: **7. Ship & observe it**—automated tests, structured `slog` logs, Prometheus metrics, `pprof` profiling, graceful shutdown, Docker containers, and CI/CD pipelines.
+
+## How a request flows through a Go backend
+
+Every module in this track builds one layer of the clean architecture below:
+
+```mermaid
+flowchart LR
+    C["React Browser / Client"] -->|HTTP JSON Request| MW["Middleware Chain<br/>RequestID · Recover · Log · CORS · Auth"]
+    MW --> H["Handler Layer<br/>Parse & Validate HTTP"]
+    H --> S["Service Layer<br/>Business Rules & Transactions"]
+    S --> DB[("PostgreSQL<br/>Source of Truth")]
+    S --> R[("Redis<br/>Cache & Rate Limits")]
+    S --> EXT["External APIs<br/>Payments · Email"]
+    S -->|Domain Result / Error| H
+    H -->|JSON / RFC 9457 Error| C
+```
+
+Notice the clean separation:
+
+- **Handlers** speak HTTP (`*http.Request`, `http.ResponseWriter`, status codes, JSON). They do **not** write SQL.
+- **Services** speak domain rules (tasks, users, wallets, transactions). They do **not** know whether the request came from HTTP, a CLI, or a background worker.
+- **Stores** speak PostgreSQL, Redis, and external HTTP APIs.
+
+## Official Go documentation roadmap
+
+Go's official documentation is famously concise and authoritative. Bookmark these six pages—we reference them directly throughout all 12 modules:
+
+| Official Resource | What you'll find there | Best time to read |
+|---|---|---|
+| [go.dev/doc/](https://go.dev/doc/) | Central hub for tutorials, specs, and release notes | Day 1 (overview) |
+| [go.dev/doc/code](https://go.dev/doc/code) | How Go modules, packages, `go.mod`, and tests fit together | Module 1 |
+| [go.dev/doc/effective_go](https://go.dev/doc/effective_go) | Idiomatic Go style: naming, errors, embedding, concurrency | Modules 2 & 4 |
+| [go.dev/doc/tutorial/generics](https://go.dev/doc/tutorial/generics) | Official tutorial on type parameters and constraints | Module 2 |
+| [go.dev/doc/tutorial/web-service-gin](https://go.dev/doc/tutorial/web-service-gin) | Official REST service walkthrough (and when stdlib `ServeMux` is enough) | Module 3 |
+| [go.dev/doc/tutorial/database-access](https://go.dev/doc/tutorial/database-access) & [`pkg.go.dev/net/http`](https://pkg.go.dev/net/http) | SQL querying patterns and the full `net/http` standard library API | Modules 3–6 |
+
+## The 12-module curriculum
+
+Work through the modules in order. Each lesson builds runnable Go code, tests your intuition with active recall boxes, and ends with hands-on terminal verification.
+
+| # | Module | Core skills you master |
+|---|---|---|
+| 1 | [1 · How Backends Work & Go Project Setup](./01-how-the-backend-works-and-project-setup/) | Browser-to-Postgres request lifecycle, `go.mod`/`go.sum`, `cmd/` + `internal/` layout, `go vet`, `golangci-lint`, `Makefile` |
+| 2 | [2 · Generics, Embedding & Idiomatic Go](./02-generics-composition-and-idiomatic-go/) | `Page[T any]`, struct embedding, small interfaces, functional options, `io.Reader`/`Writer`, slice & typed-nil traps |
+| 3 | [3 · REST API Design, Routing & Validation](./03-rest-api-design-routing-and-validation/) | REST methods & status codes, Go 1.22+ `ServeMux` vs Chi/Gin, safe JSON decoding, RFC 9457 Problem Details, pagination |
+| 4 | [4 · Middleware, Context & Error Architecture](./04-middleware-context-and-error-architecture/) | Onion middleware stack, `context.Context` timeouts & values, sentinel/wrapped errors, central `writeError` mapper |
+| 5 | [5 · SQL & PostgreSQL from Zero](./05-sql-and-postgresql-from-zero/) | Relational tables, joins, indexes, `database/sql` pooling, `pgx/v5`, `sqlc`, schema migrations |
+| 6 | [6 · Transactions, ACID & Concurrency in Postgres](./06-transactions-acid-and-data-integrity/) | `BEGIN`/`COMMIT`/`ROLLBACK`, isolation levels, `SELECT ... FOR UPDATE`, optimistic locking, idempotency keys |
+| 7 | [7 · Authentication, Passwords, JWT & RBAC](./07-authentication-passwords-jwt-and-rbac/) | Argon2id password hashing, access + refresh tokens, HMAC/RSA JWTs, RBAC middleware, security headers |
+| 8 | [8 · Concurrency Patterns & Background Workers](./08-concurrency-patterns-and-background-workers/) | Worker pools, `errgroup`, bounded semaphores, token-bucket rate limiting, graceful shutdown |
+| 9 | [9 · Caching (Redis), File Uploads & External APIs](./09-caching-redis-files-and-external-apis/) | Cache-aside with Redis, stampede prevention, streaming `multipart` uploads, resilient `http.Client` retries & circuit breakers |
+| 10 | [10 · Testing, Mocking, Benchmarks & Fuzzing](./10-testing-mocking-benchmarks-and-fuzzing/) | `httptest`, interface fakes, `go test -race`, `b.Loop()`/`testing.B` benchmarks, `go test -fuzz`, Testcontainers with real Postgres |
+| 11 | [11 · Logging, Metrics, Profiling & Production Ops](./11-logging-metrics-profiling-and-production-ops/) | Structured `log/slog`, Prometheus RED metrics, `net/http/pprof` CPU/heap profiles, `/healthz` vs `/readyz` |
+| 12 | [12 · Docker, CI/CD, Deployment & Capstone](./12-docker-cicd-deployment-and-capstone/) | Multi-stage scratch/distroless Dockerfiles, GitHub Actions CI, zero-downtime rollout, full **TaskForge API** capstone |
+
+**Ready to start?** Jump into [Module 1: How Backends Work & Go Project Setup](./01-how-the-backend-works-and-project-setup/).
