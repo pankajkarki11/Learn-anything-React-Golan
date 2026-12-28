@@ -1,0 +1,614 @@
+---
+title: '7 · Effects, Refs, and Lifecycle'
+description: Understand mount, update, and unmount phases, master useEffect dependency arrays and cleanup with AbortController, learn when NOT to use useEffect, and manipulate DOM nodes or mutable values with useRef.
+sidebar:
+  label: '7 · Effects, Refs & Lifecycle'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 7 · Stepping outside React">
+Pure rendering covers 90% of UI work. The remaining 10% connects your component to the **outside world**: fetching data, listening to the `Escape` key, syncing `localStorage`, starting timers, or focusing an `<input>`. That is what **`useEffect`** and **`useRef`** are for.
+</Aside>
+
+## Component Lifecycle and Pure Rendering
+
+Every React component moves through three lifecycle phases:
+
+```mermaid
+flowchart LR
+  mount["Mount (first inserted into DOM)"] --> update["Update (re-renders on state/prop change)"]
+  update --> update
+  update --> unmount["Unmount (removed from DOM)"]
+```
+
+- **Mount:** React calls your function for the first time, builds the DOM nodes, and inserts them into the page.
+- **Update:** Props or state change → React calls your function again, reconciles, and commits minimal patches.
+- **Unmount:** The component stops being rendered (for example, a modal closes or a route changes) → React removes its DOM nodes and runs any **cleanup functions**.
+
+During the render step itself, your component function must remain **pure** — no `fetch()`, no `setInterval`, no `document.title = ...`, and no `window.addEventListener` directly in the component body. Why? Because React may call your component body multiple times before committing!
+
+### Why StrictMode Double-Invokes in Development
+
+In [Lesson 2](../02-project-setup-vite-npm-tailwind/), you saw `<StrictMode>` wrapping `<App />` in `src/main.jsx`. In **development only**, StrictMode intentionally runs:
+- Your component function **twice** (to expose impure mutations during render).
+- Each `useEffect` **mount → cleanup → mount again** (to verify your cleanup actually undoes your setup!).
+
+If a timer ticks twice as fast or a listener fires twice in dev, StrictMode didn't *cause* a bug — it **caught a missing cleanup function** before your users ever hit it! Production builds (`npm run build`) run everything once.
+
+```text
+Dev StrictMode timeline:  Mount -> Setup -> Cleanup -> Setup again -> ... -> Unmount -> Cleanup
+Production timeline:      Mount -> Setup --------------------------> ... -> Unmount -> Cleanup
+```
+
+## Understanding useEffect and Dependencies
+
+**`useEffect(setupFn, dependencies)`** tells React: *"After you commit the DOM to the screen, run `setupFn` to synchronize with an external system."*
+
+The second argument — the **dependency array** — controls *when* the effect re-runs. There are exactly three modes:
+
+| Dependency Array | When `setupFn` runs | Typical use case |
+|---|---|---|
+| **`[]` (empty array)** | **Once** after initial mount (+ cleanup on unmount) | Global `keydown` listener, initial setup |
+| **`[dep1, dep2]`** | After mount, AND whenever any listed value changes (compared with `Object.is`) | Sync `document.title`, fetch profile for `username`, save `theme` to `localStorage` |
+| **Omitted (no 2nd arg)** | After **every single render** | Rarely needed — easy to cause infinite loops! |
+
+```text
+[] (empty):     Mount -> Run   Update -> (skip)   Update -> (skip)   Unmount -> Cleanup
+[title]:        Mount -> Run   title same -> skip title changed -> Cleanup + Run
+(omitted):      Mount -> Run   EVERY update -> Cleanup + Run (danger!)
+```
+
+*(Quick note on **`Object.is` vs `===`**: they behave identically for almost every value, except `Object.is(NaN, NaN)` is `true` — so `NaN` in a dependency array won't trigger endless re-runs — and `Object.is(+0, -0)` is `false`.)*
+
+```jsx
+import { useEffect, useState } from 'react';
+
+export function DocumentTitleSync({ title }) {
+  useEffect(() => {
+    const previousTitle = document.title;
+    document.title = title;
+
+    return () => {
+      document.title = previousTitle; // restore when unmounted
+    };
+  }, [title]); // re-runs ONLY when `title` changes
+
+  return null; // renders zero visible HTML — this component only runs the effect!
+}
+
+// Classic 6-line sync effect inside a component (saves draft to localStorage whenever `note` changes)
+export function DraftNoteSync({ note }) {
+  useEffect(() => {
+    try {
+      localStorage.setItem('draft-note', note);
+    } catch {
+      // Ignore storage errors (e.g. private browsing restrictions)
+    }
+  }, [note]);
+  return null;
+}
+```
+
+### The Infinite Loop Trap
+
+Never update a state variable unconditionally inside an effect that depends on that same variable (or omits dependencies):
+
+```jsx
+// INFINITE LOOP!
+useEffect(() => {
+  setCount(count + 1); // updates count -> re-renders -> runs effect again -> freeze!
+}, [count]);
+```
+
+And **never lie to the dependency array** by omitting a reactive value (`props`, `state`, or variables derived from them) that your effect reads — otherwise you create a **stale closure** (your effect stays frozen on an old render's snapshot!):
+
+```jsx
+// STALE CLOSURE BUG: timer freezes at "1" because `count` is stuck at 0!
+useEffect(() => {
+  const id = setInterval(() => {
+    setCount(count + 1); // always computes 0 + 1 = 1!
+  }, 1000);
+  return () => clearInterval(id);
+}, []); // lied by omitting `count`!
+```
+
+```text
+Render 1 (count = 0): Effect starts interval holding snapshot `count = 0`
+  t = 1s -> setCount(0 + 1) -> UI becomes 1
+  t = 2s -> setCount(0 + 1) -> UI stays 1! (still holding Render 1's snapshot!)
+```
+
+```jsx
+// FIX: Use a functional updater so the interval never needs to read `count`
+useEffect(() => {
+  const id = setInterval(() => {
+    setCount((prev) => prev + 1); // 0 -> 1 -> 2 -> 3 ...
+  }, 1000);
+  return () => clearInterval(id);
+}, []);
+```
+
+React's ESLint plugin (`react-hooks/exhaustive-deps`) warns you whenever a dependency is missing — listen to it!
+
+> 📖 **Primary source:** [React docs: Synchronizing with Effects](https://react.dev/learn/synchronizing-with-effects).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail — Your useEffect Rescue Kit">
+`useEffect` is the single most misunderstood Hook in React. **Start with just these 3 essentials** *(open the drawer only if a specific bug hits you!)*:
+
+- 🎥 [Learn useEffect In 13 Minutes](https://www.youtube.com/watch?v=0ZJgIjIuY7U) *(Web Dev Simplified)* — Watch first for a clear baseline walkthrough of dependency arrays and cleanup functions.
+- 📖 [You Might Not Need an Effect – React](https://react.dev/learn/you-might-not-need-an-effect) — Read as your checklist to eliminate derived-state and event-handler effects.
+- 📖 [Synchronizing with Effects – React](https://react.dev/learn/synchronizing-with-effects) — Read to confirm when an Effect is truly appropriate and why Strict Mode runs cleanup twice in dev.
+
+<details>
+<summary>Extra Deep Dives (open when debugging stale closures, timers, or cleanup leaks)</summary>
+
+- 🎥 [Goodbye, useEffect - David Khourshid](https://www.youtube.com/watch?v=bGzanfKVFeU) *(BeJS)* — Break the habit of treating `useEffect` as a lifecycle method.
+- 🎥 [How to Fix Stale Closures in React](https://www.youtube.com/watch?v=9BIk4ooIZDc) *(Ken Greeff Codes)* — Fix callbacks reading outdated state values.
+- 🎥 [useEffect Stale Closure Explained: Why Your React Timer Gets Stuck](https://www.youtube.com/watch?v=g_V7Rmynseg) *(Code with Sunil)* — Classic stuck-timer debugging with functional updates & cleanup.
+- 🎥 [React useEffect Cleanup: Prevent Memory Leaks Like a Pro!](https://www.youtube.com/watch?v=KnKXHcsde5A) *(CodeLucky)* — Practical subscription, listener, and timer cleanup patterns.
+- 📖 [A Complete Guide to useEffect](https://overreacted.io/a-complete-guide-to-useeffect/) *(Dan Abramov / overreacted)* — Definitive mental model on render snapshots, closures, and synchronization.
+
+</details>
+</Aside>
+
+## Cleanup Functions and AbortController
+
+If your effect returns a **function**, React saves it as the **cleanup function**. React runs it:
+1. Before re-running the effect with new dependencies.
+2. When the component unmounts.
+
+Always clean up **four** things: event listeners, timers (`setInterval`/`setTimeout`), subscriptions/WebSockets, and in-flight `fetch()` requests.
+
+<Aside type="caution" title="Never write useEffect(async () => ...)!">
+  An `async` function always returns a `Promise` — **not** a cleanup function! Always define a named `async function load() { ... }` *inside* the effect and call `load();` (see Tab 3 below).
+</Aside>
+
+<Tabs>
+  <TabItem label="Global Key Listener (Escape)">
+```jsx
+import { useEffect } from 'react';
+
+export function EscapeToCloseModal({ onClose, children }) {
+  useEffect(() => {
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') onClose();
+    }
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]); // Note: if parent passes an inline arrow () => ..., this re-subscribes on each render (see Lesson 9 onCloseRef!)
+
+  return <div role="dialog">{children}</div>;
+}
+```
+  </TabItem>
+  <TabItem label="Timer (setInterval)">
+```jsx
+import { useEffect, useState } from 'react';
+
+export function LiveClock() {
+  // Lazy initial state: passes the function itself so `new Date()` only runs once on mount!
+  const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setNow(new Date());
+    }, 1000);
+
+    // Crucial: stop the interval on unmount!
+    return () => clearInterval(id);
+  }, []);
+
+  return <time>{now.toLocaleTimeString()}</time>;
+}
+```
+  </TabItem>
+  <TabItem label="Fetch + AbortController">
+*(Rusty on `async/await` or closures? Peek back at [Lesson 1's Deep JS Note](../01-from-college-code-to-react/#8-deep-js-note-skim-now-revisit-before-lesson-7). First read the 10-line plain `fetch` shape using `.then()`, then see the full safe `async/await` + `AbortController` version right below!)*
+
+```jsx
+// Warm-up shape (no cancellation yet — add loading/error + AbortController below!)
+const [repos, setRepos] = useState(null);
+useEffect(() => {
+  fetch(`https://api.github.com/users/${username}`)
+    .then((res) => res.json())
+    .then((data) => setRepos(data.public_repos));
+}, [username]);
+```
+
+```jsx
+// Middle step: add explicit `loading` + `error` states (still needs AbortController for races!)
+const [repos, setRepos] = useState(null);
+const [loading, setLoading] = useState(true);
+const [error, setError] = useState(null);
+useEffect(() => {
+  fetch(`https://api.github.com/users/${username}`)
+    .then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    })
+    .then((data) => setRepos(data.public_repos))
+    .catch((err) => setError(err.message))
+    .finally(() => setLoading(false));
+}, [username]);
+```
+
+```jsx
+import { useEffect, useState } from 'react';
+
+// Wrapper resets state cleanly whenever `username` changes — NO synchronous setState inside useEffect!
+// (Note: changing `key` remounts this subtree, resetting all descendant state and effects too.)
+export function GitHubRepoCount({ username }) {
+  return <GitHubRepoCountInner key={username} username={username} />;
+}
+
+function GitHubRepoCountInner({ username }) {
+  const [repos, setRepos] = useState(null);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function load() {
+      try {
+        const res = await fetch(
+          `https://api.github.com/users/${encodeURIComponent(username)}`,
+          { signal: controller.signal },
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        setRepos(data.public_repos);
+      } catch (err) {
+        // Ignore intentional cancellation when username changes or unmounts
+        if (err.name === 'AbortError') return;
+        setError(err.message);
+      }
+    }
+
+    load();
+    return () => controller.abort();
+  }, [username]);
+
+  if (error) return <p className="text-rose-400">Could not load: {error}</p>;
+  if (repos === null) return <p className="text-slate-400">Loading…</p>;
+  return <p>{username} has {repos} public GitHub repos.</p>;
+}
+```
+  </TabItem>
+</Tabs>
+
+### Why `AbortController` Prevents Race Conditions
+
+Suppose a user types `"r"`, then `"re"`, then `"react"` rapidly. Three `fetch` requests fly over the network. If the slow response for `"r"` arrives *after* `"react"`, you would overwrite the right result with stale data! Calling `controller.abort()` in the cleanup function cancels the superseded request cleanly before the new one replaces it.
+
+```mermaid
+sequenceDiagram
+  participant U as User typing
+  participant R as React Effect
+  participant S as API Server
+  U->>R: Types "r"
+  R->>S: fetch("?q=r") [slow]
+  U->>R: Types "react"
+  R->>S: abort("?q=r") via cleanup!
+  R->>S: fetch("?q=react") [fast]
+  S-->>R: Returns "react" results (shown safely!)
+  Note over R,S: Old "r" request canceled — never overwrites UI
+```
+
+### `useEffect` Troubleshooting Table
+
+| Symptom | Likely Cause | Exact Fix |
+|---|---|---|
+| **Browser tab freezes / Infinite loop** | Unconditional `setState` inside an effect that depends on that same state (or has no `[]`) | Add proper condition, move logic to an event handler, or check your dependency array |
+| **Countdown / timer gets stuck at `1`** | Stale closure: effect uses `setCount(count + 1)` with `[]` | Switch to functional updater: `setCount((prev) => prev + 1)` |
+| **Effect logs twice on page load** | Dev-only `<StrictMode>` testing your setup → cleanup → setup | Normal in `npm run dev`! Just make sure your cleanup undoes setup cleanly |
+| **Listener or timer runs twice as fast** | Missing cleanup function (`removeEventListener` / `clearInterval`) | Always return a cleanup function that tears down what setup started |
+| **Effect reads outdated prop/state** | Left a reactive variable out of `[deps]` | Add the missing dependency (or use `useEffectEvent` later in Mastery 02) |
+
+<Quiz
+  question="A user types quickly into a search box that fetches suggestions inside useEffect([query]). What problem does returning () => controller.abort() solve?"
+  options={[
+    "It speeds up CSS transitions on the input",
+    "It cancels stale in-flight requests so an older, slower response cannot overwrite newer results (race condition)",
+    "It caches all responses permanently in localStorage",
+    "It prevents the browser from firing onChange events"
+  ]}
+  answer={1}
+>
+  Network responses can arrive out of order. Aborting the previous request in the effect cleanup guarantees stale responses cannot overwrite the latest `query` results or update state after unmount.
+</Quiz>
+
+## When You Do Not Need useEffect
+
+`useEffect` is the **most overused Hook** in beginner React codebases. Every unnecessary effect adds an extra wasted render pass and risks bugs. Before writing `useEffect`, check this decision filter:
+
+| Tempting `useEffect` mistake | Clean React alternative |
+|---|---|
+| Computing `filteredList` or `fullName` from state/props and calling `setState` in an effect | **Calculate it directly during render!** |
+| Submitting a form or sending an analytics event when a button is clicked | Put that logic directly in the **`onClick` / `onSubmit` event handler**! |
+| Resetting child form state when a `userId` prop changes | Pass **`key={userId}`** to the child so React resets it cleanly! |
+| Chaining Effect A → `setState` → Effect B → `setState` | Compute all next state together inside the single event handler! |
+
+```jsx
+// BAD: Unnecessary effect causes TWO renders (stale first render, then updated render)
+const [first, setFirst] = useState('Asha');
+const [last, setLast] = useState('Rai');
+const [fullName, setFullName] = useState('');
+useEffect(() => {
+  setFullName(`${first} ${last}`);
+}, [first, last]);
+
+// GOOD: Plain variable computed during render — zero effects, zero extra renders!
+const [first, setFirst] = useState('Asha');
+const [last, setLast] = useState('Rai');
+const fullName = `${first} ${last}`;
+```
+
+```jsx
+// Resetting form state when a user changes — skip useEffect, pass `key={userId}`!
+// BAD:  useEffect(() => { setDraft(''); }, [userId]); // extra render with stale draft!
+// GOOD: <ProfileForm key={userId} userId={userId} />  // React resets state cleanly!
+```
+
+> 📖 **Primary source:** [React docs: You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect) (required reading for every React developer!).
+
+## Working with useRef
+
+**`useRef(initialValue)`** returns a plain mutable object `{ current: initialValue }` that persists across every render of your component — **without triggering a re-render** when `.current` changes.
+
+Compare `useState` and `useRef`:
+
+| Feature | `useState` | `useRef` |
+|---|---|---|
+| Persists across renders? | Yes | Yes |
+| Triggers re-render on change? | **Yes** | **No** |
+| Mutate directly? | **No** (use setter) | **Yes** (`ref.current = ...`) |
+| Best for | Anything visible in the UI | DOM element handles, timer IDs, previous values |
+
+### Use Case 1: Imperative DOM Actions (Focus & Smooth Scroll)
+
+```jsx
+import { useRef } from 'react';
+
+export default function FocusAndScrollDemo() {
+  const inputRef = useRef(null);
+  const sectionRef = useRef(null);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex gap-2">
+        <input
+          ref={inputRef}
+          placeholder="Press Focus button…"
+          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2"
+        />
+        <button
+          type="button"
+          onClick={() => inputRef.current?.focus()}
+          className="rounded-lg bg-sky-500 px-4 py-2 text-slate-950"
+        >
+          Focus Input
+        </button>
+        {/* Optional chaining (?.) safely skips .focus() / .scrollIntoView() if ref.current is still null */}
+        <button
+          type="button"
+          onClick={() => sectionRef.current?.scrollIntoView({ behavior: 'smooth' })}
+          className="rounded-lg border border-slate-700 px-4 py-2"
+        >
+          Jump to Section
+        </button>
+      </div>
+
+      <section ref={sectionRef} className="mt-40 rounded-xl border border-slate-800 p-6">
+        Scrolled into view!
+      </section>
+    </div>
+  );
+}
+```
+
+### Use Case 2: Storing a Timer ID Across Renders
+
+```jsx
+import { useEffect, useRef, useState } from 'react';
+
+export function Stopwatch() {
+  const [seconds, setSeconds] = useState(0);
+  const intervalRef = useRef(null); // changing this does NOT need a re-render
+
+  function start() {
+    if (intervalRef.current !== null) return; // already running
+    intervalRef.current = setInterval(() => {
+      setSeconds((s) => s + 1);
+    }, 1000);
+  }
+
+  function stop() {
+    clearInterval(intervalRef.current);
+    intervalRef.current = null;
+  }
+
+  // Stop the interval automatically if the component unmounts while running!
+  useEffect(() => {
+    return () => {
+      clearInterval(intervalRef.current);
+    };
+  }, []);
+
+  return (
+    <div className="flex items-center gap-3">
+      <span className="font-mono text-xl">{seconds}s</span>
+      <button type="button" onClick={start}>Start</button>
+      <button type="button" onClick={stop}>Stop</button>
+    </div>
+  );
+}
+```
+
+<Aside type="caution" title="Do not read or write ref.current during render">
+Treat `ref.current` like an escape hatch for **event handlers** and **`useEffect`** — reading/writing it inside the main render body breaks component purity. If a value needs to appear inside your JSX output, it belongs in `useState`, not `useRef`.
+</Aside>
+
+> 📖 **Primary source:** [React docs: Referencing Values with Refs](https://react.dev/learn/referencing-values-with-refs) and [Manipulating the DOM with Refs](https://react.dev/learn/manipulating-the-dom-with-refs).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Learn useRef in 11 Minutes](https://www.youtube.com/watch?v=t2ypzz6gJm0) *(Web Dev Simplified)* — Watch to contrast DOM refs and non-rendering mutable values cleanly against `useState`.
+- 📖 [Referencing Values with Refs – React](https://react.dev/learn/referencing-values-with-refs) — Read when deciding whether a value belongs in `ref.current` or `useState`.
+</Aside>
+
+<Think
+  id="basic-07-state-vs-ref"
+  prompt="In the Stopwatch above, why is `seconds` stored with useState while `intervalRef` is stored with useRef?"
+>
+  `seconds` is displayed directly on screen, so every increment must trigger a React re-render to update the DOM. The numeric interval ID returned by `setInterval` is purely internal bookkeeping used later by `clearInterval` — displaying it isn't needed, so changing it shouldn't trigger an extra re-render, and storing it in a plain `let` would reset to `null` on every tick!
+</Think>
+
+<Quiz
+  question="What does a component's cleanup function (returned from useEffect) run before?"
+  options={[
+    "Only when the user refreshes the browser tab",
+    "Before the effect re-runs due to a dependency change, and when the component unmounts",
+    "Only if the component throws an error",
+    "Never in production builds"
+  ]}
+  answer={1}
+>
+  React runs the cleanup function right before re-running the effect with updated dependencies and again when the component unmounts — plus once extra during StrictMode's dev-only mount → cleanup → mount check.
+</Quiz>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Auto-Focus a Search Input with `useRef`
+
+Create a `QuickSearch` component where:
+1. Pressing a **"Jump to Search (`/`)"** button focuses the search `<input>` smoothly using `useRef`.
+2. **Stretch thought:** Pressing the `/` key anywhere on the page (when not already typing in an input) focuses the input — and cleans up the listener on unmount!
+
+<details>
+<summary>Hint</summary>
+
+Attach `ref={inputRef}` to `<input />`, then call `inputRef.current?.focus()`. For the keyboard shortcut, add a `window.addEventListener('keydown', ...)` inside `useEffect(..., [])` and return `() => window.removeEventListener('keydown', ...)`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+import { useEffect, useRef, useState } from 'react';
+
+export default function QuickSearch() {
+  const inputRef = useRef(null);
+  const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    function handleKeyDown(e) {
+      const tag = e.target.tagName;
+      if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA') {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  return (
+    <div className="flex max-w-md gap-2">
+      <input
+        ref={inputRef}
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Press / to search…"
+        className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2"
+      />
+      <button
+        type="button"
+        onClick={() => inputRef.current?.focus()}
+        className="rounded-lg border border-slate-700 px-3 py-2 text-sm"
+      >
+        Focus
+      </button>
+    </div>
+  );
+}
+```
+</details>
+
+### Stretch: Add a Cleanup-Safe Countdown Timer
+
+Build a `Countdown` component starting at `10` seconds with **Start** and **Reset** buttons. When it reaches `0`, stop the interval automatically and display `"Done!"`. Verify it works properly under `<StrictMode>` (no double-speed ticking!).
+
+<details>
+<summary>Hint</summary>
+
+Store `secondsLeft` and `isRunning` in `useState`, then **derive** `const active = isRunning && secondsLeft > 0;`. Run `setInterval` inside `useEffect(() => { ... }, [active])` only when `active` is `true`, and keep `setSecondsLeft`'s updater completely **pure** (`Math.max(prev - 1, 0)` — never call another `setState` inside an updater!).
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+import { useEffect, useState } from 'react';
+
+export default function Countdown() {
+  const [secondsLeft, setSecondsLeft] = useState(10);
+  const [isRunning, setIsRunning] = useState(false);
+
+  // Derived boolean: automatically stops the interval the instant secondsLeft hits 0
+  // (cleaner than calling setIsRunning(false) inside setSecondsLeft's updater!)
+  const active = isRunning && secondsLeft > 0;
+
+  useEffect(() => {
+    if (!active) return;
+
+    const id = setInterval(() => {
+      // Pure updater: Math.max(prev - 1, 0) clamps at 0 without calling another setState inside!
+      setSecondsLeft((prev) => Math.max(prev - 1, 0));
+    }, 1000);
+
+    return () => clearInterval(id);
+  }, [active]);
+
+  function handleReset() {
+    setIsRunning(false);
+    setSecondsLeft(10);
+  }
+
+  return (
+    <div className="space-y-3">
+      <p className="font-mono text-2xl">
+        {secondsLeft === 0 ? 'Done!' : `${secondsLeft}s`}
+      </p>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={secondsLeft === 0}
+          onClick={() => setIsRunning((r) => !r)}
+        >
+          {active ? 'Pause' : 'Start'}
+        </button>
+        <button type="button" onClick={handleReset}>
+          Reset
+        </button>
+      </div>
+    </div>
+  );
+}
+```
+Notice why this is cleaner than calling `setIsRunning(false)` inside `setSecondsLeft(...)`: React expects updater functions (`prev => next`) to be **pure** (no calling other setters inside them!), especially under `<StrictMode>`. Deriving `active = isRunning && secondsLeft > 0` lets React stop and clean up the timer cleanly the instant `secondsLeft` hits `0`.
+</details>
+
+## Key Takeaways
+
+- Keep rendering **pure**; use **`useEffect`** strictly to synchronize with external systems (DOM events, timers, `fetch`, `localStorage`).
+- Match your dependency array honestly: `[]` (mount/unmount), `[a, b]` (when `a` or `b` changes), and avoid omitting it.
+- Always return a **cleanup function** for listeners, timers, and **`AbortController`** fetch cancellations.
+- **Skip `useEffect`** for derived values and user-triggered event logic.
+- Use **`useRef`** for DOM handles (focus, scroll) and persistent non-visual values (timer IDs).
+
+**Next:** [Lesson 8 · Styling with Tailwind CSS and Responsive UI](../08-styling-tailwind-and-responsive-ui/) — build crisp mobile-first layouts, dark mode, and reusable UI primitives for your portfolio.

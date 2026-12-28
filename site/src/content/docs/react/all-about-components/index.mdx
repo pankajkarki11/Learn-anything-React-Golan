@@ -9,7 +9,21 @@ sidebar:
 import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="From prototype JSX to Staff-level UI engineering">
-Lessons 1–6 taught you how React renders, manages state, runs effects, and talks to a **Go** server. Now we zoom in on the **anatomy of real-world UI components** — the exact patterns behind design systems at Google (Material), Meta (StyleX / Comet), Radix UI, and Adobe React Aria.
+**Part 5** zooms in on the **anatomy of real-world UI components** — the exact patterns behind design systems at Google (Material), Meta (StyleX / Comet), Radix UI, and Adobe React Aria. **Levels 1–2** use plain `.jsx` right after **Part 1 (`basic/`)**; **Levels 3–4** build on **Part 2 (`intermediate/`)** patterns (Context, memoization, refs, and accessibility). *(If you're coming from Part 6's Go+React Maths Duel track, the same components plug right into your Go server too!)*
+</Aside>
+
+<Aside type="note" title="Part 5 of the unified React section">
+This component library track is now **Part 5** of the unified React section (11 pages: this overview + 10 deep dives). Return to the [Unified React Overview](../../react-curriculum/), pair these guides with [Mastery 6 · Design Systems & Headless Architecture](../../react-curriculum/mastery/06-design-systems-and-headless-architecture/), or look up UI patterns in the [Glossary & Cheat Sheet](../../react-curriculum/glossary/).
+</Aside>
+
+<Aside type="tip" title="Before Level 3–4: Quick prerequisite bridges">
+Levels 1–2 only need basic JSX, props, state, and effects. Before diving into **Level 3–4** code, skim any of these if they're new to you:
+- **Context (`createContext` / `useContext`)**: [useReducer & Context](../../react-curriculum/intermediate/03-complex-state-reducer-and-context/)
+- **`useMemo` & `useCallback`**: [Performance Fundamentals](../../react-curriculum/intermediate/07-performance-fundamentals-and-devtools/)
+- **`useDeferredValue` & `useId`**: [Glossary & Cheat Sheet](../../react-curriculum/glossary/)
+- **`Set` / `Map` & `cloneElement`**: JavaScript built-ins for `O(1)` lookup sets/key-value caches (`Map` powers LRU caching in Lesson 5) and cloning a child element to inject extra props/refs (explained inline in [01 · Button](./01-button/) and [10 · Data Table](./10-data-table-and-virtual-list/)).
+- **`useRef`, `AbortController`, `ResizeObserver` & Vite `server.proxy`**: Review DOM refs and request cancellation in [Part 1 · Effects & Refs](../../react-curriculum/basic/07-effects-refs-and-lifecycle/), browser observers in [Part 2 · Custom Hooks](../../react-curriculum/intermediate/04-custom-hooks-and-reusable-logic/), and `/api` proxying in [Part 6 · Lesson 6](../0006-talking-to-the-go-server/).
+- **Styling note:** Guides use plain CSS classes or minimal inline `style={{ ... }}` objects so examples run anywhere without setup — in a Tailwind project (Part 1 Lesson 8), swap them for utility classes cleanly.
 </Aside>
 
 Most tutorials show you how to write a `<button>` or `<input>` that works for a 10-line demo — and stop right there. The moment real users arrive with keyboard navigation, screen readers, slow networks, 10,000-row tables, and double-clicks on a "Submit" button, that demo breaks.

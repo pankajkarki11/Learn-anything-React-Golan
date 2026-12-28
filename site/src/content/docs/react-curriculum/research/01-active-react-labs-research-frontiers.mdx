@@ -1,0 +1,507 @@
+---
+title: Active React Labs Research Frontiers (2025–2026+)
+description: Deep dive into every major active research track from React Labs and React 19.1–19.3, from Activity and View Transitions to Concurrent Stores, Automatic Effect Dependencies, Rust compiler passes, bundler-agnostic RSC, and signals vs resumability.
+sidebar:
+  label: '1 · React Labs Frontiers'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+If you have completed the [Mastery track](../../mastery/01-react-fiber-architecture-and-reconciliation/), you already know how React works *today*: Fiber lanes, Suspense boundaries, Server Components, and automatic memoization. Moving into **React research and core contribution** means understanding the open problems that React's core engineers are still actively solving — where the mental model bends, which APIs graduated in **React 19.1–19.3**, and what remains experimental.
+
+This lesson maps every major frontier highlighted in [React Labs: View Transitions, Activity, and more](https://react.dev/blog/2025/04/23/react-labs-view-transitions-activity-and-more), the [React 19.2](https://react.dev/blog/2025/10/01/react-19-2), [React Compiler v1.0](https://react.dev/blog/2025/10/07/react-compiler-1), and [React 19.3](https://react.dev/blog/2026/09/09/react-19-3) releases, and ongoing compiler/runtime research.
+
+<Aside type="note" title="Minimum React Prerequisites (1-Line Glosses)">
+- **Fiber:** React's linked-list tree of heap nodes that replaces the JS call stack so renders can pause and resume.
+- **Lanes:** A 31-bit priority bitmask scheduling urgent clicks ahead of transitions and hidden work.
+- **Suspense:** A boundary that catches pending promises and shows a fallback until data streams in.
+- **Hydration:** Attaching React state and event listeners to server-rendered HTML without recreating DOM nodes.
+- **RSC / Flight:** Server-only components streaming a serialized React element tree (`Flight`) with zero client JS bundle.
+- **`useSyncExternalStore`:** Built-in hook that reads mutable external stores safely without concurrent tearing.
+- **`useEffect` / `startTransition`:** Post-paint synchronization hook; non-urgent state update marker keeping input snappy.
+- **Strict Mode / Rules of React / Trusted Types:** Dev double-render check; purity/immutability/hook-order rules; browser CSP policy blocking raw strings on dangerous DOM sinks.
+- **PPR / `cacheSignal` / INP / HIR / SSA / `useMemoCache`:** Partial Pre-rendering (static CDN shell + streamed dynamic Suspense holes); RSC request-lifetime `AbortSignal` (cancels dead DB/fetch work on disconnect); Interaction to Next Paint; compiler Intermediate Representation & Static Single Assignment; flat array cache slot emitted by the compiler.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of React Labs as a **concept-car garage**: engineers test bold ideas on real apps before selling them as stable features. For example, `<Activity>` is like keeping a browser tab paused in the background instead of closing it, `<ViewTransition>` is like PowerPoint Morph animation driven by React state transitions, and *tearing* is when half a screen shows yesterday's data and half shows today's. If any term in this lesson feels dense (Fiber, Lanes, Tearing, SSA/HIR, RSC), keep the [React Glossary & Cheat Sheet](../../glossary/) open in a side tab.
+</Aside>
+
+## From Research Track to Stable API (2025–2026)
+
+React intentionally develops features across **multiple release channels** (covered in depth in [Lesson 2](../02-react-governance-rfcs-and-foundation/)). Before diving into each frontier, here is the graduation timeline so you never confuse an experimental lab API with a stable release.
+
+| Feature / Frontier | Labs / Origin | Shipped Stable | Current Status (late 2026) |
+| --- | --- | --- | --- |
+| Owner Stacks (`captureOwnerStack`) | React Labs dev tooling | [React 19.1](https://github.com/facebook/react/releases) (Mar 2025) | Stable dev-only API |
+| `<Activity>` (formerly Offscreen) | React Labs 2024–2025 | [React 19.2](https://react.dev/blog/2025/10/01/react-19-2) (Oct 2025) | Stable (`visible` / `hidden` modes) |
+| `useEffectEvent` | Effect separation research | [React 19.2](https://react.dev/blog/2025/10/01/react-19-2) (Oct 2025) | Stable |
+| Performance Tracks | Chrome DevTools integration | [React 19.2](https://react.dev/blog/2025/10/01/react-19-2) (Oct 2025) | Stable in profiling/dev builds |
+| Partial Pre-rendering (PPR) | Streaming SSR research | [React 19.2](https://react.dev/blog/2025/10/01/react-19-2) (Oct 2025) | Stable React DOM primitives |
+| `cacheSignal` | RSC request lifecycle | [React 19.2](https://react.dev/blog/2025/10/01/react-19-2) (Oct 2025) | Stable (RSC environments) |
+| React Compiler v1.0 | *React Forget* | [Compiler v1.0](https://react.dev/blog/2025/10/07/react-compiler-1) (Oct 2025) | Stable; Rust port merged Jun 2026 (`#36173`) |
+| `<ViewTransition>` & `addTransitionType` | React Labs Apr 2025 | [React 19.3](https://react.dev/blog/2026/09/09/react-19-3) (Sep 2026) | Stable |
+| Fragment Refs (`FragmentInstance`) | React Labs Apr 2025 | [React 19.3](https://react.dev/blog/2026/09/09/react-19-3) (Sep 2026) | Stable |
+| `browser()` / Context in RSC / Trusted Types | RSC & security | [React 19.3](https://react.dev/blog/2026/09/09/react-19-3) (Sep 2026) | Stable |
+| Concurrent Stores | React Labs Apr 2025 | — | Active R&D / experimental |
+| Automatic Effect Dependencies | React Compiler research | — | Active R&D |
+| IDE Diagnostics & Future Compiler Passes | Compiler team | — | Early community & core R&D |
+| Bundler-Agnostic RSC | Vite / Parcel / Rolldown | — | Ecosystem convergence |
+
+```mermaid
+flowchart LR
+  A["Problem in real apps"] --> B["React Labs prototype"]
+  B --> C["Experimental channel + Meta dogfooding"]
+  C --> D["Canary release + framework testing"]
+  D --> E["Stable minor release (19.1 / 19.2 / 19.3)"]
+  E --> F["Open research continues for next bottleneck"]
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [React Conf 2025 Day 1](https://www.youtube.com/watch?v=zyVRg2QR6LA) (React Conf) — Official keynote covering React 19.2, Compiler v1.0, and the React Foundation.
+- **Video:** [React Conf 2024 Day 1](https://www.youtube.com/watch?v=T8TZQ6k4SLE) (React Conf) — React 19 roadmap keynote and core team announcements.
+- **Video:** [React Conf 2024 Day 2](https://www.youtube.com/watch?v=0ckOUBiuxVY) (React Conf) — Ecosystem, React Native, and deep-dive conference sessions.
+- **Article:** [React Conf 2025 Recap – React](https://react.dev/blog/2025/10/16/react-conf-2025-recap) — Official written summary of 2025 releases and research tracks.
+- **Article:** [React Labs: View Transitions, Activity, and more – React](https://react.dev/blog/2025/04/23/react-labs-view-transitions-activity-and-more) — Primary source on active React Labs features and R&D direction.
+</Aside>
+
+---
+
+## 1. `<Activity>`: Offscreen Prerendering & Effect Pausing
+
+For years, UI engineers faced a bad tradeoff when hiding tabs, drawers, or back-navigation routes:
+
+- **Conditional rendering (`isOpen && <Panel />`)** unmounts the subtree, destroying local state (scroll position, form drafts, expanded rows) and forcing a cold re-render on return.
+- **CSS hiding (`display: none`)** keeps state alive, *but* keeps all effects subscribed, timers firing, and React eagerly re-rendering hidden components during high-priority updates.
+
+`<Activity>` solves this by making **visibility a first-class Fiber concept** with two modes in React 19.2: `"visible"` and `"hidden"` (with research discussing additional modes such as `"manual"`, where a host framework or router explicitly decides when hidden subtrees mount/destroy effects instead of coupling lifecycle strictly to visibility).
+
+```tsx
+import { Activity, useState } from 'react';
+
+function DashboardTabs() {
+  const [tab, setTab] = useState<'feed' | 'analytics'>('feed');
+
+  return (
+    <>
+      <nav>
+        <button onClick={() => setTab('feed')}>Feed</button>
+        <button onClick={() => setTab('analytics')}>Analytics</button>
+      </nav>
+
+      {/* Hidden tab preserves state & DOM, destroys effects, lowers render priority */}
+      <Activity mode={tab === 'analytics' ? 'visible' : 'hidden'}>
+        <AnalyticsPanel />
+      </Activity>
+
+      <Activity mode={tab === 'feed' ? 'visible' : 'hidden'}>
+        <FeedPanel />
+      </Activity>
+    </>
+  );
+}
+```
+
+### What React Actually Does Under the Hood
+
+When a subtree sits inside `<Activity mode="hidden">`:
+
+1. **DOM preservation:** React applies `display: none` to the host nodes rather than detaching them, so uncontrolled DOM state (like `<input>` `.value` drafts or `<video>` playback position — pause media in effect cleanup!) and layout snapshots survive. *(Nuance: browsers automatically **blur** focused elements when `display: none` is applied, so `.value` persists — **active focus does not**!)*
+2. **Effect teardown:** React unmounts `useEffect` / `useLayoutEffect` cleanups immediately when transitioning to `hidden`, preventing hidden tabs from holding open WebSockets, polling intervals, or ResizeObservers. When toggled back to `visible`, effects re-mount cleanly.
+3. **Offscreen Lane priority:** Updates inside a hidden boundary are scheduled on lower-priority offscreen lanes. React can **prerender** the hidden tab in idle slices after visible UI commits, so switching tabs feels instantaneous.
+4. **Suspense integration:** If a hidden `<Activity>` tree suspends while prerendering, React lets it stream/resolve quietly without flashing fallbacks over the visible screen.
+
+<Aside type="caution" title="Research caveat: Effects must be idempotent">
+Because `<Activity>` mounts and destroys effects whenever visibility toggles (even though component state stays alive), **any effect that assumes "mount happens once per state lifetime" breaks**. This is why Strict Mode double-invokes effects and why the React Compiler's Rules of React matter so deeply for future primitives.
+</Aside>
+
+---
+
+## 2. `<ViewTransition>` and `addTransitionType`
+
+Animating route switches, shared-element morphs, or list reorders in React used to require fighting two incompatible lifecycles: React commits DOM mutations synchronously inside the commit phase, while animation libraries need both the **old** and **new** layout boxes simultaneously.
+
+The browser's native [View Transition API](https://developer.mozilla.org/en-US/docs/Web/API/View_Transition_API) (`document.startViewTransition`) solves the rendering part by taking compositor snapshots before and after a DOM mutation. React 19.3 bridges it declaratively with `<ViewTransition>` and `addTransitionType`.
+
+### Key Insight: Only Transitions Animate
+
+`<ViewTransition>` intentionally does **not** fire on urgent synchronous updates (like typing in an input). It only activates for updates batched in a **Transition**:
+
+- `startTransition(() => ...)`
+- `useDeferredValue` updates
+- `<Suspense>` fallback-to-content reveals
+
+```tsx
+import { useState, startTransition, addTransitionType, ViewTransition } from 'react';
+
+export function Carousel({ slides }: { slides: string[] }) {
+  const [index, setIndex] = useState(0);
+
+  const navigate = (delta: 1 | -1) => {
+    startTransition(() => {
+      addTransitionType(delta === 1 ? 'forward' : 'back');
+      setIndex((i) => (i + delta + slides.length) % slides.length);
+    });
+  };
+
+  return (
+    <div>
+      <button onClick={() => navigate(-1)}>Prev</button>
+      <button onClick={() => navigate(1)}>Next</button>
+
+      <ViewTransition
+        key={index}
+        enter={{ forward: 'slide-from-right', back: 'slide-from-left' }}
+        exit={{ forward: 'slide-to-left', back: 'slide-to-right' }}
+      >
+        <article className="slide">{slides[index]}</article>
+      </ViewTransition>
+    </div>
+  );
+}
+```
+
+### Why `addTransitionType` Exists
+
+Without `addTransitionType`, a component rendering `<ViewTransition>` cannot tell *why* it is updating — did the user click "Next", click "Prev", or press browser Back? Calling `addTransitionType('forward')` attaches semantic cause labels directly to the transition lane. React propagates them both to:
+
+- Component props (`enter`, `exit`, `update`, `share`), mapping transition types to CSS view-transition classes.
+- The document root's native pseudo-class `:root:active-view-transition-type(forward)`, letting pure CSS vary timing, easing, or direction.
+
+```css
+::view-transition-group(.slide-from-right) {
+  animation-name: slideInFromRight;
+}
+
+:root:active-view-transition-type(forward) {
+  &::view-transition-old(root),
+  &::view-transition-new(root) {
+    animation-duration: 0.2s;
+  }
+}
+```
+
+<Think id="vt-batching" prompt="Why does React require <ViewTransition> animations to be triggered inside startTransition instead of animating every setState?">
+Browser View Transitions pause painting between snapshot-before and snapshot-after, and only one View Transition can run cleanly at a time on a document. Urgent input updates (like typing or dragging) must commit immediately for low INP, whereas Transitions are already React's semantic unit for "batch these related async/navigation updates and reveal them cohesively." Tying animations to Transitions ensures React knows the exact start and end commit boundary — and avoids jarring snapshot flickers on keystrokes.
+</Think>
+
+---
+
+## 3. Concurrent Stores: Solving Tearing Without Blocking
+
+This is one of the hardest open problems in React runtime research.
+
+In concurrent rendering, React can **pause** rendering a tree halfway through, yield to the browser, and later resume. If an external mutable store (Redux, Zustand, Valtio, router state, or a browser API) mutates *during* that pause:
+
+- Component A (rendered before the pause) saw `store.count === 1`.
+- Component B (rendered after the pause) sees `store.count === 2`.
+- The committed screen is **torn** — inconsistent with any single point in time.
+
+Today's public contract, `useSyncExternalStore`, prevents tearing by checking a snapshot value during render and — if it detects a mutation during a concurrent transition — **forcing a synchronous, blocking de-opt** for the entire tree.
+
+| Mechanism | Prevents Tearing? | Keeps Transitions Non-Blocking? | Supports Suspense on Store Reads? |
+| --- | --- | --- | --- |
+| Naive `useEffect` + `useState` subscription | No (tears under concurrent render) | Yes | No |
+| `useSyncExternalStore` (React 18–19) | Yes | **No** (de-opts to sync render) | No |
+| **Concurrent Stores R&D** (e.g., store/fork semantics) | **Yes** | **Yes** | Goal of active research |
+
+### What Makes Concurrent Stores Hard?
+
+When React renders a Transition in the background, it effectively maintains **multiple possible realities (versions of UI state)** simultaneously:
+
+- The *current* tree (what the user still sees on screen).
+- The *work-in-progress* transition tree (speculatively rendering the next view).
+
+React's own `useState` stores updates as a **linked-list queue tagged with lanes**, so it can compute the value for *either* reality purely on demand. External mutable stores typically hold only **one current value in memory**. Giving external stores first-class concurrent support requires either:
+
+1. **Multi-versioned snapshots / forked reads** scoped to a lane or transition, or
+2. **A React-managed store primitive** (explored in React Labs discussions and proposals around hooks like `useStore`) where mutations pass through React's scheduler so transitions can fork, suspend, and commit atomically:
+
+```ts
+// Conceptual R&D pseudocode for a lane-aware forked store (NOT a shipped API!)
+// Unlike external mutable globals (which tear), mutations pass through React's lane queue:
+const countStore = createConcurrentStore(0);
+function Counter() {
+  const count = useStore(countStore); // Reads the snapshot matching the active Fiber lane
+  const increment = () => startTransition(() => countStore.set((c) => c + 1)); // Forks until commit
+  return { count, increment }; // Conceptual return value (real component returns JSX)
+}
+```
+
+If you want to contribute meaningfully to React state library research, this boundary — reconciling external graph/atom stores with concurrent lane semantics — is fertile ground.
+
+---
+
+## 4. Automatic Effect Dependencies & `useEffectEvent`
+
+Writing `useEffect` manually forces developers to act as a human static analyzer: every reactive value read inside the effect must appear in the dependency array `[a, b, c]`, while non-reactive event logic shouldn't trigger re-synchronization.
+
+React solved the *first half* of this problem in **React 19.2** with **`useEffectEvent`**, and is researching the *second half* via the compiler:
+
+```tsx
+import { useEffect, useEffectEvent } from 'react';
+
+function ChatRoom({ roomId, theme }: { roomId: string; theme: 'dark' | 'light' }) {
+  // Reads latest `theme` without making `theme` a reactive dependency of the connection effect
+  const onConnected = useEffectEvent(() => {
+    showNotification(`Connected to ${roomId}`, theme);
+  });
+
+  useEffect(() => {
+    const conn = connect(roomId);
+    conn.on('connected', () => onConnected());
+    return () => conn.disconnect();
+  }, [roomId]); // theme is NOT here, and the linter understands why
+}
+```
+*(Strict rule: `useEffectEvent` functions may **only** be called inside Effects — never passed as props or called from event handlers/render!)*
+
+### The Next Step: Compiler-Inferred Effect Dependencies
+
+Now that the React Compiler already builds a full **High-level Intermediate Representation (HIR)** with data-flow and mutability analysis (see [Lesson 3](../03-inside-the-facebook-react-monorepo/)), React Labs is exploring **Automatic Effect Dependencies**: letting the compiler infer and emit the exact dependency array for `useEffect` / `useLayoutEffect` / `useInsertionEffect` (or validate that manual arrays match).
+
+Key open research questions:
+- **Over-firing vs stale closures:** When an author writes a helper object or callback inside a component, the compiler must prove whether memoizing it preserves observable semantics so the effect doesn't re-run on every render.
+- **Gradual adoption & readability:** Should developers omit the dependency array entirely (`useEffect(() => { ... })`)? What happens when a reader opens the file *without* checking compiled output? Notice that omitting the array today means *"run after every render"* — a subtle backwards-compatibility trap!
+- **Interaction with `useEffectEvent`:** Distinguishing truly reactive synchronization inputs from imperative callback reads statically.
+
+---
+
+## 5. Performance Tracks & Owner Stacks (`captureOwnerStack`)
+
+Debugging concurrent React apps used to require jumping between two disconnected tools: the React DevTools Flamegraph (which lacked browser layout/network/GC context) and Chrome's Performance panel (which only showed minified JS call stacks like `performUnitOfWork`).
+
+### React Performance Tracks (React 19.2)
+
+Using the browser's Extensibility API (`performance.measure` with structured `devtools` metadata), React 19.2 adds native custom tracks directly inside Chrome DevTools Performance timelines:
+
+- **Scheduler Tracks:** Show *Blocking*, *Transition*, *Suspense*, and *Idle* work grouped by lane priority, so you can immediately spot a long synchronous render blocking input or an unexpected transition restart.
+- **Components Track:** Displays component render durations, mount/update/reconnect phases, and blocked-by-render spans inline with browser paint, layout shift, and network events.
+- **Server Tracks:** Surface Server Component render timings and server request/IO activity on the same chronological axis.
+
+### Owner Stacks (`captureOwnerStack`, React 19.1)
+
+A **component stack** answers *"which DOM/Fiber parent wraps me?"* (useful for layout). An **owner stack** answers *"which component actually created this React element?"* (useful for bugs!).
+
+```tsx
+import { captureOwnerStack } from 'react';
+
+function reportError(error: Error) {
+  if (process.env.NODE_ENV !== 'production') {
+    const ownerStack = captureOwnerStack();
+    console.error(error, '\nOwner stack:', ownerStack);
+    // Example output:
+    //   at Sidebar (src/Sidebar.tsx:12:5)
+    //   at App (src/App.tsx:28:7)
+  }
+}
+```
+
+For example, when `<Layout><Sidebar /></Layout>` crashes inside `<Sidebar />`, `<Layout>` is the *parent*, not the *owner*. `captureOwnerStack()` walks the `_owner` pointers captured at element creation (available in development builds) to point directly to the component that wrote `<Sidebar badProp={...} />`. Error overlays and frameworks like Next.js/Vite use this to dramatically shrink debugging hops.
+
+---
+
+## 6. Fragment Refs (React 19.3)
+
+Previously, attaching a ref, `IntersectionObserver`, `ResizeObserver`, or focus helper to a group of sibling elements forced developers to add a wrapper `<div>` — breaking CSS Grid, Flexbox, table semantics, or `display: contents` quirks.
+
+In **React 19.3**, an explicit `<Fragment ref={groupRef}>` (note: the shorthand `<>...</>` cannot accept props) exposes a **`FragmentInstance`** object representing the fragment's DOM children as a group:
+
+```tsx
+import { Fragment, useEffect, useRef } from 'react';
+
+function GridCardGroup() {
+  const groupRef = useRef<React.FragmentInstance | null>(null);
+
+  useEffect(() => {
+    const observer = new IntersectionObserver((entries) => {
+      console.log('Visible children:', entries.filter((e) => e.isIntersecting).length);
+    });
+    groupRef.current?.observeUsing(observer);
+    return () => {
+      groupRef.current?.unobserveUsing(observer);
+      observer.disconnect();
+    };
+  }, []);
+
+  return (
+    <section className="grid">
+      <button onClick={() => groupRef.current?.focus()}>Focus first card</button>
+      <Fragment ref={groupRef}>
+        <article tabIndex={0}>One</article>
+        <article tabIndex={0}>Two</article>
+        <article tabIndex={0}>Three</article>
+      </Fragment>
+    </section>
+  );
+}
+```
+
+Core `FragmentInstance` capabilities include:
+- **Focus management:** `focus()`, `focusLast()`, `blur()` (depth-first search for focusable descendants).
+- **Observers & layout:** `observeUsing(observer)`, `unobserveUsing(observer)`, `getClientRects()`, `scrollIntoView(alignToTop)`.
+- **Events:** `addEventListener(type, listener)` / `removeEventListener(type, listener)` across immediate host children.
+
+This unlocks cleaner **headless accessibility primitives** in libraries like React Aria, Radix UI, and Base UI without polluting the DOM tree.
+
+---
+
+## 7. React Compiler: Rust Port, IDE Diagnostics & Beyond Memoization
+
+In **October 2025**, [React Compiler v1.0](https://react.dev/blog/2025/10/07/react-compiler-1) reached stability with automatic build-time memoization and compiler-powered ESLint rules in `eslint-plugin-react-hooks`:
+
+```tsx
+// Before: manual code           // After: compiler output via useMemoCache (_c)
+// (_c(2) fills 2 slots with Symbol.for('react.memo_cache_sentinel') on mount —
+//  using `undefined` would fail because `undefined` is a valid prop value!)
+function Badge({ label }) {       function Badge(t0) {
+  return <span>{label}</span>;      const $ = _c(2);
+}                                   let t1;
+                                    if ($[0] !== t0.label) { t1 = <span>{t0.label}</span>; $[0] = t0.label; $[1] = t1; }
+                                    else { t1 = $[1]; }
+                                    return t1;
+                                  }
+```
+
+Then in **June 2026**, Meta merged a major engineering milestone (**PR `#36173`** in `facebook/react`): a **Rust port of the React Compiler**. It preserves the same HIR + Control-Flow Graph + SSA design, using arena allocations and index-based data structures for:
+- ~3x faster execution even when wrapped as a Babel plugin.
+- Up to 10x faster raw transformation logic.
+- Direct native integration paths into Rust toolchains such as **Turbopack** and **Oxc / Rolldown**.
+
+### Active Compiler Frontiers
+
+1. **IDE Diagnostics & LSP Feedback:** Today, community extensions like *React Compiler Marker* surface inline editor icons (`✨` optimized vs skipped bailouts) and compiled output previews. Research continues on bringing low-latency compiler diagnostics directly into language servers so developers see *why* a component bailed out as they type, not at CI time.
+2. **Passes Beyond Memoization:** Once you have a sound static model of React components, mutation, and aliasing in Rust, memoization is only pass #1. Potential future passes include:
+   - Automatic effect dependency checking/inference.
+   - Dead reactive work elimination & constant folding across JSX subtrees.
+   - Static validation of `<Activity>` effect safety and RSC serialization boundaries.
+   - Fine-grained DOM/update fast-paths when the compiler can prove a prop never changes shape.
+
+---
+
+## 8. Bundler-Agnostic RSC: Vite, Parcel, Webpack, and Rolldown
+
+Early adoption of React Server Components (RSC) was tightly tied to Next.js and Webpack. Between 2025 and 2026, the ecosystem pushed hard toward **bundler-agnostic RSC** primitives built around standard conditional exports (`"react-server"`), `"use client"`, and `"use server"` directives:
+
+- **Vite Environment API & [`@vitejs/plugin-rsc`](https://github.com/vitejs/vite-plugin-react/tree/main/packages/plugin-rsc):** Separates `client`, `ssr`, and `rsc` module graphs cleanly so frameworks like React Router and Waku can share a single Vite-based RSC foundation.
+- **Parcel (v2.14+):** First-class `react-client` and `react-server` environment targets with built-in directive graph splitting ([Parcel RSC docs](https://parceljs.org/recipes/rsc/)).
+- **Rolldown:** Vite's Rust-based bundler engine accelerates multi-environment RSC builds and complex directive-boundary code splitting on large monorepos.
+- **React 19.3 RSC ergonomics:** Direct `<Context value={...}>` rendering inside Server Components without needing a client Provider wrapper, plus `use(browser())` as a first-class escape hatch for client-only values during SSR:
+
+```tsx
+// React 19.3 RSC + browser() example (single import statement!)
+import { browser, createContext, Suspense, use } from 'react';
+
+const ThemeContext = createContext('light'); // Export from a shared/client module if consumed by Client Components!
+declare function getUserThemeFromCookie(): Promise<'light' | 'dark'>;
+
+export async function ServerLayout({ children }: { children: React.ReactNode }) {
+  const theme = await getUserThemeFromCookie();
+  // Context values passed from Server Components must be Flight-serializable (no functions/class instances!)
+  return <ThemeContext value={theme}>{children}</ThemeContext>; // No client Provider wrapper!
+}
+
+// Always wrap browser() readers in <Suspense> so SSR streams a fallback cleanly!
+export function ClockWidget({ iso }: { iso: string }) {
+  return <Suspense fallback={<span>…</span>}><LocalTimestamp iso={iso} /></Suspense>;
+}
+
+export function LocalTimestamp({ iso }: { iso: string }) {
+  const env = use(browser());
+  return <time dateTime={iso}>{new Date(iso).toLocaleString(env.locale)}</time>;
+}
+```
+
+---
+
+## 9. The Architecture Debate: RSC vs Signals vs Resumability
+
+Every React researcher should be able to argue *fairly* for and against React's architecture relative to other modern UI paradigms. No model wins on every dimension.
+
+<Tabs>
+  <TabItem label="React (VDOM + Compiler + RSC)">
+    - **Mental model:** UI is a pure function of state (`UI = f(state)`). Values are plain JS values; components re-execute top-down when state changes (pruned by the Compiler).
+    - **Initial load strategy:** Streaming SSR + Selective Hydration + RSC (zero-bundle server components emit Flight payloads, not JS).
+    - **Strengths:** Massive ecosystem, unified server/client component composition, built-in concurrency (Transitions, Suspense, `<Activity>`).
+    - **Tradeoffs:** Higher runtime abstraction than raw DOM updates; hydration still replays client component trees; compiler must bail out safely when user code mutates outside Rules of React.
+  </TabItem>
+  <TabItem label="Fine-Grained Signals (Solid / Svelte 5)">
+    - **Mental model:** Component body runs once (or compiles away to reactive statements); reads subscribe specific DOM text/attribute slots directly to reactive graph nodes.
+    - **Update cost:** O(changed bindings), not O(component subtree) — zero virtual DOM diffing overhead.
+    - **Strengths:** Blazing micro-update latency, predictable memory footprint, minimal runtime size.
+    - **Tradeoffs:** Developers must preserve reactivity carefully (destructuring props can break tracking unless compiled like Svelte 5 runes); concurrent "forked realities" (Transitions/speculative rendering) are harder to model cleanly on a single mutable signal graph.
+  </TabItem>
+  <TabItem label="Resumability (Qwik)">
+    - **Mental model:** Serialize **both** HTML and application state + event handler locations (`QRL` lazy chunks) on the server. On the client, **skip hydration completely** — resume execution only when the user actually clicks or interacts.
+    - **Initial load strategy:** O(1) startup JavaScript regardless of page size.
+    - **Strengths:** Exceptional Time to Interactive on huge, content-heavy pages over slow mobile networks.
+    - **Tradeoffs:** Strict serializability constraints across closures and boundaries; tiny network waterfalls if event handlers aren't prefetched carefully; different tooling/mental model from mainstream React libraries.
+  </TabItem>
+</Tabs>
+
+<Quiz
+  question="In React 19.2+, what happens to an external store using useSyncExternalStore when that store updates during a startTransition render?"
+  options={[
+    "React forks the external store automatically using lane-tagged queues",
+    "React throws a Suspense promise until the transition finishes",
+    "React de-opts to a synchronous, blocking render to prevent UI tearing",
+    "React ignores the mutation until the user clicks again"
+  ]}
+  answer={2}
+>
+  Because an external mutable store only holds one current value in memory, <code>useSyncExternalStore</code> detects mid-render mutations and forces a synchronous fallback so different components never commit mismatched snapshots. Solving tearing <em>without</em> that synchronous de-opt is the core goal of the Concurrent Stores research track.
+</Quiz>
+
+<Quiz
+  question="Why does <Activity mode='hidden'> tear down effects even though it preserves component state and DOM nodes?"
+  options={[
+    "To free JavaScript heap memory by garbage-collecting React state",
+    "To prevent hidden UI from keeping subscriptions, timers, or polling alive while inactive",
+    "Because CSS display: none is incompatible with useEffect in browsers",
+    "So React can skip calling cleanup functions on unmount"
+  ]}
+  answer={1}
+>
+  Preserving state and DOM nodes makes switching back instant, while unmounting effects stops hidden tabs or background views from consuming CPU, network, or event-listener resources. When toggled back to <code>visible</code>, React re-runs effect setup cleanly.
+</Quiz>
+
+## Hands-On Research Exercise
+
+Pick one app you have built (or a small sandbox with two tabs: **Feed** and **Filterable Table**). Sketch how you would migrate the tab switcher from conditional rendering (`tab === 'table' && <Table />`) to `<Activity>` without leaking background polling or stale audio.
+
+1. List **what state** should survive when the tab goes `"hidden"`.
+2. List **every side effect** (timers, WebSockets, observers, media playback) that must pause or tear down when hidden.
+3. Explain one way a subtle bug could appear if an effect assumes *"mount happens once per component lifetime."*
+
+<details>
+<summary>Hint</summary>
+
+Remember the core contract of `<Activity mode="hidden">`: React preserves component state and host DOM nodes (`display: none`), **unmounts** effects on hide, and **re-mounts** effects on show. Think about uncontrolled DOM nodes like `<video>` or `<audio>` too — React does not pause media elements automatically for you!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. **Preserved state:** Search query, sort column, expanded row IDs, scroll position inside the table container, and unsent filter draft inputs.
+2. **Effects to clean up on hide:**
+   - Polling interval (`clearInterval(id)` in cleanup).
+   - WebSocket or EventSource subscription (`socket.close()`).
+   - `ResizeObserver` / `IntersectionObserver` (`observer.disconnect()`).
+   - `<video>` / `<audio>` playback (`videoRef.current?.pause()` in a `useEffect` cleanup).
+3. **Classic "runs once" bug:** Calling `analytics.track('tab_created')` or initializing a mutable one-shot `draft` inside `useEffect(..., [])`. Because `<Activity>` re-runs effects every time `mode` flips back to `"visible"`, that effect fires *every tab switch* — either guard initialization with state/ref or move creation logic into the user action handler that opened the tab.
+</details>
+
+## Key Primary Sources
+
+- [React Labs: View Transitions, Activity, and more (Apr 23, 2025)](https://react.dev/blog/2025/04/23/react-labs-view-transitions-activity-and-more)
+- [React 19.2 release post (Oct 1, 2025)](https://react.dev/blog/2025/10/01/react-19-2)
+- [React Compiler v1.0 release post (Oct 7, 2025)](https://react.dev/blog/2025/10/07/react-compiler-1)
+- [React 19.3 release post (Sep 9, 2026)](https://react.dev/blog/2026/09/09/react-19-3)
+- [React releases on GitHub](https://github.com/facebook/react/releases)
+- [Parcel RSC documentation](https://parceljs.org/recipes/rsc/)
+
+Next up: [Lesson 2 — React Governance, RFCs, and the React Foundation](../02-react-governance-rfcs-and-foundation/).

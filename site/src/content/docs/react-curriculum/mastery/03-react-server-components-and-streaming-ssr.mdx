@@ -1,0 +1,508 @@
+---
+title: "React Server Components & Streaming SSR"
+description: "Complete architectural guide to CSR vs SSR vs Streaming SSR vs RSC, 'use client' and 'use server' module graphs, the React Flight wire protocol, Server Functions security (taint APIs, auth invariants), cacheSignal, and framework trade-offs (Next.js, React Router v7, TanStack Start)."
+sidebar:
+  label: "03 · RSC & Streaming SSR"
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+Review [Concurrent React & Suspense](../02-concurrent-react-transitions-and-suspense/) and [server state and data fetching](../../intermediate/05-server-state-and-data-fetching/) before diving into RSC's split runtime graph.
+</Aside>
+
+<Aside type="note" title="Quick Web & Security Term Bridge">
+- **TTFB / FCP / SEO / CDN:** *Time to First Byte*, *First Contentful Paint*, *Search Engine Optimization*, and *Content Delivery Network*.
+- **Hydration / PPR:** Attaching React Fiber state & event listeners onto SSR HTML; *Partial Pre-rendering* serves a static CDN shell while streaming dynamic holes.
+- **Edge / RPC / DTO / IDOR:** Low-latency geo-distributed server runtimes; *Remote Procedure Call*; *Data Transfer Object* (narrow safe projection); *Insecure Direct Object Reference* (missing tenant/owner check).
+- **`FormData` / `self.__next_f.push`:** Browser key/value form payload API, and Next.js's inline `<script>` queue that streams Flight rows into the browser during SSR. Full definitions live in the [Glossary](../../glossary/).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of **RSC + Streaming SSR** like a **great restaurant**. Heavy cooking (querying the database, parsing giant Markdown files, keeping secret recipes locked away) happens inside the **restaurant kitchen** (Server Components), so guests never receive raw ingredients or bulky ovens (zero JS bytes shipped!). As soon as the appetizer (the page shell) is plated, the waiter **streams** it to your table right away instead of making you stare at an empty tablecloth until dessert finishes. Only the tiny interactive garnishes you stir yourself (like an "Add to Cart" button) are **Client Components** shipped to the table. If **Hydration**, **Flight Protocol**, or **SSR** feel fuzzy, check the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+Engineers often confuse **Server-Side Rendering (SSR)** and **React Server Components (RSC)**. They solve completely different problems:
+
+- **SSR** runs *client* components once on the server to produce initial **HTML** for fast FCP/SEO, then ships all of their JS to the browser for hydration.
+- **RSC** runs *server-only* components exclusively on the server, streams a **serialized React element tree (Flight payload)** instead of JS bundles, and can **never** hydrate or run in the browser.
+
+In modern React apps, RSC and Streaming SSR work **together** as a two-stage pipeline:
+
+```mermaid
+flowchart LR
+  subgraph Stage1["Stage 1: RSC Server (Node / Edge)"]
+    SC["Server Components\n(DB, secrets, 0 KB client JS)"] --> Flight["React Flight Stream\n(serialized tree + Client refs)"]
+  end
+
+  subgraph Stage2["Stage 2: SSR Server (HTML Renderer)"]
+    Flight --> SSR["renderToPipeableStream\n(runs Client Components ONCE for HTML!)"]
+    SSR --> HTML["Streamed HTML + inline Flight chunks"]
+  end
+
+  subgraph Stage3["Browser"]
+    HTML --> Paint["Instant FCP\n(non-interactive HTML)"]
+    Paint --> Hydrate["Selective Hydration\n(downloads Client JS only -> attaches events)"]
+  end
+```
+
+That diagram resolves the #1 misconception: **Stage 1** runs *only* Server Components to emit Flight rows; **Stage 2** feeds that Flight stream into SSR, which runs **Client Components** once on the server to produce initial HTML; the **Browser** paints HTML immediately and hydrates only those Client Components!
+
+---
+
+## Architecture Matrix: CSR vs SSR vs Streaming SSR vs RSC
+
+| Dimension | CSR (SPA) | Classic SSR (`renderToString`) | Streaming SSR (`renderToPipeableStream`) | RSC + Streaming SSR |
+| :--- | :--- | :--- | :--- | :--- |
+| **First Byte (TTFB)** | Very fast (static CDN HTML) | Slow (blocked by slowest fetch) | Fast (shell flushed immediately) | Fast (shell flushed + parallel Flight stream) |
+| **First Contentful Paint** | Slow (must download+parse JS first) | Medium | Fast (HTML chunks paint progressively) | Fast (HTML + preloaded client chunks) |
+| **Hydration Model** | Full-tree sync | Full-tree all-at-once | **Selective hydration** per `<Suspense>` | Selective hydration for **client islands only** |
+| **JS Bundle Sent to Client** | Everything | Everything | Everything | **Zero KB for Server Components** |
+| **Direct DB / Secret Access** | No | Only via separate loader/API | Only via separate loader/API | Yes (inside RSC functions) |
+| **Soft Navigations** | JSON API fetch | Full HTML or loader JSON | Loader JSON | Flight stream (preserves client state!) |
+
+### How Selective Hydration Works in `renderToPipeableStream`
+
+With `renderToPipeableStream` (Node.js) or `renderToReadableStream` (Web Streams, officially supported in Node in React 19.2+):
+
+1. Server emits the outer shell HTML immediately via `onShellReady` *(HTTP status codes lock once headers flush!)* (while bots wait for `onAllReady` to emit complete HTML for SEO crawlers).
+2. Slow `<Suspense>` subtrees emit fallback HTML plus inline `<script>` templates that swap finished chunks in out-of-order as queries resolve:
+   ```html
+   <div hidden id="S:0"><section>Loaded reviews!</section></div>
+   <script>$RC("B:0","S:0")</script> <!-- React's inline swap helper replaces fallback B:0 with S:0! -->
+   ```
+3. On the client, React hydrates independent `<Suspense>` boundaries **separately**. If the user clicks `<Comments />` while `<Sidebar />` is still hydrating, React **bumps `<Comments />` to `SelectiveHydrationLane`**, hydrates it first, and *replays* the user's click event synchronously.
+
+```ts
+import { renderToPipeableStream } from 'react-dom/server';
+import type { Request, Response } from 'express';
+
+export function handleRequest(req: Request, res: Response, isBot: boolean) {
+  let didError = false;
+  const { pipe, abort } = renderToPipeableStream(<App url={req.url} />, {
+    bootstrapModules: ['/assets/client.js'],
+    onShellReady() {
+      if (isBot) return; // Crawlers wait for onAllReady for complete HTML
+      res.statusCode = didError ? 500 : 200;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      pipe(res);
+    },
+    onAllReady() {
+      if (!isBot) return;
+      res.statusCode = didError ? 500 : 200;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      pipe(res);
+    },
+    onShellError(err) {
+      res.statusCode = 500;
+      res.send('<!doctype html><p>Something went wrong</p>');
+      console.error(err);
+    },
+    onError(err) {
+      didError = true;
+      console.error(err);
+    },
+  });
+
+  // Prevent hung server streams from leaking sockets
+  setTimeout(() => abort(), 10_000);
+}
+```
+
+---
+
+## Module Graph Boundaries: `'use client'` and `'use server'`
+
+Stop thinking of `'use client'` as "runs only in the browser." **Client Components still run during SSR** to generate initial HTML!
+
+Instead, both directives define **bundler-enforced entry points between two module graphs**:
+
+```mermaid
+flowchart TB
+  subgraph ServerGraph["Server Module Graph (RSC Runtime)"]
+    Layout["layout.tsx (Server)"]
+    ProductPage["ProductPage.tsx (Server)"]
+    DB["db/queries.ts (server-only)"]
+    Action["actions/cart.ts ('use server')"]
+  end
+
+  subgraph ClientGraph["Client Module Graph (SSR + Browser Bundle)"]
+    BuyBtn["AddToCartButton.tsx ('use client')"]
+    Badge["CartBadge.tsx (implicitly client!)"]
+    Modal["GalleryModal.tsx (implicitly client!)"]
+  end
+
+  Layout --> ProductPage
+  ProductPage --> DB
+  ProductPage -->|"props must be serializable"| BuyBtn
+  BuyBtn --> Badge
+  BuyBtn --> Modal
+  BuyBtn -.->|"RPC endpoint ID (not code!)"| Action
+```
+
+### Four Rules Staff Engineers Enforce in Code Review
+
+1. **`'use client'` is contagious *downward***: Any file imported by a `'use client'` file enters the client JS bundle—even if that child doesn't have the directive!
+2. **Donut Pattern (Passing Server Children *Through* Client Wrappers)**: A Client Component cannot *import* a Server Component, **but it can accept one via `children` (or any prop slot)**. Because the Server Component renders on the server and passes the already-serialized Flight tree into the Client wrapper, the Server Component stays zero-KB on the client.
+   ```tsx
+   // ✅ ServerPage.tsx (Server Component)
+   import { SidebarDrawer } from './SidebarDrawer'; // 'use client'
+   import { ExpensiveMarkdownDocs } from './ExpensiveMarkdownDocs'; // Server-only!
+
+   export default function DocsPage() {
+     return (
+       <SidebarDrawer>
+         {/* Pre-evaluated React element tree: OK! Passing Comp={ExpensiveMarkdownDocs} (a function ref) fails! */}
+         <ExpensiveMarkdownDocs /> {/* stays 0 KB in client bundle! */}
+       </SidebarDrawer>
+     );
+   }
+   ```
+3. **`'use server'` marks a public HTTP RPC endpoint**, *not* just a private server helper. Anyone with `curl` can invoke it directly with arbitrary forged payloads!
+4. **Non-serializable RSC props & no Hooks:** You **cannot** pass plain functions/callbacks (like `onClick={() => ...}`), class instances, or un-registered symbols from Server Components to Client Components (they cannot cross the Flight wire!). Hooks (`useState`, `useEffect`) also cannot run in Server Components because RSC executes once per request with no persistent browser Fiber tree.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Dan Abramov explores React Server Components with us! [VOD]](https://www.youtube.com/watch?v=Fctw7WjmxpU) (Ben Holmes) — Deep live-coding session demystifying the RSC wire format and client/server boundary.
+- **Video:** [React Server Components Made Easy (With Examples and Demo)](https://www.youtube.com/watch?v=5DZvdoMogys) (tapaScript by Tapas Adhikary) — Accessible walkthrough contrasting RSC with traditional SSR and CSR.
+- **Article:** [Making Sense of React Server Components](https://www.joshwcomeau.com/react/server-components/) (Josh W. Comeau) — Crystal-clear mental model comparing CSR, SSR, and RSC serialization.
+- **Article:** [Server Components – React](https://react.dev/reference/rsc/server-components) — Official specification of zero-bundle-size server components and directives.
+</Aside>
+
+---
+
+## Inside the React Flight Wire Protocol
+
+**Flight** is React's newline-delimited, chunked streaming serialization format (distinct from JSON because JSON cannot express React elements, symbols, `Date`, `Map`, `Set`, `BigInt`, module references, or pending Promises).
+
+Each row has the form `<hexId>:<payload>\n`.
+
+```text
+1:I["./src/AddToCartButton.tsx",["chunks/cart.js"],"AddToCartButton"]
+2:D{"name":"ProductPage","env":"Server"}
+3:["$","div",null,{"className":"grid","children":[["$","h1",null,{"children":"Mechanical Keyboard"}],["$","$L1",null,{"sku":"KB-75","price":14900}],["$","$L5",null,{"data":"$@4"}]]}]
+4:{"rating":4.9,"count":312}
+5:I["./src/RatingSummary.tsx",["chunks/rating.js"],"RatingSummary"]
+```
+
+### 4-Line Trace: How the Browser Resolves Flight Rows Into Live DOM
+
+1. **Rows `1` & `5` (`I[...]`):** Register Client Module references `1` (`AddToCartButton`) and `5` (`RatingSummary`) and start preloading their JS chunks immediately.
+2. **Row `3` (`["$","div",...]`):** Constructs the virtual element tree, turning `$L1`/`$L5` into lazy Client Component placeholders (`$L5` is a **forward reference** to row `5` arriving later in the stream!) and `"$@4"` into an unresolved Promise suspended under `<Suspense>`.
+3. **Row `4` (`{"rating":4.9,...}`):** Arrives later on the open stream, resolves the Promise behind `"$@4"`, and wakes React to swap in the real ratings UI.
+4. **Hydration:** Once `chunks/cart.js` and `chunks/rating.js` finish loading, React attaches event handlers (`onClick`) onto the already-painted HTML!
+
+### Decoding the Prefixes
+
+| Prefix / Row | Meaning |
+| :--- | :--- |
+| `I[...]` | **Client Module Import Reference** (`moduleId`, chunk URLs to preload, export name) |
+| `["$", type, key, props]` | Serialized React element (`Symbol.for('react.transitional.element')`) |
+| `$L1` | **Lazy reference** to Client Component row `1` |
+| `$@4` | **Streaming Promise** placeholder that resolves when row `4` arrives later on the wire! |
+| `D{...}` | Dev-only server timing/owner debug metadata (used by React 19.2 DevTools Performance Tracks) |
+| `$F` | Reference to a **Server Function** (`actionId` + optional bound encrypted arguments) |
+
+### Why Soft Navigation Beats Full SSR
+
+When you click a `<Link>` in an RSC framework, the server does *not* send HTML—it sends the **Flight payload** for the new route segment. React reconciles that Flight tree **against your live `current` Fiber tree**:
+- Shared layout Client Components (e.g., sidebar scroll, active video player, open search draft) **keep all state and DOM**.
+- Only the changed route slot updates, preserving smooth CSS transitions and `<ViewTransition>` animations.
+
+### React 19.2 `cacheSignal()` for Server Request Lifetimes
+
+On the server, `cacheSignal()` (from `react`) returns an `AbortSignal | null` tied to the current `cache()` render lifetime. When a streamed request finishes, disconnects, or aborts, in-flight DB/fetch calls automatically cancel instead of burning backend CPU:
+
+```tsx
+import { cache, cacheSignal } from 'react';
+
+export const getUserProfile = cache(async (userId: string) => {
+  const signal = cacheSignal();
+  const res = await fetch(`https://api.internal/users/${userId}`, { signal });
+  if (!res.ok) throw new Error(`User fetch failed: ${res.status}`);
+  return res.json();
+});
+```
+
+---
+
+## Server Functions & Progressive Enhancement
+
+Passing a `'use server'` function to `<form action={serverFn}>` emits a hidden action identifier on the HTML form.
+
+- **Before JS loads (or with JS disabled)**: Submitting triggers a real HTTP `POST` to the route; the server executes the function and returns re-rendered HTML.
+- **After hydration**: React intercepts submission, sends an async `POST` with `FormData`, runs the action inside a **Transition** (pairing cleanly with `useActionState` and `useOptimistic`), and receives **both** the return value *and* updated RSC Flight payload in a single round-trip!
+
+*(Quick gloss:)* `FormData` is the browser's key/value form payload; `useActionState` tracks `[state, action, isPending]` for async form submissions; `useOptimistic` displays a temporary value until the action settles; and `fn.bind(null, post.id)` pre-fills encrypted bound arguments sent back to the server action.
+
+```tsx
+// actions.ts ('use server' — runs strictly on the server!)
+'use server';
+export async function renameProject(_prev: { name: string; error: string | null }, fd: FormData) {
+  const name = String(fd.get('name') ?? '').trim();
+  if (!name) return { name: _prev.name, error: 'Name required' };
+  await db.project.update({ data: { name } }); // + authz check!
+  return { name, error: null };
+}
+```
+
+```tsx
+'use client';
+import { useActionState, useOptimistic } from 'react';
+import { renameProject } from './actions'; // 'use server'
+
+// NOTE: Passing `handleAction` (client wrapper) requires JS for optimistic UI;
+// pass `formAction` straight to <form action={formAction}> when no-JS progressive enhancement is required!
+export function RenameForm({ initialName }: { initialName: string }) {
+  const [state, formAction, isPending] = useActionState(renameProject, { name: initialName, error: null });
+  const [optimisticName, setOptimisticName] = useOptimistic(state.name);
+  const handleAction = async (fd: FormData) => {
+    setOptimisticName(String(fd.get('name') ?? ''));
+    return formAction(fd);
+  };
+  return (
+    <form action={handleAction}>
+      <input name="name" defaultValue={optimisticName} />
+      <button disabled={isPending}>{isPending ? 'Saving…' : 'Save'}</button>
+      {state.error && <p role="alert">{state.error}</p>}
+    </form>
+  );
+}
+```
+
+---
+
+## Security Architecture for RSC & Server Functions
+
+RSC fundamentally blurs the visual boundary between trusted server code and untrusted browser code. Treat **every crossing** as a strict trust boundary.
+
+<CardGrid>
+  <Card title="1. Auth Inside EVERY Server Function" icon="warning">
+    Middleware runs on routes, but attackers call `'use server'` action endpoints directly via `POST` with modified headers or IDs. Check session **and** authorization (tenant/owner ID) inside every single Server Function, and validate every parameter with Zod.
+  </Card>
+  <Card title="2. Never Pass Raw DB Models to Client" icon="error">
+    Even if a Client Component only renders `user.name`, passing the entire Prisma/Drizzle `user` row serializes `passwordHash`, `stripeCustomerId`, and `internalNotes` **in plaintext inside the Flight stream** (`View Page Source`)! Always project a narrow DTO.
+  </Card>
+  <Card title="3. Poison Pill: server-only" icon="seti:lock">
+    Import `import 'server-only';` at the top of DB, secret, and internal-API modules (a tiny **bundler poison-pill** package that throws during build if imported from client code). Any accidental import from a `'use client'` file fails the build immediately instead of silently shipping secrets into JS chunks.
+  </Card>
+  <Card title="4. Taint APIs (Defense in Depth)" icon="approve-check">
+    `experimental_taintObjectReference` and `experimental_taintUniqueValue` throw a hard error if a tagged object (e.g., raw session record) or secret string (e.g., API key) ever crosses into a Client Component serialization boundary.
+  </Card>
+</CardGrid>
+
+```ts
+// src/lib/session.ts
+import 'server-only';
+import { experimental_taintObjectReference, experimental_taintUniqueValue } from 'react';
+
+export async function getRawSession(token: string) {
+  const user = await db.user.findUnique({ where: { sessionToken: token } });
+  if (!user) return null;
+
+  experimental_taintObjectReference(
+    'Do not pass the raw DB user object to Client Components. Map to a public UserDTO.',
+    user
+  );
+  experimental_taintUniqueValue(
+    'Do not expose sessionToken to the client!',
+    user,
+    user.sessionToken
+  );
+  return user;
+}
+```
+
+### Bound Arguments Trap (`action.bind`)
+
+If you write `deletePost.bind(null, post.id)`, React encrypts and signs `post.id` with a per-deployment key before embedding it in the client payload — **encryption prevents tampering, NOT replay or stale-permission abuse!** If a user's role is revoked after the page loaded, they can still POST that bound action later. **Always** re-verify `post.authorId === currentUser.id` on the server!
+
+---
+
+## Framework Architecture Comparison
+
+| Capability | Next.js App Router | React Router v7 (Framework Mode) | TanStack Start |
+| :--- | :--- | :--- | :--- |
+| **RSC Support** | First-class, default-on (`page.tsx`/`layout.tsx`) | Optional/progressive RSC support | Opt-in RSC & full SSR |
+| **Data Mutation Model** | Server Functions + `revalidateTag` / `revalidatePath` *(refetch route segment cache)* | Route `action` + automatic loader revalidation | `createServerFn` *(typed RPC)* + TanStack Query integration |
+| **Caching Defaults** | Explicit caching directives (`use cache` — Next.js opt-in cache directive / `revalidateTag` — invalidate cached fetch by tag) | Standard HTTP `Cache-Control` headers | TanStack Query client cache + HTTP headers |
+| **Type Safety** | Strong (TS + typed routes plugin) | Auto-generated `+types/*` *(per-route TS types)* | Best-in-class end-to-end typed routes/search params |
+| **Hosting Lock-in** | Lowest friction on Vercel; Docker/`OpenNext` (community self-host adapter) elsewhere | Runs cleanly on Node, Cloudflare, Deno, Bun | `Vinxi`/`Nitro` *(server-adapter toolchain)* (Node, CF, Vercel, etc.) |
+| **Best Fit** | Content-heavy apps, large SaaS wanting full RSC+PPR | Teams valuing Web Standards & explicit HTTP caching | App-heavy dashboards relying on TanStack Query |
+
+---
+
+<Think id="mastery-03-think" prompt="You inspect a production Next.js page's HTML source and spot someone's email, hashed password, and role permissions embedded inside a `self.__next_f.push(...)` script tag—even though the UI only renders their avatar and first name. How did this happen, and what three layers stop it from ever happening again?">
+A Server Component passed the raw database `user` row directly as a prop to a `'use client'` `<AvatarMenu user={user} />`. React's Flight serializer serializes **all enumerable properties** of props crossing the server→client boundary—it has no idea which fields the component actually reads.
+
+Three defense layers:
+1. **Explicit DTO mapper** (Data Access Layer returning `{ id, firstName, avatarUrl }` only).
+2. **`experimental_taintObjectReference` / `experimental_taintUniqueValue`** inside the DB query wrapper so passing the raw record throws immediately in dev/prod.
+3. **ESLint / code-review boundary rule + automated Playwright/security test** scanning serialized SSR HTML/Flight payloads for forbidden keys (`passwordHash`, `apiKey`, `secret`).
+</Think>
+
+<Quiz
+  question="A 'use client' Modal component needs to display a heavy Markdown document rendered with a 400 KB server-only parser library. How do you avoid bundling the 400 KB parser into client JS?"
+  options={[
+    "Add 'use server' to the Markdown component file",
+    "Render the Markdown Server Component inside a parent Server Component and pass it into Modal as props.children",
+    "Wrap the import in React.lazy() inside Modal.tsx",
+    "Put import 'server-only' at the top of Modal.tsx"
+  ]}
+  answer={1}
+>
+The **Donut Pattern**: a Client Component cannot *import* a Server Component, but it can accept pre-rendered React nodes via `children` (or named slots). The Server Component executes exclusively on the server and streams Flight output—zero parser bytes ship to the browser.
+</Quiz>
+
+<Quiz
+  question="In the React Flight wire format, what does the token '$@4' represent?"
+  options={[
+    "A Client Component chunk reference at module index 4",
+    "A streaming Promise placeholder that will resolve when row 4 arrives later in the stream",
+    "An encrypted Server Action bound argument",
+    "A hydration error boundary fallback"
+  ]}
+  answer={1}
+>
+`$@<id>` marks a **Promise** serialized across the Flight stream. Row `4` is flushed out-of-order later once the server-side async query resolves, waking up the client `<Suspense>` boundary or `use()` call.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Audit a Vulnerable Server Function & RSC Payload
+
+A junior engineer opens this PR for an invoice dashboard:
+
+```tsx
+// app/invoices/page.tsx (Server Component)
+import { db } from '@/lib/db';
+import { InvoiceToolbar } from './InvoiceToolbar'; // 'use client'
+
+export default async function InvoicesPage() {
+  const user = await db.user.findUnique({ where: { id: getCurrentUserId() } });
+  const invoices = await db.invoice.findMany({ where: { orgId: user.orgId } });
+  return <InvoiceToolbar currentUser={user} invoices={invoices} />;
+}
+
+// app/actions/deleteInvoice.ts
+'use server';
+import { db } from '@/lib/db';
+
+export async function deleteInvoice(invoiceId: string) {
+  await db.invoice.delete({ where: { id: invoiceId } });
+}
+```
+
+**Your task:** Identify **three** distinct security/bundle flaws in this PR and write the hardened version using DTO projection, `server-only`, tainting, and Server Function authorization.
+
+<details>
+<summary>Hint</summary>
+
+Check: (1) what fields live on the raw `user` row crossing the Flight wire to `InvoiceToolbar`? (2) Who can call `deleteInvoice` directly with `curl`? (3) What validates `invoiceId` and checks tenant ownership?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**Three flaws:**
+1. **Over-serialization / secret leak over Flight:** Passing the raw `db.user` object to `'use client'` `InvoiceToolbar` embeds *every* enumerable column (`passwordHash`, `stripeCustomerId`, `sessionToken`) inside the HTML/Flight stream even if the UI only renders `user.name`.
+2. **Unauthenticated & unauthorized Server Function (IDOR):** `'use server'` exposes a public HTTP `POST` endpoint. Any attacker can invoke `deleteInvoice('other-org-invoice-id')` directly with zero session check and zero tenant ownership check!
+3. **Missing input validation & taint boundary:** No Zod schema validating `invoiceId`, and no `import 'server-only'` / `experimental_taintObjectReference` protecting the DB layer from accidental client imports.
+
+**Hardened rewrite:**
+
+```ts
+// lib/dal.ts
+import 'server-only';
+import { experimental_taintObjectReference } from 'react';
+import { db } from '@/lib/db';
+
+export async function getAuthedUser() {
+  const session = await verifySessionOrNull();
+  if (!session) return null;
+  const user = await db.user.findUnique({ where: { id: session.userId } });
+  if (user) experimental_taintObjectReference('Never pass raw DB user to Client Components.', user);
+  return user;
+}
+
+// app/invoices/page.tsx
+export default async function InvoicesPage() {
+  const user = await getAuthedUser();
+  if (!user) redirect('/login');
+  const invoices = await db.invoice.findMany({
+    where: { orgId: user.orgId },
+    select: { id: true, number: true, totalCents: true, status: true }, // narrow DTO
+  });
+  const userDto = { id: user.id, displayName: user.displayName };
+  return <InvoiceToolbar currentUser={userDto} invoices={invoices} />;
+}
+
+// app/actions/deleteInvoice.ts
+'use server';
+import { z } from 'zod';
+import { getAuthedUser } from '@/lib/dal';
+import { db } from '@/lib/db';
+
+const InvoiceIdSchema = z.string().uuid();
+
+export async function deleteInvoice(rawId: unknown) {
+  const user = await getAuthedUser();
+  if (!user) throw new Error('Unauthorized');
+  const invoiceId = InvoiceIdSchema.parse(rawId);
+
+  // Scoped delete enforces tenant ownership atomically!
+  const result = await db.invoice.deleteMany({
+    where: { id: invoiceId, orgId: user.orgId },
+  });
+  if (result.count === 0) throw new Error('Not found or forbidden');
+}
+```
+</details>
+
+### Drill 2: Rescue a 380 KB Markdown Library from the Client Bundle
+
+After adding a collapsible `<DocsDrawer>` (`'use client'` because it holds `isOpen` state), bundle analyzer reports that `shiki` + `remark` (`380 KB` gzipped) suddenly shipped to the browser. Explain why and apply the **Donut Pattern** fix in 6 lines of code.
+
+<details>
+<summary>Hint</summary>
+
+Remember `'use client'` is contagious **downward** through imports—but **not** through `props.children`.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+`DocsDrawer.tsx` directly imported `ArticleBody.tsx`, which pulled `shiki` and `remark` into the **client module graph** even though `ArticleBody` itself has no hooks or event handlers.
+
+**Fix (Donut Pattern):** Move the import up into the parent Server Component and pass `<ArticleBody />` through `children`:
+
+```tsx
+// app/docs/page.tsx (Server Component — shiki/remark stay 0 KB on client!)
+import { DocsDrawer } from './DocsDrawer'; // 'use client'
+import { ArticleBody } from './ArticleBody'; // Server-only
+
+export default function DocsPage() {
+  return (
+    <DocsDrawer>
+      <ArticleBody />
+    </DocsDrawer>
+  );
+}
+```
+
+</details>
+
+---
+
+## Primary Sources
+
+- [React Docs: Server Components](https://react.dev/reference/rsc/server-components)
+- [React Docs: Server Functions (`'use server'`)](https://react.dev/reference/rsc/server-functions)
+- [React Docs: `renderToPipeableStream`](https://react.dev/reference/react-dom/server/renderToPipeableStream)
+- [React Docs: `experimental_taintObjectReference`](https://react.dev/reference/react/experimental_taintObjectReference)
+- [React 19.2 Release Post (`cacheSignal`, Web Streams in Node)](https://react.dev/blog/2025/10/01/react-19-2)
+- Next: [04 · React Compiler & Automatic Memoization →](../04-react-compiler-and-automatic-memoization/)

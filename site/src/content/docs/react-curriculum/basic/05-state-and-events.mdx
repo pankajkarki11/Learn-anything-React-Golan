@@ -1,0 +1,568 @@
+---
+title: '5 · State and Events'
+description: Handle user interactions with React SyntheticEvents, store reactive memory with useState, master state snapshots and functional updaters, update objects and arrays immutably, and avoid redundant state.
+sidebar:
+  label: '5 · State & Events'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 5 · The heart of interactivity">
+Props let a component *display* data passed from above. **State** lets a component *remember* information that changes over time — like an active tab, an open modal, or a list of saved bookmarks — and tells React to re-render whenever that data changes.
+</Aside>
+
+<Aside type="note" title="Two-part lesson pacing">
+  - **Part A (first half):** Handling user events + your first `useState` counter & Rules of Hooks.
+  - **Part B (second half):** Snapshots, immutable object/array copies, and derived state. Take a short breather after `How useState Works`!
+</Aside>
+
+## Handling User Events
+
+In HTML you used lowercase inline attributes like `onclick="doSomething()"`. In React, event handlers are **camelCase props** that receive a **function reference** — such as `onClick`, `onChange`, `onSubmit`, or `onKeyDown`.
+
+```jsx
+export function ActionButtons() {
+  function handleSayHello() {
+    alert('Hello from React!');
+  }
+
+  function handleSelect(itemName) {
+    alert(`You picked: ${itemName}`);
+  }
+
+  return (
+    <div className="flex gap-3">
+      {/* Passing the function itself (no parentheses!) */}
+      <button type="button" onClick={handleSayHello}>
+        Say Hello
+      </button>
+
+      {/* Passing an inline arrow function to send arguments */}
+      <button type="button" onClick={() => handleSelect('Portfolio')}>
+        Select Portfolio
+      </button>
+    </div>
+  );
+}
+```
+
+### The #1 Beginner Bug: Calling Instead of Passing
+
+Look carefully at the difference between these two lines:
+
+```jsx
+// BUG! Runs IMMEDIATELY during render (not on click), passes undefined to onClick!
+<button onClick={handleSelect('Portfolio')}>Select</button>
+// (Even worse: <button onClick={setCount(count + 1)}> crashes with "Too many re-renders"!)
+
+// FIX! Wraps the call in a function so React calls it ONLY when the user clicks
+<button onClick={() => handleSelect('Portfolio')}>Select</button>
+```
+
+### What Is `e` (SyntheticEvent)?
+
+When an event fires, React passes your handler a **`SyntheticEvent`** object — a cross-browser wrapper around the native DOM event with the exact same familiar API:
+- `e.preventDefault()` stops default browser behavior (like a `<form>` reloading the page or an `<a>` navigating).
+- `e.stopPropagation()` stops the click from bubbling up to parent elements (crucial when clicking *inside* a modal card so it doesn't trigger the backdrop's close handler!).
+- `e.target` is the exact inner element the user clicked/typed on (e.g. an icon inside a button); `e.currentTarget` is the element your handler is attached to (the button itself).
+
+```jsx
+function ModalBackdrop({ onClose, children }) {
+  return (
+    // Clicking the dark backdrop closes the modal
+    <div onClick={onClose} className="backdrop">
+      {/* Stopping propagation prevents clicks inside the dialog from closing it */}
+      <div onClick={(e) => e.stopPropagation()} className="dialog-card">
+        {children}
+      </div>
+    </div>
+  );
+}
+```
+
+```mermaid
+flowchart BT
+  btn["1. Click inside dialog button"] -->|"Bubbles up"| card["2. Inner modal card (e.stopPropagation stops it here!)"]
+  card -.->|"Blocked — never reaches backdrop"| bg["3. Backdrop div (onClick closes modal)"]
+```
+
+> 📖 **Primary source:** [React docs: Responding to Events](https://react.dev/learn/responding-to-events).
+
+## How useState Works
+
+Before reaching for `useState`, ask: **why doesn't a plain local `let` variable update the screen?**
+
+```jsx
+// Broken on purpose!
+export default function BrokenCounter() {
+  let count = 0;
+
+  function handleClick() {
+    count += 1;
+    console.log('count is now', count); // logs 1, 2, 3 in console...
+  }
+
+  return <button onClick={handleClick}>Count: {count}</button>; // ...always shows 0!
+}
+```
+
+Two things go wrong with `let count = 0`:
+1. **Mutating a local variable does NOT tell React to re-render**, so the DOM never updates.
+2. Even if something *else* caused a re-render, React would call `BrokenCounter()` from the top and **reset `let count = 0`** back to zero!
+
+**`useState`** solves both problems at once: React stores the value *outside* the function between renders, and calling the setter function tells React *"this state changed — schedule a re-render."*
+
+```jsx
+import { useState } from 'react';
+
+export default function Counter() {
+  // useState(0) returns a 2-item array [currentValue, setterFunction] — array destructuring!
+  const [count, setCount] = useState(0);
+
+  return (
+    <button
+      type="button"
+      onClick={() => setCount(count + 1)}
+      className="rounded-lg bg-sky-500 px-4 py-2 font-medium text-slate-950"
+    >
+      Count: {count}
+    </button>
+  );
+}
+```
+
+### The Rules of Hooks
+
+Functions starting with `use` (`useState`, `useEffect`, `useRef`, `useId`) are called **Hooks**. React tracks them by their **call order** on every render, like slots in an array:
+
+1. **Call Hooks only at the top level** of a React component (or a custom hook) — never inside `if`, `for`, or nested callbacks.
+2. **Call Hooks only from React functions** — not ordinary utility `.js` files.
+
+```jsx
+// WRONG: Conditional hook shifts call order between renders!
+if (isLoggedIn) {
+  const [theme, setTheme] = useState('dark');
+}
+
+// RIGHT: Always call Hooks unconditionally at the top
+const [theme, setTheme] = useState('dark');
+```
+
+<details>
+<summary>Bonus (optional): Lazy Initial State for Expensive Reads like `localStorage`</summary>
+
+If computing the initial value is slow (like reading and parsing saved preferences from `localStorage`), pass a **function** (no parentheses!) to `useState` so React runs it only **once** on mount:
+
+```jsx
+const [prefs, setPrefs] = useState(() =>
+  JSON.parse(localStorage.getItem('prefs') ?? '{}'),
+);
+```
+
+*(You will use this exact pattern cleanly in [Lesson 8](../08-styling-tailwind-and-responsive-ui/) when building the dark-mode toggle!)*
+</details>
+
+> 📖 **Primary source:** [React docs: State: A Component's Memory](https://react.dev/learn/state-a-components-memory).
+
+<Aside type="tip" title="Breather checkpoint — Part A complete! Now Part B: Snapshots & Immutability">
+  You now know how clicks trigger `useState`. Next up: **why** state doesn't update mid-function, and **why** we copy arrays/objects instead of mutating them.
+</Aside>
+
+## State Snapshots and Functional Updates
+
+One of the most surprising moments in learning React happens when you write this:
+
+```jsx
+function TripleCounter() {
+  const [count, setCount] = useState(0);
+
+  function handlePlusThree() {
+    setCount(count + 1); // count is 0 -> schedules 0 + 1 = 1
+    setCount(count + 1); // count is STILL 0 -> schedules 0 + 1 = 1
+    setCount(count + 1); // count is STILL 0 -> schedules 0 + 1 = 1
+    console.log(count);  // STILL logs 0!
+  }
+
+  return <button onClick={handlePlusThree}>+3 (Count: {count})</button>;
+}
+```
+
+Clicking that button sets `count` to **`1`**, not `3`!
+
+Why? Because **state behaves like a snapshot**. During a single render, `count` is a fixed constant (`0`) for that render's **closure** *(think of a printed photo locked inside that function's backpack — even after you call `setCount`, the photo in your hand stays `0` until the next print arrives)*. Calling `setCount` does *not* mutate `count` in the middle of the function — it puts an update in a queue for the *next* render. React also **batches** all three calls so the component re-renders just **once**.
+
+### The Fix: Functional Updater (`prev => prev + 1`)
+
+When your next state depends on the *previous* state, pass an **updater function** instead of a value. **Where does `prev` come from?** It is just a variable name *we* pick (you could call it `c` or `oldCount`) — React automatically calls your updater and hands it the **latest queued state value**! *(Note: in dev `<StrictMode>`, seeing updater functions or `console.log` run **twice** is completely normal — React checks purity before shipping once in production! See [Lesson 7](../07-effects-refs-and-lifecycle/)):*
+
+<Stepper
+  caption="Comparing direct value updates vs functional updaters in one click handler"
+  steps={[
+    {
+      title: 'Click fires during Render #1 (snapshot: count = 0)',
+      art: `Direct value:                       Functional updater:
+setCount(count + 1) → queue: [1]    setCount(prev => prev + 1) → queue: [f1]
+setCount(count + 1) → queue: [1,1]  setCount(prev => prev + 1) → queue: [f1,f2]
+setCount(count + 1) → queue: [1,1,1] setCount(prev => prev + 1) → queue: [f1,f2,f3]`,
+      note: 'In both cases React batches all three updates into ONE next render.'
+    },
+    {
+      title: 'React processes the queue before Render #2',
+      art: `Direct value:                       Functional updater:
+start: 0                            start: 0
+replace with 1 → 1                  f1(0) = 0 + 1 → 1
+replace with 1 → 1                  f2(1) = 1 + 1 → 2
+replace with 1 → 1                  f3(2) = 2 + 1 → 3
+
+Final Render #2 count: 1            Final Render #2 count: 3 ✓`,
+      note: 'Each functional updater receives the real pending value rather than the stale snapshot from Render #1.'
+    }
+  ]}
+/>
+
+```jsx
+function handlePlusThree() {
+  setCount((prev) => prev + 1);
+  setCount((prev) => prev + 1);
+  setCount((prev) => prev + 1);
+}
+```
+
+> 📖 **Primary source:** [React docs: State as a Snapshot](https://react.dev/learn/state-as-a-snapshot) and [Queueing a Series of State Updates](https://react.dev/learn/queueing-a-series-of-state-updates).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Learn useState In 15 Minutes - React Hooks Explained](https://www.youtube.com/watch?v=O6P86uwfdR0) *(Web Dev Simplified)* — Watch when functional updates, closures, or state-mutation bugs still feel fuzzy.
+- 📖 [State as a Snapshot – React](https://react.dev/learn/state-as-a-snapshot) — Read to fix the #1 mental-model bug: why state does not change mid-handler.
+- 📖 [Queueing a Series of State Updates – React](https://react.dev/learn/queueing-a-series-of-state-updates) — Read to see how React batches multiple updates and processes `setCount(n => n + 1)` updater queues.
+</Aside>
+
+<Quiz
+  question="A counter starts at 5. Inside one click handler you run: setCount(count + 1); setCount(prev => prev + 10); What will count be on the next render?"
+  options={[
+    "5",
+    "6",
+    "15",
+    "16"
+  ]}
+  answer={3}
+>
+  React processes the queue in order: first `setCount(5 + 1)` replaces the queued value with `6`. Next, `prev => prev + 10` receives that queued value (`6`) and returns `16`!
+</Quiz>
+
+## Updating Objects and Arrays Immutably
+
+React checks whether state changed using **reference equality** (`Object.is(oldState, newState)` — if they match, React skips re-rendering!). *(Quick Console check: `const a = [1]; a === a` is `true`, while `[...a] === a` is `false`!)* **Everyday analogy:** imagine two house addresses — mutating an array in place rearranges the furniture *inside* the same house, so React checks the street address, sees it didn't change, and **skips re-rendering**! Making a new copy is like publishing **Textbook Edition 2** instead of scribbling in Edition 1: React checks the cover edition number and knows immediately that something changed.
+
+```jsx
+// WRONG: Mutates the existing object/array — same reference!
+profile.role = 'Full-Stack';
+setProfile(profile); // React sees old === new and does nothing!
+
+tasks.push({ id: 4, title: 'Deploy' });
+setTasks(tasks);     // Same broken reference!
+```
+
+Instead, **always treat state objects and arrays as immutable** — create a new copy with spread (`...`), `.filter()`, or `.map()`.
+
+### Immutable Object Recipes
+
+```jsx
+const [profile, setProfile] = useState({
+  name: 'Aarav',
+  role: 'Student',
+  links: { github: 'github.com/aarav', linkedin: '' },
+});
+
+// Update a top-level property — outer () lets an arrow function return an object literal!
+setProfile((prev) => ({ ...prev, role: 'Frontend Intern' }));
+
+// Update a nested property (spread every level along the path!)
+// Readable named-variable version:
+// setProfile((prev) => {
+//   const nextLinks = { ...prev.links, linkedin: 'linkedin.com/in/aarav' };
+//   return { ...prev, links: nextLinks };
+// });
+setProfile((prev) => ({
+  ...prev,
+  links: { ...prev.links, linkedin: 'linkedin.com/in/aarav' },
+}));
+/* Box trace (shallow copies all the way down):
+   prev.links    -> { github: 'github.com/aarav', linkedin: '' }  (untouched!)
+   new links     -> { github: 'github.com/aarav', linkedin: 'linkedin.com/in/aarav' }
+   new profile   -> { name: 'Aarav', role: 'Student', links: <new links> }  (new ref!) */
+```
+
+### Immutable Array Recipes (Memorize This Table!)
+
+| Operation | Avoid (mutates!) | Prefer in React (returns new array!) |
+|---|---|---|
+| **Add (append)** | `arr.push(x)` | `[...arr, x]` |
+| **Add (prepend)** | `arr.unshift(x)` | `[x, ...arr]` |
+| **Remove** | `arr.splice(i, 1)` | `arr.filter((item) => item.id !== id)` |
+| **Update one item** | `arr[i].done = true` | `arr.map((item) => item.id === id ? { ...item, done: true } : item)` |
+| **Sort / Reverse** | `arr.sort()` / `arr.reverse()` | `[...arr].sort(cmp)` or `arr.toSorted(cmp)` |
+
+```jsx
+import { useState } from 'react';
+
+export default function BookmarkList() {
+  const [items, setItems] = useState([
+    { id: '1', title: 'React Docs', pinned: false },
+    { id: '2', title: 'Tailwind v4 Docs', pinned: true },
+  ]);
+
+  const togglePin = (id) => {
+    // 2-step named-variable trace: same as writing it inline, easier to read first!
+    setItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item;           // Step 1: leave other items untouched
+        const updatedItem = { ...item, pinned: !item.pinned }; // Step 2: copy & flip `pinned`
+        return updatedItem;
+      }),
+    );
+  };
+
+  const removeItem = (id) => {
+    setItems((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  return (
+    <ul className="space-y-2">
+      {items.map((item) => (
+        <li key={item.id} className="flex items-center justify-between gap-4">
+          <span>
+            {item.pinned ? '📌 ' : ''}
+            {item.title}
+          </span>
+          <div className="flex gap-2">
+            <button type="button" onClick={() => togglePin(item.id)}>
+              {item.pinned ? 'Unpin' : 'Pin'}
+            </button>
+            <button type="button" onClick={() => removeItem(item.id)}>
+              Remove
+            </button>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+> 📖 **Primary source:** [React docs: Updating Objects in State](https://react.dev/learn/updating-objects-in-state) and [Updating Arrays in State](https://react.dev/learn/updating-arrays-in-state).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 📖 [Updating Objects in State – React](https://react.dev/learn/updating-objects-in-state) — Read when nested object updates fail to re-render or you want to double-check why immutable copies are required.
+</Aside>
+
+## Derived State vs Redundant State
+
+The cleanest React code stores the **smallest possible state** and **computes everything else during render**. Storing values that can already be calculated from existing state/props creates *redundant state* — and forces you to keep two sources of truth manually in sync!
+
+```jsx
+// BAD: Redundant state! Easy for filteredProjects to drift out of sync
+const [projects, setProjects] = useState(INITIAL_PROJECTS);
+const [category, setCategory] = useState('All');
+const [filteredProjects, setFilteredProjects] = useState(INITIAL_PROJECTS); // redundant!
+const [projectCount, setProjectCount] = useState(INITIAL_PROJECTS.length);  // redundant!
+
+// GOOD: Minimal state + derived values computed right during render
+const [projects, setProjects] = useState(INITIAL_PROJECTS);
+const [category, setCategory] = useState('All');
+
+const filteredProjects =
+  category === 'All'
+    ? projects
+    : projects.filter((p) => p.category === category);
+
+const projectCount = filteredProjects.length;
+```
+
+Whenever `projects` or `category` changes, React re-runs the component, so `filteredProjects` and `projectCount` are **guaranteed** to be 100% accurate — with zero extra state setters and zero stale bugs.
+
+<Think
+  id="basic-05-derived-state"
+  prompt="You are building a portfolio skills section with checkboxes for skills and a header showing 'Selected: 3 of 8'. Should selectedCount be its own useState variable? Why or why not?"
+>
+  No — `selectedCount` should be derived directly during render as `skills.filter((s) => s.selected).length` (or `selectedIds.length`). Storing it in a separate `useState` duplicates information already present in the array and risks showing the wrong count whenever an item is added, toggled, or removed.
+</Think>
+
+<Quiz
+  question="Why should you call setItems([...items, newItem]) instead of items.push(newItem); setItems(items);?"
+  options={[
+    "Array.prototype.push does not exist in React 19",
+    "items.push() mutates the existing array reference, so Object.is sees the same reference and skips re-rendering",
+    "Spread syntax is always 10x faster for arrays of 1 million items",
+    "push() automatically sorts the array alphabetically"
+  ]}
+  answer={1}
+>
+  React compares previous and next state by reference (`Object.is`). Mutating the array in place keeps the same reference, so React bails out and never updates the UI. Creating a new array guarantees React detects the update.
+</Quiz>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Step Counter with Functional Updaters
+
+Build a `StepCounter` component starting at `0` with three buttons: **`+1`**, **`+5`** *(calling `setCount((prev) => prev + 1)` five times — or `setCount((prev) => prev + 5)` — both work!)*, and **`Reset`**. Add a derived message `"Double digits!"` whenever `count >= 10`.
+
+<details>
+<summary>Hint</summary>
+
+Store only `count` in `useState(0)`. Do **not** store `isDoubleDigits` in state — compute `const isDoubleDigits = count >= 10;` during render!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+import { useState } from 'react';
+
+export default function StepCounter() {
+  const [count, setCount] = useState(0);
+  const isDoubleDigits = count >= 10;
+
+  return (
+    <div className="space-y-3">
+      <p className="text-2xl font-bold">Count: {count}</p>
+      {isDoubleDigits && (
+        <p className="text-sm text-emerald-400">Double digits!</p>
+      )}
+      <div className="flex gap-2">
+        <button type="button" onClick={() => setCount((prev) => prev + 1)}>
+          +1
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            // Calling +1 five times works ONLY because of functional updaters (batched -> +5)!
+            for (let i = 0; i < 5; i += 1) {
+              setCount((prev) => prev + 1);
+            }
+          }}
+        >
+          +5
+        </button>
+        <button type="button" onClick={() => setCount(0)}>
+          Reset
+        </button>
+      </div>
+    </div>
+  );
+}
+```
+</details>
+
+### Stretch: Immutable Reading List (Add, Toggle Read, Delete)
+
+Create a `ReadingList` component where a user can:
+1. **Add** a new book title (immutably with spread `[...prev, newBook]`).
+2. Click a button to **toggle** each book's `read` status (immutably with `.map()`).
+3. **Delete** a book (immutably with `.filter()`).
+4. See a **derived** summary line: `"Read 1 of 3 books"`.
+
+<details>
+<summary>Hint</summary>
+
+Keep a `newTitle` state string for the quick input. On submit, trim whitespace (`newTitle.trim()`), call `e.preventDefault()` so the page doesn't reload *(full `<form>` + `onChange` walkthrough arrives in [Lesson 6](../06-forms-and-user-input/)!)*, ignore empty text, append `{ id: String(Date.now()), title: trimmed, read: false }` using `[...prev, ...]`, and clear `newTitle`. *(Why is `Date.now()` safe here? Because it runs **once on click** and gets saved in state — unlike calling `Date.now()` during **render**, which would change on every re-render!)* For toggle/delete, use `.map()` and `.filter()`!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+import { useState } from 'react';
+
+const INITIAL_BOOKS = [
+  { id: '1', title: 'You Don’t Know JS', read: true },
+  { id: '2', title: 'Learning React', read: false },
+  { id: '3', title: 'Eloquent JavaScript', read: false },
+];
+
+export default function ReadingList() {
+  const [books, setBooks] = useState(INITIAL_BOOKS);
+  const [newTitle, setNewTitle] = useState('');
+  const readCount = books.filter((book) => book.read).length;
+
+  const addBook = (e) => {
+    e.preventDefault();
+    const trimmed = newTitle.trim();
+    if (!trimmed) return;
+    setBooks((prev) => [
+      ...prev,
+      { id: String(Date.now()), title: trimmed, read: false },
+    ]);
+    setNewTitle('');
+  };
+
+  const toggleRead = (id) => {
+    setBooks((prev) =>
+      prev.map((book) =>
+        book.id === id ? { ...book, read: !book.read } : book,
+      ),
+    );
+  };
+
+  const removeBook = (id) => {
+    setBooks((prev) => prev.filter((book) => book.id !== id));
+  };
+
+  return (
+    <div className="max-w-md space-y-3">
+      <form onSubmit={addBook} className="flex gap-2">
+        <input
+          value={newTitle}
+          onChange={(e) => setNewTitle(e.target.value)}
+          placeholder="Add a book title…"
+          className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm"
+        />
+        <button
+          type="submit"
+          className="rounded-lg bg-sky-500 px-3 py-2 text-sm font-medium text-slate-950"
+        >
+          Add
+        </button>
+      </form>
+
+      <p className="text-sm text-slate-400">
+        Read {readCount} of {books.length} books
+      </p>
+      <ul className="space-y-2">
+        {books.map((book) => (
+          <li
+            key={book.id}
+            className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-2"
+          >
+            <span className={book.read ? 'line-through text-slate-500' : ''}>
+              {book.title}
+            </span>
+            <div className="flex gap-2 text-xs">
+              <button type="button" onClick={() => toggleRead(book.id)}>
+                {book.read ? 'Unread' : 'Mark read'}
+              </button>
+              <button type="button" onClick={() => removeBook(book.id)}>
+                Delete
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+```
+</details>
+
+## Key Takeaways
+
+- Pass event handlers as **function references** (`onClick={fn}` or `onClick={() => fn(arg)}`), never call them during render.
+- `useState` persists data across renders and triggers re-renders; obey the **Rules of Hooks** (top-level only).
+- Treat state as a **snapshot**; use **functional updaters** (`prev => ...`) whenever the new value depends on the previous value.
+- Update objects/arrays **immutably** using spread `...`, `.filter()`, and `.map()`.
+- Store only minimal state — **derive** filtered lists, totals, and counts during render.
+
+**Next:** [Lesson 6 · Forms and User Input](../06-forms-and-user-input/) — build accessible, validated forms and learn React 19's new Form Actions.

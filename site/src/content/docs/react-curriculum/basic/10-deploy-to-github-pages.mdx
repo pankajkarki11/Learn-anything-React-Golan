@@ -1,0 +1,427 @@
+---
+title: '10 · Deploy to GitHub Pages'
+description: Push your React + Vite portfolio to GitHub, configure Vite's base path for subpath hosting, automate builds with GitHub Actions, compare against this site's own deploy-site.yml workflow, and troubleshoot common blank-screen and 404 issues.
+sidebar:
+  label: '10 · Deploy to GitHub Pages'
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 10 · Ship it to the world">
+A portfolio sitting on `localhost:5173` cannot impress recruiters or classmates. In this final Basic Track lesson, you will push your React + Vite project to GitHub and configure **GitHub Actions** to automatically rebuild and publish your site to a free HTTPS URL on **GitHub Pages** every time you push to `main`.
+</Aside>
+
+## Configuring Vite Base Path for GitHub Pages
+
+Before pushing to GitHub, understand the single most important difference between `localhost` and **GitHub Pages**:
+
+- **Locally (`npm run preview`)**: your app sits at the domain root: `http://localhost:4173/`.
+- **GitHub Pages project site**: your app sits inside a **repository subpath**: `https://<username>.github.io/<repo-name>/`.
+- **GitHub Pages user site** (repo named `<username>.github.io`) or a **custom domain** (`https://aarav.dev/`): your app sits at the domain root `/` again!
+
+If you forget to tell Vite about `<repo-name>`, `dist/index.html` asks the browser for `/assets/index-abc123.js` instead of `/<repo-name>/assets/index-abc123.js` — resulting in a **404 Not Found** and a **blank white screen**!
+
+### Set `base` in `vite.config.js`
+
+```text
+Without base (BROKEN 404):  https://you.github.io/assets/index-abc.js
+With base    (WORKS ✓):     https://you.github.io/my-portfolio/assets/index-abc.js
+```
+
+```js
+// vite.config.js
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  // Replace 'my-portfolio' with your exact GitHub repository name (case-sensitive!)
+  // Use '/' instead if your repo is '<username>.github.io' or uses a custom domain.
+  base: '/my-portfolio/',
+});
+```
+
+### Handling Static Files in `public/`
+
+Whenever you reference a file placed inside `public/` (like `public/resume.pdf` or `public/preview.png`), prefix it with **`import.meta.env.BASE_URL`** instead of hardcoding a leading slash:
+
+```jsx
+// WRONG on GitHub Pages subpath: fetches https://user.github.io/resume.pdf (404!)
+<a href="/resume.pdf">Download Resume</a>
+
+// RIGHT everywhere (localhost AND GitHub Pages subpath!):
+<a href={`${import.meta.env.BASE_URL}resume.pdf`}>Download Resume</a>
+```
+
+(Note: files *imported* via ES `import logo from './assets/logo.svg'` are automatically rewritten by Vite using `base` — no manual prefix needed!)
+
+> 📖 **Primary source:** [Vite docs: Deploying a Static Site (GitHub Pages)](https://vite.dev/guide/static-deploy.html#github-pages).
+
+## Automating Deploys with GitHub Actions
+
+Instead of manually running `npm run build` and uploading folders, we let **GitHub Actions** run the exact same clean build on a fresh Linux machine on every push to `main`.
+
+```mermaid
+flowchart LR
+  push["git push origin main"] --> build["Job: build (checkout → npm ci → npm run build)"]
+  build --> artifact["Upload dist/ artifact"]
+  artifact --> deploy["Job: deploy (actions/deploy-pages)"]
+  deploy --> live["Live HTTPS URL on GitHub Pages"]
+```
+
+### Git & GitHub From Zero (Never Pushed Before?)
+
+If you have never used Git before, these four plain-English words cover everything you need for Step 1 below:
+
+- **Repository (`repo`):** A project folder whose full change history Git tracks. On GitHub, it is simply the online copy of that folder.
+- **Commit:** A labeled save-point snapshot of your files (e.g. `"Initial portfolio website"`). If you break something later, you can always look back or restore.
+- **Branch (`main`):** Your project's primary timeline of commits. GitHub Pages watches `main` and rebuilds automatically whenever new commits arrive.
+- **Remote (`origin`):** A nickname pointing to your GitHub URL so you can run `git push` instead of pasting the full link every time.
+
+```mermaid
+flowchart LR
+  work["Working Folder (your files)"] -->|"git add ."| stage["Staging Area (ready to save)"]
+  stage -->|"git commit"| local["Local Repo (save points)"]
+  local -->|"git push"| gh["GitHub Online (triggers Actions)"]
+```
+
+<Aside type="note" title="Signing in to GitHub when git push asks for credentials">
+GitHub no longer accepts your regular account password in the terminal. Pick **whichever sign-in option feels easiest**:
+
+1. **VS Code Source Control (easiest for beginners!):** Open the **Source Control** icon on the left sidebar, click **Publish to GitHub**, and sign in right in your browser — VS Code handles **Step 2** (repo creation, initial commit, remote, and push) automatically. Later, for **Step 5**, just stage your edits, type a commit message, and click **Sync Changes**!
+2. **GitHub CLI (`gh auth login`):** Install `gh` from [cli.github.com](https://cli.github.com/), run `gh auth login`, pick **GitHub.com → HTTPS → Login with a web browser**, and follow the one-time browser prompt.
+3. **Personal Access Token (classic/fine-grained):** On GitHub, open **Settings → Developer settings → Personal access tokens**, generate a token with `repo` + `workflow` access, and paste that token when `git push` asks for a password.
+</Aside>
+
+<Steps>
+1. **Check Git, set your identity once, and confirm `vite.config.js` `base`**
+
+   ```bash
+   git --version
+   git config --global user.name "Your Name"
+   git config --global user.email "you@example.com"
+   ```
+
+   Also double-check `vite.config.js` has `base: '/my-portfolio/'` *(replace **`my-portfolio`** with your **exact** GitHub repo name, case-sensitive!)*.
+
+2. **Create a GitHub repository and push your project** *(Skip this step if you used VS Code **Publish to GitHub** above!)*
+
+   Create a new empty repository on GitHub (for example `my-portfolio`, **without** initializing a README). Vite already generates a `.gitignore` for you — just confirm it includes these essentials:
+
+   ```text
+   node_modules
+   dist
+   .env
+   .env.local
+   .DS_Store
+   *.log
+   ```
+
+   Then run:
+
+   ```bash
+   git init
+   git add .
+   git commit -m "Initial portfolio website"
+   git branch -M main
+   git remote add origin https://github.com/<your-username>/my-portfolio.git
+   git push -u origin main
+   ```
+
+   *(Quick flag decoder: **`-m`** = commit message · **`-M main`** = rename default branch to `main` · **`origin`** = nickname for your GitHub URL · **`-u`** = remember `origin main` so future pushes are just `git push`!)*
+
+3. **Add `.github/workflows/deploy.yml`**
+
+   Create the file `.github/workflows/deploy.yml` in your repository root *(**Windows tip:** right-click the top folder in **VS Code Explorer → New Folder** named `.github`, then inside it `workflows`, then `deploy.yml` — File Explorer resists leading dots! **YAML warning:** always indent with **2 spaces** — **never Tab characters**, or GitHub Actions will fail to parse the file!)*:
+
+   <Aside type="caution" title="Copy deploy.yml verbatim — do not edit a single line!">
+     Everything below (`ubuntu-latest`, `node-version: 22`, `${{ steps.deployment.outputs.page_url }}`) works out of the box for any React + Vite portfolio.
+   </Aside>
+
+   ```yaml
+   name: Deploy React portfolio to GitHub Pages
+
+   on:
+     push:
+       branches: [main]        # Run automatically on every push to main
+     workflow_dispatch:        # Also adds a manual "Run workflow" button in the Actions tab
+
+   permissions:
+     contents: read            # Read your repository files
+     pages: write              # Publish to GitHub Pages
+     id-token: write           # Let GitHub verify this deployment came from Actions (OIDC token)
+
+   concurrency:
+     group: pages              # Queue deploys together so two pushes don't collide
+     cancel-in-progress: false # Let an active deploy finish safely before starting the next
+
+   jobs:
+     build:
+       runs-on: ubuntu-latest
+       steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Set up Node.js
+           uses: actions/setup-node@v4
+           with:
+             node-version: 22
+             cache: npm        # Reuse downloaded npm cache to speed up builds
+
+         - name: Install dependencies cleanly
+           run: npm ci         # Exact reproducible install from package-lock.json
+
+         - name: Build production bundle
+           run: npm run build  # Outputs static site into ./dist
+
+         - name: Setup Pages
+           uses: actions/configure-pages@v5
+
+         - name: Upload dist/ artifact
+           uses: actions/upload-pages-artifact@v3
+           with:
+             path: ./dist
+
+     deploy:
+       environment:
+         name: github-pages
+         # ${{ ... }} reads a value from an earlier step (here: the live URL printed by deploy-pages)
+         url: ${{ steps.deployment.outputs.page_url }}
+       runs-on: ubuntu-latest
+       needs: build            # Wait until the build job succeeds
+       steps:
+         - name: Deploy to GitHub Pages
+           id: deployment
+           uses: actions/deploy-pages@v4
+   ```
+
+4. **Switch GitHub Pages Source to "GitHub Actions"**
+
+   On GitHub, open your repository page → click the **Settings** tab (top right) → in the left sidebar click **Pages** → under **Build and deployment → Source**, open the dropdown and pick **GitHub Actions** (NOT *"Deploy from a branch"*). No "Save" button is needed — it saves immediately!
+
+   ```text
+   GitHub Repo -> Settings -> Pages
+   Build and deployment
+     Source: [ GitHub Actions  ▼ ]   <-- pick this (NOT "Deploy from a branch")
+   ```
+
+5. **Commit, push, and watch it go live** *(or use VS Code **Source Control → Stage → Commit → Sync Changes**!)*
+
+   ```bash
+   git add vite.config.js .github/workflows/deploy.yml
+   git commit -m "Configure Vite base path and GitHub Pages workflow"
+   git push
+   ```
+
+   Open the **Actions** tab on GitHub. In ~30–60 seconds, both `build` and `deploy` turn green and print your live URL: `https://<your-username>.github.io/my-portfolio/`.
+</Steps>
+
+<details>
+<summary>Bonus: Peek at this course site's real `.github/workflows/deploy-site.yml`</summary>
+
+This exact course site deploys to GitHub Pages using the same GitHub Actions architecture! Expand to compare `.github/workflows/deploy-site.yml` side by side with your Vite portfolio workflow:
+
+<Tabs>
+  <TabItem label="This Repo (.github/workflows/deploy-site.yml)">
+```yaml
+name: Deploy course site
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/deploy-site.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: withastro/action@v6
+        with:
+          path: ./site
+          node-version: 24
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+```
+  </TabItem>
+  <TabItem label="Side-by-Side Differences">
+| Piece | Your React + Vite Portfolio | This Course Site (Astro Starlight) |
+|---|---|---|
+| **Trigger filter** | Any push to `main` | Only pushes touching `site/**` or `.github/workflows/deploy-site.yml` |
+| **Build location** | Repo root (`.`) | Subfolder (`./site`) |
+| **Build step** | Explicit `setup-node` → `npm ci` → `npm run build` → `upload-pages-artifact` (`./dist`) | `withastro/action@v6` handles Node 24, install, build, and artifact upload automatically |
+| **Base path config** | `vite.config.js`: `base: '/<repo-name>/'` *(trailing slash recommended)* | `site/astro.config.mjs`: `base: '/Learn-anything-React-Golan'` *(Astro accepts with or without trailing slash)* |
+| **Action & Node versions** | `checkout@v4`, `deploy-pages@v4`, Node `22` (LTS) | Newer pinned majors: `checkout@v7`, `deploy-pages@v5`, Node `24` *(both work cleanly — your starter is **not** broken or outdated!)* |
+| **Permissions & concurrency** | Identical (`pages: write`, `id-token: write`, `group: pages`) | Identical |
+| **Manual re-run** | `workflow_dispatch:` enabled | `workflow_dispatch:` enabled |
+  </TabItem>
+</Tabs>
+
+</details>
+
+<Aside type="note" title="Optional: Custom Domain">
+If you buy a custom domain (like `aarav.dev`), add it under **Settings → Pages → Custom domain**, configure DNS records pointing to GitHub Pages, and change `vite.config.js` back to `base: '/'` because your site now lives at the root of your own domain!
+</Aside>
+
+> 📖 **Primary source:** [GitHub Docs: Publishing with a custom GitHub Actions workflow](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [How To Deploy A React Vite App To Github Pages (Simple)](https://www.youtube.com/watch?v=hn1IkJk24ow) *(PedroTech)* — Watch for a straightforward walkthrough of setting Vite's `base` path and publishing to GitHub Pages.
+- 🎥 [Build & Deploy React Vite Website on Github Pages (CI/CD)](https://www.youtube.com/watch?v=uXiwgO_p0Yg) *(Dipesh Malvia)* — Watch when setting up an automated GitHub Actions workflow for React + Vite Pages deploys.
+- 📖 [Deploying a Static Site | Vite](https://vite.dev/guide/static-deploy.html) — Read for the official Vite GitHub Pages config and workflow YAML reference.
+</Aside>
+
+<Quiz
+  question="Your workflow runs green, and the build succeeds — why must GitHub Settings → Pages → Source be set to 'GitHub Actions' instead of 'Deploy from a branch'?"
+  options={[
+    "GitHub Pages refuses to serve HTML files unless you buy GitHub Pro",
+    "The workflow uploads a Pages artifact via deploy-pages rather than committing dist/ to a gh-pages branch",
+    "Vite cannot run on the main branch",
+    "Deploy from a branch only supports Python Flask apps"
+  ]}
+  answer={1}
+>
+  Modern GitHub Actions Pages deployments publish directly from the uploaded build artifact (`actions/upload-pages-artifact` → `actions/deploy-pages`). That keeps your repository history clean with zero compiled `dist/` files committed to a branch!
+</Quiz>
+
+## Troubleshooting Deployed React Apps
+
+Every React developer hits at least one deployment surprise. Keep this checklist handy whenever a live site looks broken while `localhost` looked fine:
+
+| Symptom | Root Cause | Exact Fix |
+|---|---|---|
+| **Blank white screen** + DevTools console shows 404 for `/assets/index-*.js` | Missing or misspelled `base` in `vite.config.js` (remember case sensitivity and trailing `/`!) | Set `base: '/<exact-repo-name>/'` in `vite.config.js`, rebuild, and push |
+| **Images, PDFs, or `favicon` 404** on live site | Hardcoded root path like `<img src="/photo.jpg" />` | Move imported images into `src/assets/` and `import` them, OR prefix `public/` paths with `${import.meta.env.BASE_URL}` |
+| **Old version keeps showing** after a green deploy | Browser cache or `workflow` didn't trigger (check `paths:` filter) | Hard-refresh (`Ctrl+Shift+R` / `Cmd+Shift+R`) and verify the latest commit ran in the **Actions** tab |
+| **404 on page refresh** for sub-routes like `/projects/1` | GitHub Pages is a static file host — it looks for a literal `projects/1/index.html` file | On single-page portfolios, use `#hash` anchors; when you add React Router in the Intermediate track, use `HashRouter` on GitHub Pages or add a `404.html` redirect fallback |
+| **Dark mode flickers or Tailwind styles missing** | Forgot `@custom-variant dark` or used dynamic string interpolation like `` `bg-${c}-500` `` | Use full literal class strings and check `src/index.css` contains `@import "tailwindcss";` |
+| **`npm ci` fails in GitHub Actions** | `package-lock.json` is out of sync with `package.json` or missing from Git | Run `npm install` locally, commit the updated `package-lock.json`, and push again |
+| **`Please tell me who you are`** on `git commit` | First-time Git setup hasn't saved your name/email yet | Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then commit again |
+| **Workflow never shows up in Actions tab** | File saved in wrong path or named `deploy.yml.txt` on Windows | Confirm exact path `.github/workflows/deploy.yml` (dot before `github`, no `.txt` extension!) |
+| **Workflow fails immediately: `YAML parse error`** | Used **Tab** characters or wrong spacing in `deploy.yml` | Replace every Tab with **2 spaces** and re-copy `deploy.yml` verbatim |
+| **Accidentally committed `node_modules/`** | `.gitignore` missing or created after `git add .` | Ensure `.gitignore` lists `node_modules` and `dist`, then run `git rm -r --cached node_modules` and commit |
+| **`error: remote origin already exists`** | Ran `git remote add origin` twice | Update it with `git remote set-url origin <url>` (or inspect via `git remote -v`) |
+| **`403` / Permission denied on `git push`** | Terminal isn't signed in to the owning GitHub account | Use VS Code **Publish to GitHub**, run `gh auth login`, or paste a Personal Access Token with `repo` + `workflow` scope |
+| **`non-fast-forward` / `rejected` on `git push`** | Checked **"Add a README"** when creating the GitHub repo (so GitHub has a commit your local folder doesn't!) | Delete & recreate the empty GitHub repo without a README, **or** run `git pull origin main --allow-unrelated-histories` then push |
+
+### Local Sanity Check Before Pushing
+
+Always remember: **`npm run preview` respects `base`!** Once you set `base: '/my-portfolio/'` and run `npm run build && npm run preview` *(Windows PowerShell 5.1: `npm run build; npm run preview`)*, Vite serves your app at `http://localhost:4173/my-portfolio/` *(replace `my-portfolio` with your exact repo name!)*. If it renders cleanly there with zero 404s in the browser DevTools **Network** tab, it will render cleanly on GitHub Pages too!
+
+<Think
+  id="basic-10-npm-ci-vs-install"
+  prompt="Why do GitHub Actions workflows (and CI pipelines in general) prefer `npm ci` over `npm install`?"
+>
+  `npm ci` installs the **exact** dependency tree locked in `package-lock.json` (and fails loudly if `package.json` and `package-lock.json` disagree), wiping any stale `node_modules/` first. That guarantees reproducible, deterministic builds on CI instead of silently pulling newer minor package versions that might break your build.
+</Think>
+
+<Quiz
+  question="Your portfolio loads properly at https://alex.github.io/dev-portfolio/, but your resume button <a href='/resume.pdf'> returns a 404 error. How do you fix it?"
+  options={[
+    "Rename resume.pdf to index.pdf",
+    "Use import.meta.env.BASE_URL + 'resume.pdf' (keeping resume.pdf in public/)",
+    "Delete vite.config.js so GitHub Pages guesses the path",
+    "Move resume.pdf into node_modules/"
+  ]}
+  answer={1}
+>
+  Hardcoding `/resume.pdf` resolves to the domain root (`https://alex.github.io/resume.pdf`). Prefixing with `import.meta.env.BASE_URL` automatically resolves to `/resume.pdf` in local dev (if base is `/`) and `/dev-portfolio/resume.pdf` on GitHub Pages!
+</Quiz>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Fix a Subpath 404 for `public/resume.pdf`
+
+A classmate deploys their portfolio to `https://maya.github.io/react-portfolio/`. The site loads, `vite.config.js` already has `base: '/react-portfolio/'`, **but** their resume button keeps returning **404 Not Found**:
+
+```jsx
+<a href="/resume.pdf" target="_blank" rel="noreferrer">
+  Download Resume
+</a>
+```
+
+Fix that button so it works both on `localhost` and on GitHub Pages, and state the one command pair that verifies the built bundle locally before pushing.
+
+<details>
+<summary>Hint</summary>
+
+Check Vite's built-in base prefix variable mentioned in the first section (`import.meta.env.BASE_URL`), and check the "Local Sanity Check Before Pushing" commands.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+<a
+  href={`${import.meta.env.BASE_URL}resume.pdf`}
+  target="_blank"
+  rel="noreferrer"
+>
+  Download Resume
+</a>
+```
+
+Because `base` is `'/react-portfolio/'`, Vite expands `import.meta.env.BASE_URL` to `'/react-portfolio/'` automatically — producing `'/react-portfolio/resume.pdf'` on GitHub Pages (and `'/resume.pdf'` if you later switch to a custom domain with `base: '/'`). Verify locally with:
+
+```bash
+npm run build && npm run preview
+# Windows PowerShell 5.1:
+npm run build; npm run preview
+```
+</details>
+
+### Stretch: Diagnose a Red GitHub Actions Deploy
+
+You rename your GitHub repository from `portfolio` to `Maya-Portfolio` (note the capital letters), push a commit, and see two issues:
+1. GitHub Actions passes `build` and `deploy`, **yet** the live site shows a blank white screen with a 404 error for `/portfolio/assets/index-abc123.js`.
+2. Next, on a friend's fork, the `build` job turns red at `Install dependencies cleanly` complaining that `package.json` and `package-lock.json` are out of sync.
+
+Explain the exact one-line fix for **each** issue.
+
+<details>
+<summary>Hint</summary>
+
+Remember that GitHub Pages URLs and `base` are **case-sensitive** and must match the exact repo name. For the second issue, think about which command updates `package-lock.json` locally.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. **White screen after rename:** Update `vite.config.js` to match the exact case-sensitive repo name (including leading and trailing slashes):
+   ```js
+   base: '/Maya-Portfolio/',
+   ```
+   Then commit and push so GitHub Actions rebuilds `dist/index.html` with the right asset URLs.
+2. **`npm ci` out-of-sync error:** Run `npm install` locally to regenerate `package-lock.json`, commit both `package.json` and `package-lock.json`, and push again.
+</details>
+
+## You Completed the Basic Track!
+
+You started with console-style C/Java/Python instincts and now have a **live, responsive, dark-mode-ready React 19 portfolio** automatically built and deployed with GitHub Actions.
+
+**Where to go next:**
+- Customize `src/data/portfolio.js` with your real projects and share your live URL!
+- Continue to the **Intermediate Track**: [Intermediate 1 · E-Commerce Architecture and Setup](../../intermediate/01-ecommerce-architecture-and-setup/) — where you will scale up to React Router, Context, TypeScript, data fetching, testing, and a full multi-page e-commerce storefront!
+- Or revisit the [React Curriculum Overview](../../) anytime to jump between lessons.

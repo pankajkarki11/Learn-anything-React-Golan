@@ -1,0 +1,444 @@
+---
+title: '4 · Props, Lists, and Conditionals'
+description: Pass read-only data and callback functions through one-way data flow, render conditional UI without the 0 && bug, and render arrays safely with stable key props.
+sidebar:
+  label: '4 · Props, Lists & Conditionals'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 4 · Turning static markup into data-driven UI">
+If components are **functions**, then **props** are their **parameters**. Once you combine props with conditionals and `.map()` lists, one single `ProjectCard` component can render 3 projects or 300 projects from a plain JavaScript array.
+</Aside>
+
+## One-Way Data Flow and Props
+
+In React, data flows strictly **top-down**: from parent component to child component through **props** (short for *properties*). You pass props like HTML attributes, and the child receives them as a single object argument — usually destructured right in the parameter list.
+
+*(Focus on the props and JSX structure below — we keep the first examples free of long CSS class lists so you can focus purely on React! Styling with Tailwind CSS arrives cleanly in [Lesson 8](../08-styling-tailwind-and-responsive-ui/).)*
+
+```jsx
+// Child component: declares what inputs it needs, with sensible defaults
+export function ProjectCard({ title, summary, tech = 'React', featured = false }) {
+  return (
+    <article className="card">
+      <div>
+        <h3>{title}</h3>
+        <span className="badge">{tech}</span>
+      </div>
+      <p>{summary}</p>
+      {featured && <span>★ Featured</span>}
+    </article>
+  );
+}
+
+// Parent component: passes concrete values down
+export default function ProjectsPreview() {
+  return (
+    <div>
+      <ProjectCard
+        title="Campus Bus Tracker"
+        summary="Live arrival estimates for 6 campus shuttle loops."
+        tech="React + Leaflet"
+        featured={true}
+      />
+      {/* Plain strings use quotes ("..."); booleans/numbers/expressions use curly braces ({true}).
+          Shorthand tip: writing just <ProjectCard featured /> is identical to featured={true}! */}
+      <ProjectCard
+        title="Markdown Notes"
+        summary="Offline-first note editor with instant search."
+        // tech defaults to 'React', featured defaults to false
+      />
+    </div>
+  );
+}
+```
+
+### The Golden Rule: Props Are Read-Only
+
+A child component must **never** mutate its props:
+
+```jsx
+// NEVER do this!
+function BadCounter({ config }) {
+  config.count += 1; // mutates parent's object during render -> unpredictable bugs
+  return <p>{config.count}</p>;
+}
+```
+
+Think of props as `final` / immutable parameters passed to a pure function. If a value needs to change in response to user interaction, it belongs in **state** (coming up in [Lesson 5](../05-state-and-events/)), not mutated inside a prop.
+
+> 📖 **Primary source:** [React docs: Passing Props to a Component](https://react.dev/learn/passing-props-to-a-component).
+
+## Passing Functions as Callback Props
+
+If data only flows *down*, how does a child component tell its parent "the user clicked my Select button" or "delete this task"?
+
+**The parent passes a function down as a prop.** Because functions are first-class values in JavaScript, the child simply *calls* that callback prop when the event occurs. That pattern is called **inverse data flow** (or **lifting state up** when two siblings need to share the same state — imagine placing the single **TV remote** on the shared coffee table instead of letting two roommates hold disagreeing remotes!).
+
+```mermaid
+flowchart TD
+  parent["Parent: ProjectsSection (owns selectedId state)"]
+  card["Child: ProjectCard"]
+  parent -->|"Props DOWN: project, onSelect={handleSelect}"| card
+  card -->|"Event UP: calls onSelect(project.id)"| parent
+```
+
+<Aside type="note" title="Peek ahead (taught fully in Lesson 5)">
+  In `FilterBar` **below**, `useState('All')` remembers which pill is active *(see [Lesson 5](../05-state-and-events/))*. Click trace:
+  1. Parent hands the setter function itself: `onSelect={setActiveCategory}` *(no `()`!)*.
+  2. User clicks `"CLI"` → `FilterPill`'s `onClick={() => onSelect('CLI')}` runs → calls `setActiveCategory('CLI')`.
+  3. React re-renders `FilterBar` with `activeCategory === 'CLI'`!
+</Aside>
+
+```jsx
+import { useState } from 'react';
+
+function FilterPill({ label, isActive, onSelect }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(label)}
+      className={
+        isActive
+          ? 'rounded-full bg-sky-500 px-4 py-1.5 text-sm font-medium text-slate-950'
+          : 'rounded-full border border-slate-700 px-4 py-1.5 text-sm text-slate-300 hover:border-slate-500'
+      }
+    >
+      {label}
+    </button>
+  );
+}
+
+export default function FilterBar() {
+  const [activeCategory, setActiveCategory] = useState('All');
+  const categories = ['All', 'Frontend', 'Full-Stack', 'CLI'];
+
+  return (
+    <div>
+      <div className="flex flex-wrap gap-2">
+        {categories.map((category) => (
+          <FilterPill
+            key={category}
+            label={category}
+            isActive={category === activeCategory}
+            onSelect={setActiveCategory}
+          />
+        ))}
+      </div>
+      <p className="mt-4 text-sm text-slate-400">Showing: {activeCategory}</p>
+    </div>
+  );
+}
+```
+
+Look how clean the naming convention is:
+- **Props that receive callbacks** usually start with `on` (`onSelect`, `onClose`, `onDelete`, `onSubmit`).
+- **Handler functions defined in the parent** usually start with `handle` (`handleSelect`, `handleClose`) or pass a state setter directly when no extra logic is needed.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Learn React With This One Project](https://www.youtube.com/watch?v=Rh3tobg7hEo) *(Web Dev Simplified)* — Watch to see callback props and state updates flowing cleanly between parent and child components.
+- 📖 [Sharing State Between Components – React](https://react.dev/learn/sharing-state-between-components) — Read when two sibling components need to stay in sync and you want the canonical "lifting state up" pattern.
+</Aside>
+
+## Conditional Rendering
+
+Inside JSX curly braces `{}`, you cannot use `if (...) { ... }` statements directly — you use JavaScript **expressions** or move the `if` statement *before* `return`.
+
+### Pattern 1: Early Return (Best for whole-component states)
+
+```jsx
+function ProfileBanner({ isLoading, error, user }) {
+  if (isLoading) return <p className="text-slate-400">Loading profile…</p>;
+  if (error) return <p className="text-rose-400">Error: {error}</p>;
+  if (!user) return null; // renders nothing at all!
+
+  return <h2>Welcome back, {user.name}</h2>;
+}
+```
+
+### Pattern 2: Ternary (`condition ? A : B`) (Best for "either/or")
+
+```jsx
+<span className={project.liveUrl ? 'text-emerald-400' : 'text-slate-500'}>
+  {project.liveUrl ? 'Live Demo Available' : 'Source Code Only'}
+</span>
+```
+
+### Pattern 3: Logical AND (`condition && <Element />`) — Watch the `0` Bug!
+
+Use `&&` when you want to render something *or nothing*. **Never** put a raw number on the left side of `&&`!
+
+```jsx
+// BUG! When unreadCount is 0, JavaScript evaluates `0 && <span>...</span>` to `0`
+// React renders `<span>`? No — React literally prints the digit "0" on screen!
+<div>{unreadCount && <span>{unreadCount} new messages</span>}</div>
+
+// FIX 1: Explicit boolean comparison
+<div>{unreadCount > 0 && <span>{unreadCount} new messages</span>}</div>
+
+// FIX 2: Boolean() coercion (double-bang `!!unreadCount` also works)
+<div>{Boolean(unreadCount) && <span>{unreadCount} new messages</span>}</div>
+```
+
+Why does React print `0` when it ignores `false`, `null`, and `undefined`? Because `0` is a valid renderable number (think of showing a score or cart total like `<span>{score}</span>`).
+
+*(Quick JS reminder: the **8 falsy values** in JavaScript are `false`, `0`, `-0`, `0n`, `""`, `null`, `undefined`, and `NaN`. Everything else — including `[]` and `{}` — is **truthy**.)*
+
+> 📖 **Primary source:** [React docs: Conditional Rendering](https://react.dev/learn/conditional-rendering).
+
+<Quiz
+  question="What does React render for <div>{items.length && <p>You have items</p>}</div> when items is an empty array []?"
+  options={[
+    "An empty <div></div>",
+    "<div>0</div> — the literal digit 0 appears on screen",
+    "It throws a TypeError during render",
+    "<div>false</div>"
+  ]}
+  answer={1}
+>
+  `items.length` is `0`, which is falsy in JavaScript, so `0 && <p>...</p>` short-circuits and returns `0`. React ignores `false`/`null`/`undefined`, **not** `0`. Always write `items.length > 0 && ...`.
+</Quiz>
+
+## Rendering Lists and the key Prop
+
+To turn an array of data into an array of JSX elements, use **`.map()`** (never a mutating `for` loop inside JSX) — and watch the curly-brace trap: `{skills.map(s => (<li>...</li>))}` returns JSX, while `{skills.map(s => { <li>...</li> })}` silently renders **blank** because `{}` requires an explicit `return` keyword (`{skills.map(s => { return <li key={s.id}>{s.name}</li>; })}`)!
+
+```jsx
+const skills = [
+  { id: 'react', name: 'React', level: 'Proficient' },
+  { id: 'tailwind', name: 'Tailwind CSS', level: 'Proficient' },
+  { id: 'python', name: 'Python', level: 'Advanced' },
+];
+
+export function SkillsList() {
+  return (
+    <ul className="skills-grid">
+      {skills.map((skill) => (
+        <li key={skill.id} className="skill-card">
+          <p>{skill.name}</p>
+          <p>{skill.level}</p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+### The `key` Prop Identity Contract
+
+Every element returned directly inside a `.map()` callback needs a **`key`** prop. React uses `key` internally to remember *which exact item is which* across re-renders — like a database primary key.
+
+Keys must obey two rules:
+1. **Unique among siblings** (two different lists can reuse the same key strings, but items inside the same list cannot).
+2. **Stable across re-renders** — use a real ID from your data (`project.id`, `skill.slug`, database UUID), **never** `Math.random()` or `Date.now()` (those force React to destroy and recreate every DOM node on every render!).
+
+Note that `key` is consumed by React itself — it is **not** passed inside your child component's `props` object. If the child needs the ID, pass it separately as `id={project.id}`.
+
+### Why Array Index Keys (`key={index}`) Break
+
+Suppose you render a list of editable inputs or checkboxes and use the array index as the `key`. When the user **prepends**, **inserts**, **deletes**, or **re-sorts** an item, every item shifts position — so React matches the *old* DOM state (like typed text or checkbox ticks) to the *wrong* data item!
+
+<Stepper
+  caption="Why key={index} corrupts DOM state when deleting the first item"
+  steps={[
+    {
+      title: 'Before Delete: 3 items with key={index}',
+      art: `Data Array           key    DOM <input> text typed by user
+──────────           ───    ────────────────────────────────
+[0] "Portfolio"      "0"    "Finish navbar"     <-- user typed here
+[1] "Weather CLI"    "1"    "Add dark mode"
+[2] "Chat App"       "2"    ""`,
+      note: 'Each <input> holds its own browser-managed text directly in the DOM (preview of uncontrolled inputs in Lesson 6), tied to its React key.'
+    },
+    {
+      title: 'User Deletes [0] "Portfolio"',
+      art: `New Data Array       key    React matches by key!
+──────────────       ───    ─────────────────────
+[0] "Weather CLI"    "0"    REUSES DOM from old key "0" → "Finish navbar"!
+[1] "Chat App"       "1"    REUSES DOM from old key "1" → "Add dark mode"!
+(key "2" unmounted)         DELETES DOM from old key "2"`,
+      note: 'BUG! Every note shifted onto the WRONG project because the index changed while the keys stayed "0" and "1".'
+    },
+    {
+      title: 'Fix: Use Stable IDs (key={item.id})',
+      art: `New Data Array       key      React matches by REAL ID
+──────────────       ───      ────────────────────────
+"Weather CLI"        "p-202"  REUSES DOM for "p-202" → "Add dark mode" ✓
+"Chat App"           "p-303"  REUSES DOM for "p-303" → "" ✓
+(key "p-101" gone)            DELETES DOM for "p-101" ("Finish navbar") ✓`,
+      note: 'With stable IDs, deleting "p-101" removes only its own DOM node and keeps every other item attached to its real state.'
+    }
+  ]}
+/>
+
+<Aside type="note" title="When is key={index} acceptable?">
+Only when **all three** hold: the list is static (never reordered or filtered), items have no unique IDs, and items contain no local state or form inputs. When in doubt, add a real `id` field!
+</Aside>
+
+> 📖 **Primary source:** [React docs: Rendering Lists](https://react.dev/learn/rendering-lists).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Why you should NEVER use index as key in React Lists](https://www.youtube.com/watch?v=SRjN8SHOS6U) *(Code with Ahsan)* — Watch for a visual demo of the state bugs `key={index}` triggers when lists reorder or filter.
+- 🎥 [React 19 Tutorial - 13 - Index as Key Anti-Pattern](https://www.youtube.com/watch?v=919gHAelBfw) *(Codevolution)* — Watch for a concise walkthrough of reconciliation mismatches caused by index keys.
+- 📖 [Rendering Lists – React](https://react.dev/learn/rendering-lists) — Read when you are unsure how `.map()` works or which exact element needs the `key` prop.
+- 📖 [React key attribute: best practices for performant lists](https://www.developerway.com/posts/react-key-attribute) *(Developer Way)* — Read when you want a deep dive into how React uses `key` to preserve or reset component state during reconciliation.
+</Aside>
+
+<Think
+  id="basic-04-key-random"
+  prompt="A teammate 'fixes' React's missing key warning by writing key={Math.random()}. The console warning disappears — what hidden performance and UX bugs did they just introduce?"
+>
+  Every time the parent re-renders, `Math.random()` generates brand-new keys for every item. React concludes every old item disappeared and every new item is brand new, so it unmounts and remounts the entire list from scratch — wiping out input focus, typed text, local component state, scroll position, and CSS animations, and wasting DOM work.
+</Think>
+
+<Quiz
+  question="In a parent component rendering <ProjectCard key={p.id} title={p.title} />, can ProjectCard read props.key?"
+  options={[
+    "Yes — key is automatically included in props like any other attribute",
+    "No — React reserves key for reconciliation and strips it from props; pass id={p.id} if the child needs it",
+    "Only if the component uses a default export",
+    "Only inside development builds with StrictMode"
+  ]}
+  answer={1}
+>
+  `key` is a special hint reserved for React's reconciliation engine. It is never forwarded into the child's `props` object. Pass a separate prop such as `id={p.id}` or `project={p}` when the child needs the identifier.
+</Quiz>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Render a Safe Task List with Empty State
+
+Given an array `tasks`, build a `TaskBoard` component that:
+1. Shows a friendly message `"No tasks left — enjoy your break!"` when `tasks.length === 0`.
+2. Otherwise renders each task in a `<ul>` with a **stable `key`** and a subtle `"Done"` badge only when `task.done` is `true`.
+
+<details>
+<summary>Hint</summary>
+
+Use an early return (`if (tasks.length === 0) return ...;`) for the empty state, then `.map()` with `key={task.id}` and `{task.done && <span>Done</span>}`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+export function TaskBoard({ tasks }) {
+  if (tasks.length === 0) {
+    return (
+      <p className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-slate-400">
+        No tasks left — enjoy your break!
+      </p>
+    );
+  }
+
+  return (
+    <ul className="space-y-2">
+      {tasks.map((task) => (
+        <li
+          key={task.id}
+          className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-4 py-3"
+        >
+          <span>{task.title}</span>
+          {task.done && (
+            <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300">
+              Done
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+</details>
+
+### Stretch: Lift Selection Up with a Callback Prop
+
+Build a parent `CoursePicker` component storing `selectedCodes` (an array of selected course codes) in `useState([])` and a child `CourseRow` receiving `{ course, isSelected, onToggle }`. Clicking any row toggles it selected/unselected and displays the count cleanly — avoiding the stray `0` bug when **0** courses are selected!
+
+<details>
+<summary>Hint</summary>
+
+Inside `CourseRow`, attach `onClick={() => onToggle(course.code)}` to a `<button>`. In `CoursePicker`, render `{selectedCodes.length > 0 ? <p>{selectedCodes.length} selected: {selectedCodes.join(', ')}</p> : <p>Pick one or more courses below.</p>}` — notice `> 0`, never bare `selectedCodes.length && ...`!
+
+*(Quick [Lesson 5](../05-state-and-events/) preview for `handleToggle`: `prev.includes(code)` checks if it's already picked; `prev.filter((c) => c !== code)` returns a new array without it; `[...prev, code]` returns a new array with it appended.)*
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+import { useState } from 'react';
+
+const COURSES = [
+  { code: 'CS101', title: 'Intro to Programming' },
+  { code: 'CS204', title: 'Data Structures' },
+  { code: 'CS310', title: 'Web Systems' },
+];
+
+function CourseRow({ course, isSelected, onToggle }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onToggle(course.code)}
+      className={
+        isSelected
+          ? 'w-full rounded-lg border border-sky-500 bg-sky-500/15 px-4 py-3 text-left font-medium text-sky-200'
+          : 'w-full rounded-lg border border-slate-800 bg-slate-900 px-4 py-3 text-left text-slate-300 hover:border-slate-600'
+      }
+    >
+      {isSelected ? '✓ ' : ''}
+      {course.code} — {course.title}
+    </button>
+  );
+}
+
+export default function CoursePicker() {
+  const [selectedCodes, setSelectedCodes] = useState([]);
+
+  function handleToggle(code) {
+    // Creates a new array (immutable toggle — explained fully in Lesson 5!)
+    setSelectedCodes((prev) =>
+      prev.includes(code)
+        ? prev.filter((c) => c !== code)
+        : [...prev, code],
+    );
+  }
+
+  return (
+    <div className="max-w-md space-y-3">
+      {/* Safe boolean check: never renders a stray "0" when empty! */}
+      {selectedCodes.length > 0 ? (
+        <p className="text-sm text-sky-300">
+          {selectedCodes.length} selected: {selectedCodes.join(', ')}
+        </p>
+      ) : (
+        <p className="text-sm text-slate-400">Pick one or more courses below.</p>
+      )}
+      {COURSES.map((course) => (
+        <CourseRow
+          key={course.code}
+          course={course}
+          isSelected={selectedCodes.includes(course.code)}
+          onToggle={handleToggle}
+        />
+      ))}
+    </div>
+  );
+}
+```
+</details>
+
+## Key Takeaways
+
+- Data flows **down** via read-only **props** (destructure them with defaults); never mutate props.
+- Events flow **up** when parents pass **callback props** (`onSelect`, `onClose`, `onDelete`).
+- For conditionals, use early `return`, ternaries `a ? b : c`, or `&&` — and always guard numbers (`count > 0 && ...`) to prevent rendering a stray `0`.
+- Render arrays with `.map()` and attach a **unique, stable `key`** from your data's ID — avoid `index` for dynamic lists and never use `Math.random()`.
+
+**Next:** [Lesson 5 · State and Events](../05-state-and-events/) — give components memory with `useState`, handle user events cleanly, and master immutable updates.

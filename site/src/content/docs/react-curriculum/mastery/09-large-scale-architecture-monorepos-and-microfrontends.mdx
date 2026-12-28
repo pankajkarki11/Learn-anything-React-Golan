@@ -1,0 +1,466 @@
+---
+title: "Large-Scale Architecture, Monorepos & Custom Renderers"
+description: "Scaling React to 100+ engineers: Feature-Sliced Design & ESLint dependency boundaries, Turborepo/Nx monorepo task graphs & remote caching, Module Federation & micro-frontend trade-offs, and building custom renderers with react-reconciler (Fabric, Ink, R3F)."
+sidebar:
+  label: "09 · Scale, Monorepos & Renderers"
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+Review [Fiber Node internals](../01-react-fiber-architecture-and-reconciliation/) (especially `stateNode` and host-platform agnosticism) and [design system layering](../06-design-systems-and-headless-architecture/) before exploring multi-team and multi-platform architectures.
+</Aside>
+
+<Aside type="note" title="React Runtime Contract (5 Primitives Used Here)">
+- **Single React dispatcher (`ReactSharedInternals`):** Loading two copies of `react` (e.g., mismatched MFE remotes) immediately triggers *"Invalid Hook Call"*.
+- **Context & Suspense:** Share state across packages and stream lazy micro-frontend chunks declaratively.
+- **Error Boundaries:** Isolate broken remote deploys so one team's crash never white-screens the host shell.
+- **`react-reconciler` HostConfig:** Separates pure Fiber scheduling/diffing from platform output (DOM, Native Fabric, Ink, R3F).
+- **Mutation vs Persistent mode:** Reconciler swaps between in-place updates (DOM) and immutable shadow-tree swaps (Fabric).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Scaling React across dozens of teams is like **urban planning and architecture**. **Feature-Sliced ESLint rules** are **city zoning laws**—preventing a checkout feature from sneaking power lines directly across search's backyard. A **monorepo remote cache** (`Turborepo` / `Nx`) is a **shared courier cache**: if a teammate already built the `ui-system` brick with the exact same source hash, your laptop picks up the finished box in 200ms instead of re-baking it from scratch. And **custom renderers** (`react-reconciler`) work like **translating one architectural blueprint into concrete, wood, or glass**—same React hooks and components, swapped **Host Config** targeting DOM, native iOS/Android views, terminal ANSI art, or WebGL 3D scenes. Review **RFC** and **Feature Flag** in the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+At 5 engineers, any clean folder structure works. At **150 engineers across 20 squads**, architecture stops being about syntax and becomes about **Conway's Law, dependency graphs, CI build times, independent deployment safety, and organizational boundaries**.
+
+---
+
+## Feature-Sliced Architecture & Enforced Boundaries
+
+Unchecked `src/components/`, `src/hooks/`, `src/utils/` folders decay into a **Big Ball of Mud** where changing one billing helper unexpectedly breaks onboarding and search.
+
+Structure by **strict architectural layers** with enforced *downward-only* imports:
+
+```text
+app/        ──► Routes, providers, global bootstrap (can import from all below)
+features/   ──► User-facing flows: checkout, search, feed (NO cross-feature imports!)
+entities/   ──► Domain models & UI cards: user, product, order
+shared/     ──► Design system primitives, HTTP client, formatters, telemetry
+```
+
+<FileTree>
+- apps/
+  - web/
+  - admin/
+- packages/
+  - ui-system/
+  - api-client/
+  - feature-checkout/
+  - feature-search/
+  - config-eslint/
+  - config-tsconfig/
+</FileTree>
+
+### Never Rely on Wiki Docs—Enforce Boundaries in ESLint
+
+Use `eslint-plugin-boundaries` (or Nx `@nx/enforce-module-boundaries`) so violating the dependency DAG **fails CI immediately**:
+
+```js
+// eslint.config.mjs (excerpt using eslint-plugin-boundaries)
+import boundaries from 'eslint-plugin-boundaries';
+
+export default [
+  {
+    plugins: { boundaries },
+    settings: {
+      'boundaries/elements': [
+        { type: 'app', pattern: 'src/app/*' },
+        { type: 'feature', pattern: 'src/features/*' },
+        { type: 'entity', pattern: 'src/entities/*' },
+        { type: 'shared', pattern: 'src/shared/*' },
+      ],
+    },
+    rules: {
+      'boundaries/element-types': [
+        'error',
+        {
+          default: 'disallow',
+          rules: [
+            { from: 'app', allow: ['feature', 'entity', 'shared'] },
+            // Features may NOT import sibling features — compose them in app/ instead!
+            { from: 'feature', allow: ['entity', 'shared'] },
+            { from: 'entity', allow: ['shared'] },
+            { from: 'shared', allow: ['shared'] },
+          ],
+        },
+      ],
+      // Enforce public entry-points (no deep internal imports like @/features/checkout/pricing)
+      // `boundaries/entry-point` (`index.ts` only) also catches same-level relative escapes like ../checkout/pricing!
+      'no-restricted-imports': [
+        'error',
+        { patterns: ['@/features/*/*', '@/entities/*/*', '../**/features/*/*', '../**/entities/*/*'] },
+      ],
+    },
+  },
+];
+```
+
+<Aside type="note" title="Reconciling FSD index.ts With Lesson 07's Barrel-File Warning">
+FSD uses narrow per-slice `index.ts` files strictly to declare a **public API boundary** (exporting 3–6 public components/types), *not* a giant 200-module `@/components/index.ts` mega-barrel. Keep slice entry points tiny and set `"sideEffects": false` so bundlers still tree-shake cleanly.
+</Aside>
+
+<Aside type="tip" title="How to Share Code Between Two Features">
+If `feature-checkout` needs a user badge from `feature-account`, do **not** weaken the lint rule! Push the pure `UserAvatar` down into `entities/user` (or pass a `renderAccountSummary` slot from `app/`). Keeping the graph strictly acyclic prevents circular imports and keeps PR blast radius small.
+</Aside>
+
+---
+
+## Monorepos: Turborepo vs Nx Build Graphs & Remote Caching
+
+In a monorepo housing 15 packages and 4 apps, naive `npm run build` across everything turns a 1-line button fix into a 22-minute CI bottleneck.
+
+Task runners (**Turborepo** / **Nx**) solve this with three mechanisms:
+
+1. **Topological Task DAG (`dependsOn: ["^build"]`)**: Builds upstream dependencies before downstream consumers, parallelizing independent packages across CPU cores.
+2. **Content-Addressed Remote Caching**: Computes a deterministic hash of `(source files + lockfile + env vars + node version + command)`. If CI or a teammate already built `ui-system` with that exact hash, your laptop downloads the compiled artifact in `200ms` instead of rebuilding!
+3. **Affected-Only CI (`--affected`)**: Only runs `typecheck`, `lint`, `test`, and `build` on packages transitively reachable from `git diff origin/main...HEAD`.
+
+```json
+// turbo.json
+{
+  "$schema": "https://turbo.build/schema.json",
+  "globalEnv": ["NODE_ENV"],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "env": ["VITE_API_URL"],
+      "inputs": ["$TURBO_DEFAULT$", "src/**", "tsconfig.json", "package.json"],
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**"]
+    },
+    "typecheck": {
+      "dependsOn": ["^build"],
+      "outputs": ["**/*.tsbuildinfo"]
+    },
+    "test": {
+      "dependsOn": ["^build"],
+      "outputs": ["coverage/**"]
+    },
+    "lint": {}
+  }
+}
+```
+
+**Monorepo Cache Hygiene:**
+- **Always declare `env` / `globalEnv`:** Missing env vars cause *cache poisoning* (serving a staging URL bundle to prod!). Never grant remote-cache **write** tokens to untrusted PR forks.
+- **Eliminate non-determinism:** Never bake timestamps, random UUIDs, or machine paths into cached outputs.
+- **TypeScript project references (`tsc -b`):** Enable composite builds so typechecking across 15 packages hits the cache instead of re-checking unchanged upstream `.d.ts` files. *(Keep `react`/`react-dom` in `peerDependencies` across internal UI packages to avoid duplicate React instances!)*
+
+### Turborepo vs Nx Trade-Off
+
+- **Turborepo** (Vercel): Minimal config, fast Rust task runner, easy drop-in on top of pnpm/npm workspaces—great when teams want freedom over tooling.
+- **Nx**: Deeper static-graph inference, generators, first-class module-boundary rules, distributed task execution (Nx Cloud), and richer plugin ecosystem—great for huge multi-language (TS + Go/Python/Java) enterprises.
+
+---
+
+## Micro-Frontends & Module Federation: Brutally Honest Trade-Offs
+
+Micro-frontends (MFEs) split one web app into independently built and deployed vertical slices loaded at runtime (often via **Module Federation 2.0** or edge composition/vertical routing).
+
+### When Micro-Frontends Actually Save an Organization
+
+- **200+ engineers**, truly autonomous orgs (e.g., Amazon checkout vs catalog vs prime video, or distinct acquired SaaS products under one shell).
+- Strict regulatory or release-cadence separation (e.g., Payments team must deploy 10×/day independently of Marketing).
+- Gradual strangler-fig migration from legacy Angular/Vue/React 16 to React 19 **per route**.
+
+### When Micro-Frontends Destroy Performance & Velocity
+
+If you have 25 engineers, MFEs are almost always a **self-inflicted disaster**:
+- **Duplicate runtimes & CSS bloat**: Shipping React 18 alongside React 19 or mismatched Tailwind versions spikes bundle size and breaks `Context` / singletons (classic *"Invalid Hook Call"* error when two React instances load!).
+- **Version skew & runtime-only breaks**: Team A deploys a breaking shared contract that compiles fine locally and explodes *only* inside production when loaded inside Shell v4.2!
+- **Lost cross-page transitions & shared caches**: Two separate TanStack Query caches refetch the same `/me` endpoint twice; navigations drop shared client state.
+- **Better default alternative**: **Monorepo + Feature Packages + Automated CI Canary Deploys** gives you 90% of the isolation with **zero** runtime federation latency.
+
+### Module Federation Safety Pattern
+
+```ts
+// module-federation.config.ts (conceptual host configuration)
+export default {
+  name: 'host_shell',
+  remotes: {
+    billing: 'billing@https://cdn.example.com/billing/remoteEntry.js',
+  },
+  shared: {
+    // Prefer singleton WITHOUT blanket eager: true (paired with an async import('./bootstrap') entry!).
+    // Setting eager: true forces React into the synchronous initial bundle, hurting code splitting.
+    react: { singleton: true, requiredVersion: '^19.2.0' },
+    'react-dom': { singleton: true, requiredVersion: '^19.2.0' },
+    '@company/design-system': { singleton: true },
+  },
+};
+```
+
+**Production MFE Operational Checklist:**
+- **Why async `import('./bootstrap')` is required:** Without `eager: true`, Module Federation needs one async tick at startup to negotiate shared singleton versions (`react`/`react-dom`) across host and remotes:
+  ```ts
+  // src/index.ts (async boundary)     // src/bootstrap.tsx
+  import('./bootstrap');               // createRoot(document.getElementById('root')!).render(<App />);
+  ```
+- **SSR orchestration:** Server-rendering MFEs requires streaming/edge composition (or Node remote loaders with matching React versions), significantly raising ops complexity vs a monorepo.
+- **Unhashed `remoteEntry.js` cache trap:** Serve `remoteEntry.js` with `Cache-Control: no-store` (or resolve remotes through a versioned JSON manifest) while keeping content-hashed chunks immutable for 1 year.
+- **CSS / Router / Auth sync:** Scope CSS via CSS Layers/prefixes (prevent Tailwind reset clashes), share one top-level router history, and pass auth via `HttpOnly` cookies (or a single shell session Context).
+
+Always wrap every remote component in **both** a `<Suspense>` boundary **and** a dedicated `<ResilienceBoundary>` (Lesson 08) so a broken remote deploy degrades *only that widget* instead of taking down the whole shell!
+
+---
+
+## Multi-Platform Custom Renderers (`react-reconciler`)
+
+React itself (`packages/react`) knows **zero** about `<div>`, `document`, or CSS. It only creates immutable element descriptions and calls Hooks.
+
+All platform output is delegated to a **Host Config** passed into `react-reconciler`. That exact architecture powers:
+- **`react-dom`** → Browser DOM (`document.createElement`, `appendChild`, events).
+- **React Native Fabric** → C++ Shadow Tree driving native iOS `UIView` / Android `View` (with synchronous layout via Yoga!).
+- **Ink** → Terminal ANSI buffers (powers modern CLI tools like Claude Code, Gatsby, Shopify CLI).
+- **React Three Fiber (R3F)** → Imperative Three.js WebGL scene graph (`THREE.Mesh`, `THREE.Group`).
+- **Remotion / react-pdf** → Video frames and PDF byte streams.
+
+```mermaid
+flowchart TB
+  React["react\n(Elements, Hooks, Context)"] --> Reconciler["react-reconciler\n(Fiber, Lanes, Diffing, Suspense)"]
+  Reconciler --> DOM["react-dom\nHost Config"]
+  Reconciler --> Fabric["React Native Fabric\nHost Config"]
+  Reconciler --> Ink["Ink (Terminal)\nHost Config"]
+  Reconciler --> R3F["React Three Fiber\nHost Config"]
+```
+
+### Minimal Custom Renderer Host Config (Tiny In-Memory / Log Tree)
+
+```ts
+import Reconciler from 'react-reconciler';
+import { DefaultEventPriority } from 'react-reconciler/constants';
+
+interface HostNode {
+  type: string;
+  props: Record<string, unknown>;
+  children: (HostNode | HostText)[];
+}
+interface HostText {
+  text: string;
+}
+
+// Mutation-mode HostConfig (same mode used by react-dom & Three.js)
+const reconciler = Reconciler<
+  string, Record<string, unknown>, HostNode, HostNode, HostText,
+  never, never, HostNode | HostText, {}, Record<string, unknown>, unknown, unknown
+>({
+  supportsMutation: true,
+  supportsPersistence: false,
+  supportsHydration: false,
+
+  createInstance(type, props) {
+    return { type, props, children: [] };
+  },
+  createTextInstance(text) {
+    return { text };
+  },
+  appendInitialChild(parent, child) {
+    parent.children.push(child);
+  },
+  appendChild(parent, child) {
+    parent.children.push(child);
+  },
+  appendChildToContainer(container, child) {
+    container.children.push(child);
+  },
+  insertBefore(parent, child, beforeChild) {
+    const idx = parent.children.indexOf(beforeChild);
+    if (idx === -1) parent.children.push(child);
+    else parent.children.splice(idx, 0, child);
+  },
+  insertInContainerBefore(container, child, beforeChild) {
+    const idx = container.children.indexOf(beforeChild);
+    if (idx === -1) container.children.push(child);
+    else container.children.splice(idx, 0, child);
+  },
+  removeChild(parent, child) {
+    parent.children = parent.children.filter((c) => c !== child);
+  },
+  removeChildFromContainer(container, child) {
+    container.children = container.children.filter((c) => c !== child);
+  },
+  commitTextUpdate(textInstance, _oldText, newText) {
+    textInstance.text = newText;
+  },
+  commitUpdate(instance, _type, _oldProps, newProps) {
+    instance.props = newProps;
+  },
+  prepareForCommit: () => null,
+  resetAfterCommit: () => {},
+  finalizeInitialChildren: () => false,
+  shouldSetTextContent: () => false,
+  getRootHostContext: () => ({}),
+  getChildHostContext: (parentCtx) => parentCtx,
+  getPublicInstance: (instance) => instance,
+  clearContainer(container) { container.children = []; },
+  detachDeletedInstance: () => {},
+  // react-reconciler@0.31+ priority hooks (replaced pre-0.31 getCurrentEventPriority):
+  resolveUpdatePriority: () => DefaultEventPriority,
+  getCurrentUpdatePriority: () => DefaultEventPriority,
+  setCurrentUpdatePriority: () => {},
+  scheduleTimeout: setTimeout,
+  cancelTimeout: clearTimeout,
+  noTimeout: -1,
+  isPrimaryRenderer: false,
+  maySuspendCommit: () => false,
+} as any);
+
+// Trace: <div id="a"><span /></div>
+//   1. createInstance('div', { id: 'a' }) -> HostNode { type: 'div', ... }
+//   2. createInstance('span', {})         -> HostNode { type: 'span', ... }
+//   3. appendInitialChild(div, span)      -> div.children.push(span)
+//   4. appendChildToContainer(ROOT, div)  -> ROOT.children.push(div)
+// (Always pin `react-reconciler` to match your exact `react` major/minor!
+// Note: react-reconciler@0.31+ renamed getCurrentEventPriority -> resolveUpdatePriority/setCurrentUpdatePriority,
+// and updateContainer() is async unless flushed via flushSyncFromReconciler!)
+export function mountToTree(container: HostNode) {
+  // createContainer positional args (react-reconciler 0.31+):
+  // containerInfo, tag (1=Concurrent), hydrationCallbacks, isStrictMode,
+  // concurrentUpdatesByDefaultOverride, identifierPrefix, onUncaughtError,
+  // onCaughtError, onRecoverableError, transitionCallbacks
+  const root = reconciler.createContainer(
+    container, 1, null, false, null, '', console.error, console.error, console.warn, null
+  );
+  return {
+    render(element: React.ReactNode) {
+      reconciler.updateContainer(element, root, null, () => {});
+    },
+    // Flush effects / unmount cleanly (triggers useEffect cleanups!)
+    unmount() {
+      reconciler.updateContainer(null, root, null, () => {});
+    },
+  };
+}
+
+// Usage:
+// const tree: HostNode = { type: 'ROOT', props: {}, children: [] };
+// const app = mountToTree(tree);
+// app.render(<Counter initial={0} />);   // populates tree.children (async! wrap in reconciler.flushSyncFromReconciler(() => app.render(...)) to read synchronously!)
+// app.render(<Counter initial={1} />);   // updates props/text in place + flushes effects
+// app.unmount();                         // clears tree.children + runs useEffect cleanups
+```
+
+### Mutation Mode vs Persistent Mode
+
+- **Mutation mode** (`supportsMutation: true`): Mutates host nodes in place (`appendChild`, `removeChild`). Used by `react-dom` and **React Three Fiber**.
+- **Persistent mode** (`supportsPersistence: true`): Never mutates nodes; clones parent trees immutably and swaps root pointers atomically (`cloneInstance(inst, ..., newChildren)` + `replaceContainerChildren(container, newChildren)`). Used by **React Native Fabric**, enabling lock-free background layout threads without corrupting the UI thread!
+
+*(Note: `react-reconciler` updates alongside React major/minor versions—pin its version to match `react` exactly when building production renderers.)*
+
+---
+
+<Think id="mastery-09-think" prompt="A VP of Engineering proposes splitting your 35-engineer SaaS frontend into 8 Module Federation micro-frontends so teams can 'move faster and deploy independently.' You need to write a balanced Staff design memo. What 3 risks do you flag, and what concrete alternative achieves faster independent velocity without runtime federation cost?">
+**Three major risks of MFEs at 35 engineers**:
+1. **Runtime integration failures & version skew**: Shared dependencies (`react`, design system, auth context) shift from compile-time TypeScript checks to production runtime surprises.
+2. **Performance & UX regression**: Duplicate chunks, extra `remoteEntry.js` network waterfalls, broken shared caches, and jarring cross-MFE route transitions.
+3. **Operational overhead**: 8× CI/CD pipelines, CDN caching strategies, synthetic contract tests, and version compatibility matrices for a modest headcount.
+
+**Better alternative**: A **single Turborepo/Nx monorepo** with strict ESLint feature boundaries, CODEOWNERS per package, remote build caching, affected-only CI, and trunk-based feature-flagged continuous delivery. Teams merge independently in `<5 min` with compile-time type safety and one optimized bundle. Revisit MFEs only when org count exceeds ~150+ engineers or hard regulatory/migration boundaries truly require separate runtimes.
+</Think>
+
+<Quiz
+  question="In Module Federation, why is configuring react with { singleton: true } critical?"
+  options={[
+    "It automatically enables React Compiler inside remote bundles",
+    "It ensures only one React runtime instance loads in memory, preventing broken Context and 'Invalid Hook Call' crashes across host and remote",
+    "It converts all remotes into Server Components",
+    "It removes the need for Error Boundaries around remotes"
+  ]}
+  answer={1}
+>
+React hooks and Context depend on shared module-level dispatcher singletons inside the `react` package. Loading two copies of `react` (one in the host, one in a remote) breaks hook dispatch immediately!
+</Quiz>
+
+<Quiz
+  question="Which reconciler mode does React Native Fabric use to safely construct immutable Shadow Trees off the UI thread?"
+  options={[
+    "Mutation mode (mutating live UIViews directly during render)",
+    "Persistent mode (cloning immutable node trees and swapping root atomically)",
+    "Stack mode (synchronous recursive DOM patching)",
+    "SSR streaming mode"
+  ]}
+  answer={1}
+>
+Fabric uses **Persistent mode** (`supportsPersistence: true`): background JS/C++ threads build new immutable Shadow Trees without touching the live tree until the atomic swap—preventing race conditions across threads.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Untangle a Circular Cross-Feature Import
+
+CI fails with `eslint-plugin-boundaries`:
+`features/checkout/CartSummary.tsx` imports `formatLoyaltyBadge` and `<LoyaltyBadge />` directly from `features/loyalty/LoyaltyBadge.tsx`, while `features/loyalty/PointsHistory.tsx` imports `getOrderTotal` from `features/checkout/pricing.ts`.
+
+**Your task:** Refactor the dependency graph to be strictly **acyclic and downward-only** without disabling ESLint, and decide which files belong in `entities/` vs `shared/` vs `app/`.
+
+<details>
+<summary>Hint</summary>
+
+Remember the 4-layer DAG: `app → feature → entity → shared`. Push domain models/pure cards down, or compose two sibling features together higher up in `app/` via props/slots!
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**Move shared domain logic down & compose siblings in `app/`:**
+1. Move `getOrderTotal` (pure money calculation) into **`entities/order/pricing.ts`** (or `shared/lib/money.ts` if domain-agnostic). Both `checkout` and `loyalty` import it downward safely.
+2. Move the dumb display component `<LoyaltyBadge />` (accepting primitive props like `tier` and `points`) into **`entities/loyalty/LoyaltyBadge.tsx`**, OR if `<LoyaltyBadge />` has rich loyalty-feature state/fetching, pass it as a slot prop from `app/checkout/page.tsx`:
+   ```tsx
+   // app/checkout/page.tsx — allowed to compose sibling features!
+   <CartSummary badgeSlot={<LoyaltyBadge />} />
+   ```
+Result: zero cross-feature imports, zero circular dependencies, and smaller PR blast radius for both squads.
+</details>
+
+### Drill 2: Debug a Module Federation "Invalid Hook Call" Crash
+
+After the Payments squad deploys `billing@v2.4.0`, users opening the shell app hit *"Invalid hook call. You might have more than one copy of React in the same app."* The Payments remote passes all unit tests and runs fine standalone.
+
+**Your task:** Explain what happened in the Module Federation runtime config and fix it cleanly—plus add the resilience wrapper so a future broken remote cannot white-screen the shell.
+
+<details>
+<summary>Hint</summary>
+
+Check `shared.react` inside `module-federation.config.ts` (specifically `singleton` and `requiredVersion`) and remember how remotes should be wrapped inside the host shell.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**Root cause:** The host shell runs React `19.2.x`, while the `billing` remote bundled its own copy of React (either `shared.react.singleton` was missing or `requiredVersion` rejected the host version and fell back to loading a second React bundle). Because hooks read a module-level dispatcher singleton inside `react`, two copies break immediately!
+
+**Fix:**
+1. Enforce `singleton: true` and aligned semver ranges in **both** host and remote configs:
+   ```ts
+   shared: {
+     react: { singleton: true, requiredVersion: '^19.2.0' }, // pair with async bootstrap entry
+     'react-dom': { singleton: true, requiredVersion: '^19.2.0' },
+   }
+   ```
+   (Set `strictVersion: true` in CI/staging contract tests to catch drift *before* production!)
+2. Wrap the remote entry in **both** `<ResilienceBoundary>` and `<Suspense>` so any remote deploy failure degrades only the billing panel instead of taking down the whole shell:
+   ```tsx
+   <ResilienceBoundary name="billing-remote" fallback={BillingOfflineCard}>
+     <Suspense fallback={<BillingSkeleton />}>
+       <RemoteBillingApp />
+     </Suspense>
+   </ResilienceBoundary>
+   ```
+</details>
+
+---
+
+## Primary Sources
+
+- [Turborepo Documentation (Task Graph & Remote Caching)](https://turbo.build/repo/docs)
+- [Nx Documentation (Module Boundaries & Affected)](https://nx.dev/concepts/intro)
+- [Module Federation 2.0 Documentation](https://module-federation.io/)
+- [Feature-Sliced Design](https://feature-sliced.design/)
+- [`react-reconciler` Package & React Native Fabric Architecture](https://reactnative.dev/architecture/fabric-renderer)
+- Next: [10 · Staff Frontend System Design & Capstone →](../10-staff-frontend-system-design-and-capstone/)

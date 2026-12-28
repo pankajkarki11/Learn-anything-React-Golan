@@ -93,11 +93,13 @@ export function Button({
 
   const classes = [
     'btn',
+    // `??` falls back only when null/undefined (so unknown variants become primary)
     VARIANT_CLASSES[variant] ?? VARIANT_CLASSES.primary,
     SIZE_CLASSES[size] ?? SIZE_CLASSES.md,
     loading ? 'btn-loading' : '',
     className,
   ]
+    // `.filter(Boolean).join(' ')` strips empty strings so className has no double spaces
     .filter(Boolean)
     .join(' ');
 
@@ -122,6 +124,8 @@ Notice two crucial details:
 2. **`{...rest}` comes after internal defaults or explicitly merges `className`.** Notice we destructure `className` *before* `{...rest}`; if we didn't, `className={classes}` would be overwritten by `{...rest}`!
 
 ## Level 3 · Production (`IconButton`, `aria-busy`, React 19 `ref`, double-click guard, `:focus-visible`)
+
+> *Pacing gate:* **Stop here after Part 1 (`basic/`)** if you're new to React — **Levels 3–4 resume cleanly after Part 2 (`intermediate/`).**
 
 Level 2 breaks under four real-world pressures:
 1. **Icon-only buttons have no accessible name.** `<Button><TrashIcon /></Button>` tells a screen reader `"button"` — zero clue what it does!
@@ -169,6 +173,19 @@ Let's build the Production `Button` + `IconButton` + CSS:
   padding: 0.5rem;
   aspect-ratio: 1 / 1;
 }
+.btn-primary { background: #2563eb; color: #ffffff; }
+.btn-secondary { background: #ffffff; color: #0f172a; border-color: #cbd5e1; }
+.btn-ghost { background: transparent; color: #0f172a; }
+.btn-danger { background: #dc2626; color: #ffffff; }
+.btn-sm { padding: 0.35rem 0.65rem; font-size: 0.875rem; }
+.btn-md { padding: 0.5rem 1rem; font-size: 0.95rem; }
+.btn-lg { padding: 0.7rem 1.3rem; font-size: 1rem; }
+.btn-spinner {
+  width: 0.9em; height: 0.9em; border-radius: 999px;
+  border: 2px solid currentColor; border-right-color: transparent;
+  animation: btn-spin 0.6s linear infinite;
+}
+@keyframes btn-spin { to { transform: rotate(360deg); } }
 ```
 
 Now look at the React 19 `Button` with **in-flight double-click protection** (both synchronous ref lock for async `onClick` promises and `aria-busy` / `aria-disabled` awareness):
@@ -282,6 +299,13 @@ Look closely at why `pendingRef` + `disabled={disabled}` + `aria-disabled` is so
 - Screen readers announce `"Submit Answer, busy"` via `aria-busy="true"`, and keyboard focus isn't yanked away mid-flight.
 - `IconButton` warns in dev if someone forgets `aria-label`, and wraps `icon` in `aria-hidden="true"` so screen readers read `"Delete duel"` instead of `"trash svg button"`.
 
+<Aside type="tip" title="Quick syntax decoder for Level 3">
+- **`typeof result.then === 'function'`**: A *thenable* check — the standard JavaScript way to detect if a callback returned a `Promise` (async function) without needing `instanceof Promise`.
+- **`aria-disabled={isInactive || undefined}`**: Passing `undefined` omits the HTML attribute completely when active, keeping the DOM cleaner than `aria-disabled="false"`. *(**`disabled` vs `aria-disabled`:** native `disabled` removes the button from `Tab` focus and blocks events automatically; `aria-disabled` keeps focusable during async loading so keyboard users aren't kicked back to `<body>`, while your `handleClick` blocks activation.)*
+- **`import.meta.env.DEV`**: Vite's built-in boolean that is `true` during `npm run dev` and `false` in production builds (so dev warnings are stripped automatically).
+- **`{ 'aria-label': ariaLabel }`**: Quotes are required when destructuring a prop containing a hyphen (`-`), renaming it into the valid JS identifier `ariaLabel`.
+</Aside>
+
 ## Level 4 · Expert / Staff (`as` prop, Radix `asChild` `<Slot>`, CSS tokens, unified activation)
 
 At Staff / design-system level (Radix UI, Adobe React Aria, Meta StyleX), you hit a classic dilemma:
@@ -362,8 +386,18 @@ Here is the complete Level 4 implementation with **CSS design tokens**, **polymo
 ```
 
 ```jsx
-// components/ui/Slot.jsx — Radix-style Slot utility
+// components/ui/Slot.jsx — Radix-style Slot utility (with ref merging!)
 import { Children, cloneElement, isValidElement } from 'react';
+
+// Callback refs are functions `(el) => ...`; object refs are `{ current: el }` — handle both!
+function mergeRefs(...refs) {
+  return (node) => {
+    for (const ref of refs) {
+      if (typeof ref === 'function') ref(node);
+      else if (ref) ref.current = node;
+    }
+  };
+}
 
 function mergeProps(slotProps, childProps) {
   const merged = { ...slotProps, ...childProps };
@@ -372,7 +406,7 @@ function mergeProps(slotProps, childProps) {
     const slotVal = slotProps[propName];
     const childVal = childProps[propName];
 
-    // Compose event handlers (onClick, onKeyDown, etc.)
+    // Compose event handlers (e.g., onClick, onKeyDown — /^on[A-Z]/ matches "on" + capital letter)
     if (/^on[A-Z]/.test(propName) && typeof slotVal === 'function' && typeof childVal === 'function') {
       merged[propName] = (...args) => {
         childVal(...args);
@@ -388,14 +422,22 @@ function mergeProps(slotProps, childProps) {
   return merged;
 }
 
-export function Slot({ children, ...slotProps }) {
+export function Slot({ children, ref, ...slotProps }) {
+  // Children.only throws if caller passed 0 or 2+ children; cloneElement copies child with merged props
   const child = Children.only(children);
   if (!isValidElement(child)) {
     throw new Error('<Slot> expects a single valid React element child.');
   }
-  return cloneElement(child, mergeProps(slotProps, child.props));
+  // React 19 puts ref on child.props.ref; React 18 used child.ref — check both!
+  const childRef = child.props.ref ?? child.ref;
+  return cloneElement(child, {
+    ...mergeProps(slotProps, child.props),
+    ...(ref || childRef ? { ref: mergeRefs(ref, childRef) } : {}),
+  });
 }
 ```
+
+*(Note: what does `cloneElement(child, props)` do? React elements like `<a href="/x">Hi</a>` are immutable plain JS objects — `cloneElement` returns a shallow copy of that element with extra merged props/refs injected, without wrapping it in an extra DOM tag. To combine Level 3's `leftIcon`/`rightIcon`/`spinner` with Level 4: render `{isLoading && <Spinner />}` and icons inside `<Component>` when `!asChild`, and pass them directly inside the child element when `asChild` is `true`!)*
 
 Now combine `as`, `asChild` (`Slot`), unified Enter/Space activation for non-`<button>` elements, and our Level 3 double-click guard:
 
@@ -435,6 +477,7 @@ export function Button({
   const isInactive = disabled || isLoading;
   const Component = asChild ? Slot : as;
   const isNativeButton = !asChild && as === 'button';
+  const isLink = !asChild && as === 'a';
 
   async function triggerClick(event) {
     if (isInactive || pendingRef.current) {
@@ -478,7 +521,7 @@ export function Button({
     <Component
       ref={ref}
       {...(isNativeButton ? { type, disabled } : {})}
-      {...(!isNativeButton && !asChild ? { role: 'button', tabIndex: isInactive ? -1 : 0 } : {})}
+      {...(!isNativeButton && !isLink && !asChild ? { role: 'button', tabIndex: isInactive ? -1 : 0 } : {})}
       aria-disabled={isInactive || undefined}
       aria-busy={isLoading || undefined}
       onClick={triggerClick}
@@ -486,6 +529,7 @@ export function Button({
       className={classes}
       {...rest}
     >
+      {!asChild && isLoading && <span className="btn-spinner" aria-hidden="true" />}
       {children}
     </Component>
   );
@@ -498,7 +542,7 @@ Look how clean caller code becomes:
 // 1. Safe non-submitting button inside a form
 <Button variant="secondary" onClick={handleClear}>Clear</Button>
 
-// 2. Async Go submission with automatic double-click guard + spinner
+// 2. Async Go submission with automatic double-click guard (uses Level 3 spinner if you keep it inside <Component>)
 <Button type="submit" onClick={() => submitAnswerToGo(answer)}>Submit</Button>
 
 // 3. Link that looks like a primary Button while preserving native <a> semantics
@@ -573,4 +617,4 @@ Nesting `<button>` inside `<a>` (or `<a>` inside `<button>`) is invalid HTML and
 
 ---
 
-**Next:** [2 · Input & Form Controls](./02-input-and-forms/) — where placeholders fail, why `useId()` matters, `useControllableState`, and Radix/Base UI compound `<Field>` primitives.
+**Next:** [2 · Input & Form Controls](../02-input-and-forms/) — where placeholders fail, why `useId()` matters, `useControllableState`, and Radix/Base UI compound `<Field>` primitives.

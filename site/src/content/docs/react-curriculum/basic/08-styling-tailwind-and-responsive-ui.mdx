@@ -1,0 +1,506 @@
+---
+title: '8 · Styling, Tailwind CSS & Responsive UI'
+description: Master Tailwind CSS v4's utility-first workflow in React, build mobile-first responsive layouts with Flexbox and CSS Grid, implement a persisted dark mode toggle with @custom-variant dark, and design reusable Button, Card, and Badge primitives.
+sidebar:
+  label: '8 · Tailwind & Responsive UI'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 8 · Design that adapts to every screen">
+Your portfolio will be viewed on phones, tablets, laptops, and ultrawide monitors — in both light and dark rooms. In this lesson you will master **Tailwind CSS v4** patterns that turn plain React components into sharp, accessible, responsive UI primitives.
+</Aside>
+
+## Tailwind Utility Workflow in React
+
+Traditional CSS separates markup (`App.jsx`) from styles (`App.css`) and forces you to invent hundreds of class names like `.project-card-header-badge-wrapper`. **Utility-first CSS** puts small, composable, single-purpose classes directly on your JSX elements:
+
+```jsx
+<span className="inline-flex items-center rounded-full bg-sky-500/15 px-3 py-1 text-xs font-medium text-sky-600 dark:text-sky-300">
+  React 19
+</span>
+```
+
+**Tailwind Class Decoder** (translate dense utility strings in 2 seconds):
+
+| Utility class | Plain-English CSS meaning |
+|---|---|
+| `inline-flex items-center justify-between` | Side-by-side row, vertically centered, items pushed to opposite edges |
+| `rounded-full` / `rounded-2xl` | Pill shape / large soft rounded corners |
+| `px-3 py-1` / `p-6` | Horizontal padding `12px`, vertical `4px` / all-sides padding `24px` (`1` = `4px`!) |
+| `bg-sky-500/15` | Sky-blue background at `15%` opacity |
+| `text-xs font-medium tracking-tight` | Extra-small text, medium weight, slightly tighter letter spacing |
+| `mx-auto max-w-6xl` | Center horizontally and cap maximum width so lines stay readable |
+| `dark:text-sky-300` | Switch to lighter sky text when dark mode is active |
+| `sticky top-0 z-40` | Keep navbar pinned at top while scrolling, floating above page content (`z-index: 40`) |
+| `backdrop-blur` | Frosted-glass blur behind a semi-transparent navbar (`bg-white/80`) |
+| `flex-wrap` | Let badges/buttons wrap onto the next row instead of overflowing narrow phones |
+| `items-baseline` | Align text of different sizes along the same bottom reading line |
+| `focus-visible:outline-offset-2` | Add a clean gap around keyboard focus rings for accessibility |
+| `bg-white/80` | White background at `80%` opacity (lets `backdrop-blur` peek through!) |
+| `shadow-sm` / `gap-6` | Subtle drop shadow / `24px` spacing between flex or grid children |
+| `duration-200` | Smooth `200ms` transition timing on hover/color changes |
+| `cursor-not-allowed opacity-50` | "Disabled" mouse cursor and dimmed `50%` opacity |
+| `flex-1` | Grow to fill remaining space (pins card footers to the same baseline!) |
+| `antialiased` / `scroll-smooth` | Crisper font smoothing / smooth anchor-link scrolling |
+| `overflow-hidden` | Clips child backgrounds cleanly inside rounded card corners |
+| `fixed inset-0 z-50` | Full-screen overlay covering the entire viewport above navbars |
+| `bg-gradient-to-br` | Diagonal gradient flowing top-left to bottom-right |
+| `focus:ring-2` | Soft glowing outline around focused inputs for accessibility |
+| `leading-relaxed` / `tracking-wider` | More line height for paragraphs / wider letter spacing for uppercase labels |
+
+```text
+What these primitives look like on screen:
+  Badge:   ( React 19 )
+  Button:  [ Primary ]   [ Secondary ]   Ghost
+  Card:    ┌──────────────────┐
+           │ Title            │
+           │ Summary text     │
+           └──────────────────┘
+  Mobile:  [ aarav.dev    Menu ]  (links fold into Menu drawer on <768px)
+```
+
+Because React already encourages small reusable components (`<Badge>`, `<Button>`, `<Card>`), you **do not repeat long class strings** — you package them once inside a component!
+
+### Tailwind v4 Theme Customization (`@theme`)
+
+In Tailwind CSS v4, design tokens live right inside `src/index.css` using `@theme` — no separate JS config file required:
+
+```css
+/* src/index.css */
+@import "tailwindcss";
+
+@theme {
+  --font-sans: 'Inter', system-ui, sans-serif;
+  --color-brand: #0ea5e9;
+  --color-brand-dark: #0284c7;
+}
+```
+
+Defining `--color-brand` automatically generates `bg-brand`, `text-brand`, `border-brand`, `ring-brand`, and opacity modifiers like `bg-brand/15`!
+
+### Essential Dynamic Class Rule
+
+Tailwind scans your source files as **plain text** during build time to detect which utilities to generate. **Never assemble partial class names with string interpolation!**
+
+```jsx
+// BROKEN! Tailwind's scanner never sees "bg-sky-500" or "bg-rose-500" in your code!
+const color = isError ? 'rose' : 'sky';
+<div className={`bg-${color}-500`} />
+
+// CORRECT! Always write complete, literal class strings in lookup maps or ternaries
+const badgeColors = {
+  sky: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+  emerald: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  rose: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+};
+<div className={badgeColors[variant]} />
+```
+
+### Interactive States & Focus Accessibility
+
+Tailwind prefixes let you style hover, focus, active, and disabled states without writing custom CSS selectors:
+- `hover:bg-sky-600` — pointer hover
+- `focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500` — visible keyboard focus ring (essential for accessibility!)
+- `disabled:cursor-not-allowed disabled:opacity-50` — disabled button styling
+- `transition-colors duration-200` — smooth hover transitions
+
+> 📖 **Primary source:** [Tailwind CSS v4: Styling with utility classes](https://tailwindcss.com/docs/styling-with-utility-classes) and [Detecting classes in source files](https://tailwindcss.com/docs/detecting-classes-in-source-files).
+
+<Quiz
+  question="Why does className={`text-${status}-500`} often fail to apply any color in a Tailwind production build?"
+  options={[
+    "Template literals are banned inside JSX className props",
+    "Tailwind scans source files statically for complete literal class names and cannot evaluate runtime string concatenation",
+    "CSS variables do not support numeric shades like 500",
+    "React strips dynamic classes during hydration"
+  ]}
+  answer={1}
+>
+  Tailwind v4 detects classes by scanning source text for full utility tokens. Always map variants to **complete literal class strings** so the build scanner keeps them in the final CSS bundle.
+</Quiz>
+
+## Responsive Layouts with Flexbox and Grid
+
+Tailwind is **mobile-first**: unprefixed classes apply to **all screen sizes** (starting from narrow phones), and breakpoint prefixes layer overrides *upward* using `min-width` media queries:
+
+| Prefix | Min width | Typical device |
+|---|---|---|
+| *(none)* | `0px` | Phones |
+| `sm:` | `640px` | Large phones / small landscape |
+| `md:` | `768px` | Tablets |
+| `lg:` | `1024px` | Laptops |
+| `xl:` | `1280px` | Desktop monitors |
+
+Think: **`grid-cols-1 sm:grid-cols-2 lg:grid-cols-3`** means *"1 column by default on phones, 2 columns starting at 640px, and 3 columns starting at 1024px."*
+
+### When to Choose Flexbox vs CSS Grid
+
+- **Flexbox (`flex`)** — **1D layouts** (a single row *or* column): navbars, button groups, badge rows, centering an icon beside text.
+- **CSS Grid (`grid`)** — **2D layouts** (rows *and* columns): project card galleries, skills matrices, dashboard panes.
+
+```text
+Flexbox (1D: single row)                CSS Grid (2D: rows + columns)
+┌──────────────────────────────┐        ┌────────┬────────┬────────┐
+│ [Logo]        [About][Work]  │        │ Card 1 │ Card 2 │ Card 3 │
+└──────────────────────────────┘        ├────────┼────────┼────────┤
+                                        │ Card 4 │ Card 5 │ Card 6 │
+Mobile-first columns:                   └────────┴────────┴────────┘
+  Phone (<640px)   grid-cols-1      ->  [ Card 1 ]
+  Tablet (640px+)  sm:grid-cols-2   ->  [ Card 1 ] [ Card 2 ]
+  Laptop (1024px+) lg:grid-cols-3   ->  [ Card 1 ] [ Card 2 ] [ Card 3 ]
+```
+
+<Tabs>
+  <TabItem label="Responsive Navbar (Flexbox)">
+```jsx
+<header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/80 backdrop-blur dark:border-slate-800 dark:bg-slate-950/80">
+  <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3 sm:px-6">
+    <a href="#top" className="text-lg font-bold tracking-tight">
+      Maya.dev
+    </a>
+    {/* WARNING: hidden md:flex hides nav links on phones (<768px) — add a Menu button toggle (see Lesson 9 Navbar.jsx!) */}
+    <nav className="hidden items-center gap-6 text-sm md:flex">
+      <a href="#about" className="hover:text-sky-500">About</a>
+      <a href="#projects" className="hover:text-sky-500">Projects</a>
+      <a href="#contact" className="hover:text-sky-500">Contact</a>
+    </nav>
+  </div>
+</header>
+```
+  </TabItem>
+  <TabItem label="Responsive Card Grid (Grid)">
+```jsx
+<section className="mx-auto max-w-6xl px-4 py-16 sm:px-6">
+  <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+    {projects.map((project) => (
+      <article key={project.id} className="flex flex-col rounded-2xl border p-6">
+        <h3 className="text-lg font-semibold">{project.title}</h3>
+        <p className="mt-2 flex-1 text-sm text-slate-600 dark:text-slate-400">
+          {project.summary}
+        </p>
+        {/* flex-1 above pushes this footer neatly to the bottom of every card! */}
+        <div className="mt-4 flex flex-wrap gap-2">...</div>
+      </article>
+    ))}
+  </div>
+</section>
+```
+  </TabItem>
+</Tabs>
+
+<Aside type="tip" title="Pro spacing trick: flex-1 on equal-height cards">
+Inside a CSS Grid, cards in the same row automatically stretch to equal height. Adding `flex flex-col` on each `<article>` and `flex-1` on its description `<p>` pins every card's bottom buttons to the exact same horizontal baseline!
+</Aside>
+
+> 📖 **Primary source:** [Tailwind CSS v4: Responsive design](https://tailwindcss.com/docs/responsive-design).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Tailwind Crash Course | Project From Scratch](https://www.youtube.com/watch?v=dFgzHOX84xQ) *(Traversy Media)* — Watch for a hands-on responsive layout project built entirely with Tailwind utilities.
+- 🎥 [Tailwind CSS v4 Tutorial: Build a Responsive Website Step by Step](https://www.youtube.com/watch?v=tI-Lzsdb_5o) *(Modern Code Academy)* — Watch for modern Tailwind v4 mobile-first breakpoints and responsive styling from scratch.
+- 📖 [Responsive design - Core concepts - Tailwind CSS](https://tailwindcss.com/docs/responsive-design) — Read to clarify mobile-first `sm:/md:/lg:` breakpoints and container queries.
+</Aside>
+
+## Dark Mode and Reusable UI Primitives
+
+### Class-Based Dark Mode in Tailwind CSS v4
+
+By default, Tailwind's `dark:` prefix follows the user's operating system setting (`prefers-color-scheme`). To add a manual **light/dark toggle button** in Tailwind v4, add **one line** to `src/index.css`:
+
+```css
+/* src/index.css */
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+```
+
+Line-by-line breakdown of that dark-mode rule:
+- `@custom-variant dark (...)` — tells Tailwind v4 *"redefine what the `dark:` prefix means"*.
+- `&:where(.dark, .dark *)` — apply any `dark:*` utility **either** on an element that itself has class `dark` (`.dark`) **or** on any descendant inside it (`.dark *`, like `<html>` having `class="dark"`). `:where(...)` keeps CSS specificity low so overrides stay easy!
+
+Now whenever the `<html>` element has `class="dark"`, every `dark:*` utility activates immediately!
+
+```mermaid
+flowchart LR
+  click["1. User clicks ThemeToggle"] --> st["2. setTheme('dark')"]
+  st --> fx["3. useEffect adds .dark to html"]
+  fx --> ls["4. Saves 'dark' to localStorage"]
+  fx --> tw["5. @custom-variant dark enables dark:* CSS"]
+```
+
+Let's build a clean `useTheme` hook that reads `localStorage` first, falls back to the OS preference, and syncs `document.documentElement.classList`:
+
+```jsx
+// src/hooks/useTheme.js
+import { useEffect, useState } from 'react';
+
+function getInitialTheme() {
+  try {
+    const saved = localStorage.getItem('portfolio-theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Ignore storage errors (e.g. private browsing restrictions)
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches
+    ? 'dark'
+    : 'light';
+}
+
+export function useTheme() {
+  // Pass `getInitialTheme` WITHOUT () so React runs it only once on mount (lazy init).
+  // Inside it, window.matchMedia('(prefers-color-scheme: dark)').matches checks the OS dark-mode setting.
+  const [theme, setTheme] = useState(getInitialTheme);
+
+  useEffect(() => {
+    // `document.documentElement` is the top-level <html> tag.
+    // The 2nd boolean arg adds 'dark' when true, or removes it when false!
+    const root = document.documentElement;
+    root.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem('portfolio-theme', theme);
+    } catch {
+      // Ignore write failures
+    }
+  }, [theme]);
+
+  const toggleTheme = () =>
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+
+  return { theme, toggleTheme };
+}
+```
+
+And here is a tiny button wiring `useTheme()` to a real click toggle:
+
+```jsx
+// src/components/ThemeToggle.jsx
+import { useTheme } from '../hooks/useTheme.js';
+
+export function ThemeToggle() {
+  const { theme, toggleTheme } = useTheme();
+  return (
+    <button
+      type="button"
+      onClick={toggleTheme}
+      className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium dark:border-slate-700"
+    >
+      {theme === 'dark' ? '☀ Light' : '☾ Dark'}
+    </button>
+  );
+}
+```
+
+### Reusable UI Primitives: `Button`, `Card`, `Badge`
+
+Combine variant maps with `children` and `...rest` props forwarding to build a tiny, rock-solid design system for your portfolio:
+
+```jsx
+// src/components/ui.jsx
+const BUTTON_VARIANTS = {
+  primary:
+    'bg-sky-600 text-white hover:bg-sky-500 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400',
+  secondary:
+    'border border-slate-300 text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800',
+  ghost:
+    'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+};
+
+const BUTTON_SIZES = {
+  sm: 'px-3 py-1.5 text-sm',
+  md: 'px-4 py-2 text-sm',
+  lg: 'px-6 py-3 text-base',
+};
+
+export function Button({
+  variant = 'primary',
+  size = 'md',
+  className = '',
+  type = 'button',
+  children,
+  ...props
+}) {
+  return (
+    <button
+      type={type}
+      className={[
+        'inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-colors',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500',
+        'disabled:cursor-not-allowed disabled:opacity-50',
+        BUTTON_VARIANTS[variant],
+        BUTTON_SIZES[size],
+        className,
+      ].join(' ')}
+      {...props}
+    >
+      {children}
+    </button>
+  );
+}
+
+const BADGE_VARIANTS = {
+  neutral: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+  brand: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+  success: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+};
+
+export function Badge({ variant = 'neutral', className = '', children }) {
+  return (
+    <span
+      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${BADGE_VARIANTS[variant]} ${className}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function Card({ className = '', children }) {
+  return (
+    <div
+      className={`rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 ${className}`}
+    >
+      {children}
+    </div>
+  );
+}
+```
+
+Look at `{...props}` on `Button`: callers can automatically pass `onClick`, `disabled`, `aria-label`, or `aria-pressed` without you having to declare each HTML attribute manually.
+
+```jsx
+// Rendering all three primitives together:
+import { Badge, Button, Card } from './components/ui.jsx';
+
+export function DemoCard() {
+  return (
+    <Card className="max-w-sm space-y-3">
+      <Badge variant="brand">New</Badge>
+      <h3 className="text-lg font-semibold">Portfolio v1</h3>
+      <Button variant="primary" onClick={() => alert('Opened!')}>Preview</Button>
+    </Card>
+  );
+}
+```
+
+<Aside type="note" title="Why default type='button' matters">
+Inside a `<form>`, a `<button>` with no `type` defaults to `type="submit"`, which accidentally submits the form on click! Defaulting our `Button` primitive to `type="button"` and explicitly passing `type="submit"` on submit buttons prevents subtle bugs.
+</Aside>
+
+> 📖 **Primary source:** [Tailwind CSS v4: Dark mode](https://tailwindcss.com/docs/dark-mode).
+
+<Think
+  id="basic-08-mobile-first"
+  prompt="Explain what `flex-col gap-4 md:flex-row md:items-center md:justify-between` does on a phone (375px wide) versus a laptop (1280px wide)."
+>
+  Because Tailwind is mobile-first, on a 375px phone the unprefixed classes apply: items stack vertically in a column (`flex-col`) with `gap-4` spacing. Once the viewport reaches `768px` (`md:`) and upward — including the 1280px laptop — it switches to a horizontal row (`md:flex-row`), vertically centers items (`md:items-center`), and pushes them to opposite edges (`md:justify-between`).
+</Think>
+
+<Quiz
+  question="In Tailwind CSS v4, what CSS rule enables a manual class='dark' toggle button on <html>?"
+  options={[
+    "darkMode: 'class' inside index.html",
+    "@custom-variant dark (&:where(.dark, .dark *)); inside your CSS file",
+    "@import 'tailwindcss/dark'; inside main.jsx",
+    "You must install a separate @tailwindcss/dark plugin"
+  ]}
+  answer={1}
+>
+  Tailwind v4 configures class-based dark mode directly in CSS via `@custom-variant dark (&:where(.dark, .dark *));`.
+</Quiz>
+
+### Styling Troubleshooting Table
+
+| Symptom | Root Cause | Exact Fix |
+|---|---|---|
+| **Zero Tailwind styles appear** (plain browser font/margins) | Missing `@tailwindcss/vite` in `vite.config.js` or missing `@import "tailwindcss";` in `src/index.css` | Add both, confirm `main.jsx` imports `./index.css`, and restart `npm run dev` |
+| **Dynamic color class disappears in `npm run build`** | Used string interpolation like `` `bg-${color}-500` `` | Replace with a lookup object containing **complete literal class strings** |
+| **Dark mode button toggles label, colors never flip** | Missing `@custom-variant dark (&:where(.dark, .dark *));` in `src/index.css` | Add that exact line below `@import "tailwindcss";` |
+| **Nav links vanish on mobile width (`< 768px`)** | `hidden md:flex` intentionally hides desktop links on phones | Add a mobile Menu toggle button (`md:hidden`) like `Navbar.jsx` in [Lesson 9](../09-capstone-portfolio-website/) |
+| **Card buttons sit at uneven heights in a Grid** | Short description cards end higher than long ones | Add `flex flex-col` on the `<article>` and `flex-1` on the description `<p>` |
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Build a Responsive 3-Column Feature Grid
+
+Create a `HighlightsGrid` component showing 3 cards that stack vertically on phones (`grid-cols-1`), show 2 columns on tablets (`sm:grid-cols-2`), and 3 equal-height columns on laptops (`lg:grid-cols-3`). Pin each card's footer link to the bottom using `flex flex-col` and `flex-1`!
+
+<details>
+<summary>Hint</summary>
+
+Put `grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3` on the wrapper `<div>`, and `flex flex-col` on each `<Card>` with `flex-1` on the `<p>` summary.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+import { Card } from './components/ui.jsx';
+
+const HIGHLIGHTS = [
+  { id: 'fast', title: 'Fast Builds', text: 'Vite HMR updates in milliseconds.', link: '#speed' },
+  {
+    id: 'a11y',
+    title: 'Accessible by Default',
+    text: 'Keyboard focus rings, semantic HTML, proper ARIA labels, and strong color contrast across both themes.',
+    link: '#a11y',
+  },
+  { id: 'dark', title: 'Dark Mode', text: 'Class-based theme toggle persisted in localStorage.', link: '#theme' },
+];
+
+export default function HighlightsGrid() {
+  return (
+    <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+      {HIGHLIGHTS.map((item) => (
+        <Card key={item.id} className="flex flex-col">
+          <h3 className="text-lg font-semibold">{item.title}</h3>
+          <p className="mt-2 flex-1 text-sm text-slate-600 dark:text-slate-400">
+            {item.text}
+          </p>
+          <a href={item.link} className="mt-4 text-sm font-medium text-sky-600 dark:text-sky-400">
+            Learn more →
+          </a>
+        </Card>
+      ))}
+    </div>
+  );
+}
+```
+</details>
+
+### Stretch: Add a `danger` Variant to `Button` Without Breaking Tailwind Scanning
+
+Extend the `BUTTON_VARIANTS` lookup map in `src/components/ui.jsx` with a `danger` variant (rose background, white text, darker rose on hover, dark-mode friendly). Explain in one sentence why you put full literal class strings in the map instead of `` `bg-${color}-600` ``.
+
+<details>
+<summary>Hint</summary>
+
+Copy the `primary` entry in `BUTTON_VARIANTS` and swap `sky` for `rose` using **complete literal class strings**.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+const BUTTON_VARIANTS = {
+  primary:
+    'bg-sky-600 text-white hover:bg-sky-500 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400',
+  secondary:
+    'border border-slate-300 text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800',
+  ghost:
+    'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+  danger:
+    'bg-rose-600 text-white hover:bg-rose-500 dark:bg-rose-500 dark:text-slate-950 dark:hover:bg-rose-400',
+};
+```
+Using complete literal class strings guarantees Tailwind's static build scanner detects and keeps every `rose-*` utility inside the final production CSS bundle!
+</details>
+
+## Key Takeaways
+
+- Tailwind v4 configures tokens with `@theme` and class-based dark mode with `@custom-variant dark` inside `src/index.css`.
+- Always write **complete literal class strings** inside lookup objects — never concatenate partial class names at runtime.
+- Design **mobile-first** (`grid-cols-1 sm:grid-cols-2 lg:grid-cols-3`): Flexbox for 1D rows/columns, CSS Grid for 2D card galleries.
+- Package repeating styles once inside reusable primitives (`Button`, `Badge`, `Card`) with variant maps and `...props` forwarding.
+
+**Next:** [Lesson 9 · Capstone: Build a Complete Portfolio Website](../09-capstone-portfolio-website/) — assemble everything from Lessons 1–8 into a copy-pasteable, deployed-ready React 19 portfolio!

@@ -1,0 +1,1128 @@
+---
+title: 'React Glossary & Quick-Reference Cheat Sheet'
+description: Plain-English A-Z definitions of 137 React, JavaScript, UI component & full-stack web terms badged by track ([Basic] to [Research]), with Starter 15 quick-glance box, real-world analogies, 1-line examples, and a 1-page Hooks & immutability cheat sheet.
+sidebar:
+  label: 'Glossary & cheat sheet'
+  order: 1
+---
+
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Bookmark this page. Whenever a lesson drops a piece of React or JavaScript jargon you half-remember — from **Arrow function** and **Props** to **Fiber Lanes** and **Trusted Types** — jump straight to the letter below, read the 20-second analogy, and click back to the exact lesson.
+
+<CardGrid>
+  <Card title="A–Z Plain-English Glossary" icon="open-book">
+    **137 React, JavaScript & web terms** across all six parts (including UI components and Go integration). Every entry carries a **track badge** — **`[Basic]`**, **`[Intermediate]`**, **`[UI Kit]`**, **`[Mastery]`**, or **`[Research]`** — so beginners know what to read today and what to safely skip for later!
+  </Card>
+  <Card title="1-Page Hooks & Immutability Cheat Sheet" icon="list-format">
+    Jump straight to the **[Core 18 React 19 Hooks & Primitives](#core-18-react-19-hooks--built-in-primitives)** table or the **[Immutable Array & Object Recipes](#immutable-array--object-cheat-sheet)** while coding.
+  </Card>
+</CardGrid>
+
+**Track legend:** **`[Basic]`** = Day 1–10 essentials (start here) · **`[Intermediate]`** = ShopStack & real apps · **`[UI Kit]`** = Part 5 component deep dives · **`[Mastery]`** = Staff/internals (skip on Week 1) · **`[Research]`** = React Labs & open-source core.
+
+**Core A–Z:** [Symbols](#symbols) · [A](#a) · [B](#b) · [C](#c) · [D](#d) · [E](#e) · [F](#f) · [G](#g) · [H](#h) · [I](#i) · [J](#j) · [K](#k) · [L](#l) · [M](#m) · [N](#n) · [O](#o) · [P](#p) · [R](#r) · [S](#s) · [T](#t) · [U](#u) · [V](#v) · [W](#w) · [Y](#y) · **[Advanced A–Z](#section-2-advanced-mastery-ui-kit--research-az)** · **[Cheat Sheet](#1-page-react-syntax--hooks-cheat-sheet)** · **[Overview](../)**
+
+<Aside type="tip" title="Starter 15 [Basic] Terms — Read These First (Skip the Rest Until You Need Them!)">
+  New to React? Start with just these 15 core terms before browsing the full A–Z reference:
+  1. **[Component](#component--basic)** · 2. **[JSX](#jsx--basic)** · 3. **[Props](#props--basic)** · 4. **[Composition / `children`](#composition--children--basic)** · 5. **[State](#state--basic)** · 6. **[`useState`](#usestate--basic)** · 7. **[Immutability](#immutability--basic)** · 8. **[Derived State](#derived-state--basic)** · 9. **[Key](#key--basic)** · 10. **[Truthy / Falsy](#truthy--falsy--basic)** · 11. **[`useEffect`](#useeffect--basic)** · 12. **[Cleanup Function](#cleanup-function--basic)** · 13. **[Ref](#ref--basic)** · 14. **[DOM](#dom-document-object-model--basic)** · 15. **[StrictMode](#strictmode--basic)**
+</Aside>
+
+### Quick Side-by-Side Comparisons
+
+| Confusing Pair | Pick Option A when… | Pick Option B when… |
+|---|---|---|
+| **`useState` vs `useRef`** | Value is shown on screen (re-render needed) | DOM handle or timer ID (no re-render) |
+| **`useEffect` deps** | `[]` once on mount · `[dep]` when `dep` changes | Omitted = every render *(almost never!)* |
+| **`preventDefault()` vs `stopPropagation()`** | Cancel browser action (form reload, link nav) | Stop click bubbling to parent backdrop |
+| **Controlled vs Uncontrolled input** | Live search, char count, instant validation | Submit-only forms, `FormData`, file inputs |
+
+<Aside type="tip" title="The whole React loop in one glance">
+  React repeats the same 5-step cycle every time something changes on screen:
+</Aside>
+
+```mermaid
+flowchart LR
+  E["1. User Event (click or type)"] --> S["2. State Update (new snapshot)"]
+  S --> R["3. Pure Render (UI from state)"]
+  R --> C["4. Commit DOM (patch screen)"]
+  C --> F["5. Run Effects and Cleanup"]
+```
+
+---
+
+## Section 1: Beginner & Intermediate Core A–Z
+
+Start here! Every term below is **`[Basic]`** or **`[Intermediate]`** — **101 everyday terms** without advanced compiler or distributed-systems noise.
+
+### Symbols
+
+#### `[name]` (Computed Property Key) — `[Basic]`
+- **Meaning:** Square brackets around an object key (`{ [name]: value }`) use the **variable's value** as the property name instead of literally creating a key named `"name"`.
+- **Analogy:** Printing a blank sticker label filled in with `"email"` instead of writing the word `"name"` on every folder.
+- **1-line takeaway:** Powers a single shared `handleChange` across multi-field forms.
+- **Learn more:** [Pure Basic 6 · Managing Multi-Field Forms](../basic/06-forms-and-user-input/#managing-multi-field-forms)
+
+#### `??` (Nullish Coalescing) — `[Basic]`
+- **Meaning:** Returns the right-hand fallback value **only** when the left side is `null` or `undefined` — keeping valid falsy values like `0` or `""`.
+- **Analogy:** Giving someone a default nickname only if their name tag is completely blank (not if their actual score is `0`!).
+- **1-line takeaway:** `const score = data.score ?? 100;` stays `0` when `data.score === 0` (unlike `||`, which would replace `0` with `100`!).
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### `?.` (Optional Chaining) — `[Basic]`
+- **Meaning:** Safely reads a nested property (`user.address?.city`) or calls an optional method (`inputRef.current?.focus()`), returning `undefined` instead of crashing if the left side is `null` or `undefined`.
+- **Analogy:** Knocking before opening a door—if there is no room there, you walk away politely instead of crashing into the wall.
+- **1-line takeaway:** `inputRef.current?.focus()` prevents `TypeError: Cannot read properties of null`.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### `{...props}` (Prop Spreading) — `[Basic]`
+- **Meaning:** Forwards any extra attributes passed to your wrapper component (`onClick`, `disabled`, `aria-label`) directly onto the inner HTML element (`<button {...props}>`).
+- **Analogy:** Passing an unopened mail bag straight to the desk clerk instead of listing every envelope one by one.
+- **1-line takeaway:** Great for reusable `Button`/`Input` primitives; extract custom props first so they don't leak onto DOM tags.
+- **Learn more:** [Pure Basic 8 · Dark Mode and Reusable UI Primitives](../basic/08-styling-tailwind-and-responsive-ui/#dark-mode-and-reusable-ui-primitives)
+
+---
+
+### A
+
+#### AbortController — `[Basic]`
+- **Meaning:** A built-in browser tool that lets you cancel an in-flight `fetch` request when a user leaves the page or types a newer search query.
+- **Analogy:** Canceling your old food order the moment you decide you want pizza instead of pasta—so the wrong meal doesn't show up late and overwrite your dinner table.
+- **1-line takeaway:** `useEffect(() => { const ac = new AbortController(); fetch(url, { signal: ac.signal }); return () => ac.abort(); }, [url]);`
+- **Learn more:** [Pure Basic 7 · Cleanup Functions & AbortController](../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+
+#### ARIA (Accessible Rich Internet Applications) — `[Basic]`
+- **Meaning:** Special HTML attributes (`aria-label`, `aria-invalid`, `aria-describedby`, `aria-expanded`, `role="dialog"`) that describe UI purpose and state to screen readers and assistive tech.
+- **Analogy:** Braille plaques and hallway signs in a building—sighted visitors read the shape of a door, while screen-reader users rely on clear labels and status announcements.
+- **1-line takeaway:** Prefer native HTML (`<button>`, `<label>`, `<input>`) first, and add ARIA only to fill gaps (like linking error messages via `aria-describedby`).
+- **Learn more:** [Pure Basic 6 · Client-Side Validation and Accessibility](../basic/06-forms-and-user-input/#client-side-validation-and-accessibility)
+
+#### Arrow function — `[Basic]`
+- **Meaning:** A compact JavaScript function syntax (`(a, b) => a + b`) heavily used in React for callbacks, `.map()`/`.filter()`, and event handlers.
+- **Analogy:** Sticky-note shorthand instead of drafting a formal memo—same behavior for small helpers, much easier to read inline.
+- **1-line takeaway:** Wrap an implicitly returned object literal in parentheses: `const makeUser = (name) => ({ name });`.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials for College Programmers](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### `async/await` — `[Basic]`
+- **Meaning:** Clean JavaScript syntax for working with asynchronous `Promise` operations (`const res = await fetch(url);`) so async code reads top-to-bottom like synchronous steps — always pair with `try/catch`.
+- **Analogy:** Ordering takeout and waiting in the lounge until your buzzer rings, while other customers keep walking in and out smoothly (the browser UI never freezes!).
+- **1-line takeaway:** Never make a `useEffect` callback itself `async` (`useEffect(async () => ...)` returns a Promise instead of a cleanup function!); define an `async function load()` *inside* the effect and call it.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers) · [Pure Basic 7 · Cleanup Functions and AbortController](../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+
+---
+
+### B
+
+#### Batching — `[Basic]`
+- **Meaning:** React's optimization of grouping multiple state setter calls inside the same event handler (or async callback, starting in React 18) into **one single re-render** instead of re-rendering after every line.
+- **Analogy:** Waiting to carry all three bags of groceries upstairs in one trip instead of jogging up and down once per bag.
+- **1-line takeaway:** Calling `setA(1); setB(2); setC(3);` triggers one render, not three.
+- **Learn more:** [Pure Basic 5 · State Snapshots and Functional Updates](../basic/05-state-and-events/#state-snapshots-and-functional-updates)
+
+#### Bundle — `[Basic]`
+- **Meaning:** The optimized, minified JavaScript and CSS files Vite generates inside `dist/` so browsers can download and run your app quickly in production.
+- **Analogy:** Packing clothes, shoes, and toiletries neatly into one zipped suitcase (`dist/`) instead of carrying every drawer separately to the airport.
+- **1-line takeaway:** Run `npm run build` to produce `dist/` and `npm run preview` to test that exact bundle locally.
+- **Learn more:** [Pure Basic 2 · Dev Server vs Production Build](../basic/02-project-setup-vite-npm-tailwind/#dev-server-vs-production-build)
+
+---
+
+### C
+
+#### Callback — `[Basic]`
+- **Meaning:** A function you pass as an argument to another function or component so it can be called later when an event happens (like `onClick={handleClick}` or `onSelect={setActiveCategory}`).
+- **Analogy:** Leaving your phone number with a restaurant host—they ring you back when your table is ready instead of you standing at the door.
+- **1-line takeaway:** Pass the function reference (`onClick={save}`), not its result (`onClick={save()}`), unless wrapping args in `() => save(id)`.
+- **Learn more:** [Pure Basic 4 · Passing Functions as Callback Props](../basic/04-props-lists-and-conditionals/#passing-functions-as-callback-props)
+
+#### CI/CD — `[Basic]`
+- **Meaning:** **Continuous Integration / Continuous Delivery** — automated cloud scripts (like GitHub Actions) that install dependencies, run tests/lints, build `dist/`, and deploy your app automatically on every push.
+- **Analogy:** An automated bakery conveyor belt: drop in new dough (`git push`), and it checks quality, bakes it (`npm run build`), and places it on the storefront shelf.
+- **1-line takeaway:** Your portfolio's `.github/workflows/deploy.yml` is a real CI/CD pipeline!
+- **Learn more:** [Pure Basic 10 · Automating Deploys with GitHub Actions](../basic/10-deploy-to-github-pages/#automating-deploys-with-github-actions)
+
+#### Cleanup Function — `[Basic]`
+- **Meaning:** The optional function you return from `useEffect` that React runs before re-running the effect or removing the component from the screen.
+- **Analogy:** Turning off the stove and locking the door when you check out of an Airbnb so nothing leaks or keeps running in the background.
+- **1-line takeaway:** If your effect starts a timer, listener, subscription, or fetch, return a function that stops it (`return () => clearInterval(id)`).
+- **Learn more:** [Pure Basic 7 · Cleanup Functions & AbortController](../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+
+#### Closure — `[Basic]`
+- **Meaning:** A JavaScript function that "remembers" the variables from the outer scope where it was created, even after that outer function has already finished running.
+- **Analogy:** Packing a lunchbox before leaving home—later at school, the function still opens the exact snacks that were placed inside that morning (which is also how stale closures happen!).
+- **1-line takeaway:** Every render creates fresh variables; event handlers and effects close over that render's snapshot.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers) · [Pure Basic 7 · Effects & Refs](../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+
+#### Component — `[Basic]`
+- **Meaning:** A reusable JavaScript function whose name starts with a capital letter and that returns JSX describing a piece of the user interface.
+- **Analogy:** A LEGO brick blueprint—define the shape once (`<Card />`), then snap together as many copies as you need with different labels or colors.
+- **1-line takeaway:** `function Greeting({ name }) { return <h1>Hello, {name}!</h1>; }`
+- **Learn more:** [Pure Basic 3 · Writing Component Functions](../basic/03-jsx-and-components/#writing-component-functions)
+
+#### Composition / `children` — `[Basic]`
+- **Meaning:** Nesting JSX inside another component's opening and closing tags (`<Card><p>Hello</p></Card>`) so the wrapper renders it via the special `children` prop instead of hardcoding its contents or using class inheritance.
+- **Analogy:** A picture frame (`Card`) that lets you slide in *any* photo, chart, or nested frame without buying a new frame model each time.
+- **1-line takeaway:** `function Card({ children }) { return <div className="rounded-xl border p-4">{children}</div>; }`
+- **Learn more:** [Pure Basic 3 · Composing Components with `children`](../basic/03-jsx-and-components/#composing-components-with-children)
+
+#### Context — `[Intermediate]`
+- **Meaning:** A React mechanism that shares data (theme, logged-in user, shopping cart) across a whole subtree without manually passing props through every middle component.
+- **Analogy:** A building's PA intercom system—announce the announcement once at the front desk (`Provider`) and any room that tunes in (`useContext`) hears it directly.
+- **1-line takeaway:** Split fast-changing state and stable `dispatch` into separate contexts so buttons that only write don't re-render when data updates.
+- **Learn more:** [Intermediate 3 · Splitting State & Dispatch Contexts](../intermediate/03-complex-state-reducer-and-context/#splitting-state--dispatch-contexts)
+
+#### Controlled vs Uncontrolled Input — `[Basic]`
+- **Meaning:** A **controlled** input gets its current `value` from React state and updates it via `onChange`; an **uncontrolled** input lets the browser DOM manage its own text and you read it on submit (via `FormData` or a ref).
+- **Analogy:** Controlled is driving with GPS guiding every turn; uncontrolled is glancing at the odometer only when you reach the destination.
+- **1-line takeaway:** Controlled = `<input value={email} onChange={(e) => setEmail(e.target.value)} />`; uncontrolled = `<input name="email" defaultValue="" />`.
+- **Learn more:** [Pure Basic 6 · Controlled Inputs](../basic/06-forms-and-user-input/#controlled-inputs)
+
+#### CORS (Cross-Origin Resource Sharing) — `[Intermediate]`
+- **Meaning:** A browser security rule blocking JavaScript on one origin (e.g. `http://localhost:5173`) from reading API responses from a different origin (e.g. `http://localhost:8080`) unless the server explicitly sends `Access-Control-Allow-Origin` headers.
+- **Analogy:** A building guard refusing to hand mail from Suite 8080 to someone claiming to be from Suite 5173 unless Suite 8080 signs a permission slip.
+- **1-line takeaway:** In local dev, Vite's `server.proxy` routes `/api` through the same origin so you avoid CORS headaches.
+- **Learn more:** [Maths Duel + Go 6 · Connecting React to Go](../../react/0006-talking-to-the-go-server/)
+
+#### Custom Hook — `[Intermediate]`
+- **Meaning:** A JavaScript function starting with `use` that bundles built-in React hooks (`useState`, `useEffect`, `useRef`) into a reusable piece of stateful logic.
+- **Analogy:** Saving your favorite espresso grind + temp + timer as a one-button preset on your coffee machine instead of dialing every knob by hand every morning.
+- **1-line takeaway:** Custom hooks share **logic** (like `useDebounce(query, 300)`), not shared state—each component calling it gets its own independent copy.
+- **Learn more:** [Intermediate 4 · Custom Hooks & Reusable Logic](../intermediate/04-custom-hooks-and-reusable-logic/)
+
+---
+
+### D
+
+#### Derived State — `[Basic]`
+- **Meaning:** A value you calculate directly from existing props or state during render instead of storing a duplicate copy in `useState`.
+- **Analogy:** Checking your receipt subtotal by adding up the items in your basket, rather than keeping a separate sticky note you might forget to update when you remove milk.
+- **1-line takeaway:** `const total = items.reduce((sum, i) => sum + i.price, 0);` — no `useState`, no `useEffect` sync bugs.
+- **Learn more:** [Pure Basic 5 · Derived State vs Redundant State](../basic/05-state-and-events/#derived-state-vs-redundant-state)
+
+#### Destructuring — `[Basic]`
+- **Meaning:** JavaScript shorthand that unpacks properties from an object (`const { title, year } = project`) or items from an array (`const [count, setCount] = useState(0)`) into separate variables.
+- **Analogy:** Unpacking a lunchbox straight onto your desk in one motion instead of reaching inside and writing `lunchbox.apple`, `lunchbox.sandwich` every time.
+- **1-line takeaway:** Object destructuring matches by **name** (`{ title }`); array destructuring matches by **position** (`[value, setValue]`).
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials for College Programmers](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### DOM (Document Object Model) — `[Basic]`
+- **Meaning:** The live tree of HTML element objects the browser builds in memory so JavaScript can read, style, add, or remove parts of the web page.
+- **Analogy:** The physical stage set currently standing on the theater floor—HTML is the script describing it, and the DOM is the live furniture actors move around.
+- **1-line takeaway:** React reads your declarative JSX and updates the real browser DOM for you with minimal patches.
+- **Learn more:** [Pure Basic 1 · The DOM and Why React Exists](../basic/01-from-college-code-to-react/#the-dom-and-why-react-exists)
+
+---
+
+### E
+
+#### Error Boundary — `[Intermediate]`
+- **Meaning:** A wrapper component (using `componentDidCatch` / `getDerivedStateFromError`, or a library like `react-error-boundary`) that catches rendering errors inside its children and displays a fallback UI instead of crashing the entire app.
+- **Analogy:** Watertight bulkheads on a ship—if one compartment floods, closing its door keeps the rest of the vessel floating.
+- **1-line takeaway:** Wrap risky widgets separately so one broken chart never blanks out the navigation bar or checkout button.
+- **Learn more:** [Mastery 8 · Granular Error Boundaries & Blast-Radius Isolation](../mastery/08-security-resilience-and-error-architecture/#granular-error-boundaries--blast-radius-isolation)
+
+#### ES Modules — `[Basic]`
+- **Meaning:** Standard JavaScript file imports and exports (`import { useState } from 'react';`, `export default function App()`), enabled in Vite projects via `"type": "module"` in `package.json`.
+- **Analogy:** Clearly labeled kitchen jars with explicit lids (`export`) so another recipe file only grabs the exact ingredient it asks for (`import`).
+- **1-line takeaway:** **Named exports** (`export function Card`) use `{ Card }`; **default exports** (`export default App`) omit curly braces.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### Event Bubbling — `[Basic]`
+- **Meaning:** When you click a nested element (like a button inside a card inside a modal backdrop), the click event travels **upward** through each parent unless stopped with `e.stopPropagation()`.
+- **Analogy:** Dropping a pebble into a pond — ripples travel outward through every ring around it.
+- **1-line takeaway:** Put `onClick={(e) => e.stopPropagation()}` on a modal's inner card so clicking text never triggers the backdrop's close handler.
+- **Learn more:** [Pure Basic 5 · Handling User Events](../basic/05-state-and-events/#handling-user-events)
+
+#### Event Delegation — `[Intermediate]`
+- **Meaning:** Instead of attaching thousands of separate click listeners to every button or list row, React attaches one listener at the app's root DOM container and routes bubbled events to the right component handler.
+- **Analogy:** One receptionist at a hotel lobby answering incoming calls and forwarding them to the right room, rather than giving every room its own separate street phone line.
+- **1-line takeaway:** React delegates events at the root container automatically—that's why `e.stopPropagation()` works predictably across your JSX tree.
+- **Learn more:** [Pure Basic 5 · Handling User Events](../basic/05-state-and-events/#handling-user-events) · [Mastery 1 · React Fiber Architecture](../mastery/01-react-fiber-architecture-and-reconciliation/)
+
+#### Event Loop — `[Intermediate]`
+- **Meaning:** JavaScript's single-threaded scheduler: finishes the current **call stack**, drains urgent **microtasks** (resolved `Promise` / `await`), then runs the next **macrotask** (`setTimeout`, `setInterval`, click).
+- **Analogy:** A chef finishing the dish on the stove, clearing quick sticky-note checks, then picking up the next table's ticket.
+- **1-line takeaway:** Explains why `Promise.resolve().then(...)` runs *before* `setTimeout(..., 0)`.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### Expression vs Statement — `[Basic]`
+- **Meaning:** An **expression** produces a value (`2 + 2`, `ok ? "Yes" : "No"`, `items.map(...)`) and works inside JSX `{}`. A **statement** is a command (`if (...) {}`, `for (...) {}`) and must stay *outside* JSX tags.
+- **Analogy:** An expression is a filled-in price tag; a statement is an instruction memo to the clerk.
+- **1-line takeaway:** Use ternaries or `&&` inside `{}`, or put `if` early returns *before* `return (...)`.
+- **Learn more:** [Pure Basic 3 · JSX Rules and Syntax](../basic/03-jsx-and-components/#jsx-rules-and-syntax)
+
+---
+
+### F
+
+#### Flexbox / Grid — `[Basic]`
+- **Meaning:** Two built-in CSS layout engines: **Flexbox** (`flex`) lines items up in **1 direction** (a single row or column), while **CSS Grid** (`grid`) arranges items in **2 dimensions** (rows and columns simultaneously).
+- **Analogy:** Flexbox is a single bookshelf row (`justify-between`, `items-center`); Grid is an egg carton or spreadsheet with rows and columns.
+- **1-line takeaway:** Use `flex` for navbars and button rows; use `grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3` for card galleries.
+- **Learn more:** [Pure Basic 8 · Responsive Layouts with Flexbox and Grid](../basic/08-styling-tailwind-and-responsive-ui/#responsive-layouts-with-flexbox-and-grid)
+
+#### FormData — `[Basic]`
+- **Meaning:** A built-in browser object (`formData.get('email')`) that collects every `<input>`, `<select>`, and `<textarea>` value inside a `<form>` by its `name` attribute when submitted — passed automatically into React 19 Form Actions.
+- **Analogy:** A clipboard handed to the waiter containing every checked dish and note from the table at once, instead of calling the waiter back for every single keystroke.
+- **1-line takeaway:** Forget `name="email"` on an input and `formData.get('email')` returns `null`!
+- **Learn more:** [Pure Basic 6 · React 19 Form Actions](../basic/06-forms-and-user-input/#react-19-form-actions)
+
+#### Fragment — `[Basic]`
+- **Meaning:** A special wrapper (`<>...</>` or `<Fragment key={id}>`) that lets a component return multiple sibling elements without adding an extra `<div>` to the real DOM.
+- **Analogy:** An invisible rubber band holding two envelopes together—it groups them for delivery without stuffing them inside a cardboard box.
+- **1-line takeaway:** Use `<Fragment key={item.id}>` whenever a `.map()` needs to return two adjacent elements with a `key`.
+- **Learn more:** [Pure Basic 3 · JSX Rules and Syntax](../basic/03-jsx-and-components/#jsx-rules-and-syntax)
+
+---
+
+### G
+
+#### Git / GitHub Actions — `[Basic]`
+- **Meaning:** **Git** tracks save-point snapshots (*commits*) of your code locally; **GitHub** hosts that repository online; **GitHub Actions** is a free cloud robot defined in `.github/workflows/deploy.yml` that builds and publishes your app on every `git push`.
+- **Analogy:** Git is a video-game save system with unlimited slots; GitHub is cloud backup; GitHub Actions is an automated assistant who compiles and uploads your game whenever you press Save.
+- **1-line takeaway:** Set `base: '/<repo-name>/'` in `vite.config.js` and switch GitHub Settings → Pages → Source to **GitHub Actions**.
+- **Learn more:** [Pure Basic 10 · Automating Deploys with GitHub Actions](../basic/10-deploy-to-github-pages/#automating-deploys-with-github-actions)
+
+#### `.gitignore` — `[Basic]`
+- **Meaning:** A tiny hidden file listing folders/files Git must **never** upload (like `node_modules`, `dist`, and `.env` secrets).
+- **Analogy:** A "Do Not Pack" checklist taped above your suitcase before heading to the airport.
+- **1-line takeaway:** Always confirm `node_modules` and `dist` are in `.gitignore` before running `git add .`.
+- **Learn more:** [Pure Basic 10 · Automating Deploys with GitHub Actions](../basic/10-deploy-to-github-pages/#automating-deploys-with-github-actions)
+
+---
+
+### H
+
+#### HMR (Hot Module Replacement) — `[Basic]`
+- **Meaning:** Vite's dev-server superpower that swaps just the file you edited inside the running browser in milliseconds — **without** refreshing the whole page or wiping your current component state.
+- **Analogy:** Replacing one lightbulb while the movie keeps playing, instead of shutting down the whole theater and restarting from the opening credits.
+- **1-line takeaway:** HMR only runs during `npm run dev`; production users get static bundled files from `dist/`.
+- **Learn more:** [Pure Basic 2 · Dev Server vs Production Build](../basic/02-project-setup-vite-npm-tailwind/#dev-server-vs-production-build)
+
+#### Hook — `[Basic]`
+- **Meaning:** Any built-in (`useState`, `useEffect`, `useRef`, `useId`) or custom function starting with `use` that lets a function component tap into React features like memory, effects, refs, or context.
+- **Analogy:** Power sockets on the wall inside your component room—plug in `useState` for memory or `useEffect` for syncing without converting your function into a complex class.
+- **1-line takeaway:** Call Hooks **only at the top level** of React function components or custom hooks — never inside `if` statements or loops.
+- **Learn more:** [Pure Basic 5 · How `useState` Works](../basic/05-state-and-events/#how-usestate-works)
+
+---
+
+### I
+
+#### Immutability — `[Basic]`
+- **Meaning:** Treating state objects and arrays as read-only snapshots: instead of modifying them in place (`arr.push()`), you create a brand-new copy containing your changes (`[...arr, item]`).
+- **Analogy:** Publishing Edition 2 of a textbook instead of scribbling over pages in Edition 1—readers can tell instantly by the cover edition number whether anything changed.
+- **1-line takeaway:** React checks `Object.is(oldState, newState)` and **skips re-rendering** if they match — mutating the same array reference keeps the same address.
+- **Learn more:** [Pure Basic 5 · Updating Objects and Arrays Immutably](../basic/05-state-and-events/#updating-objects-and-arrays-immutably)
+
+#### INP / LCP / CLS — `[Intermediate]`
+- **Meaning:** Google's three Core Web Vitals measuring real-user speed: **LCP** (Largest Contentful Paint — how fast the main content appears), **INP** (Interaction to Next Paint — how fast clicks/keys respond), and **CLS** (Cumulative Layout Shift — how much content jumps around).
+- **Analogy:** Entering a café: LCP is how fast the menu is on your table, INP is how fast the waiter reacts when you wave, and CLS is whether your coffee cup suddenly slides across the table mid-sip.
+- **1-line takeaway:** Targets to beat: **LCP ≤ 2.5s**, **INP ≤ 200ms**, **CLS ≤ 0.1**.
+- **Learn more:** [Intermediate 7 · Core Web Vitals for Product Grids](../intermediate/07-performance-fundamentals-and-devtools/#core-web-vitals-for-product-grids) · [Mastery 7 · INP & Main-Thread Budgets](../mastery/07-advanced-performance-and-memory-engineering/#inp-interaction-to-next-paint--main-thread-budgets)
+
+---
+
+### J
+
+#### JSON — `[Basic]`
+- **Meaning:** **JavaScript Object Notation** — the lightweight plain-text format web APIs and `localStorage` use to send/store objects and arrays.
+- **Analogy:** Packing furniture flat into a cardboard box (`JSON.stringify`) to mail it, then unpacking it into live JS objects (`JSON.parse`).
+- **1-line takeaway:** Use `await res.json()` to parse HTTP API responses into usable objects.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### JSX — `[Basic]`
+- **Meaning:** A JavaScript syntax extension that looks like HTML (`<Button onClick={save}>Save</Button>`) and gets compiled by Vite/Babel into plain JavaScript calls (`jsx(Button, { onClick: save, children: 'Save' })`).
+- **Analogy:** Writing shorthand music notes instead of typing out every frequency wave in hertz—it reads visually, then the build tool translates it for the browser.
+- **1-line takeaway:** JSX is JavaScript wearing an HTML costume: use `className`, `htmlFor`, self-close `<img />`, and wrap dynamic values in `{...}`.
+- **Learn more:** [Pure Basic 3 · JSX Rules and Syntax](../basic/03-jsx-and-components/#jsx-rules-and-syntax)
+
+---
+
+### K
+
+#### Key — `[Basic]`
+- **Meaning:** A special string or number prop (`key={product.id}`) that uniquely identifies each item in a rendered list so React knows which item moved, stayed, or was deleted between renders.
+- **Analogy:** A student's permanent ID number rather than the chair they sit in—if someone leaves row 1, everyone else keeps their own name tag and homework folder.
+- **1-line takeaway:** Always use a stable database ID as `key`, never the array index (`key={index}`) for lists that can be sorted, filtered, or prepended.
+- **Learn more:** [Pure Basic 4 · Rendering Lists and the `key` Prop](../basic/04-props-lists-and-conditionals/#rendering-lists-and-the-key-prop)
+
+---
+
+### L
+
+#### Lifting State Up — `[Basic]`
+- **Meaning:** Moving a piece of `useState` up to the closest shared parent component when two sibling components need to read or update the same data.
+- **Analogy:** Putting the single TV remote on the shared living room coffee table instead of letting two roommates keep separate remotes that disagree on the channel.
+- **1-line takeaway:** Parent owns `[query, setQuery]` and passes `query` down to `<Results />` and `setQuery` down to `<SearchBar />`.
+- **Learn more:** [Pure Basic 4 · Passing Functions as Callback Props](../basic/04-props-lists-and-conditionals/#passing-functions-as-callback-props)
+
+#### `localhost` — `[Basic]`
+- **Meaning:** A nickname meaning *"this exact computer"* — `http://localhost:5173` runs your private Vite preview server that nobody else on the internet can see.
+- **Analogy:** A rehearsal room with the door locked where you can test changes freely before opening night.
+- **1-line takeaway:** Press `Ctrl+C` in the terminal to stop the local dev server.
+- **Learn more:** [Pure Basic 0 · How a Website Works in 3 Minutes](../basic/00-zero-to-ready-tools-and-debugging/#how-a-website-works-in-3-minutes)
+
+#### `localStorage` — `[Basic]`
+- **Meaning:** A tiny key-value notebook built into every browser that persists strings (like dark mode `'dark'` or a saved cart) even after the user closes the tab or restarts their laptop.
+- **Analogy:** Writing your light-switch preference on a sticky note taped to your desk so tomorrow morning you remember your choice.
+- **1-line takeaway:** Always wrap `localStorage` calls in `try/catch` (private browsing can block access) and use `JSON.stringify`/`JSON.parse` for objects.
+- **Learn more:** [Pure Basic 8 · Dark Mode and Reusable UI Primitives](../basic/08-styling-tailwind-and-responsive-ui/#dark-mode-and-reusable-ui-primitives)
+
+---
+
+### M
+
+#### `.map()` / `.filter()` / `.reduce()` — `[Basic]`
+- **Meaning:** Pure JavaScript array methods that return a **new** array or value without mutating the original: `.map()` transforms every item, `.filter()` keeps matching items, and `.reduce()` folds items into one total.
+- **Analogy:** Factory conveyor stations — repaint every box (`map`), drop damaged boxes (`filter`), or weigh the whole batch (`reduce`).
+- **1-line takeaway:** Use `.map()` to render JSX lists, `.filter()` to delete or search, and `.reduce()` for cart subtotals.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### Memoization — `[Intermediate]`
+- **Meaning:** Caching the result of an expensive calculation (`useMemo`), function identity (`useCallback`), or rendered component (`React.memo`) and reusing it when its inputs haven't changed.
+- **Analogy:** Writing the answer to `17 × 29 = 493` on a sticky note after solving it once so you don't redo the long multiplication every time someone asks.
+- **1-line takeaway:** Measure with DevTools Profiler and try state colocation first—only memoize manually when re-renders are actually slow (or let React Compiler automate it).
+- **Learn more:** [Intermediate 7 · `React.memo`, `useMemo`, and `useCallback`](../intermediate/07-performance-fundamentals-and-devtools/#step-2-reactmemo-usememo-and-usecallback)
+
+#### Mount / Unmount — `[Basic]`
+- **Meaning:** **Mount** is the moment React inserts a component into the browser DOM for the very first time; **Unmount** is when React removes that component from the DOM (for example, closing a modal or changing routes).
+- **Analogy:** Moving into an apartment (mount: unpack your state, start timers) and moving out (unmount: clear your timers, cancel pending fetches, return keys).
+- **1-line takeaway:** Effect setup runs on mount; effect cleanup runs on unmount (and before every re-run).
+- **Learn more:** [Pure Basic 7 · Component Lifecycle and Pure Rendering](../basic/07-effects-refs-and-lifecycle/#component-lifecycle-and-pure-rendering)
+
+---
+
+### N
+
+#### Node.js — `[Basic]`
+- **Meaning:** A runtime that executes JavaScript outside the browser so local build tools like Vite, npm, and ESLint can run on your laptop.
+- **Analogy:** The Python interpreter or JVM — just for JavaScript tooling on your machine.
+- **1-line takeaway:** Install the **LTS** version from nodejs.org and verify with `node -v`.
+- **Learn more:** [Pure Basic 2 · Node, npm, and package.json](../basic/02-project-setup-vite-npm-tailwind/#node-npm-and-packagejson)
+
+#### `npm` — `[Basic]`
+- **Meaning:** **Node Package Manager** — downloads libraries (like React, Tailwind, Vite) listed in `package.json` into `node_modules/` and runs scripts (`npm run dev`, `npm run build`).
+- **Analogy:** `pip` for Python or Maven/Gradle for Java.
+- **1-line takeaway:** Use `npm install` locally and `npm ci` in GitHub Actions for exact reproducible installs.
+- **Learn more:** [Pure Basic 2 · Node, npm, and package.json](../basic/02-project-setup-vite-npm-tailwind/#node-npm-and-packagejson)
+
+---
+
+### O
+
+#### `Object.is` — `[Basic]`
+- **Meaning:** JavaScript comparison function React uses for state updates and `useEffect` dependencies — identical to `===` except `Object.is(NaN, NaN)` is `true` and `Object.is(+0, -0)` is `false`.
+- **Analogy:** A strict referee matching memory addresses for objects and exact values for primitives (without tripping on `NaN`).
+- **1-line takeaway:** Always pass a new array/object reference to trigger a re-render.
+- **Learn more:** [Pure Basic 7 · Understanding `useEffect` and Dependencies](../basic/07-effects-refs-and-lifecycle/#understanding-useeffect-and-dependencies)
+
+#### Optimistic UI — `[Intermediate]`
+- **Meaning:** Updating the screen immediately when a user acts (liking a post, adding to cart) *before* the server replies, then rolling back gracefully if the request fails.
+- **Analogy:** A messaging app showing your text bubble right away with a tiny gray clock instead of freezing the chat until the cell tower responds.
+- **1-line takeaway:** React 19's `useOptimistic` (or TanStack Query's `onMutate`) shows the instant preview and reverts to real state when the action settles — pair it with error handling to inform users on failure.
+- **Learn more:** [Intermediate 5 · Mutations & Optimistic Updates](../intermediate/05-server-state-and-data-fetching/#mutations-cache-invalidation--optimistic-updates-with-rollback) · [Intermediate 6 · `useActionState` & `useOptimistic`](../intermediate/06-forms-checkout-and-validation/#where-react-19-useactionstate--useoptimistic-shine)
+
+---
+
+### P
+
+#### Portal (`createPortal`) — `[Intermediate]`
+- **Meaning:** A `react-dom` API (`createPortal(children, container)`) that renders a component's DOM nodes into a different spot in the document (usually `document.body`) while keeping React props, Context, and event bubbling intact.
+- **Analogy:** Mailing a physical poster straight to the lobby wall so no hallway doorframe (`overflow: hidden` or `z-index`) clips it, while still controlling it from your office upstairs.
+- **1-line takeaway:** `createPortal(<Modal />, document.body)` escapes parent stacking contexts and clipping without breaking React Context.
+- **Learn more:** [All About Components 4 · Modal & Dialog](../../react/all-about-components/04-modal-and-dialog/)
+
+#### preventDefault / stopPropagation — `[Basic]`
+- **Meaning:** Two event methods on `e` (`SyntheticEvent`): **`e.preventDefault()`** cancels the browser's built-in action (like reloading the page on form submit), while **`e.stopPropagation()`** stops the click from bubbling upward to parent elements (like keeping a modal open when clicking inside its card).
+- **Analogy:** `preventDefault()` cancels the alarm clock; `stopPropagation()` closes the bedroom door so the noise doesn't travel upstairs to the living room.
+- **1-line takeaway:** Use `e.preventDefault()` in `onSubmit`; use `e.stopPropagation()` on a modal's inner card so clicking text doesn't trigger the backdrop's `onClose`.
+- **Learn more:** [Pure Basic 5 · Handling User Events](../basic/05-state-and-events/#handling-user-events)
+
+#### Promise — `[Basic]`
+- **Meaning:** A JavaScript object representing the eventual result (or failure) of an async task like `fetch()` — it sits in one of three states: **pending**, **fulfilled**, or **rejected**.
+- **Analogy:** A coffee-shop order receipt: you don't hold the latte yet, you hold a promise that it will either arrive ready or be refunded if the machine breaks.
+- **1-line takeaway:** Use `await` inside a `try/catch` block to unwrap a Promise cleanly and handle errors.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### Prop Drilling — `[Intermediate]`
+- **Meaning:** Passing props through several intermediate components that don't actually use them just to deliver data to a deeply nested child.
+- **Analogy:** Handing a salt shaker down a table of eight people when only the person at the far end wanted salt.
+- **1-line takeaway:** Fix shallow drilling with component composition (`children`) and deep shared data with Context (or a store).
+- **Learn more:** [Intermediate 3 · Splitting State & Dispatch Contexts](../intermediate/03-complex-state-reducer-and-context/#splitting-state--dispatch-contexts)
+
+#### Props — `[Basic]`
+- **Meaning:** Read-only inputs passed from a parent component down to a child component, written like HTML attributes (`<Badge color="green" count={3} />`).
+- **Analogy:** Function arguments for UI—just as `add(2, 3)` receives `2` and `3` without mutating them, `<Badge />` receives `props` without editing them.
+- **1-line takeaway:** Props flow strictly **one way** (parent → child); children request changes by calling callback props passed down by the parent.
+- **Learn more:** [Pure Basic 4 · One-Way Data Flow and Props](../basic/04-props-lists-and-conditionals/#one-way-data-flow-and-props)
+
+#### Pure Function — `[Basic]`
+- **Meaning:** A function that (1) always returns the same output for the same inputs and (2) causes zero side effects (no mutating outside variables, no network calls, no editing the DOM).
+- **Analogy:** A pocket calculator—pressing `2 + 2` always gives `4` and never secretly emails your bank or edits your shopping list.
+- **1-line takeaway:** React expects every component render function and reducer to be pure so calling a component twice produces the exact same screen with zero surprises.
+- **Learn more:** [Pure Basic 1 · UI as a Pure Function of State](../basic/01-from-college-code-to-react/#ui-as-a-pure-function-of-state)
+
+---
+
+### R
+
+#### Race condition — `[Basic]`
+- **Meaning:** A timing bug where two overlapping async operations (like fast typing firing fetch `"r"` then `"react"`) finish out of order, so the older slower response overwrites the newer result on screen.
+- **Analogy:** Sending two texts — *"I'm free"* then *"Actually busy"* — and poor signal delivers them backwards so your friend shows up at your door.
+- **1-line takeaway:** Cancel superseded requests with `AbortController` in your `useEffect` cleanup (or let TanStack Query handle it).
+- **Learn more:** [Pure Basic 7 · Cleanup Functions and AbortController](../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+
+#### Re-render — `[Basic]`
+- **Meaning:** React calling your component function again after its state, props, or subscribed context changes to compute the updated UI description (and then committing only changed DOM nodes).
+- **Analogy:** Re-calculating a spreadsheet formula after one cell changes — fast and pure, without rebuilding the whole computer.
+- **1-line takeaway:** Calling a state setter triggers a re-render; mutating a plain `let` variable or `ref.current` does **not**.
+- **Learn more:** [Pure Basic 1 · UI as a Pure Function of State](../basic/01-from-college-code-to-react/#ui-as-a-pure-function-of-state)
+
+#### `React.memo` — `[Intermediate]`
+- **Meaning:** A wrapper (`memo(MyComponent)`) that skips re-rendering a child component when its parent re-renders **if** all props are shallowly equal (`Object.is`).
+- **Analogy:** Putting a "No new mail — don't knock" sign on an office door when nothing changed inside the inbox.
+- **1-line takeaway:** Profile first in DevTools before wrapping components in `memo()` (or let React Compiler automate it).
+- **Learn more:** [Intermediate 7 · `React.memo`, `useMemo`, and `useCallback`](../intermediate/07-performance-fundamentals-and-devtools/#step-2-reactmemo-usememo-and-usecallback)
+
+#### Reconciliation — `[Intermediate]`
+- **Meaning:** React's O(n) diffing process comparing the newly returned element tree with the previous Fiber tree to calculate the smallest set of DOM updates needed.
+- **Analogy:** Spot-the-difference between two blueprints—instead of demolishing the whole house on every update, the crew only repaints the one wall that changed color.
+- **1-line takeaway:** Different element type (`<div>` → `<section>`) tears down and remounts the subtree; same type + same `key` updates in place.
+- **Learn more:** [Mastery 1 · O(n) Heuristic Reconciliation & Keying Internals](../mastery/01-react-fiber-architecture-and-reconciliation/#on-heuristic-reconciliation--keying-internals)
+
+#### Reducer — `[Intermediate]`
+- **Meaning:** A pure function `(state, action) => nextState` that centralizes all allowed state transitions for a complex feature (like a shopping cart or checkout wizard) inside one predictable switch statement.
+- **Analogy:** A bank ledger rulebook—tellers don't scribble random balances; every change arrives as a named slip (`ADD_ITEM`, `APPLY_COUPON`) and produces the exact next balance.
+- **1-line takeaway:** `dispatch({ type: 'ADD_ITEM', product })` makes impossible states unrepresentable and turns complex updates into easy-to-test pure logic.
+- **Learn more:** [Intermediate 3 · Designing the Discriminated-Union Cart State Machine](../intermediate/03-complex-state-reducer-and-context/#designing-the-discriminated-union-cart-state-machine)
+
+#### Ref — `[Basic]`
+- **Meaning:** A mutable box (`{ current: value }`) created by `useRef` that survives across renders **without** triggering a re-render when `.current` changes—commonly used for DOM elements or timer IDs.
+- **Analogy:** A private notepad tucked in your desk drawer—jotting down a phone number or holding a doorstop doesn't ring the office bell to redraw the whole whiteboard.
+- **1-line takeaway:** Use **state** for values shown on screen; use **ref** for imperative DOM actions (`inputRef.current?.focus()`) or hidden mutable IDs.
+- **Learn more:** [Pure Basic 7 · Working with `useRef`](../basic/07-effects-refs-and-lifecycle/#working-with-useref)
+
+#### Reference equality — `[Basic]`
+- **Meaning:** JavaScript compares objects and arrays by their **memory address**, not their contents — so `{ a: 1 } === { a: 1 }` is **`false`**, while primitives (`5 === 5`, `'hi' === 'hi'`) compare by value.
+- **Analogy:** Two identical printed copies of the same book sit on two different shelves (`copyA !== copyB`); mutating a page inside `copyA` still keeps it at the same shelf address (`copyA === copyA`).
+- **1-line takeaway:** React checks `Object.is(oldState, newState)`, which is why mutating an array in place fails to trigger a re-render.
+- **Learn more:** [Pure Basic 5 · Updating Objects and Arrays Immutably](../basic/05-state-and-events/#updating-objects-and-arrays-immutably)
+
+#### Regex (Regular Expression) — `[Basic]`
+- **Meaning:** A compact text-pattern check (like `/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)`) used to verify basic formats such as emails or slugs.
+- **Analogy:** A cookie-cutter stencil checking whether a string roughly matches the expected shape.
+- **1-line takeaway:** Client regex helps UX catch typos — always validate real rules on the server too!
+- **Learn more:** [Pure Basic 6 · Client-Side Validation and Accessibility](../basic/06-forms-and-user-input/#client-side-validation-and-accessibility)
+
+#### Render vs Commit — `[Basic]`
+- **Meaning:** **Render** is React calling your component functions to compute what the UI *should* look like (pure JS, no DOM edits yet). **Commit** is the brief step where React applies the minimal changed patches to the real browser DOM.
+- **Analogy:** Sketching the renovation plan on paper (**Render**) vs actually moving the walls and furniture in the house (**Commit**).
+- **1-line takeaway:** Keep Render pure; browser side effects (`useEffect`) always run *after* Commit.
+- **Learn more:** [Pure Basic 1 · UI as a Pure Function of State](../basic/01-from-college-code-to-react/#ui-as-a-pure-function-of-state)
+
+#### `res.ok` / `404` — `[Basic]`
+- **Meaning:** `fetch()` does **not** reject on HTTP errors like `404 Not Found` or `500` — always check `if (!res.ok) throw new Error(...)` before calling `res.json()`.
+- **Analogy:** Getting a sealed envelope delivered on time — only opening the stamp (`res.ok`) tells you if the page inside was missing (`404`).
+- **1-line takeaway:** Always pair `fetch()` with `if (!res.ok)` inside `try/catch`.
+- **Learn more:** [Pure Basic 7 · Cleanup Functions and `AbortController`](../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+
+---
+
+### S
+
+#### Server State — `[Intermediate]`
+- **Meaning:** Data owned by a remote backend (products, orders, user profile) that is asynchronous, shared across users, and can go stale on your screen the second someone else changes it.
+- **Analogy:** Viewing a live flight departure board—you're looking at a cached snapshot of an airport computer you don't own, not a document saved only on your phone.
+- **1-line takeaway:** Don't stuff API responses into manual `useEffect` + `useState`; tools like TanStack Query handle caching, deduplication, `staleTime`, retries, and rollback.
+- **Learn more:** [Intermediate 5 · Server State ≠ Client UI State](../intermediate/05-server-state-and-data-fetching/#server-state--client-ui-state)
+
+#### Shallow vs Deep Copy — `[Basic]`
+- **Meaning:** Spread (`{ ...obj }`, `[...arr]`) makes a **shallow copy** (only the outer shell is new; nested objects still share memory addresses). A **deep copy** clones nested levels too.
+- **Analogy:** Photocopying a binder cover vs photocopying every page inside every subfolder.
+- **1-line takeaway:** For nested state updates, spread every level along the path: `{ ...prev, links: { ...prev.links, linkedin: url } }`.
+- **Learn more:** [Pure Basic 5 · Updating Objects and Arrays Immutably](../basic/05-state-and-events/#updating-objects-and-arrays-immutably)
+
+#### Side Effect — `[Basic]`
+- **Meaning:** Any interaction a component performs with the **outside world** outside pure JSX rendering—fetching data, setting timers, listening to `window`, updating `document.title`, or writing to `localStorage`.
+- **Analogy:** Baking a cake follows a pure recipe; stepping outside to mail the cake or turn on the porch light is a side effect.
+- **1-line takeaway:** Put user-triggered side effects in event handlers, and only use `useEffect` to synchronize React with an external system.
+- **Learn more:** [Pure Basic 7 · Component Lifecycle and Pure Rendering](../basic/07-effects-refs-and-lifecycle/#component-lifecycle-and-pure-rendering)
+
+#### SPA (Single-Page Application) — `[Basic]`
+- **Meaning:** A web app that loads **one** `index.html` file and lets JavaScript/React swap screens dynamically as you click links, without doing full browser reloads from the server.
+- **Analogy:** Changing channels on one TV screen instead of mailing away for a brand-new television every time you want to watch a different show.
+- **1-line takeaway:** Static hosts like GitHub Pages return 404 on hard-refreshing sub-routes unless configured with a `404.html` redirect or `HashRouter`.
+- **Learn more:** [Pure Basic 2 · Scaffolding with Vite](../basic/02-project-setup-vite-npm-tailwind/#scaffolding-with-vite) · [Pure Basic 10 · Troubleshooting Deployed React Apps](../basic/10-deploy-to-github-pages/#troubleshooting-deployed-react-apps)
+
+#### Spread (`...`) — `[Basic]`
+- **Meaning:** JavaScript three-dot syntax that unpacks an array or object into a **brand-new copy** (`[...arr, item]`, `{ ...user, name }`), powering immutable React state updates.
+- **Analogy:** Pouring the contents of cup A into a fresh cup B while adding a splash of milk — cup A stays untouched.
+- **1-line takeaway:** Later keys overwrite earlier keys: `{ ...user, theme: "dark" }`.
+- **Learn more:** [Pure Basic 1 · JavaScript Essentials](../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+
+#### Stale Closure — `[Basic]`
+- **Meaning:** A classic JavaScript bug where a callback, timer, or effect remembers an **old render's** snapshot of a state variable instead of the latest value because it closed over the outdated render scope.
+- **Analogy:** Setting a morning alarm reminder using yesterday's printed weather forecast—even though the sun came out today, your sticky note still says "bring an umbrella."
+- **1-line takeaway:** Fix with functional updaters (`setCount((prev) => prev + 1)`) or complete dependency arrays (and later `useEffectEvent` in Mastery 02).
+- **Learn more:** [Pure Basic 5 · State Snapshots and Functional Updates](../basic/05-state-and-events/#state-snapshots-and-functional-updates) · [Pure Basic 7 · Understanding `useEffect` and Dependencies](../basic/07-effects-refs-and-lifecycle/#understanding-useeffect-and-dependencies)
+
+#### State — `[Basic]`
+- **Meaning:** A component's private, reactive memory stored with `useState` (or `useReducer`). Calling its setter schedules a re-render with the new snapshot so the UI stays in sync.
+- **Analogy:** The scoreboard at a basketball game—unlike a plain local variable that vanishes each play, updating the scoreboard makes the whole crowd see the new score automatically.
+- **1-line takeaway:** Never write `count = count + 1`; call `setCount(count + 1)` (or `setCount((c) => c + 1)`) so React knows to repaint.
+- **Learn more:** [Pure Basic 5 · How `useState` Works](../basic/05-state-and-events/#how-usestate-works)
+
+#### StrictMode — `[Basic]`
+- **Meaning:** A dev-only React wrapper (`<StrictMode>`) that intentionally double-invokes renders and effect setup/cleanup in development to catch impure functions and missing cleanups early—with zero overhead in production builds.
+- **Analogy:** A flight simulator running emergency drills twice before takeoff so you discover a loose bolt on the runway instead of at 30,000 feet.
+- **1-line takeaway:** Seeing a `useEffect` log twice in `npm run dev` is **normal**—it means React is stress-testing your cleanup function.
+- **Learn more:** [Pure Basic 7 · Component Lifecycle and Pure Rendering](../basic/07-effects-refs-and-lifecycle/#component-lifecycle-and-pure-rendering)
+
+#### Suspense — `[Intermediate]`
+- **Meaning:** A built-in `<Suspense fallback={<Skeleton />}>` boundary that catches async work inside its subtree (lazy routes, `use(promise)`, or data-fetching libraries) and displays a fallback until ready.
+- **Analogy:** Putting up a neat "Opening Soon" awning over just one shopfront while the rest of the mall stays brightly lit and open for business.
+- **1-line takeaway:** Place `<Suspense>` around independent panels so fast data renders immediately instead of waiting on the slowest request.
+- **Learn more:** [Mastery 2 · Suspense: Render-as-You-Fetch & Eliminating Waterfalls](../mastery/02-concurrent-react-transitions-and-suspense/#suspense-render-as-you-fetch--eliminating-waterfalls)
+
+#### SyntheticEvent — `[Basic]`
+- **Meaning:** React's cross-browser wrapper around native browser events (`e` inside `onClick`, `onChange`, `onSubmit`) so properties like `e.target`, `e.preventDefault()`, and `e.stopPropagation()` behave identically across Chrome, Safari, and Firefox.
+- **Analogy:** A universal travel power adapter—different wall outlets underneath, the same reliable plug shape in your hands.
+- **1-line takeaway:** Use `e.target.value` in JS (or `e.currentTarget.value` in TypeScript for stricter typing) and `e.target.checked` for checkboxes; access the raw browser event via `e.nativeEvent` if ever needed.
+- **Learn more:** [Pure Basic 5 · Handling User Events](../basic/05-state-and-events/#handling-user-events)
+
+---
+
+### T
+
+#### Tailwind — `[Basic]`
+- **Meaning:** A utility-first CSS framework (v4 via `@tailwindcss/vite`) where you style JSX directly using tiny composable classes like `p-4`, `rounded-lg`, `flex`, `md:grid-cols-3`, and `dark:bg-slate-900`.
+- **Analogy:** Cooking with pre-measured spice jars right next to the stove instead of walking to a separate pantry (`App.css`) to invent names for every sauce mixture.
+- **1-line takeaway:** Always write **complete literal class strings** (`bg-sky-500`), never partial dynamic strings (`` `bg-${color}-500` ``), so Tailwind's build scanner detects them.
+- **Learn more:** [Pure Basic 8 · Styling, Tailwind CSS & Responsive UI](../basic/08-styling-tailwind-and-responsive-ui/)
+
+#### Ternary (`a ? b : c`) — `[Basic]`
+- **Meaning:** A compact inline if/else **expression** that evaluates to `b` when `a` is truthy, or `c` otherwise — allowed directly inside JSX `{}`.
+- **Analogy:** A coin-flip signpost: "Open? Show Logout : Show Login."
+- **1-line takeaway:** Keep ternaries simple (one level deep); avoid stacking nested ternaries.
+- **Learn more:** [Pure Basic 4 · Conditional Rendering](../basic/04-props-lists-and-conditionals/#conditional-rendering)
+
+#### `touched` / `onBlur` / `noValidate` — `[Basic]`
+- **Meaning:** Three classic form-validation helpers: **`onBlur`** fires when a user leaves an input, **`touched`** tracks which fields were visited (so errors do not yell mid-typing), and **`noValidate`** disables inconsistent browser popups so your custom ARIA messages run uniformly.
+- **Analogy:** A polite tutor waiting until you finish a sentence (`onBlur`) before gently underlining a typo.
+- **1-line takeaway:** Show an error only when `touched[field] && errors[field]`.
+- **Learn more:** [Pure Basic 6 · Client-Side Validation and Accessibility](../basic/06-forms-and-user-input/#client-side-validation-and-accessibility)
+
+#### Truthy / Falsy — `[Basic]`
+- **Meaning:** In JavaScript conditions (`if`, `&&`, `? :`), values automatically convert to true or false. The **only 8 falsy values** are `false`, `0`, `-0`, `0n`, `""` (empty string), `null`, `undefined`, and `NaN`. Everything else — including `[]`, `{}`, and `'0'` — is **truthy**!
+- **Analogy:** Checking a wallet: an empty string or zero is treated as "nothing inside," **except** in JSX React still prints the digit `0` literally on screen.
+- **1-line takeaway:** Never write `{items.length && <List />}` (renders `0` when empty!) — write `{items.length > 0 && <List />}`.
+- **Learn more:** [Pure Basic 4 · Conditional Rendering](../basic/04-props-lists-and-conditionals/#conditional-rendering)
+
+#### TypeScript / TSX — `[Intermediate]`
+- **Meaning:** **TypeScript** adds optional compile-time type annotations (`price: number`, `title: string`) on top of JavaScript so your editor catches typos and mismatched props *before* you run the app. **TSX** is TypeScript files that also contain JSX markup (`.tsx`).
+- **Analogy:** Spell-check and color-coded cables for your code—if you try to plug a `string` into a `number` prop, VS Code draws a red squiggle before the page even opens.
+- **1-line takeaway:** Types vanish completely when Vite builds for the browser; they exist purely to help humans and editors catch bugs early.
+- **Learn more:** [Intermediate 0 · Bridge: Zero-Stress TypeScript & Debugging](../intermediate/00-typescript-and-debugging-bridge/)
+
+---
+
+### U
+
+#### `useActionState` — `[Basic]`
+- **Meaning:** A React 19 hook (`const [state, formAction, isPending] = useActionState(actionFn, initialState)`) that connects an async `<form action={formAction}>` submission directly to its returned state (validation errors, success message) and pending status.
+- **Analogy:** An automated front-desk ticket machine that stamps your form "Sending…", hands it to the kitchen, and prints back either the error note or confirmation slip when finished.
+- **1-line takeaway:** Your action function receives `(prevState, formData)` — always return the next state object!
+- **Learn more:** [Pure Basic 6 · React 19 Form Actions](../basic/06-forms-and-user-input/#react-19-form-actions)
+
+#### `useCallback` — `[Intermediate]`
+- **Meaning:** Caches a function definition across re-renders (`useCallback(() => run(a), [a])`) so child components wrapped in `React.memo` or `useEffect` deps see the exact same function reference when dependencies haven't changed.
+- **Analogy:** Giving a coworker your laminated recipe card instead of photocopying a brand-new sheet every morning when nothing on the card changed.
+- **1-line takeaway:** Only add `useCallback` when reference equality actually matters (or let React Compiler handle it).
+- **Learn more:** [Intermediate 7 · `React.memo`, `useMemo`, and `useCallback`](../intermediate/07-performance-fundamentals-and-devtools/#step-2-reactmemo-usememo-and-usecallback)
+
+#### `useContext` — `[Intermediate]`
+- **Meaning:** Hook that reads the nearest matching `<MyContext value={...}>` above you in the tree *(in React 19, you can omit `.Provider` — older code still uses `<MyContext.Provider value={...}>`)*.
+- **Analogy:** Tuning a classroom radio to Channel 3 to hear the principal's announcement directly without passing notes through every row.
+- **1-line takeaway:** See **[Context](#context--intermediate)** for the full pattern (splitting state vs dispatch contexts).
+- **Learn more:** [Intermediate 3 · Splitting State & Dispatch Contexts](../intermediate/03-complex-state-reducer-and-context/#splitting-state--dispatch-contexts)
+
+#### `useEffect` — `[Basic]`
+- **Meaning:** A React hook that runs side-effect code **after** React commits the DOM, letting you synchronize your component with external systems (timers, `window` listeners, `fetch`, `localStorage`).
+- **Analogy:** A maintenance crew stepping onto the stage *after* the scene changes to plug in the lights, and unplugging them (cleanup function) before the next scene begins.
+- **1-line takeaway:** Never use `useEffect` for derived calculations or button-click logic — and list every reactive variable it reads in `[deps]`.
+- **Learn more:** [Pure Basic 7 · Understanding `useEffect` and Dependencies](../basic/07-effects-refs-and-lifecycle/#understanding-useeffect-and-dependencies)
+
+#### `useFormStatus` — `[Basic]`
+- **Meaning:** A `'react-dom'` hook (`const { pending } = useFormStatus()`) letting a **child** button inside a `<form action={...}>` know whether the form is currently submitting without prop drilling.
+- **Analogy:** A kitchen "Busy" bulb mounted on the order button itself that lights up automatically while the parent form is processing.
+- **1-line takeaway:** Must be called inside a **child component** rendered *inside* `<form>` — never in the same component that renders `<form>`.
+- **Learn more:** [Pure Basic 6 · React 19 Form Actions](../basic/06-forms-and-user-input/#react-19-form-actions)
+
+#### `useId` — `[Basic]`
+- **Meaning:** A React hook that generates a unique, stable ID string (works identically on server and browser) to wire `<label htmlFor={id}>` to `<input id={id} />` and `aria-describedby` cleanly, even if the same form component appears twice on one page.
+- **Analogy:** Printing unique ticket numbers on two identical forms so tapping the label on form #2 focuses form #2's box instead of jumping up to form #1.
+- **1-line takeaway:** Use `useId()` for accessibility IDs — **never** use it to generate `key` props for `.map()` lists.
+- **Learn more:** [Pure Basic 6 · Client-Side Validation and Accessibility](../basic/06-forms-and-user-input/#client-side-validation-and-accessibility)
+
+#### `useLayoutEffect` — `[Intermediate]`
+- **Meaning:** Just like `useEffect`, except it runs synchronously **after** DOM mutations and **before** the browser paints — used for measuring element sizes/positions without visual flicker.
+- **Analogy:** Straightening a crooked painting *before* turning on the gallery lights so visitors never see it crooked.
+- **1-line takeaway:** Stick to `useEffect` 99% of the time; reach for `useLayoutEffect` only to measure layout for tooltips/popovers.
+- **Learn more:** [All About Components 6 · Dropdown Menu, Popover & Tooltip](../../react/all-about-components/06-dropdown-menu-and-popover/)
+
+#### `useMemo` — `[Intermediate]`
+- **Meaning:** Caches the computed result of an expensive function (`useMemo(() => filterAndSort(items), [items])`) between renders so unchanged inputs skip redundant work.
+- **Analogy:** Writing the answer to `17 × 29 = 493` on a sticky note after solving it once instead of multiplying it again every time someone asks.
+- **1-line takeaway:** Profile first before adding `useMemo`; cheap loops rarely benefit (see **[Memoization](#memoization--intermediate)**).
+- **Learn more:** [Intermediate 7 · `React.memo`, `useMemo`, and `useCallback`](../intermediate/07-performance-fundamentals-and-devtools/#step-2-reactmemo-usememo-and-usecallback)
+
+#### `useOptimistic` — `[Intermediate]`
+- **Meaning:** A React 19 hook displaying a temporary optimistic UI value (like an instant heart icon or sent chat bubble) while an async action runs, automatically reverting to real `state` once the action settles.
+- **Analogy:** Pencil-checking a box on your clipboard while waiting for headquarters to confirm — if the call fails, you erase the pencil mark and show an error note.
+- **1-line takeaway:** Always pair `useOptimistic` with explicit error handling so users hear when an action rejects.
+- **Learn more:** [Intermediate 6 · `useActionState` & `useOptimistic`](../intermediate/06-forms-checkout-and-validation/#where-react-19-useactionstate--useoptimistic-shine)
+
+#### `useReducer` — `[Intermediate]`
+- **Meaning:** Alternative to `useState` (`const [state, dispatch] = useReducer(reducer, init)`) that routes complex state transitions through named action objects (`{ type: 'ADD_ITEM' }`) and one pure reducer function.
+- **Analogy:** Updating a bank ledger strictly with labeled deposit/withdrawal slips instead of letting everyone scribble directly on the balance line.
+- **1-line takeaway:** Reach for `useReducer` when multiple state fields change together (see **[Reducer](#reducer--intermediate)**).
+- **Learn more:** [Intermediate 3 · Designing the Discriminated-Union Cart State Machine](../intermediate/03-complex-state-reducer-and-context/#designing-the-discriminated-union-cart-state-machine)
+
+#### `useRef` — `[Basic]`
+- **Meaning:** Creates a persistent mutable object `{ current: initialValue }` that survives across renders **without** triggering a re-render when changed.
+- **Analogy:** A sticky note taped underneath your desk — jotting down a timer ID or DOM input handle never forces the whiteboard to redraw.
+- **1-line takeaway:** See the full `useState` vs `useRef` table in [Pure Basic 7 · Working with `useRef`](../basic/07-effects-refs-and-lifecycle/#working-with-useref) (or **[Ref](#ref--basic)** above!).
+- **Learn more:** [Pure Basic 7 · Working with `useRef`](../basic/07-effects-refs-and-lifecycle/#working-with-useref)
+
+#### `useState` — `[Basic]`
+- **Meaning:** The everyday React hook (`const [value, setValue] = useState(initialValue)`) that gives a component reactive memory across renders and triggers a re-render whenever you call `setValue`.
+- **Analogy:** A whiteboard hanging inside your component—unlike a scrap note (`let count = 0`) thrown away every render, changing it with `setCount` tells React to redraw the screen.
+- **1-line takeaway:** Use `setCount((prev) => prev + 1)` when updating from previous state; if the returned value equals the old one, React skips re-rendering *(so React avoids repainting the screen unnecessarily)*.
+- **Learn more:** [Pure Basic 5 · How `useState` Works](../basic/05-state-and-events/#how-usestate-works)
+
+---
+
+### V
+
+#### Virtual DOM — `[Basic]`
+- **Meaning:** A lightweight mental model (and in-memory tree of plain JS objects) describing what the UI *should* look like for the current state, allowing React to compute updates before touching the slower real browser DOM.
+- **Analogy:** Rearranging paper furniture cutouts on a graph-paper floor plan before asking the movers to actually lift the heavy sofa.
+- **1-line takeaway:** React's real engine uses Fiber nodes under the hood; the Virtual DOM is the easy way to think about declarative `UI = f(state)`.
+- **Learn more:** [Pure Basic 1 · UI as a Pure Function of State](../basic/01-from-college-code-to-react/#ui-as-a-pure-function-of-state)
+
+#### Vite — `[Basic]`
+- **Meaning:** The fast frontend dev server and bundler that compiles JSX and Tailwind CSS, gives instant HMR updates on save, and builds static files into `dist/`.
+- **Analogy:** Your live workshop translator turning React source files into browser-ready HTML, JS, and CSS.
+- **1-line takeaway:** `npm run dev` for coding; `npm run build && npm run preview` to verify production output.
+- **Learn more:** [Pure Basic 2 · Scaffolding with Vite](../basic/02-project-setup-vite-npm-tailwind/#scaffolding-with-vite)
+
+#### Vite base path — `[Basic]`
+- **Meaning:** The `base: '/<repo-name>/'` setting in `vite.config.js` telling Vite which URL subfolder your deployed app lives under (crucial on GitHub Pages project sites like `https://user.github.io/my-portfolio/`).
+- **Analogy:** Putting the apartment number on your return address—without it, the mail carrier delivers asset requests to the building lobby (`/assets/...`) instead of your unit (`/my-portfolio/assets/...`).
+- **1-line takeaway:** Set `base: '/<exact-repo-name>/'` (case-sensitive, trailing slash!) and prefix `public/` URLs with `import.meta.env.BASE_URL`.
+- **Learn more:** [Pure Basic 10 · Configuring Vite Base Path for GitHub Pages](../basic/10-deploy-to-github-pages/#configuring-vite-base-path-for-github-pages)
+
+#### Vite `server.proxy` — `[Intermediate]`
+- **Meaning:** A dev-server forwarding rule in `vite.config.js` that relays same-origin requests like `/api` and `/ws` from your React app (`localhost:5173`) to your backend server (`localhost:8080`).
+- **Analogy:** A hotel front desk forwarding your room call straight to the kitchen—you dial one local extension and never deal with outside area codes or CORS gates.
+- **1-line takeaway:** Proxy `'/api'` and `'/ws'` (with `ws: true`) so dev fetches avoid CORS issues and match production relative URLs.
+- **Learn more:** [Maths Duel + Go 6 · Connecting React to Go](../../react/0006-talking-to-the-go-server/)
+
+---
+
+### W
+
+#### WebSocket (in React) — `[Intermediate]`
+- **Meaning:** A persistent, full-duplex browser connection (`new WebSocket(url)`) that lets a server push live updates (scores, chat, prices) to your React component without polling—opened inside `useEffect` and closed in its cleanup function.
+- **Analogy:** An open walkie-talkie channel instead of repeatedly calling back every second to ask "anything new yet?"
+- **1-line takeaway:** Always call `ws.close()` in the `useEffect` cleanup and guard async callbacks so React StrictMode's double-mount doesn't leak duplicate sockets.
+- **Learn more:** [Maths Duel + Go 6 · Connecting React to Go](../../react/0006-talking-to-the-go-server/)
+
+#### `window.matchMedia` — `[Basic]`
+- **Meaning:** A built-in browser API (`window.matchMedia('(prefers-color-scheme: dark)').matches`) that checks CSS media queries like OS dark mode or screen width in JavaScript.
+- **Analogy:** Asking the phone whether its room-lights sensor is in Dark or Light mode before drawing the app.
+- **1-line takeaway:** Used in `useTheme.js` as a fallback when no theme is saved in `localStorage`.
+- **Learn more:** [Pure Basic 8 · Dark Mode and Reusable UI Primitives](../basic/08-styling-tailwind-and-responsive-ui/#dark-mode-and-reusable-ui-primitives)
+
+---
+
+### Y
+
+#### YAML — `[Basic]`
+- **Meaning:** A human-readable configuration file format (`.yml`) used by GitHub Actions workflows — structure comes strictly from **2-space indentation**, **never Tab characters**.
+- **Analogy:** An indented paper outline: one extra or missing space moves a bullet under the wrong heading and breaks the workflow.
+- **1-line takeaway:** Always double-check `.github/workflows/deploy.yml` uses spaces (not tabs) and ends in `.yml` (never `.yml.txt`).
+- **Learn more:** [Pure Basic 10 · Automating Deploys with GitHub Actions](../basic/10-deploy-to-github-pages/#automating-deploys-with-github-actions)
+
+---
+
+## Section 2: Advanced Mastery, UI Kit & Research A–Z
+
+**Skip this section on Week 1!** Come back here when exploring **Part 3 (Mastery)**, **Part 4 (Research)**, or **Part 5 (`[UI Kit]`)** (**36 advanced terms**).
+
+### A (Advanced)
+
+#### `<Activity>` — `[Mastery]` *(React 19.2)*
+- **Meaning:** A built-in React 19.2 boundary (`<Activity mode={visible ? 'visible' : 'hidden'}>`) that hides offscreen UI tabs while preserving their React state and pausing their Effects until shown again.
+- **Analogy:** Putting a browser tab to sleep instead of closing it—your scroll position and draft text stay ready, while background timers pause until you click back.
+- **1-line takeaway:** Skip for now on Part 1; explore it when building tabbed apps that need instant switching without losing state.
+- **Learn more:** [Mastery 2 · Concurrent React, Transitions, and Suspense](../mastery/02-concurrent-react-transitions-and-suspense/)
+
+---
+
+### C (Advanced)
+
+#### Combobox (`aria-activedescendant`) — `[UI Kit]`
+- **Meaning:** An autocomplete text input paired with a popup listbox where DOM focus stays on the `<input>` while `aria-activedescendant={optionId}` tells screen readers which highlighted option is currently active.
+- **Analogy:** A restaurant guest keeping their hand on the chalkboard search bar while pointing a laser pointer up and down the menu with the arrow keys.
+- **1-line takeaway:** Use `aria-activedescendant` so users can keep typing and pressing `ArrowDown`/`Enter` without losing focus from the input box.
+- **Learn more:** [All About Components 5 · Autocomplete & Combobox](../../react/all-about-components/05-autocomplete-and-combobox/)
+
+#### CRDT / OT — `[Mastery]`
+- **Meaning:** Two algorithms for collaborative real-time editing: **OT** (Operational Transformation) transforms concurrent edits through a central server, while **CRDT** (Conflict-free Replicated Data Type) guarantees replicas merge identically with no central coordinator.
+- **Analogy:** OT is a traffic cop deciding which car goes first at an intersection; CRDT is a roundabout where cars naturally merge in the same safe order from any direction.
+- **1-line takeaway:** Use OT when you always have a strong central authority (classic Google Docs); use CRDTs when offline/local-first sync matters (Figma-style/Yjs).
+- **Learn more:** [Mastery 10 · Conflict Resolution: OT vs CRDTs](../mastery/10-staff-frontend-system-design-and-capstone/#d--conflict-resolution-ot-vs-crdts)
+
+#### CSR / SSR / Streaming SSR — `[Mastery]`
+- **Meaning:** **CSR** (Client-Side Rendering) ships an empty HTML shell and builds UI in the browser; **SSR** (Server-Side Rendering) sends full HTML from the server first; **Streaming SSR** sends the page shell immediately and streams slower sections as they finish.
+- **Analogy:** CSR hands you raw ingredients; SSR brings the whole meal at once (after a longer wait); Streaming SSR brings the bread and water right away, then each course as it leaves the stove.
+- **1-line takeaway:** Streaming SSR (`renderToPipeableStream`) lets users see and click ready parts of the page while slow data panels are still loading.
+- **Learn more:** [Mastery 3 · Architecture Matrix: CSR vs SSR vs Streaming SSR vs RSC](../mastery/03-react-server-components-and-streaming-ssr/#architecture-matrix-csr-vs-ssr-vs-streaming-ssr-vs-rsc)
+
+#### CSRF (Cross-Site Request Forgery) — `[Mastery]`
+- **Meaning:** An attack tricking a logged-in user's browser into sending an unwanted state-changing request (using their session cookies) to your site from another tab.
+- **Analogy:** Sneaking a pre-signed check into someone's outgoing mail stack while they're already logged into the bank.
+- **1-line takeaway:** Defend cookie auth with `SameSite=Lax`/`Strict`, `Origin` checks, and CSRF tokens.
+- **Learn more:** [Mastery 8 · Security, Resilience, and Error Architecture](../mastery/08-security-resilience-and-error-architecture/)
+
+---
+
+### D (Advanced)
+
+#### Double Buffering — `[Mastery]`
+- **Meaning:** React's technique of keeping two Fiber trees in memory at once: the **`current`** tree shown on screen and the **`workInProgress`** tree being built offscreen, swapping them with one pointer flip on commit.
+- **Analogy:** Painting a replacement theater backdrop backstage while the audience still watches the current scene, then swapping them in a single heartbeat between acts.
+- **1-line takeaway:** Because work happens offscreen, React can pause, throw away, or restart a slow render without ever showing half-finished UI.
+- **Learn more:** [Mastery 1 · Double Buffering: `current` vs `workInProgress`](../mastery/01-react-fiber-architecture-and-reconciliation/#double-buffering-current-vs-workinprogress)
+
+---
+
+### F (Advanced)
+
+#### Feature Flag — `[Research]`
+- **Meaning:** A boolean switch (compile-time in `facebook/react` or runtime via config) that turns new or experimental behavior on/off without deleting code or deploying a separate branch.
+- **Analogy:** A circuit breaker panel—flip one switch to test new kitchen lighting, and flip it straight back off if something trips.
+- **1-line takeaway:** React's build forks use compile-time flags (`__EXPERIMENTAL__`, `__DEV__`) to dead-code-eliminate unused branches out of production bundles.
+- **Learn more:** [Research 3 · How Feature Flags & Build Forks Work](../research/03-inside-the-facebook-react-monorepo/#2-how-feature-flags--build-forks-work)
+
+#### Fiber — `[Mastery]`
+- **Meaning:** React's internal JavaScript object representing one component instance or DOM node, arranged as a linked tree (`child`, `sibling`, `return`) so rendering work can be paused, resumed, and prioritized.
+- **Analogy:** A bookmark inside a thick novel—you can stop mid-chapter to answer the doorbell and resume at the exact sentence instead of starting over from page 1.
+- **1-line takeaway:** One Fiber holds a component's type, props, linked list of hook state (`memoizedState`), and effect flags (`subtreeFlags`).
+- **Learn more:** [Mastery 1 · The `FiberNode` Data Structure](../mastery/01-react-fiber-architecture-and-reconciliation/#the-fibernode-data-structure)
+
+#### Flight Protocol — `[Mastery]`
+- **Meaning:** React's compact, line-delimited streaming wire format used to send Server Component trees (data, Suspense placeholders, and references to Client Components) from the server to the browser.
+- **Analogy:** IKEA flat-pack instructions streamed one numbered box at a time—the client assembles the living room as each box arrives, while keeping existing furniture untouched.
+- **1-line takeaway:** Unlike plain HTML, Flight updates merge into live client state during soft navigations without resetting input focus or scroll position.
+- **Learn more:** [Mastery 3 · Inside the React Flight Wire Protocol](../mastery/03-react-server-components-and-streaming-ssr/#inside-the-react-flight-wire-protocol)
+
+#### Focus Trap — `[UI Kit]`
+- **Meaning:** A keyboard-accessibility mechanism inside modals and dialogs that wraps `Tab` and `Shift+Tab` inside the dialog's focusable elements and restores focus to the trigger button on close.
+- **Analogy:** A revolving door inside a bank lobby—while the teller window is open, cycling forward keeps you inside the dialog instead of wandering behind the counter.
+- **1-line takeaway:** Always trap focus inside an open modal (or use native `<dialog>.showModal()`) and return focus to `document.activeElement` when it closes.
+- **Learn more:** [All About Components 4 · Modal & Dialog](../../react/all-about-components/04-modal-and-dialog/)
+
+#### `FragmentInstance` — `[Research]`
+- **Meaning:** A **React 19.3 (Sep 2026)** API letting a `ref` attached to a `<Fragment>` inspect focus, layout rects, and observers across all its sibling DOM children without adding a wrapper `<div>`.
+- **Analogy:** Holding a transparent handle around a rubber-banded stack of envelopes to measure the whole stack at once.
+- **1-line takeaway:** Shipped stable in React 19.3 — verify your installed React version before adopting it in production.
+- **Learn more:** [Research 1 · Active React Labs Research Frontiers](../research/01-active-react-labs-research-frontiers/)
+
+---
+
+### H (Advanced)
+
+#### Headless Component — `[Mastery]`
+- **Meaning:** A component or hook that provides all the **behavior, keyboard navigation, focus management, and ARIA accessibility** with zero visual CSS styling baked in.
+- **Analogy:** Buying a car chassis with working brakes, steering, and airbags so your team can design the exact body paint and seats you want.
+- **1-line takeaway:** Libraries like React Aria, Base UI, and Radix handle tricky `Escape`/focus-trap logic so you only style with Tailwind or tokens.
+- **Learn more:** [Mastery 6 · Headless Hook Contracts](../mastery/06-design-systems-and-headless-architecture/#headless-hook-contracts-react-aria-vs-base-ui--radix)
+
+#### Hydration — `[Mastery]`
+- **Meaning:** The browser step where React attaches event handlers and state to static HTML that was already rendered on the server, making the page interactive without throwing away the HTML.
+- **Analogy:** Bringing a display mannequin to life—the clothes and pose are already standing there, and hydration connects the muscles and nervous system.
+- **1-line takeaway:** If the server HTML and the client's first render disagree (like `Date.now()` or `window.innerWidth`), React logs a hydration mismatch warning.
+- **Learn more:** [Mastery 3 · How Selective Hydration Works](../mastery/03-react-server-components-and-streaming-ssr/#how-selective-hydration-works-in-rendertopipeablestream)
+
+---
+
+### L (Advanced)
+
+#### Lanes — `[Mastery]`
+- **Meaning:** React's 31-bit priority bitmask system where each bit represents a type of update urgency (for example, `SyncLane` for clicks vs `TransitionLane` for background searches).
+- **Analogy:** Emergency room color-coded wristbands—urgent trauma patients always skip ahead of routine checkups, and checking who goes next takes one instant glance.
+- **1-line takeaway:** Bitwise operations let React merge, compare, and schedule update priorities in O(1) time while preventing low-priority work from starving forever.
+- **Learn more:** [Mastery 1 · The Lanes Priority Model (31-Bit Bitmask)](../mastery/01-react-fiber-architecture-and-reconciliation/#the-lanes-priority-model-31-bit-bitmask)
+
+---
+
+### O (Advanced)
+
+#### Owner Stack — `[Mastery]`
+- **Meaning:** React 19.2 `captureOwnerStack()` diagnostic showing the **component creation chain** (who *rendered* whom) rather than only the DOM/JS call stack.
+- **Analogy:** Knowing *which chef ordered* a dish instead of just which pan burned it.
+- **1-line takeaway:** Pair with Error Boundaries and RUM logging to pinpoint which feature tree threw.
+- **Learn more:** [Mastery 7 · Advanced Performance and Memory Engineering](../mastery/07-advanced-performance-and-memory-engineering/)
+
+---
+
+### P (Advanced)
+
+#### Polymorphic / `asChild` — `[Mastery]`
+- **Meaning:** Patterns for letting a design-system component render a different HTML element or link—either via an `as="a"` prop (polymorphic) or Radix's `asChild` / `<Slot>` pattern that merges props onto the child you pass in.
+- **Analogy:** A universal phone mount (`asChild`) that grips whatever phone you snap into it, instead of forcing you to describe every possible phone model in TypeScript (`as`).
+- **1-line takeaway:** `<Button asChild><Link to="/cart">Go to cart</Link></Button>` styles the router link as a button without nesting invalid `<button><a>` tags.
+- **Learn more:** [Mastery 6 · Polymorphic `as` vs Radix `asChild` (`<Slot>`)](../mastery/06-design-systems-and-headless-architecture/#polymorphic-as-vs-radix-aschild-slot)
+
+#### PPR (Partial Prerendering) — `[Mastery]`
+- **Meaning:** Serving a **static pre-rendered shell** instantly from a CDN while streaming dynamic `<Suspense>` holes on the same HTTP response.
+- **Analogy:** Shipping a framed magazine layout from a local warehouse and printing only the live stock-ticker box fresh for each reader.
+- **1-line takeaway:** Combines static CDN speed with per-request server freshness.
+- **Learn more:** [Mastery 3 · React Server Components and Streaming SSR](../mastery/03-react-server-components-and-streaming-ssr/)
+
+---
+
+### R (Advanced)
+
+#### React Compiler (HIR / SSA) — `[Mastery]`
+- **Meaning:** An ahead-of-time build compiler that analyzes React components (converting JS to **HIR** — High-Level Intermediate Representation — and **SSA** — Static Single Assignment form) and inserts fine-grained memoization (`useMemoCache`) automatically.
+- **Analogy:** Giving every sticky-note edit a unique receipt number (`x_1`, `x_2`) so an automated assistant can mathematically prove which UI pieces didn't change and skip redoing them.
+- **1-line takeaway:** Follow the Rules of React (pure render, immutable props/state) and the compiler removes most manual `useMemo`/`useCallback`/`memo` boilerplate.
+- **Learn more:** [Mastery 4 · The Compilation Pipeline](../mastery/04-react-compiler-and-automatic-memoization/#the-compilation-pipeline)
+
+#### RFC — `[Research]`
+- **Meaning:** **Request for Comments**—a formal public design proposal (in `reactjs/rfcs`) where React maintainers and the community debate a major new API, trade-offs, and migration path before shipping it.
+- **Analogy:** Posting architectural blueprints at town hall before breaking ground on a new bridge so engineers and residents catch flaws early.
+- **1-line takeaway:** Landmark RFCs (Hooks, Server Components, Asset Loading) explain the *why* behind React's design better than any API doc alone.
+- **Learn more:** [Research 2 · The Complete RFC Lifecycle (`reactjs/rfcs`)](../research/02-react-governance-rfcs-and-foundation/#4-the-complete-rfc-lifecycle-reactjsrfcs)
+
+#### Roving `tabIndex` — `[UI Kit]`
+- **Meaning:** A keyboard-navigation pattern for composite widgets (tabs, menus, toolbars) where only the **active** item has `tabIndex={0}` and all siblings have `tabIndex={-1}`, letting arrow keys move focus inside without forcing users to `Tab` through every item.
+- **Analogy:** One movable "reserved" seat marker along a theater row—`Tab` jumps straight onto the marked seat, and arrow keys slide the marker left or right.
+- **1-line takeaway:** Set `tabIndex={isActive ? 0 : -1}` and call `.focus()` on arrow-key presses so the whole widget acts as a single `Tab` stop.
+- **Learn more:** [All About Components 7 · Tabs & Accordion](../../react/all-about-components/07-tabs-and-accordion/)
+
+#### RSC (React Server Components) — `[Mastery]`
+- **Meaning:** Components that execute **only on the server**, can directly query databases or read secrets, and send **zero component JavaScript** to the browser bundle.
+- **Analogy:** Cooking a slow-braised dish in the restaurant kitchen and carrying only the finished plate to your table—the guest never has to haul the oven or recipe book home.
+- **1-line takeaway:** Components are Server by default in RSC frameworks; add `'use client'` only at the leaves that need interactivity (`useState`, `onClick`, browser APIs).
+- **Learn more:** [Mastery 3 · Module Graph Boundaries: `'use client'` and `'use server'`](../mastery/03-react-server-components-and-streaming-ssr/#module-graph-boundaries-use-client-and-use-server)
+
+---
+
+### T (Advanced)
+
+#### Tearing — `[Mastery]`
+- **Meaning:** A visual inconsistency in concurrent rendering where two components on the **same screen frame** accidentally read two different versions of an external store because React paused mid-render while the store changed.
+- **Analogy:** A live TV news ticker where the top banner already says "Score: 2–1" while the sidebar box painted a millisecond earlier still says "Score: 1–1."
+- **1-line takeaway:** Always subscribe to external (non-React) stores with `useSyncExternalStore`, never plain `useEffect` + `useState`.
+- **Learn more:** [Mastery 2 · Visual Tearing & `useSyncExternalStore`](../mastery/02-concurrent-react-transitions-and-suspense/#visual-tearing--usesyncexternalstore)
+
+#### Time Slicing — `[Mastery]`
+- **Meaning:** React's scheduler splitting heavy rendering work into tiny ~5ms chunks and yielding back to the browser between slices (via `MessageChannel`) so typing, clicks, and animations stay responsive.
+- **Analogy:** A chef chopping onions in quick bursts while glancing at the front door between cuts so arriving guests never get ignored for two straight minutes.
+- **1-line takeaway:** Marking slow updates with `startTransition` opts them into interruptible time slicing instead of freezing the main thread.
+- **Learn more:** [Mastery 1 · The `scheduler` Package: Min-Heap & Time Slicing](../mastery/01-react-fiber-architecture-and-reconciliation/#the-scheduler-package-min-heap--time-slicing)
+
+#### TTFB / FCP — `[Mastery]`
+- **Meaning:** Early web-loading metrics: **TTFB** (Time to First Byte — server response latency) and **FCP** (First Contentful Paint — first text/image drawn on screen).
+- **Analogy:** Ordering coffee: TTFB is how fast the barista acknowledges your order; FCP is the first napkin landing on your table.
+- **1-line takeaway:** Streaming SSR cuts both TTFB and FCP compared to waiting for every DB query first.
+- **Learn more:** [Mastery 3 · React Server Components and Streaming SSR](../mastery/03-react-server-components-and-streaming-ssr/)
+
+---
+
+### U (Advanced)
+
+#### `use()` — `[Mastery]` *(React 19 API, not a Hook)*
+- **Meaning:** A React 19 **API (not a Hook** — it does not occupy a Fiber `memoizedState` linked-list slot) that unwraps a cached Promise (pausing inside `<Suspense>`) or reads Context — uniquely allowed **inside `if` statements and loops**.
+- **Analogy:** Pausing at a tollbooth until your pass scans (`<Suspense>` shows a loading sign), without calling an effect manually.
+- **1-line takeaway:** Never create an uncached Promise inside render, and never wrap `use()` in `try/catch` (use an Error Boundary!).
+- **Learn more:** [Mastery 2 · Concurrent React, Transitions, and Suspense](../mastery/02-concurrent-react-transitions-and-suspense/)
+
+#### `'use client'` / `'use server'` — `[Mastery]`
+- **Meaning:** Module-graph boundary directives in RSC frameworks: **`'use client'`** marks files that ship JS to the browser for interactivity; **`'use server'`** exposes callable server endpoints (Server Functions / Actions).
+- **Analogy:** Door signs on a restaurant: *Dining Room* (`'use client'` — guests interact here) vs *Kitchen* (`'use server'` — runs privately beside the database).
+- **1-line takeaway:** Keep `'use client'` at small interactive leaves; treat every `'use server'` function like a public HTTP endpoint (authenticate & validate!).
+- **Learn more:** [Mastery 3 · Module Graph Boundaries: `'use client'` and `'use server'`](../mastery/03-react-server-components-and-streaming-ssr/#module-graph-boundaries-use-client-and-use-server)
+
+#### `useDeferredValue` — `[Mastery]`
+- **Meaning:** Lets React show a slightly older value (`const deferred = useDeferredValue(query)`) while heavy child lists re-render in the background — keeping text input snappy.
+- **Analogy:** Keeping yesterday's chalkboard list visible while a teaching assistant quietly writes the new filtered list on the back board before flipping it around.
+- **1-line takeaway:** Great when you receive a value as a prop and can't wrap the caller's `setState` in `startTransition`.
+- **Learn more:** [Mastery 2 · Concurrent React, Transitions, and Suspense](../mastery/02-concurrent-react-transitions-and-suspense/)
+
+#### `useEffectEvent` — `[Mastery]` *(React 19.2)*
+- **Meaning:** Extracts non-reactive logic from a `useEffect` so it can read the **latest** props/state without forcing the whole effect (e.g. a chat socket) to disconnect and reconnect whenever that prop changes.
+- **Analogy:** Checking the live wall clock when a doorbell rings, instead of ripping out and reinstalling the doorbell every time the minute hand moves!
+- **1-line takeaway:** Skip on Part 1; call **only** from inside Effects — never pass as a prop.
+- **Learn more:** [Mastery 2 · React 19.2: `useEffectEvent`](../mastery/02-concurrent-react-transitions-and-suspense/#react-192-useeffectevent)
+
+#### `useImperativeHandle` — `[UI Kit]`
+- **Meaning:** Restricts the object exposed by a component `ref` (e.g. exposing only `{ focus(), open() }` instead of the raw internal DOM node).
+- **Analogy:** Handing guests a TV remote with 3 safe buttons instead of opening the back panel to the circuit board.
+- **1-line takeaway:** Use sparingly in reusable library primitives when callers genuinely need imperative methods.
+- **Learn more:** [Mastery 6 · Design Systems and Headless Architecture](../mastery/06-design-systems-and-headless-architecture/)
+
+#### `useInsertionEffect` — `[Mastery]`
+- **Meaning:** Fires *before* DOM mutations and layout effects — designed strictly for CSS-in-JS libraries to inject `<style>` tags without forcing extra layout recalculations.
+- **Analogy:** Laying down the carpet *before* the movers measure where the furniture goes.
+- **1-line takeaway:** Application developers almost never call this directly; use CSS/Tailwind or `useEffect`.
+- **Learn more:** [Mastery 6 · Design Systems and Headless Architecture](../mastery/06-design-systems-and-headless-architecture/)
+
+#### `useSyncExternalStore` — `[Mastery]`
+- **Meaning:** Safe React hook for subscribing to data stores *outside* React (browser APIs like `matchMedia`, Zustand, custom stores) without concurrent **tearing** bugs.
+- **Analogy:** Signing an official newspaper subscription so every room in the house always reads the exact same morning edition.
+- **1-line takeaway:** Skip on Part 1; required only when building/using non-React external stores.
+- **Learn more:** [Mastery 2 · Visual Tearing & `useSyncExternalStore`](../mastery/02-concurrent-react-transitions-and-suspense/#visual-tearing--usesyncexternalstore)
+
+#### `useTransition` — `[Mastery]`
+- **Meaning:** Marks a non-urgent state update or async action (`startTransition(() => setTab('logs'))`) as interruptible so user typing and clicks stay instantaneous, exposing an `isPending` flag.
+- **Analogy:** Answering a knock at the front door right away while pausing a slow jigsaw puzzle in the living room.
+- **1-line takeaway:** Never wrap controlled `<input value={...}>` updates in `startTransition` — keep typing urgent!
+- **Learn more:** [Mastery 2 · Concurrent React, Transitions, and Suspense](../mastery/02-concurrent-react-transitions-and-suspense/)
+
+---
+
+### V (Advanced)
+
+#### `<ViewTransition>` — `[Mastery]` *(React 19.3)*
+- **Meaning:** A built-in React 19.3 component (`<ViewTransition name="hero">`) animating smooth layout and shared-element transitions via the browser's View Transitions API when updates run inside `startTransition`, Suspense, or Actions.
+- **Analogy:** A smooth camera pan between movie scenes instead of a jarring hard cut.
+- **1-line takeaway:** Skip for now on Part 1; learn it in Mastery 02 once transitions click.
+- **Learn more:** [Mastery 2 · Concurrent React, Transitions, and Suspense](../mastery/02-concurrent-react-transitions-and-suspense/)
+
+#### Virtualization — `[Mastery]`
+- **Meaning:** Rendering only the small slice of rows currently visible inside a scrollable viewport (plus a tiny overscan buffer), keeping DOM node counts tiny even for 100,000+ rows.
+- **Analogy:** Lighting only the single bookshelf aisle you are standing in instead of powering floodlights across a 50-floor warehouse.
+- **1-line takeaway:** For feeds/tables with thousands of rows, virtualize (`@tanstack/react-virtual` or manual windowing) so scrolling stays locked at 60fps.
+- **Learn more:** [Mastery 7 · Virtualization Math for 100k+ Variable-Height Rows](../mastery/07-advanced-performance-and-memory-engineering/#virtualization-math-for-100k-variable-height-rows)
+
+---
+
+### W (Advanced)
+
+#### WCAG (Web Content Accessibility Guidelines) — `[UI Kit]`
+- **Meaning:** International accessibility standard (e.g. WCAG 2.2 AA) covering color contrast, keyboard navigation, focus indicators, semantic roles, and screen-reader labels.
+- **Analogy:** Building codes for ramps, handrails, and tactile elevator buttons so *every* visitor can move through the app independently.
+- **1-line takeaway:** Prefer native HTML controls + visible `focus-visible` outlines + headless primitives (React Aria / Radix / Base UI).
+- **Learn more:** [Mastery 6 · Design Systems and Headless Architecture](../mastery/06-design-systems-and-headless-architecture/)
+
+---
+
+### X (Advanced)
+
+#### XSS / CSP / Trusted Types — `[Mastery]`
+- **Meaning:** Core web security defenses: **XSS** (Cross-Site Scripting) injects malicious scripts into your page; **CSP** (Content Security Policy) restricts which scripts the browser is allowed to run; **Trusted Types** blocks unsafe DOM sinks (`innerHTML`) unless fed through an approved sanitizer policy.
+- **Analogy:** XSS is a forged boarding pass; CSP is the airport checkpoint verifying the airline seal (nonce); Trusted Types is a physical lock on the jet bridge that only accepts validated passes.
+- **1-line takeaway:** JSX escapes `{text}` automatically, but watch out for `dangerouslySetInnerHTML`, `javascript:` URLs, and raw DOM sinks.
+- **Learn more:** [Mastery 8 · XSS Threat Model & W3C Trusted Types](../mastery/08-security-resilience-and-error-architecture/#xss-threat-model-what-jsx-escapes-vs-what-it-doesnt)
+
+---
+
+## 1-Page React Syntax & Hooks Cheat Sheet
+
+### Core 18 React 19 Hooks & Built-In Primitives
+
+#### Core State, Effects & Context (Everyday React)
+
+| Hook | Signature | When to reach for it | Watch out for |
+|---|---|---|---|
+| `useState` | `const [val, setVal] = useState(init)` | Local reactive UI state (toggle, input, filter) | Calling `setVal(val + 1)` twice reads the same snapshot — use `setVal(p => p + 1)` |
+| `useReducer` | `const [state, dispatch] = useReducer(fn, init)` | Multi-step flows, carts, or interdependent state transitions | Reducer must stay pure (no mutations, no fetches, no random IDs) |
+| `useEffect` | `useEffect(() => { ...; return cleanup; }, [deps])` | Syncing with external systems (timers, sockets, DOM APIs) | Don't use it for derived state or event logic; always clean up |
+| `useRef` | `const ref = useRef(initialValue)` | DOM element access (`focus()`, scroll) or mutable IDs | Updating `ref.current` does **not** trigger a re-render |
+| `useContext` | `const val = useContext(MyContext)` | Reading shared tree data (theme, auth, cart) without prop drilling | Every consumer re-renders when the Provider's `value` reference changes |
+| `useId` | `const id = useId()` | Generating SSR-safe unique IDs for `htmlFor` / `aria-describedby` | Never use `useId()` to generate list `key` props |
+
+#### Performance, Concurrency & External Stores *(Skip for now if on Part 1)*
+
+| Hook | Signature | When to reach for it | Watch out for |
+|---|---|---|---|
+| `useMemo` | `const val = useMemo(() => compute(a), [a])` | Caching an expensive derived calculation between renders | Don't wrap cheap expressions blindly; measure first (or use React Compiler) |
+| `useCallback` | `const fn = useCallback(() => run(a), [a])` | Keeping a function reference stable for `React.memo` children or effect deps | Only helps when the child or consumer actually compares reference equality |
+| `useTransition` | `const [isPending, startTransition] = useTransition()` | Marking slow UI/tab/search updates (including async actions) as interruptible | Don't wrap controlled `<input value={...}>` updates — keep typing urgent |
+| `useDeferredValue` | `const deferred = useDeferredValue(val, init)` | Showing a slightly stale value while expensive children catch up | Great when you receive a value as a prop you can't wrap in `startTransition` |
+| `useSyncExternalStore` | `const snap = useSyncExternalStore(sub, getSnap, getServerSnap)` | Subscribing safely to non-React stores (`matchMedia`, Zustand, ring buffers) | Return an immutable snapshot (`getSnap` must return the same ref if unchanged) |
+
+#### Forms, Async & React 19 / 19.2 / 19.3 Primitives *(Last 4 rows: skip for now if on Part 1!)*
+
+| Hook / Primitive | Signature | When to reach for it | Watch out for |
+|---|---|---|---|
+| `useActionState` | `const [state, action, isPending] = useActionState(fn, init)` | Form Actions returning validation errors, server messages & pending status | Action receives `(prevState, formData)` — always return the next state |
+| `useFormStatus` | `const { pending, data } = useFormStatus()` | Disabling/spinning a submit button nested *inside* a `<form action={...}>` | Must be called inside a **child component** of the `<form>`, not the form itself |
+| `useOptimistic` | `const [opt, addOpt] = useOptimistic(state, updateFn)` | Instant UI feedback (like, cart add, message send) during an async action | Reverts to real `state` once the action finishes or fails; add explicit error handling to surface errors |
+| `useEffectEvent` | `const onEvent = useEffectEvent((arg) => ...)` | Reading fresh props/state inside `useEffect` without re-triggering the effect *(React 19.2)* | Call **only** from inside Effects — never pass as a prop or call in render |
+| `use()` | `const data = use(promiseOrContext)` | Unwrapping a cached Promise (with `<Suspense>`) or reading Context conditionally | Never create an uncached Promise inside render, and do **not** wrap `use()` inside `try/catch` (use an Error Boundary instead) |
+| `<Activity>` | `<Activity mode={visible ? 'visible' : 'hidden'}>` | Hiding UI tabs offscreen while preserving state & pausing effects *(React 19.2)* | Cleans up effects when hidden and re-runs them when visible again |
+| `<ViewTransition>` | `<ViewTransition name="hero">...</ViewTransition>` | Smooth shared-element & layout animations driven by browser View Transitions *(React 19.3)* | Only animates updates wrapped in `startTransition` (or Suspense/Action) |
+
+<Aside type="note" title="Specialized hooks & APIs not listed above">
+  You rarely need these in everyday apps, so we kept the main table focused on the core 18: `useLayoutEffect`, `useImperativeHandle`, `useDebugValue`, `useInsertionEffect`, standalone `startTransition`, Server Component `cache` / `cacheSignal`, `addTransitionType`, and legacy `forwardRef` (replaced by passing `ref` as a regular prop in React 19).
+</Aside>
+
+<Aside type="note" title="Rules of Hooks (never break these two)">
+  1. Call hooks **only at the top level** of a React function component or custom hook — never inside `if`, loops, or nested functions. *(Note: `use()` is a separate React 19 **API, not a Hook**, so it may be called conditionally.)*
+  2. Call hooks **only from React functions** (function components or custom `use*` hooks), never from plain `.js` helper utilities — and never mutate state, props, or hook return values in place.
+</Aside>
+
+### Immutable Array & Object Cheat Sheet
+
+React uses `Object.is()` reference equality to detect changes. Always create a **new array or object** when updating state:
+
+| Operation | Avoid (Mutates!) | Use Instead (Immutable!) |
+|---|---|---|
+| **Add item (end)** | `arr.push(item)` | `[...arr, item]` |
+| **Add item (start)** | `arr.unshift(item)` | `[item, ...arr]` |
+| **Insert at index `i`** | `arr.splice(i, 0, item)` | `[...arr.slice(0, i), item, ...arr.slice(i)]` |
+| **Remove by ID** | `arr.splice(idx, 1)` | `arr.filter((x) => x.id !== id)` |
+| **Update one item** | `item.done = true` | `arr.map((x) => (x.id === id ? { ...x, done: true } : x))` |
+| **Safe sort** | `arr.sort(cmp)` | `arr.toSorted(cmp)` *(or `[...arr].sort(cmp)`)* |
+| **Safe reverse** | `arr.reverse()` | `arr.toReversed()` *(or `[...arr].reverse()`)* |
+| **Set / update object key** | `user.name = 'Ada'` | `{ ...user, name: 'Ada' }` |
+| **Remove object key** | `delete user.token` | `const { token, ...rest } = user;` |
+| **Nested object update** | `user.addr.city = 'NYC'` | `{ ...user, addr: { ...user.addr, city: 'NYC' } }` |
+
+<Tabs>
+  <TabItem label="Functional state updater (safe)">
+```jsx
+// Always safe when updating based on previous state or inside loops/timers
+setCart((prev) =>
+  prev.map((item) =>
+    item.id === id ? { ...item, qty: item.qty + 1 } : item
+  )
+);
+```
+  </TabItem>
+  <TabItem label="Direct mutation trap (broken)">
+```jsx
+// BROKEN: mutates the same array reference, so React may skip re-rendering!
+cart.push(newItem);
+setCart(cart);
+```
+  </TabItem>
+  <TabItem label="Safe sort in render">
+```jsx
+// toSorted() returns a new array without reordering state in place
+const sorted = products.toSorted((a, b) => a.price - b.price);
+// Older browser fallback: [...products].sort((a, b) => a.price - b.price)
+```
+  </TabItem>
+</Tabs>
+
+---
+
+**Ready to build?** Head back to the **[React Curriculum Overview](../)**, start from zero at **[Pure Basic · Lesson 0](../basic/00-zero-to-ready-tools-and-debugging/)**, or jump to the **[TypeScript & Debugging Bridge](../intermediate/00-typescript-and-debugging-bridge/)**.

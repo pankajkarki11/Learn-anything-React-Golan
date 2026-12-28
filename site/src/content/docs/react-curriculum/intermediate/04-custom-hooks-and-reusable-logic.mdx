@@ -1,0 +1,444 @@
+---
+title: Custom Hooks & Reusable Logic
+description: Understand why the Rules of Hooks exist under the hood, then build five production TypeScript custom hooks for ShopStack — useDebounce, useLocalStorage, useMediaQuery, useIntersectionObserver, and useAsync.
+sidebar:
+  label: '4 · Custom Hooks'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Custom hooks compose the hooks you already learned in Pure Basic. Review any of these if needed:
+- [Understanding useEffect and dependencies](../../basic/07-effects-refs-and-lifecycle/#understanding-useeffect-and-dependencies)
+- [Cleanup functions and AbortController](../../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+- [When you do not need useEffect](../../basic/07-effects-refs-and-lifecycle/#when-you-do-not-need-useeffect)
+- [Working with useRef](../../basic/07-effects-refs-and-lifecycle/#working-with-useref)
+</Aside>
+
+In ShopStack, you will debounce search queries in the catalog *and* in the orders page, listen for media queries to adapt the cart drawer, observe scroll sentinels for infinite product loading, and cancel stale async requests. Copy-pasting `useEffect` blocks between components leads to subtle cleanup bugs. **Custom hooks** let you package stateful logic into clean, typed, reusable functions.
+
+## The Rules of Hooks (and *Why* They Exist)
+
+React does **not** identify hooks by variable name (`const [query, setQuery] = useState('')`). Inside React's Fiber node for each component, hooks are stored as a **singly linked list indexed by call order**:
+
+```text
+Render 1:  [0] useState('')  ──▶  [1] useState('all')  ──▶  [2] useEffect(sync)
+Render 2:  [0] useState('')  ──▶  [1] useState('all')  ──▶  [2] useEffect(sync)  ✓ Match!
+
+Broken (hook inside `if (isLoggedIn)`):
+Render 1 (logged out): [0] useState('')  ──▶  [1] useEffect(sync)   ✗ Shifted!
+                                               React hands the 'all' state slot to useEffect!
+```
+
+That is the entire mechanical reason behind the two **Rules of Hooks**:
+1. **Call hooks only at the top level** — never inside `if`, `for`, `switch`, nested functions, or after an early `return`.
+2. **Call hooks only from React functions** — components or custom hooks starting with `use`.
+
+<Aside type="note" title="Custom hooks share logic, NOT state">
+Every component calling `useDebounce(search)` gets its own isolated hook slots in its own Fiber node. Calling the same custom hook in two components never synchronizes state between them (use props, Context, or external stores when you want shared state).
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Learn Custom Hooks In 10 Minutes](https://www.youtube.com/watch?v=6ThXsUwLWvc) (*Web Dev Simplified*) — Practical extraction of reusable stateful logic into custom hooks.
+- **Video:** [Custom Hooks in React - Every React Developer Should Know This](https://www.youtube.com/watch?v=397259iiZ6M) (*ByteGrad*) — Idiomatic patterns for naming, returning, and testing custom hooks.
+- **Article:** [Reusing Logic with Custom Hooks – React](https://react.dev/learn/reusing-logic-with-custom-hooks) — Clarifies that custom hooks share stateful *logic*, not state itself.
+- **Article:** [Rules of Hooks – React](https://react.dev/reference/rules/rules-of-hooks) — Explains why hooks must stay top-level and be called only from React functions.
+</Aside>
+
+## 1. `useDebounce` — Tame Rapid Search Input
+
+When a user types `"mechanical"` into ShopStack's search bar, you don't want to fire 10 API calls (`m`, `me`, `mec`, ...). `useDebounce` delays updating the returned value until typing pauses for `delayMs` milliseconds, using a timer cleanup from [cleanup functions and AbortController](../../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller):
+
+```ts
+// src/hooks/useDebounce.ts
+import { useEffect, useState } from 'react';
+
+export function useDebounce<T>(value: T, delayMs = 300): T {
+  const [debounced, setDebounced] = useState<T>(value);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebounced(value);
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [value, delayMs]);
+
+  return debounced;
+}
+```
+
+Standalone runnable demo — copy into any file and type quickly to watch `debounced` lag 300ms behind `text`:
+
+```tsx
+import { useState } from 'react';
+import { useDebounce } from './useDebounce';
+
+export function SearchBox() {
+  const [text, setText] = useState('');
+  const debounced = useDebounce(text, 300);
+
+  return (
+    <div>
+      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Type fast…" />
+      <p>Instant: {text} | Debounced (300ms): {debounced}</p>
+    </div>
+  );
+}
+```
+
+*(In ShopStack's `CatalogPage`, pass `debounced` into `updateParams({ q: debounced, page: '1' }, true)` inside a `useEffect` guarding `debounced !== (query.search ?? '')`.)*
+
+## 2. `useLocalStorage` — Typed Persistence with Cross-Tab Sync
+
+First, a **12-line plain starter** before adding `useCallback` and cross-tab `StorageEvent` sync:
+
+```ts
+export function useSimpleLocalStorage<T>(key: string, initialValue: T) {
+  const [value, setValue] = useState<T>(() => {
+    try { const raw = window.localStorage.getItem(key); return raw ? (JSON.parse(raw) as T) : initialValue; } catch { return initialValue; }
+  });
+  useEffect(() => {
+    try { window.localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore */ }
+  }, [key, value]);
+  return [value, setValue] as const;
+}
+```
+
+Now upgrade it to react to the browser's **`StorageEvent`** (a built-in window event that fires in *other* tabs whenever `localStorage` changes).
+
+Two quick React/TS terms used below:
+- **`useCallback(fn, deps)`**: Keeps the exact same function reference across renders until a dependency changes (covered in depth in [Lesson 7](../07-performance-fundamentals-and-devtools/)).
+- **`Dispatch<SetStateAction<T>>`**: The exact TypeScript type of React's own `setState` setter — meaning callers can pass either a value (`setName('Ada')`) **or** an updater function (`setCount((prev) => prev + 1)`).
+
+```ts
+// src/hooks/useLocalStorage.ts
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
+
+export function useLocalStorage<T>(
+  key: string,
+  initialValue: T,
+): [T, Dispatch<SetStateAction<T>>] {
+  const [storedValue, setStoredValue] = useState<T>(() => {
+    try {
+      const item = window.localStorage.getItem(key);
+      return item !== null ? (JSON.parse(item) as T) : initialValue;
+    } catch {
+      return initialValue;
+    }
+  });
+
+  const setValue: Dispatch<SetStateAction<T>> = useCallback(
+    (value) => {
+      setStoredValue((prev) => {
+        const next = value instanceof Function ? value(prev) : value;
+        try {
+          window.localStorage.setItem(key, JSON.stringify(next));
+        } catch {
+          // Ignore quota/privacy errors
+        }
+        return next;
+      });
+    },
+    [key],
+  );
+
+  useEffect(() => {
+    function handleStorage(event: StorageEvent) {
+      if (event.key !== key) return;
+      try {
+        setStoredValue(event.newValue !== null ? (JSON.parse(event.newValue) as T) : initialValue);
+      } catch {
+        setStoredValue(initialValue);
+      }
+    }
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [key, initialValue]);
+
+  return [storedValue, setValue];
+}
+```
+
+<Aside type="tip" title="Always pass stable initial values (and validate untrusted shapes)">
+Because `initialValue` is in the `storage` effect's dependency array, passing an inline array literal like `useLocalStorage('recent', [])` creates a new reference every render. Define `const EMPTY: string[] = [];` outside the component or wrap it in **`useMemo(() => [], [])`**. *(Usage: `const [theme, setTheme] = useLocalStorage<'light' | 'dark'>('theme', 'light');` — in production, add an optional `parse?: (raw: unknown) => T` validator backed by Zod's `.safeParse()` before trusting stored JSON!)*
+</Aside>
+
+<Aside type="tip" title="Pacing note: Optional Power Hooks (skip on first pass if overwhelmed)">
+The 3 everyday hooks you'll use immediately are **`useDebounce`**, **`useLocalStorage`**, and **`useKeyPress`** (Stretch below). Hooks **#3–#5** below (`useMediaQuery`, `useIntersectionObserver`, `useAsync`) are optional power hooks — skim them now and revisit whenever you need responsive JS, infinite scroll, or manual cancellation!
+</Aside>
+
+## 3. `useMediaQuery` — Subscribe Cleanly with `useSyncExternalStore` *(Optional Power Hook)*
+
+For responsive JS logic (e.g., rendering a mobile filter sheet vs a desktop sidebar), React 19 recommends **`useSyncExternalStore`** — a built-in hook designed for subscribing to browser APIs that live *outside* React (like `window.matchMedia`). It prevents **tearing** (a rare bug where two parts of the screen read different values of the same external source during one render) and removes an unnecessary extra render pass (remember [when you do not need useEffect](../../basic/07-effects-refs-and-lifecycle/#when-you-do-not-need-useeffect)?). *(Note: the `typeof window === 'undefined'` guard below is optional in pure Vite SPAs, but keeps the hook safe if you ever render on a server.)*
+
+```ts
+// src/hooks/useMediaQuery.ts
+import { useCallback, useSyncExternalStore } from 'react';
+
+export function useMediaQuery(query: string): boolean {
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (typeof window === 'undefined') return () => {};
+      const mediaQueryList = window.matchMedia(query);
+      mediaQueryList.addEventListener('change', onChange);
+      return () => mediaQueryList.removeEventListener('change', onChange);
+    },
+    [query],
+  );
+
+  const getSnapshot = useCallback(() => {
+    if (typeof window === 'undefined') return false;
+    return window.matchMedia(query).matches;
+  }, [query]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, () => false);
+}
+```
+
+Usage:
+
+```tsx
+const isDesktop = useMediaQuery('(min-width: 768px)');
+```
+
+## 4. `useIntersectionObserver` — Infinite Product Feed *(Optional Power Hook)*
+
+The browser's **`IntersectionObserver`** API efficiently notifies you when an HTML element scrolls into (or near) the viewport — much smoother than listening to `scroll` events on every pixel. Attach it to a sentinel `<div>` using a ref (see [working with useRef](../../basic/07-effects-refs-and-lifecycle/#working-with-useref)). *(TS gloss: `extends IntersectionObserverInit` inherits built-in browser options `root`/`rootMargin`/`threshold`, and `<T extends Element = HTMLDivElement>` accepts any DOM element while defaulting to `<div>`.)*
+
+```ts
+// src/hooks/useIntersectionObserver.ts
+import { useEffect, useRef, useState } from 'react';
+
+interface Options extends IntersectionObserverInit {
+  enabled?: boolean;
+}
+
+export function useIntersectionObserver<T extends Element = HTMLDivElement>({
+  root = null,
+  rootMargin = '200px',
+  threshold = 0,
+  enabled = true,
+}: Options = {}) {
+  const ref = useRef<T | null>(null);
+  const [isIntersecting, setIsIntersecting] = useState(false);
+
+  useEffect(() => {
+    const node = ref.current;
+    if (!enabled || !node || typeof IntersectionObserver === 'undefined') {
+      setIsIntersecting(false);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        setIsIntersecting(Boolean(entry?.isIntersecting));
+      },
+      { root, rootMargin, threshold },
+    );
+
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [enabled, root, rootMargin, threshold]);
+
+  return { ref, isIntersecting };
+}
+```
+
+Setting `rootMargin: '200px'` pre-triggers the next page load 200 pixels *before* the user hits the bottom so the scroll feels seamless.
+
+Usage in a product feed:
+
+```tsx
+function InfiniteFooter({ onLoadMore }: { onLoadMore: () => void }) {
+  const { ref, isIntersecting } = useIntersectionObserver<HTMLDivElement>();
+  useEffect(() => {
+    if (isIntersecting) onLoadMore();
+  }, [isIntersecting, onLoadMore]);
+  return <div ref={ref} className="h-8" aria-hidden="true" />;
+}
+```
+
+## 5. `useAsync` — Race-Condition-Safe Async State *(Optional Power Hook)*
+
+Even when you later adopt TanStack Query (Lesson 5), understanding how to prevent **out-of-order network responses** is an essential React skill. Suppose request #1 takes 900 ms and request #2 takes 100 ms. Without cancellation, request #1 resolves *last* and overwrites newer data!
+
+```mermaid
+sequenceDiagram
+  participant User
+  participant Hook as useAsync
+  participant API as Server
+
+  User->>Hook: Filter = "key" (req #1)
+  Hook->>API: fetch("key") [signal #1]
+  User->>Hook: Filter = "keyboard" (req #2)
+  Hook->>Hook: cleanup calls controller1.abort()
+  Hook->>API: fetch("keyboard") [signal #2]
+  API-->>Hook: 200 OK ("keyboard") — applied!
+  API--xHook: req #1 aborted — ignored!
+```
+
+Combine a discriminated union (`AsyncState<T>` from Lesson 1), `AbortController`, and an `ignore` boolean flag:
+
+```ts
+// src/hooks/useAsync.ts
+import { useEffect, useRef, useState, type DependencyList } from 'react';
+import type { AsyncState } from '../lib/asyncState';
+
+// Pass a memoized asyncFn (or list its dependencies via useCallback) so no ESLint rule suppression is needed!
+export function useAsync<T>(
+  asyncFn: (signal: AbortSignal) => Promise<T>,
+  deps: DependencyList,
+): AsyncState<T> {
+  const [state, setState] = useState<AsyncState<T>>({ status: 'loading' });
+  const asyncFnRef = useRef(asyncFn);
+
+  // Always point to the latest callback without restarting the request on unrelated re-renders.
+  // A dependency-less effect is safe here because it only mutates a ref (never calls setState!).
+  useEffect(() => {
+    asyncFnRef.current = asyncFn;
+  });
+
+  // Derive a primitive key from deps so exhaustive-deps stays happy.
+  // Caveat: only pass JSON-serializable primitives/plain objects in `deps` (not functions or DOM nodes).
+  const depsKey = JSON.stringify(deps);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let ignore = false;
+
+    setState({ status: 'loading' });
+
+    asyncFnRef
+      .current(controller.signal)
+      .then((data) => {
+        if (!ignore && !controller.signal.aborted) {
+          setState({ status: 'success', data });
+        }
+      })
+      .catch((err: unknown) => {
+        if (ignore || controller.signal.aborted) return;
+        const message = err instanceof Error ? err.message : 'Something went wrong';
+        setState({ status: 'error', error: message });
+      });
+
+    return () => {
+      ignore = true;
+      controller.abort();
+    };
+  }, [depsKey]);
+
+  return state;
+}
+```
+
+<Aside type="note" title="Manual useAsync vs TanStack Query">
+`useAsync` is great for teaching cancellation and for tiny one-off widgets with zero dependencies. In real data-heavy apps like ShopStack, `useAsync` lacks caching, deduplication, background refetching, retries, and optimistic updates — which is why Lesson 5 replaces catalog fetching with **TanStack Query v5**.
+</Aside>
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Build `usePrevious<T>`
+
+Write a generic custom hook `usePrevious<T>(value: T): T | undefined` that returns the value from the **previous** render (handy for showing "Price dropped from $179 to $149!" or animating cart count changes).
+
+<details>
+<summary>Hint</summary>
+
+Store the value in a `useRef<T | undefined>(undefined)` and update `ref.current = value` inside a `useEffect` (which runs *after* render!). Return `ref.current` during render. *(Note: React 19's `react-hooks/refs` rule flags reading `ref.current` during render — in React Compiler / strict mode, track `{ prev, current }` in `useState` instead!)*
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// src/hooks/usePrevious.ts
+import { useEffect, useRef } from 'react';
+
+export function usePrevious<T>(value: T): T | undefined {
+  const ref = useRef<T | undefined>(undefined);
+
+  useEffect(() => {
+    ref.current = value;
+  }, [value]);
+
+  return ref.current;
+}
+```
+</details>
+
+### Stretch: Build `useKeyPress` for Accessible Shortcuts
+
+Create a typed `useKeyPress(targetKey: string, handler: () => void, enabled?: boolean)` hook that listens on `window` and cleans up properly — without re-subscribing on every render if the caller passes an inline arrow function.
+
+<details>
+<summary>Hint</summary>
+
+Keep the latest `handler` in a `useRef(handler)` updated in a small effect, so the `keydown` listener effect only depends on `[targetKey, enabled]`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// src/hooks/useKeyPress.ts
+import { useEffect, useRef } from 'react';
+
+export function useKeyPress(targetKey: string, handler: () => void, enabled = true) {
+  const handlerRef = useRef(handler);
+
+  useEffect(() => {
+    handlerRef.current = handler;
+  });
+
+  useEffect(() => {
+    if (!enabled) return;
+
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === targetKey) {
+        handlerRef.current();
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [targetKey, enabled]);
+}
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Why does calling `useState` inside an `if` statement break React?"
+  options={[
+    "JavaScript does not allow calling functions inside conditional blocks",
+    "React stores hook state in a linked list matched strictly by call order across renders",
+    "Vite's compiler strips conditional hooks in production builds",
+    "Hooks can only read props, which are undefined inside `if` blocks"
+  ]}
+  answer={1}
+>
+  Because hooks don't carry string keys at runtime, React expects the exact same sequence of hook calls on every render. Skipping one shifts every subsequent hook slot to the wrong state!
+</Quiz>
+
+<Think
+  id="int-04-debounce-race"
+  prompt="If you add `useDebounce(search, 300)` to a search input, do you STILL need `AbortController` / cancellation in your fetch logic? Explain why or why not."
+>
+  **Yes!** Debouncing reduces *how often* requests fire, but it cannot prevent race conditions when the server responds slowly. If the user pauses 350 ms after typing `"key"` (fires req #1, takes 2s) and then pauses 350 ms after typing `"keyboard"` (fires req #2, takes 200ms), req #1 still arrives last and overwrites `"keyboard"` unless you cancel or ignore stale responses.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [React: Reusing Logic with Custom Hooks](https://react.dev/learn/reusing-logic-with-custom-hooks)
+- [React: Rules of Hooks](https://react.dev/reference/rules/rules-of-hooks)
+- [React: `useSyncExternalStore`](https://react.dev/reference/react/useSyncExternalStore)
+- [MDN: Intersection Observer API](https://developer.mozilla.org/en-US/docs/Web/API/Intersection_Observer_API)

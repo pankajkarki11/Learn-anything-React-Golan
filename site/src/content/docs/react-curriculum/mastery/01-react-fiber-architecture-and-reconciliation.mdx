@@ -1,0 +1,593 @@
+---
+title: "React Fiber Architecture & Reconciliation"
+description: "Staff-level deep dive into React's Fiber reconciler: why the stack reconciler hit a wall, FiberNode memory layout, double buffering, interruptible render vs synchronous commit phases, the 31-bit Lanes bitmask, scheduler min-heap time slicing, and O(n) keyed diffing."
+sidebar:
+  label: "01 · Fiber & Reconciliation"
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+If you want a quick refresher on the fundamentals underneath this lesson, revisit [the DOM and why React exists](../../basic/01-from-college-code-to-react/#the-dom-and-why-react-exists), [state snapshots and functional updates](../../basic/05-state-and-events/#state-snapshots-and-functional-updates), [component lifecycle and pure rendering](../../basic/07-effects-refs-and-lifecycle/#component-lifecycle-and-pure-rendering), and [rendering lists and the key prop](../../basic/04-props-lists-and-conditionals/#rendering-lists-and-the-key-prop).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of **React Fiber** like placing a **physical bookmark inside a thick book** when the doorbell rings. Before Fiber (the Stack Reconciler), React had to read the entire book aloud in one breath without stopping—if the page had 2,000 rows, the user couldn't type or click until React finished. With Fiber, every component is turned into an index card (a `FiberNode`) chained to its parent, child, and sibling, so React can pause **between cards** (between `performUnitOfWork` units—not mid-component-function!) after ~5 milliseconds, answer an urgent click, and resume on the next card where it left off. Once the draft pages (the `workInProgress` tree) are completely ready, React flips the whole chapter live in a single instant swap. Need a quick refresher on terms like **Fiber**, **Lanes**, or **Double Buffering**? Keep the [Glossary & Cheat Sheet](../../glossary/) open in another tab.
+</Aside>
+
+<Aside type="note" title="React in 5 Minutes for CS Minds (Zero-Prior-React Bridge)">
+- **JSX → Element struct:** `<Card title="Hi" />` compiles to an immutable plain object (`{ $$typeof, type: Card, props: { title: 'Hi' }, key }`), *not* a live DOM node.
+- **Component function:** A pure function `Component(props) => elementTree` that React calls top-down whenever its inputs change.
+- **State & snapshot re-renders:** `useState` stores values on the component's Fiber slot; calling `setState(next)` schedules a new render with a fresh immutable snapshot (local variables never mutate in place mid-handler).
+- **Effect vs Ref & `[deps]`:** `useEffect(fn, [deps])` runs post-paint when any dep changes under `Object.is`; `useLayoutEffect` runs sync pre-paint; `useInsertionEffect` runs pre-mutation (CSS-in-JS); `useMemo` caches a derived value; `useRef` holds a mutable `{ current }` box whose writes do **not** re-render.
+- **`React.memo` vs `Object.is`:** `Object.is` checks single-value identity (`NaN === NaN` is true); `React.memo` shallow-compares every prop key with `Object.is`.
+- **Context, Hydration & Legacy Classes:** Context shares values down the tree without prop drilling; **Hydration** attaches listeners & Fiber state onto SSR HTML; legacy class lifecycles (`componentDidMount`, `componentWillUnmount`, `getSnapshotBeforeUpdate`) map onto Commit sub-phases.
+</Aside>
+
+Most engineers know that React maintains a "Virtual DOM" and "diffs it" to update the real DOM. At the **Google / Meta / Netflix / Vercel Staff** level, that mental model breaks down the moment you have to debug a dropped 60fps interaction, explain why `useTransition` cannot interrupt a synchronous commit, or reason about how React decides *which* update wins under heavy main-thread contention.
+
+React's real engine is **Fiber**—a cooperative, interruptible, priority-scheduled virtual stack machine written in JavaScript.
+
+---
+
+## Why the Stack Reconciler Hit a Wall
+
+Prior to React 16 (2017), reconciliation used the **Stack Reconciler**: a recursive depth-first traversal running directly on the JavaScript call stack.
+
+```ts
+// Conceptual sketch of the pre-Fiber recursive reconciler
+function reconcileStack(element, container) {
+  const domNode = createDom(element);
+  for (const child of element.props.children) {
+    // Synchronous recursion — cannot yield until the entire subtree returns!
+    reconcileStack(child, domNode);
+  }
+  container.appendChild(domNode);
+}
+```
+
+### The Architectural Failure Mode
+
+JavaScript is single-threaded with a non-preemptive call stack. Once `reconcileStack(root)` begins:
+
+1. **No yielding**: If rendering a 2,000-row dashboard takes `95ms`, the browser cannot process a `keydown`, run a `requestAnimationFrame` CSS animation, or paint a cursor blink until every single recursive frame unwinds.
+2. **All-or-nothing work**: You cannot pause at row 400, handle an urgent click, and resume at row 401 because the traversal state (parent pointer, child index, pending mutations) lives *ephemerally* inside JS stack frames. Once you return to yield to the browser, the call stack is destroyed.
+3. **No priority preemption**: A background analytics widget re-render blocks an urgent text input update with equal weight.
+
+To make rendering **interruptible, resumable, abortable, and prioritizable**, React had to **reify the JS call stack into heap-allocated linked-list nodes**—each representing one unit of work. That node is a **Fiber**.
+
+---
+
+## The `FiberNode` Data Structure
+
+In `packages/react-reconciler/src/ReactFiber.js`, every component instance, host DOM node, text node, fragment, context provider, Suspense boundary, and root maps to a `FiberNode` object. Unlike immutable React Elements (freshly created every render via `jsx()`), Fibers are **mutable, long-lived structs** reused across updates.
+
+```ts
+// Simplified TypeScript projection of React's internal FiberNode
+type WorkTag = number;   // FunctionComponent=0, HostRoot=3, HostComponent=5, SuspenseComponent=13...
+type Flags = number;     // Bitmask of side effects: Placement, Update, ChildDeletion, Passive...
+type Lanes = number;     // 31-bit priority bitmask
+
+// Tiny count: 0 -> 1 Fiber trace on <Counter /> (outer = FiberNode.memoizedState, inner = Hook.memoizedState):
+//   current: { memoizedState: { memoizedState: 0 }, pendingProps: {}, flags: NoFlags }
+//   wip:     { memoizedState: { memoizedState: 1 }, pendingProps: {}, flags: Update, alternate: current }
+
+interface FiberNode {
+  // ── Identity & Element Mapping ─────────────────────────────
+  tag: WorkTag;              // What kind of work this fiber represents
+  key: string | null;        // Explicit reconciliation key
+  elementType: unknown;      // Original function/class/string (pre-resolution)
+  type: unknown;             // Resolved function/class/tag name (e.g., "div")
+  stateNode: unknown;        // Backing instance: HTMLElement, FiberRootNode, or class instance
+
+  // ── Singly-Linked Tree Pointers (The Reified Call Stack) ───
+  return: FiberNode | null;  // Parent fiber (equivalent to stack return address!)
+  child: FiberNode | null;   // First child fiber
+  sibling: FiberNode | null; // Next sibling fiber
+  index: number;             // Position among siblings (used in list diffing)
+
+  // ── Props & State ──────────────────────────────────────────
+  pendingProps: unknown;     // Incoming props for this render pass
+  memoizedProps: unknown;    // Props committed in the previous render
+  // On a function component, FiberNode.memoizedState is the HEAD of the Hook linked list;
+  // each Hook node's OWN Hook.memoizedState holds that hook's value/Effect/deps!
+  memoizedState: Hook | any;
+  updateQueue: unknown;      // Pending state updates / effect list
+
+  // ── Scheduling & Priority (Bitmasks) ───────────────────────
+  lanes: Lanes;              // Pending work priority on THIS fiber
+  childLanes: Lanes;         // Aggregated pending work in this fiber's SUBTREE
+
+  // ── Effect Flags ───────────────────────────────────────────
+  flags: Flags;              // Side effects for this fiber (e.g. Placement | Update)
+  subtreeFlags: Flags;       // Bitwise OR of all descendant flags (O(1) skip in Commit!)
+  deletions: FiberNode[] | null; // Child fibers scheduled for unmount
+
+  // ── Double Buffering ───────────────────────────────────────
+  alternate: FiberNode | null;   // Pointer to the paired current <-> workInProgress fiber
+}
+```
+
+### `elementType` vs `type` on `FiberNode`
+
+For plain components and host tags (`div`, `Card`), `fiber.elementType` and `fiber.type` are identical. They diverge for wrapper or indirection types:
+- **`elementType`** stores the exact reference written in JSX (e.g., the `React.lazy(...)` wrapper object, `React.memo(fn)`, or dev Fast Refresh proxy).
+- **`type`** stores the **resolved** function, class, or host tag string React actually invokes or diffs once lazy modules, memos, or dev proxies are unwrapped.
+
+### Why `return` Instead of `parent`?
+
+Calling the parent pointer `return` is intentional: when the work loop finishes processing a fiber and its children, it *returns* to that fiber, just like a CPU instruction returning from a stack frame.
+
+### Why `memoizedState` Is a Linked List (and Why Rules of Hooks Exist)
+
+On a function component fiber, `fiber.memoizedState` points to the head of a **singly-linked list of `Hook` objects**:
+
+```text
+Fiber (UserCard)
+  └── memoizedState ──► Hook 0 (useState: count)
+                          ├── memoizedState: 42
+                          ├── queue: UpdateQueue
+                          └── next ──► Hook 1 (useEffect: syncTitle)
+                                         ├── memoizedState: Effect
+                                         └── next ──► Hook 2 (useMemo: sortedItems)
+                                                        ├── memoizedState: [val, deps]
+                                                        └── next: null
+```
+
+Hooks have no string keys or field names. React identifies Hook #1 purely by **call index**. Calling a hook conditionally shifts every subsequent node by one slot, corrupting state and causing mismatched dependencies—which is why the Rules of Hooks are a structural invariant of the Fiber linked list, not a style preference.
+
+### Why `subtreeFlags` Replaced `effectList`
+
+In React 16–17, React maintained a separate singly-linked `firstEffect`/`nextEffect` list during the render phase. In React 18+, React switched to **flag bubbling**: during `completeWork`, each fiber ORs its children's `flags` and `subtreeFlags` into its own `subtreeFlags`.
+
+During the Commit phase, if `(fiber.subtreeFlags & MutationMask) === NoFlags`, React skips the entire subtree in **one bitwise AND**—zero extra pointer allocation, cleaner abortability for concurrent renders, and better CPU cache locality.
+
+---
+
+## Double Buffering: `current` vs `workInProgress`
+
+React maintains at most **two** fiber trees in memory at any moment, modeled after graphics double buffering (front buffer vs back buffer):
+
+- **`current` tree**: Mirrors what is actually mounted on screen right now (`fiberRoot.current`).
+- **`workInProgress` (WIP) tree**: Scratchpad tree being built during the Render phase.
+
+Every fiber in `current` links to its counterpart in `workInProgress` via `fiber.alternate`.
+
+```mermaid
+flowchart LR
+  Root["FiberRootNode"] -->|current| CurrApp["current: App"]
+  CurrApp <-->|alternate| WipApp["workInProgress: App"]
+  CurrApp -->|child| CurrNav["current: Nav"]
+  CurrNav -->|sibling| CurrMain["current: Main"]
+  WipApp -->|child| WipNav["workInProgress: Nav"]
+  WipNav -->|sibling| WipMain["workInProgress: Main"]
+  CurrNav <-->|alternate| WipNav
+  CurrMain <-->|alternate| WipMain
+```
+
+### Key Payoffs of Double Buffering
+
+1. **Tear-free visual consistency**: The user never sees a half-rendered UI. Even if React pauses WIP traversal across 4 browser frames, `fiberRoot.current` stays untouched on screen.
+2. **Cheap abort & restart**: If a higher-priority event (e.g., typing) arrives mid-transition, React simply drops the WIP pointer and starts building a new WIP tree from `current` with the urgent lane.
+3. **Zero-allocation steady state**: Once a fiber is paired with an `alternate`, subsequent updates **reuse** both objects by swapping fields instead of allocating new GC garbage on every render.
+4. **Atomic swap at Commit**: Flipping the entire rendered app live is a single pointer assignment:
+   ```ts
+   root.current = finishedWork;
+   ```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Lin Clark - A Cartoon Intro to Fiber - React Conf 2017](https://www.youtube.com/watch?v=ZCuYPiUIONs) (Meta Developers) — Iconic visual explanation of stack vs. Fiber scheduling and work units.
+- **Article:** [acdlite/react-fiber-architecture](https://github.com/acdlite/react-fiber-architecture) (Andrew Clark) — Classic primary-source design notes on Fiber nodes, double buffering, and reconciliation.
+</Aside>
+
+---
+
+## The Two Phases: Interruptible Render vs Synchronous Commit
+
+React's work cycle splits cleanly into two phases with fundamentally different concurrency guarantees.
+
+<Stepper
+  caption="Step through one complete Fiber Render → Commit cycle"
+  steps={[
+    {
+      title: '1. Schedule & Mark Lanes',
+      art: `createRoot(el).render(<App />) or setState(next)
+   │
+   ▼
+markUpdateLaneFromFiberToRoot(fiber, lane)
+   • Appends update object to fiber.updateQueue (batched by lane!)
+   • Sets fiber.lanes |= lane
+   • Walks .return pointers to HostRoot
+   • Sets ancestor.childLanes |= lane
+   • Enqueues root callback in Scheduler min-heap`,
+      note: 'Bubbling childLanes lets React bail out of untouched subtrees in O(1) without calling their component functions.'
+    },
+    {
+      title: '2. Render Phase — beginWork (Top-Down)',
+      art: `workLoopConcurrent():
+  while (workInProgress !== null && !shouldYield()) {
+    performUnitOfWork(workInProgress);
+  }
+
+beginWork(wip):
+  • Compare oldProps vs pendingProps & check lanes
+  • If bailout possible -> cloneChildFibers / skip!
+  • Else -> invoke Component(pendingProps) -> get JSX
+  • reconcileChildren(wip, nextChildren) -> tag Placement/Update/ChildDeletion`,
+      note: 'Pure & interruptible. shouldYield() checks if ~5ms time slice elapsed (isInputPending / deadline).'
+    },
+    {
+      title: '3. Render Phase — completeWork (Bottom-Up)',
+      art: `No child? Call completeWork(wip):
+  • HostComponent (mount): createElement + set initial props
+  • HostComponent (update): diff props -> prepare update payload
+  • Bubble subtreeFlags |= child.flags | child.subtreeFlags
+  • Bubble childLanes  |= child.lanes | child.childLanes
+  • Move to wip.sibling, else unwind to wip.return`,
+      note: 'Still interruptible and invisible to the DOM. New DOM nodes exist detached in memory, not attached to document.'
+    },
+    {
+      title: '4. Commit Phase — BeforeMutation (Synchronous)',
+      art: `commitBeforeMutationEffects(root, finishedWork):
+  • Read DOM right before React mutates it
+  • Class components: getSnapshotBeforeUpdate()
+  • Capture focus / selection state if needed
+  • Schedule passive effects (useEffect) asynchronously`,
+      note: 'From here on, React CANNOT yield. Running synchronously guarantees the DOM matches one coherent snapshot.'
+    },
+    {
+      title: '5. Commit Phase — Mutation & Swap (Synchronous)',
+      art: `commitMutationEffects(root, finishedWork):
+  • Sub-step 5a: Run useInsertionEffect cleanups + callbacks (before any DOM writes!)
+  • Sub-step 5b: Perform deletions (detach nodes, run layout cleanups)
+  • Sub-step 5c: Insert / append Placement nodes & patch Update attributes/styles
+  • Sub-step 5d: Detach old refs
+
+root.current = finishedWork;  // <--- Atomic double-buffer swap!`,
+      note: 'Notice why root.current swaps BETWEEN Mutation and Layout: componentWillUnmount saw old tree, componentDidMount/useLayoutEffect sees new tree.'
+    },
+    {
+      title: '6. Commit Phase — Layout & Passive Effects',
+      art: `commitLayoutEffects(root, finishedWork):  [SYNC, pre-paint]
+  • Attach new ref.current values
+  • Run useLayoutEffect (useInsertionEffect already ran pre-mutation in Step 5!)
+  • Class: componentDidMount / componentDidUpdate
+
+[ Browser paints updated pixels to screen! ]
+
+flushPassiveEffects():  [ASYNC via MessageChannel/Scheduler]
+  • Run useEffect cleanups from previous render
+  • Run new useEffect callbacks`,
+      note: 'useLayoutEffect blocks browser paint (good for measuring layout & avoiding flicker). useEffect yields to paint (good for subscriptions & analytics).'
+    }
+  ]}
+/>
+
+### Effect Execution Order That Trips Up Staff Candidates
+
+React actually runs **three** hook effect queues across Commit:
+
+1. `useInsertionEffect`: Runs *before* DOM mutations in the Mutation sub-phase—strictly for CSS-in-JS libraries injecting `<style>` tags so layout effects never force style recalculation thrashing.
+2. `useLayoutEffect`: Runs *synchronously* in the Layout sub-phase, *after* DOM mutations and *before* browser paint.
+3. `useEffect` (passive): Scheduled via Scheduler after Commit finishes so the browser gets a chance to paint first (though React flushes pending passive effects before starting a new discrete commit if needed).
+
+<Aside type="caution" title="Why Render Must Be Pure">
+Because the Render phase may be **invoked multiple times, paused, or aborted** before Commit ever executes, any side effect inside a component body (mutating an external array, firing a `fetch`, incrementing a global counter) executes redundantly or corrupts state on aborted transitions. Even StrictMode's double-render in dev exists specifically to catch violations of this contract—and the [React Compiler](../04-react-compiler-and-automatic-memoization/) enforces it statically.
+</Aside>
+
+---
+
+## The Lanes Priority Model (31-Bit Bitmask)
+
+In early concurrent React (v16 alphas), priorities were modeled as a single scalar `expirationTime`. That failed quickly because:
+
+- You could not represent a **set** of disjoint updates cleanly (e.g., "this batch contains both a click *and* a transition").
+- You could not separate *IO-bound Suspense retries* from *CPU-bound state updates*.
+- Comparing and merging priorities across subtrees became fragile arithmetic.
+
+React 17/18 replaced `expirationTime` with **Lanes**—a **31-bit integer bitmask** (signed 32-bit V8 Smi integer so bitwise ops compile to single CPU instructions with zero heap allocation).
+
+```ts
+// Conceptual subset of packages/react-reconciler/src/ReactFiberLane.js
+export const TotalLanes = 31;
+
+export const NoLanes             = 0b0000000000000000000000000000000;
+// Bits 0, 2, 4 are hydration/sync lane pairs (SyncHydrationLane, InputContinuousHydrationLane, DefaultHydrationLane);
+// interactive event lanes sit right beside them:
+export const SyncLane            = 0b0000000000000000000000000000010; // Discrete events: click, keydown, input
+export const InputContinuousLane = 0b0000000000000000000000000001000; // Continuous events: scroll, mousemove, drag
+
+export const DefaultLane         = 0b0000000000000000000000000100000; // Normal async updates (fetch callback, setTimeout)
+
+// 14+ distinct Transition lanes so multiple concurrent transitions don't starve each other!
+export const TransitionLane1     = 0b0000000000000000000000001000000;
+export const TransitionLane2     = 0b0000000000000000000000010000000;
+// ... up to TransitionLane14
+
+// Retry lanes for Suspense boundaries resolving at different speeds
+export const RetryLane1          = 0b0000000001000000000000000000000;
+
+export const SelectiveHydrationLane = 0b0001000000000000000000000000000;
+export const IdleLane            = 0b0100000000000000000000000000000;
+export const OffscreenLane       = 0b1000000000000000000000000000000; // Hidden <Activity> trees!
+```
+
+### Bitmask Operations in O(1)
+
+| Operation | Implementation | Meaning |
+| :--- | :--- | :--- |
+| Merge lanes | `a \| b` | Combine pending updates on a fiber or root |
+| Test inclusion | `(subtreeLanes & renderLanes) !== 0` | Does this subtree have work for the current render batch? |
+| Remove completed lane | `pendingLanes & ~finishedLanes` | Mark finished work done without touching other lanes |
+| Extract highest priority bit | `lanes & -lanes` | Two's-complement trick isolating the lowest set (highest-priority) bit, e.g., `0b1000010 & -0b1000010 === 0b0000010` |
+
+### Starvation Protection
+
+What if a user types continuously for 10 seconds while a `TransitionLane` update keeps getting interrupted? React tracks `expirationTimes[]` per lane. When a lane's deadline expires (`markStarvedLanesAsExpired`), React promotes it to an expired lane and forces it to finish **synchronously**—preventing indefinite starvation.
+
+### Why `TransitionLane` Is Entangled and Multi-Lane
+
+Having 14+ separate transition lanes lets React group *unrelated* transitions separately while **entangling** updates that mutate overlapping state (`entangledLanes` — a bitmask forcing two related lanes to commit together in the same batch so they never show an inconsistent mix). Notice also `OffscreenLane` at the **MSB (bit 30, `0b1000...` — the lowest priority)**, opposite the LSB (`SyncLane`) extracted by `lanes & -lanes`—that's the exact lane backing React 19.2's hidden `<Activity>` subtrees covered in [Lesson 02](../02-concurrent-react-transitions-and-suspense/).
+
+---
+
+## The `scheduler` Package: Min-Heap & Time Slicing
+
+`react-reconciler` decides **what** priority an update has (Lanes). The standalone `scheduler` package decides **when** to run callbacks on the browser main thread.
+
+### Two Binary Min-Heaps
+
+`scheduler` maintains two min-heaps ordered by `sortIndex` (with tie-breaker `id`):
+
+- **`taskQueue`**: Ready-to-run tasks, ordered by `expirationTime = startTime + timeout`.
+- **`timerQueue`**: Delayed tasks, ordered by `startTime`.
+
+Because it's a binary min-heap, `peek()` is **O(1)** and `push()`/`pop()` are **O(log n)**.
+
+| Scheduler Priority | Timeout Offset | Typical React Mapping |
+| :--- | :--- | :--- |
+| `ImmediatePriority` | `-1ms` (already expired) | `SyncLane` (flushed immediately) |
+| `UserBlockingPriority` | `250ms` | `InputContinuousLane` |
+| `NormalPriority` | `5000ms` | `DefaultLane`, `TransitionLane` |
+| `LowPriority` | `10000ms` | Low-priority background work |
+| `IdlePriority` | `maxSigned31BitInt` | `IdleLane`, `OffscreenLane` |
+
+### Why `MessageChannel` Instead of `setTimeout` or `requestIdleCallback`?
+
+- **`setTimeout(fn, 0)`** suffers from browser clamping (`4ms` minimum delay after 5 nested timeouts per HTML spec), wasting ~24% of every 16.6ms frame.
+- **`requestIdleCallback`** fires inconsistently across browsers (often only ~20fps on Safari or stalled during animations) and lacks reliable frame budgeting.
+- **`MessageChannel`** posts a **macrotask** *(one discrete turn of the browser event loop)* immediately after the browser finishes pending layout/paint work with **zero 4ms clamp**. React posts to `port2`, and `port1.onmessage` resumes the `workLoop` with a fresh `~5ms` slice (`frameInterval = 5`), leaving headroom inside each `16.6ms` 60Hz frame budget for input and paint.
+
+```ts
+// Conceptual time-slicing loop inside scheduler
+function shouldYieldToHost(): boolean {
+  const timeElapsed = getCurrentTime() - startTime;
+  if (timeElapsed < frameInterval) { // 5ms default budget
+    return false;
+  }
+  // Optional: navigator.scheduling.isInputPending() for smarter yielding
+  return true;
+}
+```
+
+When `shouldYieldToHost()` returns `true`, `performWorkUntilDeadline` stops calling `performUnitOfWork`, posts another `MessageChannel` message, and hands control back to the browser so paint and input events run cleanly.
+
+---
+
+## O(n) Heuristic Reconciliation & Keying Internals
+
+Classical tree edit distance (Tai's algorithm / Zhang-Shasha) takes **O(n³)** time. For 1,000 DOM nodes, that's a billion operations per render. React achieves **O(n)** using two domain heuristics:
+
+1. **Cross-type assumption**: Two elements with different `type`s (e.g., `<div>` vs `<section>`, or `<CardA>` vs `<CardB>`) produce completely different trees. React **unmounts** the old subtree (destroying state and DOM) and mounts the new one from scratch.
+2. **Developer-supplied `key` hint**: Across sibling arrays, `key` provides a stable identity handle across reorders, insertions, and deletions.
+
+### Inside `reconcileChildrenArray` (The Two-Pass Algorithm)
+
+React's list diffing (`packages/react-reconciler/src/ReactChildFiber.js`) is *not* a fancy LIS algorithm like Vue 3—it is a fast **two-pass algorithm** optimized for the common case (no reordering or tail appends):
+
+1. **Pass 1 — Lockstep linear scan**:
+   Walk `oldFiber = currentFirstChild` and `newChildren[newIdx]` together.
+   - If `oldFiber.key === newChild.key`: reuse `oldFiber` (update props/type check).
+   - If keys **mismatch**: `break` immediately out of Pass 1!
+2. **Fast paths after Pass 1**:
+   - If `newIdx === newChildren.length`: all remaining `oldFiber`s are tagged `ChildDeletion`.
+   - If `oldFiber === null`: all remaining `newChildren` are mounted as new fibers tagged `Placement`.
+3. **Pass 2 — Map remaining old fibers by key (or index)**:
+   Build `existingChildren: Map<string | number, FiberNode>` for the *remaining* tail of `oldFiber`s. Iterate remaining `newChildren`:
+   - Lookup match in `existingChildren`, reuse it, and delete it from the Map.
+   - Track **`lastPlacedIndex`** (the highest old `index` seen so far that didn't move):
+     - If `matchedOldFiber.index < lastPlacedIndex`: tag fiber **`Placement`** (needs DOM move!).
+     - Else: keep `lastPlacedIndex = matchedOldFiber.index` (no DOM move required).
+   - After the loop, every fiber still left in `existingChildren` gets tagged `ChildDeletion`.
+
+### The Subtle Reorder Trap (Why Prepending Moves Everything vs Appending)
+
+Suppose you have list `[A, B, C, D]` (indices `0, 1, 2, 3`) and update it to:
+
+- **`[A, B, C, D, E]` (append)**: `lastPlacedIndex` advances `0 → 1 → 2 → 3`. Only `E` gets `Placement` (1 DOM op).
+- **`[D, A, B, C]` (move last to first)**:
+  - `D` (old index `3`): `lastPlacedIndex` jumps to **`3`**. `D` stays put.
+  - `A` (old index `0 < 3`): tagged `Placement` (DOM move!).
+  - `B` (old index `1 < 3`): tagged `Placement` (DOM move!).
+  - `C` (old index `2 < 3`): tagged `Placement` (DOM move!).
+
+One single item moved from the tail to the head triggers **3 DOM moves** instead of 1 because React's `lastPlacedIndex` greedy algorithm tracks forward monotonicity only (it cannot move nodes *backward* using `insertBefore` cheaply without a second structure like LIS). At Staff scale (e.g., giant reorderable tables or feeds), knowing this explains why moving an item to index `0` causes unexpected layout/mutation cost on huge unvirtualized lists.
+
+### Failure Mode: Index Keys & Unstable Inline Component Types
+
+```tsx
+// ❌ Anti-pattern 1: Declaring a component inside render!
+function Dashboard({ user }: { user: User }) {
+  // New function reference every render => oldFiber.elementType !== newType
+  // Full unmount + remount + lost input focus + re-run effects EVERY render!
+  function Header() {
+    return <h1>{user.name}</h1>;
+  }
+  return <Header />;
+}
+
+// ❌ Anti-pattern 2: key={Math.random()} forces full unmount/remount on every render.
+// ❌ Anti-pattern 3: key={index} on a sortable/filterable list reuses wrong fiber state
+// (e.g., checkbox checked state, uncontrolled <input> text, CSS transitions stick to the slot).
+```
+
+---
+
+## Key Takeaways & Production Implications
+
+<CardGrid>
+  <Card title="Bailouts Beat Diffs" icon="rocket">
+    React skips calling a subtree's render function when `oldElement === newElement` (element-reference bailout, or `React.memo` shallow-props check — see [Lesson 04](../04-react-compiler-and-automatic-memoization/)), context hasn't changed, and `(childLanes & renderLanes) === NoLanes`. Preventing work in `beginWork` is always cheaper than diffing in `reconcileChildren`.
+  </Card>
+  <Card title="State Identity Lives on Fibers" icon="puzzle">
+    State does not live inside JSX or your component function. It lives on the `FiberNode` keyed by `(type, key, position)`. Changing any of the three resets the entire subtree's state.
+  </Card>
+  <Card title="Commit Is Your Hard Ceiling" icon="warning">
+    Time slicing only protects the **Render** phase. If one component mounts 10,000 DOM nodes, Commit runs synchronously and causes a Long Task regardless of `useTransition`. Virtualize instead!
+  </Card>
+  <Card title="Lanes Power Everything Modern" icon="setting">
+    Suspense retries, transitions, selective hydration, and offscreen `<Activity>` trees are all unified through the same 31-bit Lane bitmask.
+  </Card>
+</CardGrid>
+
+<Think id="mastery-01-think" prompt="A user types rapidly into a search box that filters a 1,500-row table wrapped in startTransition. Even with startTransition, Chrome DevTools still shows a 140ms Long Task every few keystrokes during commit. Why didn't time slicing prevent it, and what two architectural fixes solve it?">
+`startTransition` only makes the **Render phase** (`beginWork` / `completeWork`) interruptible. Once a transition finishes rendering off-screen, the **Commit phase** (creating/inserting/deleting 1,500 rows of real DOM nodes, running `useLayoutEffect`, plus browser Style/Layout/Paint) is **strictly synchronous** and cannot yield.
+
+Fixes:
+1. **Virtualize the table** (e.g., `@tanstack/react-virtual`) so Commit only ever mounts ~25–40 visible viewport rows regardless of dataset size. See [Lesson 07](../07-advanced-performance-and-memory-engineering/).
+2. **Memoize / split row components & stabilize keys** (or enable the React Compiler) so unchanged rows bail out completely in `beginWork` and emit zero Mutation flags.
+</Think>
+
+<Quiz
+  question="In React's double-buffered Commit phase, at what exact moment does root.current swap to point to finishedWork?"
+  options={[
+    "Immediately after the last beginWork() call finishes in the Render phase",
+    "Before BeforeMutation so getSnapshotBeforeUpdate() sees the new DOM",
+    "Between the Mutation sub-phase and the Layout sub-phase",
+    "Inside the asynchronous MessageChannel callback right after useEffect runs"
+  ]}
+  answer={2}
+>
+React swaps `root.current = finishedWork` right **after Mutation** and **before Layout**. That guarantees `componentWillUnmount` and layout cleanups during Mutation still observe the *previous* tree, while `componentDidMount`, `componentDidUpdate`, and `useLayoutEffect` observe the *new* committed tree and fresh DOM refs.
+</Quiz>
+
+<Quiz
+  question="Given old keyed list [A, B, C, D] updating to [D, A, B, C], how many fibers does React's two-pass reconcileChildrenArray tag with the Placement flag (DOM moves)?"
+  options={[
+    "1 (only D moves to the front)",
+    "2 (D and A move)",
+    "3 (A, B, and C move after D)",
+    "4 (every node is deleted and recreated)"
+  ]}
+  answer={2}
+>
+Pass 1 breaks immediately at index 0 (`A !== D`). In Pass 2, `D` matches old index `3`, setting `lastPlacedIndex = 3`. Next, `A` (0 &lt; 3), `B` (1 &lt; 3), and `C` (2 &lt; 3) are all less than `lastPlacedIndex`, so **3 fibers** get tagged `Placement`.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Trace a Preempted Fiber Lane & Keyed List Reorder
+
+You are debugging a production feed where:
+1. A background transition (`TransitionLane1`) starts rendering 120 `<PostCard>` fibers.
+2. At `t = 4ms`, the user clicks a Like button (`SyncLane`).
+3. Meanwhile, a live poll replaces the visible keyed list `[P1, P2, P3, P4, P5]` with `[P5, P1, P2, P3, P4]`.
+
+**Your task:**
+1. Sketch the exact bitmask operations React runs when `SyncLane` arrives while `TransitionLane1` is pending on `root.pendingLanes` (assume `SyncLane = 0b000010`, `TransitionLane1 = 0b1000000`). Which lane wins, and how is it isolated in O(1)?
+2. Using `reconcileChildrenArray` and `lastPlacedIndex`, count the exact number of `Placement` (DOM move) flags emitted for `[P5, P1, P2, P3, P4]` and name every fiber moved.
+3. Explain why keeping `useEffect` cleanups deterministic is still safe if React aborts the `TransitionLane1` WIP tree mid-render.
+
+<details>
+<summary>Hint</summary>
+
+For part 1, remember `lanes & -lanes` isolates the lowest set bit (highest priority). For part 2, `Pass 1` stops at index `0` because `P1 !== P5`, so `P5` sets `lastPlacedIndex = 4` right away. For part 3, ask yourself: during which phase do `useEffect` callbacks and cleanups actually execute?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. **Lane selection (`O(1)` bitmask math):**
+   - `pendingLanes = SyncLane | TransitionLane1 = 0b1000010`.
+   - Highest-priority bit: `pendingLanes & -pendingLanes` = `0b0000010` (`SyncLane`).
+   - React aborts the `TransitionLane1` WIP tree, runs `SyncLane` synchronously to commit the Like immediately, then clears only finished work: `pendingLanes = pendingLanes & ~SyncLane` → `0b1000000` (`TransitionLane1` remains scheduled and restarts cleanly from the updated `current` tree).
+2. **`reconcileChildrenArray` move count:**
+   - Old indices: `P1:0, P2:1, P3:2, P4:3, P5:4`.
+   - Pass 1 breaks at index 0 (`P1 !== P5`).
+   - Pass 2 processes new order:
+     - `P5` (old index `4 >= 0`): `lastPlacedIndex` becomes `4`. **No move.**
+     - `P1` (old index `0 < 4`): tagged **`Placement`**.
+     - `P2` (old index `1 < 4`): tagged **`Placement`**.
+     - `P3` (old index `2 < 4`): tagged **`Placement`**.
+     - `P4` (old index `3 < 4`): tagged **`Placement`**.
+   - Total: **4 `Placement` DOM moves** (`P1`, `P2`, `P3`, `P4`) caused by prepending just one item (`P5`).
+3. **Why aborting WIP is safe for effects:**
+   - Neither `useLayoutEffect` nor `useEffect` runs during the Render phase (`beginWork` / `completeWork`). Effects are only recorded as fiber `flags` and flushed during **Commit** after `root.current = finishedWork`. Dropping an uncommitted WIP tree leaves `current` and all live subscriptions completely untouched.
+</details>
+
+### Drill 2: Spot the Broken Hook Linked List
+
+A teammate ships this component and reports that React crashes in production with *"Rendered more hooks than during the previous render"* **only** when a user is signed out:
+
+```tsx
+export function BillingBanner({ user }: { user: { plan: string } | null }) {
+  const [dismissed, setDismissed] = useState(false);
+  if (!user) return null;
+
+  const isPro = useMemo(() => user.plan === 'pro', [user.plan]);
+  useEffect(() => {
+    trackBannerView(user.plan);
+  }, [user.plan]);
+
+  if (dismissed || isPro) return null;
+  return <button onClick={() => setDismissed(true)}>Upgrade</button>;
+}
+```
+
+**Your task:** Explain the exact `fiber.memoizedState` corruption when `user` transitions from `null` → `{ plan: 'free' }`, and rewrite the component so the linked list shape is invariant across all renders.
+
+<details>
+<summary>Hint</summary>
+
+Count how many `Hook` nodes exist on `fiber.memoizedState` when `user === null` versus when `user` is defined. What happens to `useMemo` and `useEffect` slots after the early `return null`?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+On the first render (`user === null`), the Fiber's `memoizedState` linked list has **1 node** (`Hook 0: useState(dismissed)`). When `user` arrives, React traverses the existing list expecting a match, then sees **2 extra hooks** (`Hook 1: useMemo`, `Hook 2: useEffect`), mismatching the linked list length and throwing a fatal invariant error.
+
+**Fix:** Call all hooks unconditionally at the top (or extract the signed-in UI into a child component—and note `isPro` is a cheap boolean comparison that doesn't even need `useMemo`):
+
+```tsx
+export function BillingBanner({ user }: { user: { plan: string } | null }) {
+  const [dismissed, setDismissed] = useState(false);
+  const plan = user?.plan ?? null;
+  const isPro = plan === 'pro';
+
+  useEffect(() => {
+    if (!plan) return;
+    trackBannerView(plan);
+  }, [plan]);
+
+  if (!plan || dismissed || isPro) return null;
+  return <button onClick={() => setDismissed(true)}>Upgrade</button>;
+}
+```
+</details>
+
+---
+
+## Primary Sources
+
+- [React Reconciler Source (`ReactFiber.js`, `ReactFiberLane.js`, `ReactChildFiber.js`)](https://github.com/facebook/react/tree/main/packages/react-reconciler/src)
+- [React Scheduler Source (`Scheduler.js`)](https://github.com/facebook/react/tree/main/packages/scheduler/src)
+- [Lin Clark — A Cartoon Intro to Fiber (React Conf 2017)](https://www.youtube.com/watch?v=ZCuYPiUIONs)
+- [React Docs: Preserving and Resetting State](https://react.dev/learn/preserving-and-resetting-state)
+- Next: [02 · Concurrent React, Transitions & Suspense →](../02-concurrent-react-transitions-and-suspense/)

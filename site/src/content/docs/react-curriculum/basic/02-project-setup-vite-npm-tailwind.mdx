@@ -1,0 +1,457 @@
+---
+title: '2 · Project Setup: Vite, npm & Tailwind CSS'
+description: Set up a modern React 19 project from zero using Node.js LTS, npm, Vite, Tailwind CSS v4, and ESLint, and understand the difference between the dev server and a production build.
+sidebar:
+  label: '2 · Vite, npm & Tailwind'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 2 · Hands-on setup">
+By the end of this lesson you will have a real **React 19 + Vite + Tailwind CSS v4** project running locally in your browser with instant updates, clean formatting, and a clear picture of every file in the starter folder.
+</Aside>
+
+In C or Java, you install a compiler (`gcc` or `javac`), compile source files, and run an executable. Modern JavaScript projects use a remarkably similar toolchain: **Node.js** runs build tools on your machine, **npm** downloads libraries, **Vite** compiles JSX and serves your app during development, and **Tailwind CSS** generates only the CSS styles you actually use.
+
+## Node, npm, and package.json
+
+**Node.js** is a JavaScript runtime outside the browser — think of it like the Python interpreter or the JVM for your local toolchain. Even though your React code will run inside the *user's browser*, you need Node.js on *your laptop* to run Vite, install packages, and bundle files for deployment.
+
+**npm** (Node Package Manager) ships automatically with Node.js — think of it like `pip` (Python) or `Maven`/`Gradle` (Java).
+
+### Verify Your Installation
+
+Install the **LTS (Long-Term Support)** version of Node.js (Node 20+ or 22+/24+ recommended) from [nodejs.org](https://nodejs.org/), then run:
+
+```bash
+node -v
+# Example: v22.14.0 (or v24.x.x)
+
+npm -v
+# Example: 10.9.2
+```
+
+### The Three Files Every npm Project Has
+
+When you install packages in a JavaScript project, npm manages three critical artifacts:
+
+| Artifact | Purpose | Commit to Git? |
+|---|---|---|
+| `package.json` | Project manifest: name, scripts (`dev`, `build`), and declared dependencies + version ranges (`^19.1.0`) | **Yes** |
+| `package-lock.json` | Exact resolved dependency tree with checksums so every teammate gets identical versions | **Yes** |
+| `node_modules/` | Folder containing thousands of downloaded package files | **No** (always in `.gitignore`) |
+
+Here is what a typical `package.json` looks like after setup:
+
+```json
+{
+  "name": "my-portfolio",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@vitejs/plugin-react": "^4.4.0",
+    "tailwindcss": "^4.1.0",
+    "vite": "^6.3.0"
+  }
+}
+```
+
+Notice the two dependency sections:
+- **`dependencies`**: libraries that ship to the user's browser inside your app bundle (`react`, `react-dom`).
+- **`devDependencies`**: tools used only during development and building (`vite`, `eslint`, `@tailwindcss/vite`).
+
+And look at the caret `^19.1.0`: npm may install compatible minor/patch updates like `19.2.3`, while `package-lock.json` pins the exact installed version. When you clone someone else's repo, `npm install` (or **`npm ci`** in CI pipelines) reads those files to rebuild `node_modules/` identically.
+
+<Aside type="note" title="Never commit node_modules/">
+`node_modules/` routinely exceeds 100 MB and tens of thousands of tiny files. Always confirm your `.gitignore` contains `node_modules` and `dist`. Anyone who clones your repo simply runs `npm install` to restore it in seconds.
+</Aside>
+
+> 📖 **Primary source:** [npm docs: About package.json](https://docs.npmjs.com/cli/v11/configuring-npm/package-json) and [Node.js Download (LTS)](https://nodejs.org/en/download).
+
+## Scaffolding with Vite
+
+Browsers cannot directly execute JSX syntax (`<App />`), nor can they resolve bare imports like `import { useState } from 'react'`. **Vite** (French for "fast") is the standard build tool that bridges that gap. It uses native ES modules in development for near-instant startup and bundles optimized static assets for production.
+
+<Steps>
+1. **Create the project folder**
+
+   *(Tip: first move somewhere easy to find, like `cd Desktop` or `cd Documents` — on Windows with OneDrive, try `cd "$env:USERPROFILE\OneDrive\Desktop"` or just `mkdir C:\react-projects; cd C:\react-projects`. **Windows PowerShell note:** if `npm` errors with `running scripts is disabled on this system`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once — or switch your VS Code terminal to **Command Prompt** / **Git Bash**!)*
+
+   Run Vite's interactive scaffolder in your terminal:
+
+   ```bash
+   npm create vite@latest my-portfolio -- --template react
+   cd my-portfolio
+   ```
+
+   *(Why the double dash `--`? The first flags go to `npm`, and everything after `--` passes straight to Vite so it picks the plain JavaScript **`react`** template automatically! If Vite asks optional prompts like **"Install with npm and start now?"** or **"Use rolldown-vite?"**, press `Enter` / pick **No** for rolldown-vite and follow Steps 2–3 manually so you see every command clearly.)*
+
+   We use the `react` template (plain JavaScript + JSX) so you can focus purely on React first before adding TypeScript later.
+
+2. **Install dependencies**
+
+   ```bash
+   npm install
+   ```
+
+3. **Start the local dev server**
+
+   ```bash
+   npm run dev
+   ```
+
+   Open the local URL printed in the terminal (typically `http://localhost:5173`). You should see output like this:
+
+   ```text
+     VITE v6.x.x  ready in 240 ms
+
+     ➜  Local:   http://localhost:5173/
+     ➜  Network: use --host to expose
+     ➜  press h + enter to show help
+   ```
+
+   Edit `src/App.jsx` and save — watch the page update immediately without losing state.
+</Steps>
+
+### Inside the Starter Folder
+
+<FileTree>
+- my-portfolio/
+  - node_modules/         (ignored by Git — downloaded packages)
+  - public/               (static files copied verbatim, e.g. favicon.svg)
+  - src/
+    - assets/             (imported images/SVGs bundled & hashed by Vite)
+    - App.css
+    - App.jsx             (root React component)
+    - index.css           (global CSS + Tailwind import)
+    - main.jsx            (JavaScript entry point)
+  - .gitignore
+  - eslint.config.js      (linting rules)
+  - index.html            (single HTML shell served to the browser)
+  - package.json
+  - package-lock.json
+  - vite.config.js        (Vite plugins & build config)
+</FileTree>
+
+### How the App Boots: `index.html` → `main.jsx` → `App.jsx`
+
+Every React Single-Page Application (SPA) starts from a single HTML shell containing an empty `<div id="root"></div>` and a module script tag:
+
+```html
+<!-- index.html -->
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>My Portfolio</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+Then `src/main.jsx` hands that DOM container to React using **`createRoot`** (from `react-dom/client`):
+
+```jsx
+// src/main.jsx
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import './index.css';
+import App from './App.jsx';
+
+createRoot(document.getElementById('root')).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
+```
+
+*(Word by word: find the empty `<div id="root">` in `index.html` → hand it to React's `createRoot` → `.render(<App />)` draws your entire UI tree inside it!)*
+
+```mermaid
+flowchart LR
+  html["index.html (#root container)"] --> main["src/main.jsx (createRoot)"]
+  main --> strict["StrictMode (dev checks)"]
+  strict --> app["App.jsx (your UI tree)"]
+  app --> dom["Rendered DOM inside #root"]
+```
+
+`<StrictMode>` adds zero visual elements and has zero effect in production builds. In development, it intentionally runs extra checks to help catch bugs early *(explained clearly in [Lessons 5](../05-state-and-events/) and [7](../07-effects-refs-and-lifecycle/))*.
+
+> 📖 **Primary source:** [Vite docs: Getting Started](https://vite.dev/guide/) and [React docs: createRoot](https://react.dev/reference/react-dom/client/createRoot).
+
+## Installing and Configuring Tailwind CSS
+
+**Tailwind CSS v4** uses a first-party Vite plugin (`@tailwindcss/vite`) — there is no `tailwind.config.js` or PostCSS setup required anymore.
+
+<Steps>
+1. **Install Tailwind CSS v4 and its Vite plugin**
+
+   *(If `npm run dev` is still running in your terminal, press **`Ctrl+C`** first to stop it safely — or open a second terminal tab with `+` in VS Code.)*
+
+   ```bash
+   npm install tailwindcss @tailwindcss/vite
+   ```
+
+2. **Register the plugin in `vite.config.js`**
+
+   ```js
+   // vite.config.js
+   import { defineConfig } from 'vite';
+   import react from '@vitejs/plugin-react';
+   import tailwindcss from '@tailwindcss/vite';
+
+   export default defineConfig({
+     plugins: [react(), tailwindcss()],
+   });
+   ```
+
+3. **Replace the contents of `src/index.css`**
+
+   ```css
+   @import "tailwindcss";
+   ```
+
+   *(No need to edit `src/App.css` — simply delete the `import './App.css'` line when Step 4 replaces `src/App.jsx`.)*
+
+4. **Smoke-test with utility classes in `src/App.jsx`**
+
+   ```jsx
+   export default function App() {
+     return (
+       <main className="min-h-screen bg-slate-950 text-slate-100 grid place-items-center p-6">
+         <div className="max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-8 shadow-xl">
+           <h1 className="text-3xl font-bold tracking-tight text-sky-400">
+             Setup Complete
+           </h1>
+           <p className="mt-3 text-slate-300">
+             React 19, Vite, and Tailwind CSS v4 are running smoothly.
+           </p>
+         </div>
+       </main>
+     );
+   }
+   ```
+
+   *(3-line **Tailwind class decoder** — covered fully in [Lesson 8](../08-styling-tailwind-and-responsive-ui/):)*
+   - `min-h-screen bg-slate-950` → fill the full screen height with a very dark slate background.
+   - `grid place-items-center p-6` → center the card vertically & horizontally with outer padding.
+   - `tracking-tight text-sky-400` → slightly tighter letter spacing and bright sky-blue text.
+
+5. **Restart the dev server to verify**
+
+   ```bash
+   npm run dev
+   ```
+
+   Open `http://localhost:5173` and you should see your dark **"Setup Complete"** card!
+
+   *(**Day 2 tip:** Closed VS Code overnight? Reopen the `my-portfolio` folder, press `` Ctrl+` ``, and run `npm run dev` again — everything starts back up in under a second.)*
+</Steps>
+
+### When Setup Goes Wrong (Quick Troubleshooting Table)
+
+| Error / Symptom | Likely Cause | Exact Fix |
+|---|---|---|
+| `node` or `npm is not recognized` | Node.js LTS isn't installed or terminal was opened before installing | Install LTS from [nodejs.org](https://nodejs.org/), close and reopen VS Code/terminal |
+| Windows PowerShell: `running scripts is disabled on this system` | Default Windows script execution policy blocks `npm.ps1` | Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once in PowerShell (or switch VS Code terminal to **Command Prompt** / **Git Bash**) |
+| `ENOENT: could not read package.json` | Terminal is in the parent folder instead of `my-portfolio/` | Run `cd my-portfolio`, verify `ls` shows `package.json`, then re-run `npm run dev` |
+| `Port 5173 is already in use` | Another Vite dev server is still running in another terminal tab | Press `Ctrl+C` in the other tab, or open the alternate URL Vite prints (like `http://localhost:5174`) |
+
+### Bonus Tooling: ESLint and Prettier
+
+Professional React repos keep bugs out and formatting uniform with two lightweight tools:
+- **ESLint** catches logic mistakes (unused variables, missing `useEffect` dependencies, violating Rules of Hooks). Vite's React template already includes `eslint.config.js` — run `npm run lint` to check your code.
+- **Prettier** auto-formats indentation, quotes, and semicolons on save so you never argue about whitespace in code reviews:
+
+```bash
+# -D saves Prettier under devDependencies (build/dev tools, never shipped to browsers)
+npm install -D prettier
+```
+
+Create a minimal `.prettierrc` at the project root *(the **VS Code Prettier extension** runs the formatter in your editor, while `.prettierrc` shares the exact same spacing/quote rules with teammates on GitHub! On Windows, create `.prettierrc` right inside **VS Code Explorer → New File** so File Explorer doesn't complain about a leading dot)*:
+
+```json
+{
+  "semi": true,
+  "singleQuote": true,
+  "tabWidth": 2,
+  "trailingComma": "all"
+}
+```
+
+<Aside type="tip" title="Tailwind CSS v4 vs v3 tutorials online">
+Older YouTube videos show `npx tailwindcss init -p`, `tailwind.config.js`, and `@tailwind base; @tailwind components; @tailwind utilities;`. Those are **Tailwind v3** steps. In **Tailwind v4**, `@tailwindcss/vite` + `@import "tailwindcss";` replaces all three files!
+</Aside>
+
+> 📖 **Primary source:** [Tailwind CSS v4: Install with Vite](https://tailwindcss.com/docs/installation/using-vite) and [ESLint Getting Started](https://eslint.org/docs/latest/use/getting-started).
+
+<Quiz
+  question="You just cloned a classmate's React + Vite repository from GitHub, and npm run dev fails saying 'vite' is not recognized. What is the most likely reason?"
+  options={[
+    "Vite only works on macOS and Linux",
+    "node_modules/ is gitignored, so you need to run npm install first",
+    "You must delete package-lock.json before running dev",
+    "You need to edit index.html to point to React on a CDN"
+  ]}
+  answer={1}
+>
+  Because `node_modules/` is excluded via `.gitignore`, cloning a repository does not include installed packages like `vite`. Running `npm install` (or `npm ci`) downloads the exact versions recorded in `package.json` and `package-lock.json`.
+</Quiz>
+
+### Setup Jargon Decoder (Plain English)
+
+| Term | Plain-English Meaning |
+|---|---|
+| `^19.1.0` (semver caret) | "Allow compatible minor/patch updates (`19.x.x`), never jump to breaking `20.0.0`" |
+| `npm ci` & checksums | Clean, exact install from `package-lock.json` that verifies every file hash matches |
+| `"type": "module"` | Tells Node.js this project uses modern `import` / `export` syntax |
+| **SPA** (Single-Page App) | One `index.html` file whose screens change dynamically via JavaScript without full reloads |
+| **HMR** (Hot Module Replacement) | Swaps edited files inside the running browser instantly without losing component state |
+| **Minified / tree-shaken / hashed** | Whitespace stripped / unused code removed / unique hash in filename so browsers always load fresh updates |
+
+## Dev Server vs Production Build
+
+New developers are often surprised that **`npm run dev`** and **`npm run build`** produce completely different setups. Understanding this now prevents painful surprises when you deploy your portfolio in [Lesson 10](../10-deploy-to-github-pages/).
+
+| Aspect | Dev Server (`npm run dev`) | Production Build (`npm run build`) |
+|---|---|---|
+| Goal | Fastest possible coding feedback loop | Smallest, fastest static files for real users |
+| How files are served | Unbundled native ES modules, transformed on the fly | Bundled, minified, tree-shaken into `dist/` |
+| Updating on save | **HMR (Hot Module Replacement)** swaps edited modules in milliseconds while keeping component state | Rebuilt completely each time you run `build` |
+| React `<StrictMode>` | Active (double-checks render purity & effects) | Stripped out automatically |
+| Output location | Served from memory on `localhost:5173` | Written to `dist/` (`index.html`, hashed `.js`/`.css`) |
+| Public hosting | **Never** run dev server in production | Upload `dist/` to GitHub Pages, Netlify, Vercel, or Go |
+
+### Test a Production Build Locally
+
+Always verify your production bundle before deploying:
+
+```bash
+npm run build
+# Creates dist/index.html, dist/assets/index-abc123.js, dist/assets/index-xyz789.css
+
+npm run preview
+# Serves the REAL dist/ folder locally at http://localhost:4173
+```
+
+Notice the content hashes in filenames like `index-abc123.js`. Whenever your code changes, the hash changes, so browsers automatically fetch the newest code instead of serving a stale cached file!
+
+```mermaid
+flowchart TD
+  src["src/*.jsx + index.css + public/"] -->|npm run build| vite["Vite + Rollup Bundler"]
+  vite --> dist["dist/ (static HTML, minified JS, purged CSS)"]
+  dist -->|npm run preview| local["Local check (:4173)"]
+  dist -->|GitHub Actions| gh["GitHub Pages CDN"]
+```
+
+<Think
+  id="basic-02-dev-vs-prod"
+  prompt="Why does Tailwind CSS produce a huge utility toolkit during development, yet the final CSS file inside dist/assets/ is often only 10–30 KB?"
+>
+  During `npm run build`, Tailwind v4 scans your source files (`.jsx`, `.html`, `.js`) for every utility class name you actually used, and only emits CSS rules for those classes. Any unused utility like `rotate-45` or `bg-fuchsia-900` is excluded from the final minified bundle in `dist/assets/`.
+</Think>
+
+<Quiz
+  question="Which command lets you inspect the exact minified production bundle inside dist/ on your own computer before deploying?"
+  options={[
+    "npm run dev",
+    "npm run preview",
+    "npm install --production",
+    "node src/main.jsx"
+  ]}
+  answer={1}
+>
+  First run `npm run build` to generate `dist/`, then run `npm run preview` to serve those exact built static files over HTTP locally.
+</Quiz>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Personalize Your Starter Screen
+
+In your newly created Vite + React + Tailwind v4 project, update `index.html` and `src/App.jsx` so that:
+1. The browser tab title reads `Your Name — React Practice`.
+2. The page displays your name, your current learning goal, and today's date inside a dark slate card (`bg-slate-900`).
+
+<details>
+<summary>Hint</summary>
+
+Edit `<title>...</title>` inside `index.html`, then edit the JSX inside `src/App.jsx` and use `{new Date().toLocaleDateString()}` *(built-in JS helper returning today's date in your local format)* for today's date. Save and watch HMR update instantly!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```html
+<!-- index.html -->
+<title>Maya Patel — React Practice</title>
+```
+
+```jsx
+// src/App.jsx
+export default function App() {
+  const today = new Date().toLocaleDateString();
+
+  return (
+    <main className="grid min-h-screen place-items-center bg-slate-950 p-6 text-slate-100">
+      <div className="max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-8 shadow-xl">
+        <h1 className="text-3xl font-bold text-sky-400">Maya Patel</h1>
+        <p className="mt-2 text-slate-300">
+          Goal: Build and deploy my first React portfolio!
+        </p>
+        <p className="mt-4 text-xs text-slate-400">Started on {today}</p>
+      </div>
+    </main>
+  );
+}
+```
+</details>
+
+### Stretch: Build, Preview & Measure Your Bundle
+
+Run a real production build, inspect the generated filenames inside `dist/assets/`, and preview the built site locally. Notice how tiny the Tailwind CSS file is compared to the entire Tailwind library!
+
+<details>
+<summary>Hint</summary>
+
+Use `npm run build`, list `dist/assets/`, and then run `npm run preview`. Press `Ctrl+C` when finished inspecting.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+npm run build
+ls dist/assets
+npm run preview
+```
+
+You will see one hashed JS bundle (e.g. `index-Ck3x9A.js`) and one small hashed CSS file (e.g. `index-Bq1m2Z.css`, usually under 15 KB). Open `http://localhost:4173` to confirm your production bundle looks identical to `npm run dev`!
+</details>
+
+## Key Takeaways
+
+- **Node.js** runs your local build tools; **npm** manages packages via `package.json` and `package-lock.json` while `node_modules/` stays gitignored.
+- **Vite** scaffolds React quickly (`npm create vite@latest`), compiles JSX, and connects `index.html` → `src/main.jsx` (`createRoot`) → `src/App.jsx`.
+- **Tailwind CSS v4** plugs straight into Vite via `@tailwindcss/vite` and `@import "tailwindcss";`.
+- Use `npm run dev` for **HMR** during coding, and `npm run build` + `npm run preview` to create and verify the optimized static `dist/` folder before shipping.
+
+**Next:** [Lesson 3 · JSX and Components](../03-jsx-and-components/) — break a page into clean, reusable React component functions.

@@ -9,7 +9,13 @@ sidebar:
 import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="The mission">
-Build the browser frontend for **maths** — the two-player speed-maths duel — **from zero**, one small brick at a time. By the end of these 6 lessons you'll understand how React turns data into DOM, how state drives re-renders, how Vite bundles your app, and how your browser talks to a **Go** server over HTTP and WebSockets.
+Build the browser frontend for **maths** — the two-player speed-maths duel — **from zero**, one small brick at a time. By the end of these **6 duel lessons** (8 pages in **Part 6**, including this Start page and the Knowledge Map), you'll understand how React turns data into DOM, how state drives re-renders, how Vite bundles your app, and how your browser talks to a **Go** server over HTTP and WebSockets.
+</Aside>
+
+<Aside type="note" title="Part 6 of the unified React section (and quick skip tip)">
+This track is **Part 6** (8 pages: Start here, Knowledge Map, and Lessons `0001–0006`), paired with **Part 5** ([All about components](./all-about-components/), 11 pages: Overview + 10 deep dives).
+
+**Completed Part 1 (`react-curriculum/basic/`)?** Skip `0001–0004` and jump straight to [Lesson 5 · Building the duel UI components](./0005-building-components/) and [Lesson 6 · Connecting React to Go](./0006-talking-to-the-go-server/)! *(For UI primitives, **Part 5 · All about components** Level 1–2 works right after Part 1 in plain `.jsx`, while Level 3–4 builds on Part 2 Intermediate patterns.)* Otherwise, explore the full path at the [Unified React Overview](../react-curriculum/), look up concepts in the [Glossary & Cheat Sheet](../react-curriculum/glossary/), or start from the [Pure Basic → Research tracks](../react-curriculum/basic/00-zero-to-ready-tools-and-debugging/).
 </Aside>
 
 ## What you're building
@@ -32,7 +38,7 @@ Build the browser frontend for **maths** — the two-player speed-maths duel —
 
 ## How the lessons work
 
-- **Short and focused.** Seven lessons, 20–45 minutes each. Every lesson builds on the one before it and ends with something concrete you traced, built, or ran yourself.
+- **Short and focused.** **6 core duel lessons** (20–45 minutes each) forming **Part 6** (8 pages with this intro and the Knowledge Map), followed by **Part 5: All about components** (11 pages: overview + 10 deep dives). Every lesson builds on the one before it and ends with something concrete you traced, built, or ran yourself.
 - **No magic skipped.** You learn *why* JSX exists, *why* local variables fail to update the screen, *why* effects need cleanup, and *why* Vite runs a dev server — before assembling the full duel UI.
 - **Recall before new material.** Lessons 2–6 open with quick memory checks from the previous lesson. Trying to answer before revealing is what builds real understanding.
 - **Every claim links to a primary source** on [react.dev](https://react.dev), [vite.dev](https://vite.dev), or [MDN](https://developer.mozilla.org).
@@ -47,7 +53,7 @@ Build the browser frontend for **maths** — the two-player speed-maths duel —
 | **4 · Starting with Vite** | why browsers need a build tool, `create-vite`, `createRoot`, HMR vs production `dist/` | a live React app running locally on `:5173` |
 | **5 · Duel UI components** | thinking in components, lifting state up, callback props, `children`, derived state | a playable local Maths Duel UI in React |
 | **6 · Talking to Go** | `loading`/`error`/`duel` states, `fetch`, Vite `server.proxy`, `WebSocket` + cleanup | a React client wired to Go over HTTP and WebSocket |
-| **7 · All about components** | 10 deep-dive guides from Level 1 (Basic) → Level 4 (Staff/Google/Meta/Radix): Button, Inputs, Skeletons, Modal, Autocomplete, Menus, Tabs, Toast, Card, Virtual Table | a production-ready React UI component library |
+| **Part 5 · All about components** | 11 pages (overview + 10 deep dives) — **Levels 1–2** run parallel to Part 6 in plain `.jsx`; **Levels 3–4** build on Part 2 Intermediate patterns (Button, Inputs, Skeletons, Modal, Autocomplete, Menus, Tabs, Toast, Card, Virtual Table) | a production-ready React UI component library |
 
 ## Lessons
 
@@ -59,7 +65,10 @@ Every concept, what it rests on, and when it's taught: **[the knowledge map](./m
 4. [Starting a React project with Vite](./0004-starting-the-react-project/)
 5. [Building the duel UI components](./0005-building-components/)
 6. [Connecting React to Go (HTTP & WebSocket)](./0006-talking-to-the-go-server/)
-7. **[All about components (10-part deep dive)](./all-about-components/)** — progressive Basic → Intermediate → Production → Staff-level guides:
+
+### Paired Component Library: Part 5 (`all-about-components/`)
+
+- **[All about components (10-part deep dive)](./all-about-components/)** — progressive Basic → Intermediate → Production → Staff-level guides (Levels 1–2 run parallel to Part 6 in plain `.jsx`; Levels 3–4 build on Part 2 Intermediate):
    - [Button](./all-about-components/01-button/)
    - [Input & Form Controls](./all-about-components/02-input-and-forms/)
    - [Placeholder, Skeleton & Empty State](./all-about-components/03-placeholder-skeleton-and-empty-state/)
@@ -73,4 +82,4 @@ Every concept, what it rests on, and when it's taught: **[the knowledge map](./m
 
 ---
 
-Ready for the backend half too? Pair this track with **[Go (Golang): from scratch](../../golang/)** and then build the full two-player game in **[Maths: build a duel game](../../maths/)**.
+Ready for the backend half too? Pair this track with **[Go (Golang): from scratch](../golang/)** and then build the full two-player game in **[Maths: build a duel game](../maths/)**.

@@ -1,0 +1,558 @@
+---
+title: "Enterprise State Architecture"
+description: "Staff-level decision matrix and implementation architectures for enterprise React state: Zustand, Redux Toolkit + RTK Query, Jotai atomic DAGs, XState v5 statecharts, and Meta's Relay GraphQL Compiler with fragment colocation and data masking."
+sidebar:
+  label: "05 · Enterprise State"
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+Review [complex state with useReducer & Context](../../intermediate/03-complex-state-reducer-and-context/), [server state and data fetching](../../intermediate/05-server-state-and-data-fetching/), and [`useSyncExternalStore` tearing guarantees](../02-concurrent-react-transitions-and-suspense/).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Choosing state architecture is like **picking the right toolbox for the job**, not forcing every screw into a hammer. A **single drawer** (`Zustand`) holds quick shared UI settings everyone reaches for; a **factory ledger with audit stamps** (`Redux Toolkit`) tracks strict cross-department workflows; a **spreadsheet DAG** (`Jotai`) recalculates only the cells connected to the number you edited; a **traffic-light statechart** (`XState v5`) makes impossible combinations (like "both paid and failed") physically impossible; and a **normalized warehouse** (`Relay`) stores every product once so changing a price updates every shelf automatically. Check **Server State**, **Reducer**, and **Immutability** in the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+Staff engineers do **not** pick one state library for the whole company out of personal taste. They first **classify state by ownership, update frequency, lifecycle, and consistency requirements**:
+
+1. **URL / Navigation state**: Filters, sort, active tab, pagination cursor → belongs in URL search params (shareable, back/forward safe).
+2. **Server / Remote cache state**: Normalized entities, pagination feeds, optimistic mutations → belongs in TanStack Query, RTK Query, or Relay.
+3. **Ephemeral UI / Local state**: Hover, open popover, input draft → belongs in local `useState` / `useReducer`.
+4. **High-frequency / Non-React telemetry state**: Mouse drag coordinates, 60fps audio meters, live orderbook ticks → belongs in refs, vanilla stores, or ring buffers outside React render loops.
+5. **Complex cross-cutting workflows**: Multi-step payments, WebRTC call negotiation, media playback machines → belongs in explicit statecharts (XState v5).
+
+---
+
+## Enterprise State Decision Matrix
+
+| Library | Mental Model | Re-render Precision | Server Cache Story | Learning Curve | Best Production Fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Zustand** | Single vanilla external store + selectors | Selector equality (`useShallow`) | Pair with TanStack Query | Low | Most SaaS apps needing lightweight shared client state + non-React access |
+| **Redux Toolkit + RTK Query** | Event-sourced flux + normalized slices | Memoized Reselect selectors | Built-in (`createApi`, cache tags) | Medium | Large orgs needing strict audit trails, DevTools time-travel, complex cross-slice reactions |
+| **Jotai** | Bottom-up atomic DAG | Per-atom subscription | Async derived atoms / `jotai-tanstack-query` | Low–Medium | Canvas/IDE tools, spreadsheet grids, dynamic computed dependency graphs |
+| **XState v5** | Finite Statecharts & Actor Model | Snapshot selectors (`useSelector`) | Invoke/spawn actors | Medium–High | Checkout flows, auth/MFA, video players, upload pipelines where *impossible states* cost real money |
+| **Meta Relay** | Compiled GraphQL + normalized global graph | Per-fragment subscription + **data masking** | Best-in-class (`@defer`, `@stream`, `@connection`) | High (GraphQL schema + compiler) | 100+ engineer orgs with massive nested graphs (Facebook, Instagram, GitHub-scale) |
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Zustand - Complete Tutorial](https://www.youtube.com/watch?v=_ngCLZ5Iz-0) (Cosden Solutions) — Clean selector-based external store patterns without provider boilerplate.
+- **Video:** [Redux - Complete Tutorial (with Redux Toolkit)](https://www.youtube.com/watch?v=5yEG6GhoJBs) (Cosden Solutions) — Slices, typed hooks, async thunks, and predictable Flux architecture.
+- **Video:** [React State Machine Pattern | Using XState in React](https://www.youtube.com/watch?v=IBpHyuyQoWo) (Niklas Ziermann) — Modeling explicit finite states to make impossible UI states unrepresentable.
+- **Article:** [Application State Management with React](https://kentcdodds.com/blog/application-state-management-with-react) (Kent C. Dodds) — Separates local UI state, shared client state, and server cache cleanly.
+- **Article:** [Introduction - Zustand Docs](https://zustand.docs.pmnd.rs/learn/getting-started/introduction) — Official docs for minimal selector-subscribed client stores.
+- **Article:** [Getting Started | Redux](https://redux.js.org/toolkit/introduction/getting-started) — Official Redux Toolkit architecture and best practices.
+- **Article:** [XState | Stately](https://stately.ai/docs/xstate/v5) — Official XState v5 docs for actor/state-machine workflows.
+</Aside>
+
+---
+
+## 1. Zustand: Vanilla Stores, Slices & `useShallow`
+
+Zustand shines because its core is a **framework-agnostic vanilla store** wired to React via `useSyncExternalStore`. That means WebSocket listeners, analytics middleware, and keyboard shortcuts can read/mutate state **outside** React components without prop-drilling or Context re-render storms.
+
+<Aside type="note" title="Why the Extra () in create<WorkspaceState>()(...) & How Immer Works">
+- **Curried `create<T>()(middleware(...))`:** TypeScript cannot simultaneously infer middleware-mutated types (like `devtools` / `immer` adding extra `set` arguments) while accepting an explicit generic `<T>`. Calling `create<T>()` first pins your state type and returns a typed builder function that infers every middleware cleanly!
+- **Zustand `set(updater, replace, actionName)`:** Passing `false` merges the update (vs `true` replacing the whole store), and the 3rd string (`'tabs/openTab'`) names the action in Redux DevTools.
+- **How `immer` drafts work:** `immer` wraps `state` in a JavaScript `Proxy` (`draft`). When you write `state.openTabs.push(id)`, Immer records the mutation and produces a **brand-new immutable object** with structural sharing for untouched branches.
+</Aside>
+
+```ts
+// src/stores/workspaceStore.ts
+import { create } from 'zustand';
+import { devtools } from 'zustand/middleware';
+import { immer } from 'zustand/middleware/immer';
+import { useShallow } from 'zustand/react/shallow';
+
+interface TabSlice {
+  openTabs: string[];
+  activeTabId: string | null;
+  openTab: (id: string) => void;
+  closeTab: (id: string) => void;
+}
+
+interface FilterSlice {
+  search: string;
+  setSearch: (q: string) => void;
+}
+
+export type WorkspaceState = TabSlice & FilterSlice;
+
+export const useWorkspaceStore = create<WorkspaceState>()(
+  devtools(
+    immer((set) => ({
+        openTabs: [],
+        activeTabId: null,
+        openTab: (id) =>
+          set((state) => {
+            if (!state.openTabs.includes(id)) state.openTabs.push(id);
+            state.activeTabId = id;
+          }, false, 'tabs/openTab'),
+        closeTab: (id) =>
+          set((state) => {
+            state.openTabs = state.openTabs.filter((t) => t !== id);
+            if (state.activeTabId === id) {
+              state.activeTabId = state.openTabs.at(-1) ?? null;
+            }
+          }, false, 'tabs/closeTab'),
+        search: '',
+        setSearch: (q) => set({ search: q }, false, 'filters/setSearch'),
+      })),
+    { name: 'WorkspaceStore' }
+  )
+);
+
+// Always use shallow comparison when returning derived objects/tuples!
+export const useActiveTabMeta = () =>
+  useWorkspaceStore(
+    useShallow((s) => ({ activeTabId: s.activeTabId, count: s.openTabs.length }))
+  );
+```
+
+### Failure Modes in Zustand
+- **Returning a fresh object without `useShallow`**: `useWorkspaceStore((s) => ({ a: s.a, b: s.b }))` triggers an **infinite loop** in React 18/19 (`useSyncExternalStore` compares snapshots via `Object.is`!).
+- **Accidental global state bleed in SSR**: Calling module-singleton `create()` in Next.js/SSR leaks User A's state into User B's request! In SSR apps, create one store instance **per request** inside a React Context using `createStore` (`zustand/vanilla`).
+
+---
+
+## 2. Redux Toolkit + RTK Query: Normalized Enterprise Rigor
+
+When 40 engineers share a single domain model (e.g., banking workbench, project management board), RTK provides **traceable action logs, normalized O(1) entity lookup (`createEntityAdapter`), and reactive side-effects (`createListenerMiddleware`)**.
+
+```ts
+import { createSlice, createListenerMiddleware } from '@reduxjs/toolkit';
+import { createApi, fetchBaseQuery } from '@reduxjs/toolkit/query/react';
+
+export interface Issue {
+  id: string;
+  title: string;
+  status: 'open' | 'closed';
+  updatedAt: number;
+}
+
+// Keep client UI selection state in slices, and server entities in RTK Query (never duplicate rows!)
+export const issuesSlice = createSlice({
+  name: 'issuesUi',
+  initialState: { selectedId: null as string | null, filter: 'all' as 'all' | 'open' | 'closed' },
+  reducers: {
+    issueSelected: (state, action: { payload: string | null }) => { state.selectedId = action.payload; },
+  },
+});
+// Normalized { ids: string[], entities: Record<string, Issue> } adapter stays great for client-owned tables.
+// (Flux/dispatch refresher: components dispatch action objects; reducers compute the next immutable state.)
+
+// RTK Query with fine-grained tag invalidation
+export const issuesApi = createApi({
+  reducerPath: 'issuesApi',
+  baseQuery: fetchBaseQuery({ baseUrl: '/api' }),
+  tagTypes: ['Issue'],
+  endpoints: (builder) => ({
+    listIssues: builder.query<Issue[], void>({
+      query: () => '/issues',
+      providesTags: (result) =>
+        // { id: 'LIST' } tags the whole list query; individual { id } tags let single mutations refetch it cleanly
+        result
+          ? [...result.map(({ id }) => ({ type: 'Issue' as const, id })), { type: 'Issue', id: 'LIST' }]
+          : [{ type: 'Issue', id: 'LIST' }],
+    }),
+    closeIssue: builder.mutation<Issue, string>({
+      query: (id) => ({ url: `/issues/${id}/close`, method: 'POST' }),
+      // Invalidates ONLY that issue (so list refetches if it provided { type: 'Issue', id })
+      invalidatesTags: (_res, _err, id) => [{ type: 'Issue', id }],
+    }),
+  }),
+});
+
+// Listener middleware replaces Redux-Saga for most async orchestration
+export const listenerMiddleware = createListenerMiddleware();
+listenerMiddleware.startListening({
+  actionCreator: issuesSlice.actions.issueSelected,
+  effect: async (action, listenerApi) => {
+    listenerApi.cancelActiveListeners();
+    await listenerApi.delay(300); // built-in debounce!
+    console.info('Synced selection telemetry:', action.payload);
+  },
+});
+
+// Minimal store wiring + memoized Reselect selector (createSelector)
+import { configureStore, createSelector } from '@reduxjs/toolkit';
+import { Provider, useSelector, type TypedUseSelectorHook } from 'react-redux';
+
+export const store = configureStore({
+  reducer: { issuesUi: issuesSlice.reducer, [issuesApi.reducerPath]: issuesApi.reducer },
+  middleware: (getDefault) => getDefault().prepend(listenerMiddleware.middleware).concat(issuesApi.middleware),
+});
+export type RootState = ReturnType<typeof store.getState>;
+export const useAppSelector: TypedUseSelectorHook<RootState> = useSelector;
+export const selectSelectedId = createSelector(
+  [(s: RootState) => s.issuesUi],
+  (ui) => ui.selectedId
+);
+// Use in any client toolbar: const selectedId = useAppSelector(selectSelectedId);
+// Dispatch UI selection: store.dispatch(issuesSlice.actions.issueSelected('ISS-42'));
+// Wrap app root in <Provider store={store}><App /></Provider>
+
+// Consuming RTK Query directly so closeIssue's tag invalidation updates THIS row automatically!
+function IssueRow({ id }: { id: string }) {
+  const { issue } = issuesApi.useListIssuesQuery(undefined, {
+    selectFromResult: ({ data }) => ({ issue: data?.find((i) => i.id === id) }),
+  });
+  const [closeIssue] = issuesApi.useCloseIssueMutation();
+  if (!issue) return null;
+  return <button onClick={() => closeIssue(id)}>{issue.title} ({issue.status})</button>;
+}
+```
+
+---
+
+## 3. Jotai: Bottom-Up Atomic Dependency Graph
+
+While Redux/Zustand are **top-down** (one big tree sliced down via selectors), Jotai is **bottom-up** (small independent atoms composed into a directed acyclic graph, like Excel formulas).
+
+To ensure updating cell `A1` truly notifies **only** `A1`'s downstream DAG (not unrelated cells!), give each cell its **own independent atom** via `atomFamily` (rather than stuffing all cells into one shared `Record<string, number>` atom):
+
+```tsx
+import { atom, useAtomValue, useSetAtom } from 'jotai';
+import { atomFamily } from 'jotai/utils';
+
+// Atom definitions are immutable configs (like blueprints), so module-level declarations stay isolated per-request
+// when each SSR request wraps its tree in a Jotai <Provider>!
+const taxRateAtom = atom(0.08);
+const cellIdsAtom = atom<string[]>(['A1', 'A2', 'B1']);
+
+// atomFamily caches one independent atom per key (here cell ID) — updating 'A1' NEVER notifies 'A2' or 'B1'.
+// (In dynamic grids where IDs are removed, call cellPriceFamily.remove(id) to avoid unbounded cache growth.)
+const cellPriceFamily = atomFamily((_id: string) => atom(0));
+
+// Derived atoms subscribe dynamically via `get()` and recompute ONLY when dependencies change
+const subtotalAtom = atom((get) =>
+  get(cellIdsAtom).reduce((sum, id) => sum + get(cellPriceFamily(id)), 0)
+);
+
+const grandTotalAtom = atom((get) => get(subtotalAtom) * (1 + get(taxRateAtom)));
+
+// Async derived atom suspends automatically with <Suspense>!
+const fxRateAtom = atom(async () => {
+  const res = await fetch('/api/fx/usd-eur');
+  const data = await res.json();
+  return data.rate as number;
+});
+
+const eurTotalAtom = atom(async (get) => {
+  const [total, rate] = await Promise.all([get(grandTotalAtom), get(fxRateAtom)]);
+  return total * rate;
+});
+
+// Consuming Jotai atoms: pair useAtomValue + useSetAtom (or move useSetAtom alone into a
+// reset button component so it never re-renders when the cell's numeric value changes!)
+export function PriceCellInput({ id }: { id: string }) {
+  const price = useAtomValue(cellPriceFamily(id));
+  const setPrice = useSetAtom(cellPriceFamily(id));
+  return <input type="number" value={price} onChange={(e) => setPrice(Number(e.target.value))} />;
+}
+```
+
+**Why Staff teams pick Jotai for editors/IDEs**: Updating cell `A1` never runs a giant global selector loop across 10,000 unrelated toolbar widgets—only the exact downstream DAG nodes of `A1` recalculate.
+
+---
+
+## 4. XState v5: Eliminating Impossible States
+
+Boolean flags scale exponentially: 5 booleans (`isLoading`, `isRetrying`, `isError`, `isCancelled`, `isSucceeded`) create **2⁵ = 32 combinations**, of which maybe 6 are valid. Race conditions live in the other 26.
+
+**XState v5** models workflows as formal **Harel Statecharts** (hierarchical states, guards, entry/exit actions, invoked async actors).
+
+```mermaid
+stateDiagram-v2
+  [*] --> idle
+  idle --> charging: SUBMIT
+  charging --> succeeded: onDone
+  charging --> retrying: onError [retries < 3]
+  charging --> failed: onError [retries >= 3]
+  retrying --> charging: after(1500ms)
+  failed --> charging: RETRY
+  succeeded --> [*]
+```
+
+```ts
+import { setup, assign, fromPromise } from 'xstate';
+
+interface CheckoutCtx {
+  orderId: string;
+  retries: number;
+  error: string | null;
+}
+
+export const paymentMachine = setup({
+  // XState v5 setup({ types }) gives full inference across guards, actions, and actors (zero manual casts in handlers!)
+  types: {
+    context: {} as CheckoutCtx,
+    events: {} as { type: 'SUBMIT' } | { type: 'RETRY' },
+  },
+  actors: {
+    chargeCard: fromPromise(async ({ input }: { input: { orderId: string } }) => {
+      const res = await fetch(`/api/orders/${input.orderId}/charge`, { method: 'POST' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as { receiptId: string };
+    }),
+  },
+  guards: {
+    canRetry: ({ context }) => context.retries < 3,
+  },
+}).createMachine({
+  id: 'payment',
+  initial: 'idle',
+  context: ({ input }) => ({ orderId: (input as { orderId: string }).orderId, retries: 0, error: null }),
+  states: {
+    idle: {
+      on: { SUBMIT: 'charging' },
+    },
+    charging: {
+      invoke: {
+        src: 'chargeCard',
+        input: ({ context }) => ({ orderId: context.orderId }),
+        onDone: 'succeeded',
+        onError: [
+          {
+            target: 'retrying',
+            guard: 'canRetry',
+            actions: assign({ retries: ({ context }) => context.retries + 1 }),
+          },
+          {
+            target: 'failed',
+            actions: assign({ error: ({ event }) => String(event.error) }),
+          },
+        ],
+      },
+    },
+    retrying: {
+      after: { 1500: 'charging' }, // Automatically canceled by XState if Actor stops on unmount!
+    },
+    failed: {
+      on: { RETRY: { target: 'charging', actions: assign({ retries: 0, error: null }) } },
+    },
+    succeeded: { type: 'final' },
+  },
+});
+// Consuming XState v5 in React via @xstate/react
+import { useActorRef, useSelector } from '@xstate/react';
+
+function PayButton({ orderId }: { orderId: string }) {
+  const actorRef = useActorRef(paymentMachine, { input: { orderId } });
+  const isCharging = useSelector(actorRef, (snap) => snap.matches('charging'));
+  return (
+    <button disabled={isCharging} onClick={() => actorRef.send({ type: 'SUBMIT' })}>
+      {isCharging ? 'Charging…' : 'Pay Now'}
+    </button>
+  );
+}
+```
+
+*(Contrast vs `useReducer`:)* A discriminated-union reducer enforces valid states cleanly for small local flows; XState's **state machine** is the declarative graph definition, while an **Actor** is the running instance created by `useActorRef` that adds invoked async actors, delayed transitions (`after: { 1500 }`), cancellation, and visualizable hierarchical states.
+
+Double-clicking **Submit** while in `charging` is structurally **ignored** because `charging` has no transition on `SUBMIT`—eliminating double-charge bugs by construction instead of ad-hoc `if (isLoading) return`.
+
+---
+
+## 5. Meta's Relay: GraphQL Architecture at 1,000-Engineer Scale
+
+**Relay** is Meta's production data framework powering Facebook, Instagram, Threads, and Messenger. It solves the exact organizational bottleneck that kills naive REST/GraphQL apps at scale: **how do 500 engineers edit one giant page without breaking each other's data queries or over-fetching?**
+
+### The Four Pillars of Relay
+
+*(GraphQL fragment primer:)* A **fragment** (`fragment PostHeader_post on Post { id title }`) is a reusable field selection declared right beside the component that renders those fields — like a typed interface coupled directly to your query.
+
+1. **Fragment Colocation**: Every component declares *only* the exact fields it renders inside a GraphQL fragment. A build-time Rust **Relay Compiler** compiles `graphql` template tags into `__generated__/*.graphql.ts` artifacts and stitches all nested fragments into **one single network request** per screen.
+2. **Data Masking (Strict Encapsulation)**: Component A **cannot read** fields requested by Child B—even though both arrived in the same JSON response! TypeScript types are generated *per fragment*, preventing hidden coupling across teams.
+3. **Normalized Global Graph Store**: Every node with an `id` is stored once in `RecordSource`. Updating `User:42`'s `avatarUrl` anywhere (via mutation or subscription) automatically updates every visible component referencing `User:42`—zero manual cache invalidation lists!
+   ```json
+   {
+     "Post:7": { "id": "7", "title": "Hi", "author": { "__ref": "User:42" } },
+     "User:42": { "id": "42", "name": "Ada", "avatarUrl": "/ada.png" }
+   }
+   ```
+4. **Incremental Delivery (`@defer`, `@stream`, `@connection`)**:
+   - `@defer`: Streams slow below-the-fold fragments later on the same HTTP connection.
+   - `@stream`: Streams list items (e.g., feed stories) one-by-one as ready.
+   - `@connection`: Standardizes cursor pagination edges so optimistic mutations (`@appendNode`, `@deleteRecord`) insert/remove items reliably.
+
+```tsx
+import { graphql, useFragment, useLazyLoadQuery } from 'react-relay';
+import type { PostHeader_post$key } from './__generated__/PostHeader_post.graphql';
+import type { PostPageQuery } from './__generated__/PostPageQuery.graphql';
+
+// Parent spreads the child fragment without ever reading its private fields!
+export function PostPage({ id }: { id: string }) {
+  const data = useLazyLoadQuery<PostPageQuery>(
+    graphql`query PostPageQuery($id: ID!) { post(id: $id) { ...PostHeader_post } }`,
+    { id }
+  );
+  return data.post ? <PostHeader postRef={data.post} /> : null;
+}
+
+// Component declares ONLY the fields IT uses — zero coupling with parent query!
+export function PostHeader({ postRef }: { postRef: PostHeader_post$key }) {
+  const post = useFragment(
+    graphql`
+      fragment PostHeader_post on Post {
+        id
+        title
+        author {
+          name
+          avatarUrl
+        }
+      }
+    `,
+    postRef
+  );
+
+  // Attempting to read `post.body` is a compile-time TS error AND undefined at runtime
+  // because useFragment copies ONLY declared selection fields into the returned masked object!
+  return (
+    <header>
+      <img src={post.author.avatarUrl} alt="" />
+      <h3>{post.title}</h3>
+      <span>{post.author.name}</span>
+    </header>
+  );
+}
+```
+
+### When NOT to Use Relay
+
+If you have a 4-person startup with a REST backend and straightforward CRUD screens, Relay's build-time compiler + GraphQL schema discipline + steep onboarding curve is **severe over-engineering**. Use TanStack Query + Zustand (or RSC + Server Functions) until cross-team query ownership and graph consistency actually hurt.
+
+---
+
+<Think id="mastery-05-think" prompt="You're architecting a collaborative browser-based video editor with three distinct concerns: (1) user/project metadata from the backend, (2) a timeline scrub playhead updating 60 times per second, and (3) a multi-step cloud export/encoding/retry workflow. Which state tool owns each concern, and why shouldn't all three live in Redux?">
+1. **Backend metadata** → TanStack Query or Relay (stale/revalidation, optimistic updates, deduplication).
+2. **60fps playhead/drag state** → Mutable `useRef` or vanilla external store + direct DOM/Canvas `requestAnimationFrame` writes (completely bypassing React reconciliation for zero jank; see [Lesson 07](../07-advanced-performance-and-memory-engineering/)).
+3. **Cloud export/encoding workflow** → XState v5 statechart (explicit states: `uploading → transcoding → polling → retrying → failed | ready`, cancellation actors, zero impossible states).
+
+Shoving all three into Redux would cause 60Hz global store dispatches/selector checks, re-implement HTTP cache staleness by hand, and scatter fragile boolean guards across reducers.
+</Think>
+
+<Quiz
+  question="What is the primary engineering benefit of Data Masking in Meta's Relay?"
+  options={[
+    "It encrypts GraphQL payloads in transit over TLS",
+    "It hides PII fields from Chrome DevTools Network tab",
+    "It prevents parent components from implicitly reading fields requested by child fragments, eliminating hidden cross-team coupling",
+    "It compresses JSON keys into single-letter tokens to save bandwidth"
+  ]}
+  answer={2}
+>
+Relay's **Data Masking** ensures a component can *only* read fields declared in its own fragment. That means if a child component stops needing a field and deletes it, it can **never** silently break an ancestor or sibling component that was accidentally relying on it.
+</Quiz>
+
+<Quiz
+  question="What critical bug occurs if you create a Zustand store with module-level create() in a multi-user SSR app (like Next.js) and populate it with user-specific data during server rendering?"
+  options={[
+    "React throws a syntax error during hydration",
+    "Cross-request state leakage: User A's data stays inside the shared Node.js singleton and can be rendered to User B",
+    "useShallow stops working on the server",
+    "immer middleware strips TypeScript types in production"
+  ]}
+  answer={1}
+>
+Node.js shares module-scope singletons across concurrent HTTP requests. Always create per-request vanilla stores (`createStore` from `zustand/vanilla`) inside a React Context provider when hydrating server data in SSR apps.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Fix an SSR Cross-Request Zustand Leak + `useShallow` Crash
+
+An engineer on a Next.js SaaS app reports two bugs after deploying a shared `useCartStore`:
+1. Occasionally, User B reloads `/checkout` and briefly sees **User A's cart items**!
+2. Calling `const summary = useCartStore((s) => ({ count: s.items.length, total: s.total }))` crashes React with *"The result of getSnapshot should be cached to avoid an infinite loop."*
+
+**Your task:** Explain both root causes and write the safe per-request SSR store provider + selector hook.
+
+<details>
+<summary>Hint</summary>
+
+Remember that Node.js keeps module-level variables alive across *concurrent requests* from different users. For bug #2, check what `Object.is` does on two freshly returned object literals.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**Root causes:**
+1. **Cross-request leak:** Module-singleton `create()` allocates one store per Node.js server process. Populating it during SSR leaks User A's state to User B's request.
+2. **Unstable snapshot reference:** Returning `{ count, total }` creates a new object reference every call, breaking `Object.is` equality in `useSyncExternalStore`.
+
+**Fix:** Use `createStore` (`zustand/vanilla`) instantiated **per request** inside a Client Context provider (using a lazy `useState` initializer so it stays React Compiler-safe without reading `ref.current` in render), and wrap object selectors with `useShallow`:
+
+```tsx
+'use client';
+import { createContext, useContext, useState, type ReactNode } from 'react';
+import { createStore, type StoreApi } from 'zustand/vanilla';
+import { useStore } from 'zustand';
+import { useShallow } from 'zustand/react/shallow';
+
+interface CartState {
+  items: { id: string; price: number }[];
+  total: number;
+}
+
+const CartContext = createContext<StoreApi<CartState> | null>(null);
+
+// In React 19, <CartContext value={store}> replaces legacy <CartContext.Provider value={store}>!
+export function CartProvider({ initial, children }: { initial: CartState; children: ReactNode }) {
+  const [store] = useState<StoreApi<CartState>>(() => createStore<CartState>(() => initial));
+  return <CartContext value={store}>{children}</CartContext>;
+}
+
+export function useCartSummary() {
+  const store = useContext(CartContext);
+  if (!store) throw new Error('useCartSummary must be inside CartProvider');
+  return useStore(
+    store,
+    useShallow((s) => ({ count: s.items.length, total: s.total }))
+  );
+}
+```
+</details>
+
+### Drill 2: Pick the Right State Architecture for a Brief
+
+You are advising a 25-engineer fintech building a **Multi-Currency Invoice & Wire-Transfer Workbench** with:
+1. Shareable table filters (`?status=pending&currency=EUR&sort=due_asc`).
+2. Paginated invoices synced from a REST API with optimistic "Approve" buttons.
+3. A 4-step **MFA → Compliance Review → Wire Submit → Retry/Escalate** workflow where double-clicks must never send two wires.
+4. A compact sidebar collapse toggle shared by Header and Nav.
+
+Assign the **minimal, right-sized** state layer to each concern and justify why you rejected **Relay** here.
+
+<details>
+<summary>Hint</summary>
+
+Count how many concerns actually need a client global store versus URL params, server cache, or a formal statechart.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. **Table filters** → **URL search params** (bookmarkable, shareable in Slack, browser back/forward works automatically).
+2. **Invoices + optimistic "Approve"** → **TanStack Query** (or RTK Query if already standardized on Redux) for caching, deduplication, invalidation, and rollback—never duplicate server rows manually into a client store.
+3. **MFA → Compliance → Wire workflow** → **XState v5** statechart with explicit states (`idle`, `verifyingMfa`, `submitting`, `retrying`, `failed`, `settled`), idempotency keys, and ignored duplicate `SUBMIT` events while in `submitting`.
+4. **Sidebar collapse toggle** → **Zustand** (or small React Context since it changes rarely).
+
+**Why NOT Relay:** At 25 engineers on an existing **REST** backend, standing up a GraphQL schema + Rust Relay Compiler + fragment onboarding would be heavy over-engineering with no matching organizational problem (Relay shines at 100+ engineers sharing giant nested graphs).
+</details>
+
+---
+
+## Primary Sources
+
+- [Zustand Docs (`useShallow`, Next.js SSR Per-Request Store)](https://zustand.docs.pmnd.rs/)
+- [Redux Toolkit & RTK Query Docs](https://redux-toolkit.js.org/)
+- [Jotai Docs](https://jotai.org/)
+- [XState v5 / Stately Docs](https://stately.ai/docs/xstate)
+- [Meta Relay Docs (Fragments, Data Masking, Connections)](https://relay.dev/docs/)
+- Next: [06 · Design Systems & Headless Architecture →](../06-design-systems-and-headless-architecture/)

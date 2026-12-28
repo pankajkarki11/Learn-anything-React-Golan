@@ -1,0 +1,686 @@
+---
+title: Complex State with useReducer & Context
+description: Model ShopStack's shopping cart as a predictable discriminated-union state machine with useReducer, share it cleanly via split Context providers and a guard hook, and persist it safely to localStorage with Zod validation.
+sidebar:
+  label: '3 · useReducer & Context'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Before scaling state across ShopStack, make sure you are fluent with single-component state updates and effects from Pure Basic:
+- [How useState works](../../basic/05-state-and-events/#how-usestate-works)
+- [State snapshots and functional updates](../../basic/05-state-and-events/#state-snapshots-and-functional-updates)
+- [Updating objects and arrays immutably](../../basic/05-state-and-events/#updating-objects-and-arrays-immutably)
+- [Derived state vs redundant state](../../basic/05-state-and-events/#derived-state-vs-redundant-state)
+- [Understanding useEffect and dependencies](../../basic/07-effects-refs-and-lifecycle/#understanding-useeffect-and-dependencies) (used here to sync the cart to `localStorage`)
+</Aside>
+
+A shopping cart looks simple until real requirements hit:
+- Adding a product that is already in the cart increments its quantity — capped at available stock.
+- Updating quantity to `0` removes the line item.
+- Applying a coupon (`SAVE10` or `FREESHIP`) recalculates discount rules and shows an inline error if invalid.
+- Adding an item also opens the slide-over cart drawer.
+- Refreshing the browser preserves the cart — without crashing if old `localStorage` data has an outdated shape.
+
+When five different `useState` setters have to stay in sync across a dozen components, prop drilling breaks down and illegal states creep in. **`useReducer` + Context** solves both problems cleanly with zero extra libraries.
+
+## Why `useReducer` Beats Scattered `useState` Calls
+
+`useState` is ideal for independent values (a boolean modal toggle, a search input string). `useReducer` shines when:
+1. Multiple fields update together in response to a single event.
+2. Next state depends strictly on the previous state (like [functional updates](../../basic/05-state-and-events/#state-snapshots-and-functional-updates)).
+3. You want every possible state transition named explicitly and unit-testable as a **pure function** outside React.
+
+```mermaid
+flowchart LR
+  UI["ProductCard / CartDrawer"]
+  Dispatch["dispatch({ type: 'ADD_ITEM', product })"]
+  Reducer["cartReducer(state, action) — pure TS fn"]
+  NewState["Next CartState (immutable)"]
+  Context["CartStateContext notifies subscribers"]
+
+  UI --> Dispatch --> Reducer --> NewState --> Context --> UI
+```
+
+Every transition uses [immutable object and array updates](../../basic/05-state-and-events/#updating-objects-and-arrays-immutably) so React detects the new object reference reliably and never mutates previous state snapshots.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Learn useReducer In 20 Minutes](https://www.youtube.com/watch?v=kK_Wqx3RnHk) (*Web Dev Simplified*) — Clean dispatch/action/reducer refactor from tangled `useState` calls.
+- **Article:** [Extracting State Logic into a Reducer – React](https://react.dev/learn/extracting-state-logic-into-a-reducer) — Official step-by-step migration from multiple `useState` calls to `useReducer`.
+</Aside>
+
+### Warm-up 1: Tiny `Counter` with `useReducer` (15 Lines)
+
+Before writing the full shopping cart, read this tiny counter to see the exact shape of `useReducer(reducer, initialState)`:
+
+```tsx
+import { useReducer } from 'react';
+
+type Action = { type: 'INC' } | { type: 'DEC' } | { type: 'RESET' };
+
+function counterReducer(count: number, action: Action): number {
+  switch (action.type) {
+    case 'INC': return count + 1;
+    case 'DEC': return count - 1;
+    case 'RESET': return 0;
+  }
+}
+
+export function TinyCounter() {
+  const [count, dispatch] = useReducer(counterReducer, 0);
+  return <button onClick={() => dispatch({ type: 'INC' })}>Count: {count}</button>;
+}
+```
+
+### Warm-up 2: Tiny `ThemeContext` (10 Lines)
+
+And here is Context at its simplest — sharing a value without passing props through every middle component:
+
+```tsx
+import { createContext, useContext } from 'react';
+
+const ThemeContext = createContext<'light' | 'dark'>('light');
+
+function Badge() {
+  const theme = useContext(ThemeContext); // reads nearest <ThemeContext.Provider> above it
+  return <span>Theme: {theme}</span>;
+}
+// Usage: <ThemeContext.Provider value="dark"><Badge /></ThemeContext.Provider>
+```
+
+## Designing the Discriminated-Union Cart State Machine
+
+First define the types, coupon table, and pure reducer. Keep subtotal, discount, tax, and shipping as **derived selectors** rather than storing them inside state — that prevents stale totals (remember [derived state vs redundant state](../../basic/05-state-and-events/#derived-state-vs-redundant-state)).
+
+```ts
+// src/features/cart/types.ts
+import type { Cents } from '../../lib/money';
+import type { Product } from '../catalog/types';
+
+export interface CartItem {
+  productId: string;
+  slug: string;
+  name: string;
+  imageUrl: string;
+  unitPriceCents: Cents;
+  quantity: number;
+  maxStock: number;
+}
+
+export interface AppliedCoupon {
+  code: string;
+  kind: 'percent' | 'fixed' | 'free-shipping';
+  value: number; // percent (0-100) or cents for fixed
+  label: string;
+}
+
+export interface CartState {
+  items: CartItem[];
+  coupon: AppliedCoupon | null;
+  couponError: string | null;
+  isDrawerOpen: boolean;
+}
+
+export type CartAction =
+  | { type: 'ADD_ITEM'; product: Product; quantity?: number }
+  | { type: 'REMOVE_ITEM'; productId: string }
+  | { type: 'UPDATE_QTY'; productId: string; quantity: number }
+  | { type: 'APPLY_COUPON'; code: string }
+  | { type: 'REMOVE_COUPON' }
+  | { type: 'CLEAR_CART' }
+  | { type: 'SET_DRAWER_OPEN'; isOpen: boolean };
+```
+
+Now write `cartReducer.ts`. Notice how TypeScript narrows `action` inside each `case` branch and checks exhaustiveness with `never` (if you add a new action type and forget its `case`, TypeScript refuses to assign it to `never` and catches the bug immediately!):
+
+```ts
+// src/features/cart/cartReducer.ts
+import type { Cents } from '../../lib/money';
+import type { AppliedCoupon, CartAction, CartState } from './types';
+
+export const COUPONS: Record<string, AppliedCoupon> = {
+  SAVE10: { code: 'SAVE10', kind: 'percent', value: 10, label: '10% off subtotal' },
+  WELCOME20: { code: 'WELCOME20', kind: 'fixed', value: 2000, label: '$20 off order' },
+  FREESHIP: { code: 'FREESHIP', kind: 'free-shipping', value: 0, label: 'Free standard shipping' },
+};
+
+export const initialCartState: CartState = {
+  items: [],
+  coupon: null,
+  couponError: null,
+  isDrawerOpen: false,
+};
+
+function clampQty(qty: number, maxStock: number): number {
+  return Math.max(0, Math.min(Math.floor(qty), maxStock));
+}
+
+export function cartReducer(state: CartState, action: CartAction): CartState {
+  switch (action.type) {
+    case 'ADD_ITEM': {
+      const { product, quantity = 1 } = action;
+      if (product.stock <= 0 || quantity <= 0) return state;
+
+      const existing = state.items.find((item) => item.productId === product.id);
+      const nextItems = existing
+        ? state.items.map((item) =>
+            item.productId === product.id
+              ? { ...item, quantity: clampQty(item.quantity + quantity, product.stock), maxStock: product.stock }
+              : item,
+          )
+        : [
+            ...state.items,
+            {
+              productId: product.id,
+              slug: product.slug,
+              name: product.name,
+              imageUrl: product.imageUrl,
+              unitPriceCents: product.priceCents,
+              quantity: clampQty(quantity, product.stock),
+              maxStock: product.stock,
+            },
+          ];
+
+      return { ...state, items: nextItems, isDrawerOpen: true };
+    }
+
+    case 'REMOVE_ITEM': {
+      const nextItems = state.items.filter((item) => item.productId !== action.productId);
+      return {
+        ...state,
+        items: nextItems,
+        coupon: nextItems.length === 0 ? null : state.coupon,
+        couponError: null,
+      };
+    }
+
+    case 'UPDATE_QTY': {
+      const target = state.items.find((item) => item.productId === action.productId);
+      if (!target) return state;
+
+      const clamped = clampQty(action.quantity, target.maxStock);
+      const nextItems =
+        clamped === 0
+          ? state.items.filter((item) => item.productId !== action.productId)
+          : state.items.map((item) =>
+              item.productId === action.productId ? { ...item, quantity: clamped } : item,
+            );
+
+      return {
+        ...state,
+        items: nextItems,
+        coupon: nextItems.length === 0 ? null : state.coupon,
+      };
+    }
+
+    case 'APPLY_COUPON': {
+      const normalized = action.code.trim().toUpperCase();
+      if (!normalized) {
+        return { ...state, couponError: 'Enter a coupon code.' };
+      }
+      const match = COUPONS[normalized];
+      if (!match) {
+        return { ...state, couponError: `Coupon "${normalized}" is invalid or expired.` };
+      }
+      return { ...state, coupon: match, couponError: null };
+    }
+
+    case 'REMOVE_COUPON':
+      return { ...state, coupon: null, couponError: null };
+
+    case 'CLEAR_CART':
+      return { ...initialCartState };
+
+    case 'SET_DRAWER_OPEN':
+      return state.isDrawerOpen === action.isOpen
+        ? state
+        : { ...state, isDrawerOpen: action.isOpen };
+
+    default: {
+      const exhaustive: never = action;
+      throw new Error(`Unhandled cart action: ${JSON.stringify(exhaustive)}`);
+    }
+  }
+}
+
+export interface CartTotals {
+  itemCount: number;
+  subtotalCents: Cents;
+  discountCents: Cents;
+  shippingCents: Cents;
+  taxCents: Cents;
+  totalCents: Cents;
+}
+
+const FREE_SHIPPING_THRESHOLD_CENTS = 15000; // $150
+const STANDARD_SHIPPING_CENTS = 999; // $9.99
+const TAX_RATE = 0.08;
+
+export function selectCartTotals(state: CartState): CartTotals {
+  const itemCount = state.items.reduce((sum, item) => sum + item.quantity, 0);
+  const subtotalCents = state.items.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
+
+  let discountCents = 0;
+  if (state.coupon?.kind === 'percent') {
+    discountCents = Math.round((subtotalCents * state.coupon.value) / 100);
+  } else if (state.coupon?.kind === 'fixed') {
+    discountCents = Math.min(state.coupon.value, subtotalCents);
+  }
+
+  const discountedSubtotal = Math.max(0, subtotalCents - discountCents);
+  const qualifiesFreeShipping =
+    discountedSubtotal === 0 ||
+    discountedSubtotal >= FREE_SHIPPING_THRESHOLD_CENTS ||
+    state.coupon?.kind === 'free-shipping';
+
+  const shippingCents = qualifiesFreeShipping ? 0 : STANDARD_SHIPPING_CENTS;
+  const taxCents = Math.round(discountedSubtotal * TAX_RATE);
+  const totalCents = discountedSubtotal + shippingCents + taxCents;
+
+  return { itemCount, subtotalCents, discountCents, shippingCents, taxCents, totalCents };
+}
+```
+
+<Aside type="caution" title="Display totals ≠ authoritative totals">
+`selectCartTotals()` gives instant feedback in the cart drawer, **but never send `totalCents` to the server as the final amount to charge.** In Lesson 6, you will enforce server-side recalculation during checkout.
+</Aside>
+
+## Splitting State & Dispatch Contexts
+
+If you put `{ state, dispatch }` in a **single** Context value, every component that only calls `dispatch` (such as an "Add to Cart" button inside a 50-item product grid) **re-renders every time any item quantity changes** — because the context object gets a new reference on every state update.
+
+Splitting into two contexts fixes that completely:
+- `CartStateContext`: changes whenever cart items, coupon, or drawer state change.
+- `CartDispatchContext`: `dispatch` from `useReducer` is **guaranteed referentially stable** by React across the component's lifetime!
+
+```mermaid
+flowchart TD
+  Provider["CartProvider"]
+  StateCtx["CartStateContext (changes on cart updates)"]
+  DispatchCtx["CartDispatchContext (stable reference forever)"]
+  Drawer["CartDrawer / HeaderBadge (subscribes to state)"]
+  AddBtn["ProductCard 'Add' button (subscribes to dispatch ONLY)"]
+
+  Provider --> StateCtx --> Drawer
+  Provider --> DispatchCtx --> AddBtn
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Learn useContext In 13 Minutes](https://www.youtube.com/watch?v=5LrDIWkK_Bc) (*Web Dev Simplified*) — Shows how to eliminate prop drilling and structure provider components cleanly.
+- **Article:** [How to use React Context effectively](https://kentcdodds.com/blog/how-to-use-react-context-effectively) (*Kent C. Dodds*) — Custom provider/consumer guard hooks, scoping providers, and avoiding context re-render traps.
+</Aside>
+
+### Safe `localStorage` Persistence with Schema Validation
+
+Never trust data read from `localStorage`. A user might have an older version of ShopStack's cart cached from last month, or a browser extension might have corrupted the JSON. Validate it with **[Zod](https://zod.dev/)** inside a lazy initializer passed as the third argument to `useReducer`:
+
+### Building `CartContext.tsx` Step by Step (`v1 → v2 → v3`)
+
+*(Note on imports: use feature barrels like `'../cart'` for runtime code across features, and direct `import type { Product } from '../catalog/types'` for zero-runtime type imports.)*
+
+Here is a complete **20-line combined `useReducer` + Context warm-up** (no Zod, no splitting, no `useMemo` yet) before reading the full ShopStack `CartContext.tsx`:
+
+```tsx
+const CounterCtx = createContext<{ count: number; inc: () => void } | null>(null);
+function CounterProvider({ children }: { children: ReactNode }) {
+  const [count, dispatch] = useReducer((c: number, a: 'INC') => (a === 'INC' ? c + 1 : c), 0);
+  return <CounterCtx.Provider value={{ count, inc: () => dispatch('INC') }}>{children}</CounterCtx.Provider>;
+}
+function CounterBtn() {
+  const ctx = useContext(CounterCtx);
+  if (!ctx) throw new Error('Wrap in <CounterProvider>');
+  return <button onClick={ctx.inc}>Count: {ctx.count}</button>;
+}
+```
+
+Now scan the three ShopStack milestones below — the full `v3` file right underneath simply puts them together:
+
+<Tabs>
+  <TabItem label="v1 · Single Context">
+```tsx
+// Minimal runnable starting point (re-renders consumers on every cart update)
+const CartContext = createContext<{ state: CartState; dispatch: Dispatch<CartAction> } | null>(null);
+export function CartProvider({ children }: { children: ReactNode }) {
+  const [state, dispatch] = useReducer(cartReducer, initialCartState);
+  return <CartContext.Provider value={{ state, dispatch }}>{children}</CartContext.Provider>;
+}
+export function useCart() {
+  const ctx = useContext(CartContext);
+  if (!ctx) throw new Error('Wrap in <CartProvider>');
+  return ctx;
+}
+```
+  </TabItem>
+  <TabItem label="v2 · Split Contexts">
+```tsx
+const CartStateContext = createContext<CartState | null>(null);
+const CartDispatchContext = createContext<Dispatch<CartAction> | null>(null);
+export function CartProvider({ children }: { children: ReactNode }) {
+  const [state, dispatch] = useReducer(cartReducer, initialCartState);
+  return (
+    <CartStateContext.Provider value={state}>
+      <CartDispatchContext.Provider value={dispatch}>{children}</CartDispatchContext.Provider>
+    </CartStateContext.Provider>
+  );
+}
+```
+  </TabItem>
+  <TabItem label="v3 · + Zod Init">
+```tsx
+const [state, dispatch] = useReducer(cartReducer, undefined, () => {
+  try {
+    const raw = window.localStorage.getItem('shopstack:cart:v1');
+    const parsed = raw ? persistedCartSchema.safeParse(JSON.parse(raw)) : null;
+    return parsed?.success ? { ...initialCartState, ...parsed.data } : initialCartState;
+  } catch { return initialCartState; }
+});
+```
+  </TabItem>
+</Tabs>
+
+<Aside type="tip" title="Quick glossary for the CartContext code below">
+- **`z.object(...)` / `.safeParse(...)`**: Zod checks the parsed JSON matches the exact object shape at runtime and returns `{ success: true, data }` or `{ success: false }` — never throwing.
+- **`useReducer(cartReducer, undefined, loadInitialCart)`**: When you pass a 3rd "lazy initializer" function, React passes the 2nd argument into it (`loadInitialCart(undefined)`). Because `loadInitialCart` ignores its argument, we pass `undefined`.
+- **`useMemo(() => selectCartTotals(state), [state])`**: Caches the computed totals until `state` actually changes (covered in depth in [Lesson 7](../07-performance-fundamentals-and-devtools/)).
+- **`Extract<CartAction, { type: 'ADD_ITEM' }>['product']`**: TypeScript helper that pulls just the `product` property type straight out of the `ADD_ITEM` union member so we don't repeat imports.
+</Aside>
+
+```tsx
+// src/features/cart/CartContext.tsx
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useReducer,
+  type Dispatch,
+  type ReactNode,
+} from 'react';
+import { z } from 'zod';
+import { cartReducer, initialCartState, selectCartTotals, type CartTotals } from './cartReducer';
+import type { CartAction, CartState } from './types';
+
+const STORAGE_KEY = 'shopstack:cart:v1';
+
+const persistedCartSchema = z.object({
+  items: z.array(
+    z.object({
+      productId: z.string(),
+      slug: z.string(),
+      name: z.string(),
+      imageUrl: z.string(),
+      unitPriceCents: z.number().int().nonnegative(),
+      quantity: z.number().int().positive(),
+      maxStock: z.number().int().positive(),
+    }),
+  ),
+  coupon: z
+    .object({
+      code: z.string(),
+      kind: z.enum(['percent', 'fixed', 'free-shipping']),
+      value: z.number().nonnegative(),
+      label: z.string(),
+    })
+    .nullable(),
+});
+
+function loadInitialCart(): CartState {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return initialCartState;
+    const parsed = persistedCartSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) {
+      window.localStorage.removeItem(STORAGE_KEY);
+      return initialCartState;
+    }
+    return {
+      items: parsed.data.items,
+      coupon: parsed.data.coupon,
+      couponError: null,
+      isDrawerOpen: false, // always start closed on page load
+    };
+  } catch {
+    return initialCartState;
+  }
+}
+
+const CartStateContext = createContext<CartState | null>(null);
+const CartDispatchContext = createContext<Dispatch<CartAction> | null>(null);
+
+export function CartProvider({ children }: { children: ReactNode }) {
+  const [state, dispatch] = useReducer(cartReducer, undefined, loadInitialCart);
+
+  useEffect(() => {
+    try {
+      const payload = { items: state.items, coupon: state.coupon };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore quota exceeded / private browsing storage errors
+    }
+  }, [state.items, state.coupon]);
+
+  return (
+    <CartStateContext.Provider value={state}>
+      <CartDispatchContext.Provider value={dispatch}>{children}</CartDispatchContext.Provider>
+    </CartStateContext.Provider>
+  );
+}
+
+// Guard hooks fail loudly with a clear message if used outside <CartProvider>
+export function useCartState(): CartState {
+  const ctx = useContext(CartStateContext);
+  if (!ctx) throw new Error('useCartState must be used within a <CartProvider>.');
+  return ctx;
+}
+
+export function useCartDispatch(): Dispatch<CartAction> {
+  const ctx = useContext(CartDispatchContext);
+  if (!ctx) throw new Error('useCartDispatch must be used within a <CartProvider>.');
+  return ctx;
+}
+
+export function useCartTotals(): CartTotals {
+  const state = useCartState();
+  return useMemo(() => selectCartTotals(state), [state]);
+}
+
+export function useCart() {
+  // Note: prefer useCartDispatch() inside write-only product cards so they skip CartStateContext re-renders!
+  const state = useCartState();
+  const dispatch = useCartDispatch();
+  const totals = useCartTotals();
+
+  return useMemo(
+    () => ({
+      ...state,
+      ...totals,
+      dispatch,
+      addItem: (
+        product: Extract<CartAction, { type: 'ADD_ITEM' }>['product'],
+        quantity = 1,
+      ) => dispatch({ type: 'ADD_ITEM', product, quantity }),
+      removeItem: (productId: string) => dispatch({ type: 'REMOVE_ITEM', productId }),
+      updateQty: (productId: string, quantity: number) =>
+        dispatch({ type: 'UPDATE_QTY', productId, quantity }),
+      applyCoupon: (code: string) => dispatch({ type: 'APPLY_COUPON', code }),
+      removeCoupon: () => dispatch({ type: 'REMOVE_COUPON' }),
+      clearCart: () => dispatch({ type: 'CLEAR_CART' }),
+      openCart: () => dispatch({ type: 'SET_DRAWER_OPEN', isOpen: true }),
+      closeCart: () => dispatch({ type: 'SET_DRAWER_OPEN', isOpen: false }),
+    }),
+    [state, dispatch, totals],
+  );
+}
+```
+
+### Wiring `<CartProvider>` at the Top of Your App
+
+Wrap your root tree once in `src/main.tsx` (in Lesson 5 you'll move this into `src/app/providers.tsx` alongside `QueryClientProvider`) so every route and drawer can call `useCart()`, `useCartState()`, or `useCartDispatch()`:
+
+```tsx
+// src/main.tsx
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { RouterProvider } from 'react-router';
+import { CartProvider } from './features/cart';
+import { router } from './app/router';
+import './index.css';
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <CartProvider>
+      <RouterProvider router={router} />
+    </CartProvider>
+  </StrictMode>,
+);
+```
+
+*(If `CartDrawer.tsx` isn't built yet, keep the 1-line stub `export function CartDrawer() { return null; }` until [Lesson 9](../09-capstone-ecommerce-build-and-deploy/).)*
+
+<Aside type="tip" title="Lazy initializer runs once">
+Passing `loadInitialCart` as the 3rd argument (`useReducer(cartReducer, undefined, loadInitialCart)`) means `localStorage.getItem` and `JSON.parse` run **only on initial mount**, never on subsequent re-renders. Note also that `isDrawerOpen` is intentionally excluded from `localStorage` so users don't land on a blocked screen after refreshing!
+</Aside>
+
+```ts
+// src/features/cart/index.ts (public feature barrel!)
+export { CartProvider, useCart, useCartState, useCartDispatch, useCartTotals } from './CartContext';
+export { CartDrawer } from './CartDrawer';
+export type { CartItem, CartState, CartAction } from './types';
+```
+
+And notice the `useCartDispatch()` fast path for `ProductCard` (import from the public feature barrel `'../cart'` — matching Lesson 1's boundary rule!):
+
+```tsx
+// Only subscribes to stable dispatch — adding item A never re-renders card B!
+import { useCartDispatch } from '../cart';
+import type { Product } from '../catalog/types';
+
+function AddToCartButton({ product }: { product: Product }) {
+  const dispatch = useCartDispatch();
+  return (
+    <button
+      type="button"
+      onClick={() => dispatch({ type: 'ADD_ITEM', product })}
+      className="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-700"
+    >
+      Add to cart
+    </button>
+  );
+}
+```
+
+<Stepper
+  caption="Trace ADD_ITEM on an existing cart item"
+  steps={[
+    {
+      title: 'Action dispatched',
+      art: `dispatch({ type: 'ADD_ITEM', product: keyboard, quantity: 1 })`,
+      note: 'Component describes WHAT happened, not HOW to update arrays.',
+    },
+    {
+      title: 'Reducer computes next state purely',
+      art: `existing.quantity (1) + 1 = 2 <= maxStock (18)\n→ returns { ...state, items: mappedItems, isDrawerOpen: true }`,
+      note: 'Old state object stays untouched; React detects the new reference.',
+    },
+    {
+      title: 'Selective notifications + persist',
+      art: `CartStateContext updates  → CartDrawer & HeaderBadge re-render\nCartDispatchContext stable → Other ProductCards stay skipped\nuseEffect writes validated { items, coupon } to localStorage`,
+      note: 'Splitting contexts keeps the product grid snappy.',
+    },
+  ]}
+/>
+
+## When Context Is *Not* the Right Tool
+
+Context works great for **low-frequency global state** (cart, auth user, theme, locale). Avoid stuffing high-frequency server responses or rapidly changing values (mouse coordinates, live 60fps timers) into a giant root Context — every consumer re-renders on every tick.
+- For **server/API data** (catalog, orders, reviews), use **TanStack Query** (Lesson 5).
+- For **global client stores needing fine-grained selectors** across huge apps, check out **Zustand** or **Redux Toolkit** in the Mastery track.
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Add a `TOGGLE_DRAWER` Action to `cartReducer`
+
+Add `{ type: 'TOGGLE_DRAWER' }` to `CartAction` and implement its `case` branch in `cartReducer` so a keyboard shortcut (like `Ctrl+B`) can toggle the cart drawer without reading `isDrawerOpen` first.
+
+<details>
+<summary>Hint</summary>
+
+Add `| { type: 'TOGGLE_DRAWER' }` to the `CartAction` union. TypeScript's exhaustive `never` check will immediately remind you to add the new `case` branch in `cartReducer`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// In src/features/cart/types.ts (add to CartAction union)
+| { type: 'TOGGLE_DRAWER' }
+
+// In src/features/cart/cartReducer.ts (add inside switch)
+case 'TOGGLE_DRAWER':
+  return { ...state, isDrawerOpen: !state.isDrawerOpen };
+```
+</details>
+
+### Stretch: Add a Minimum-Spend Rule for `WELCOME20`
+
+Update `selectCartTotals` and `APPLY_COUPON` so `WELCOME20` ($20 off) only applies when the cart subtotal is at least `$100` (`10000` cents), and sets a clear `couponError` otherwise.
+
+<details>
+<summary>Hint</summary>
+
+Compute `subtotalCents` inside `APPLY_COUPON` using `state.items.reduce(...)`. Check `if (normalized === 'WELCOME20' && subtotal < 10000)` and return a helpful error. Also guard inside `selectCartTotals` so dropping below $100 later disables the discount safely.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// Inside APPLY_COUPON case in cartReducer.ts
+const subtotal = state.items.reduce((sum, i) => sum + i.unitPriceCents * i.quantity, 0);
+if (normalized === 'WELCOME20' && subtotal < 10000) {
+  return { ...state, couponError: 'WELCOME20 requires a $100 minimum subtotal.' };
+}
+
+// Inside selectCartTotals() in cartReducer.ts
+if (state.coupon?.kind === 'percent') {
+  discountCents = Math.round((subtotalCents * state.coupon.value) / 100);
+} else if (state.coupon?.kind === 'fixed') {
+  const meetsMin = state.coupon.code !== 'WELCOME20' || subtotalCents >= 10000;
+  discountCents = meetsMin ? Math.min(state.coupon.value, subtotalCents) : 0;
+}
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="What is the primary benefit of splitting CartStateContext and CartDispatchContext?"
+  options={[
+    "It encrypts cart items before writing them to localStorage",
+    "Components that only need dispatch won't re-render every time cart state changes",
+    "It lets useReducer mutate state directly without spreading objects",
+    "React forbids passing functions inside a context object alongside data"
+  ]}
+  answer={1}
+>
+  `dispatch` returned by `useReducer` keeps the same function identity across renders. Separating it into its own context lets "Add to Cart" buttons trigger actions without subscribing to cart state updates.
+</Quiz>
+
+<Think
+  id="int-03-persist-validation"
+  prompt="A developer writes `JSON.parse(localStorage.getItem('shopstack:cart:v1') || '{}')` and passes it straight to `useReducer`. List two concrete bugs that can happen when you deploy a new version of ShopStack."
+>
+  1. **Schema drift:** If a new field is added (like `maxStock`) or renamed (`price` → `unitPriceCents`), `item.unitPriceCents * item.quantity` silently evaluates to `NaN` across the whole UI. 2. **Corrupted/malformed JSON or unexpected shape:** An array or string stored under that key throws on `state.items.find(...)` and crashes the entire app before rendering — which Zod's `safeParse` prevents cleanly by falling back to `initialCartState`.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [React: Extracting State Logic into a Reducer](https://react.dev/learn/extracting-state-logic-into-a-reducer)
+- [React: Scaling Up with Reducer and Context](https://react.dev/learn/scaling-up-with-reducer-and-context)
+- [React: Passing Data Deeply with Context](https://react.dev/learn/passing-data-deeply-with-context)
+- [Zod Documentation](https://zod.dev/)

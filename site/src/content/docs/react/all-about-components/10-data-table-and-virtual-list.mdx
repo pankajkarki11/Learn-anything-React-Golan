@@ -17,6 +17,8 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 ## Recall (from memory)
 
+*(Cross-track note: "Lesson 2" / "Lesson 6" below refer to Part 6's Go+React duel track — the same immutability & `AbortController` concepts live in Part 1 `basic/05` and `basic/07`.)*
+
 <Think id="comp-table-recall-1" prompt="Lesson 2: why must you write [...rows].sort(...) instead of rows.sort(...) when sorting state in React?" revealLabel="Check">
 `Array.prototype.sort` mutates the array **in place** and returns the exact same array reference. Mutating state directly violates React's immutability rule and can prevent components (or `useMemo`) from detecting that the order changed. Copying with `[...rows]` keeps state pure.
 </Think>
@@ -68,7 +70,7 @@ export function BasicDuelTable({ rows }) {
 
 ### 1. Reusable column schema + client-side sorting + Skeleton/EmptyState
 
-Define columns as data (`{ key, header, sortable, render }`), keep sort state immutable, and handle `loading` and empty states cleanly:
+Define columns as data (`{ key, header, sortable, render }`), keep sort state immutable, and handle `loading` and empty states cleanly. *(Quick glosses: **`Set`** is JS's unique-value collection with fast `O(1)` `.has(id)` lookups; **`Array.from({ length: 5 }, (_, i) => ...)`** builds a 5-item array for skeletons; and **`useMemo(() => ..., [rows, sort])`** caches the sorted array so unrelated re-renders don't re-sort it — see [Performance Fundamentals](../../../react-curriculum/intermediate/07-performance-fundamentals-and-devtools/).)*
 
 ```jsx
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -186,21 +188,40 @@ export function IntermediateTable({
 
 Watch that subtle DOM detail: `<input indeterminate={...} />` does **not** work in HTML/React because `indeterminate` is a JavaScript DOM property (`HTMLInputElement.indeterminate = true`), not an HTML attribute. Using `selectAllRef.current.indeterminate = someSelected && !allSelected` inside `useEffect` sets the `[-]` dash state reliably.
 
+```jsx
+// Tiny Level 2 caller example:
+<IntermediateTable
+  rows={duels}
+  columns={[{ key: 'code', header: 'Room', sortable: true }, { key: 'score', header: 'Score', sortable: true }]}
+  selectedIds={selected}
+  onToggleRow={toggleOne}
+  onToggleAll={toggleAll}
+/>
+```
+
 > 📖 **Primary source:** [MDN: `HTMLInputElement.indeterminate`](https://developer.mozilla.org/en-US/docs/Web/API/HTMLInputElement/indeterminate).
 
 ---
 
 ## Level 3 · Production: Go server-driven sorting, cursor pagination & sticky ARIA headers
 
+> *Pacing gate:* **Stop here after Part 1 (`basic/`)** if you're new to React — **Levels 3–4 resume cleanly after Part 2 (`intermediate/`).**
+
 If the database has 500,000 completed Maths Duels, client-side `[...rows].sort()` only sorts the 25 rows currently in memory! Sorting and pagination must move to the **Go server**:
 
 `GET /api/duels?sort=score&dir=desc&cursor=eyJpZCI6MTAwfQ&limit=25`
+
+Sample Go JSON response:
+
+```json
+{ "items": [{ "id": 101, "code": "JHVE", "winner": "Hari", "score": 12 }], "nextCursor": "eyJpZCI6MTI1fQ" }
+```
 
 Why **cursor pagination** (`cursor=...`) instead of `page=4` (`OFFSET 75`)?
 - In a live duel feed, new rows arrive every second. With `OFFSET`, row #25 shifts to #26 while you click `"Next"`, causing duplicate rows!
 - A cursor points to the last seen `(sortValue, id)` tuple in Go, so pages stay consistent and fast even at row 500,000.
 
-And for **accessibility and sticky headers**:
+And for **accessibility and sticky headers** *(note: `new URLSearchParams(...)` safely builds query strings like `?sort=score&dir=desc&limit=25`)*:
 - Wrap the scroll box in `tabIndex={0}` + `role="region"` + `aria-label="Duel history table"` so keyboard users can scroll with arrow keys.
 - Use `<caption>`, `<th scope="col">`, and `aria-sort="ascending" | "descending" | "none"` on sortable column headers, with a `<button>` inside `<th>` (never `onClick` on `<th>`).
 - Stick the header row with `position: sticky; top: 0; z-index: 1; background: var(--surface)`.
@@ -231,21 +252,21 @@ export function ServerDuelsTable() {
     });
     if (currentCursor) params.set('cursor', currentCursor);
 
-    fetch(`/api/duels?${params.toString()}`, { signal: controller.signal })
-      .then(async (res) => {
+    async function loadDuels() {
+      try {
+        const res = await fetch(`/api/duels?${params.toString()}`, { signal: controller.signal });
         if (!res.ok) throw new Error(`Go API returned ${res.status}`);
-        return res.json();
-      })
-      .then((data) => {
+        const data = await res.json();
         setRows(data.items ?? []);
         setNextCursor(data.nextCursor ?? null);
         setLoading(false);
-      })
-      .catch((err) => {
+      } catch (err) {
         if (err.name === 'AbortError') return;
         setError(err.message);
         setLoading(false);
-      });
+      }
+    }
+    void loadDuels(); // `void` intentionally discards the returned Promise to satisfy ESLint no-floating-promises
 
     return () => controller.abort();
   }, [sort.key, sort.dir, currentCursor]);
@@ -396,14 +417,18 @@ A **headless hook** (`useTable`) owns *only* the state and math — sorting, row
 // src/hooks/useTable.js
 import { useMemo, useState } from 'react';
 
-export function useTable({ data, columns, getRowId = (row) => row.id, initialSort = null }) {
+const defaultGetRowId = (row) => row.id; // module-level so useMemo stays stable across renders!
+
+export function useTable({ data, columns, getRowId = defaultGetRowId, initialSort = null }) {
   const [sort, setSort] = useState(initialSort);
+  // Lazy initializer `() => new Set()` runs once on mount instead of creating a throwaway Set every render
   const [selectedIds, setSelectedIds] = useState(() => new Set());
 
   const sortedRows = useMemo(() => {
     if (!sort?.key) return data;
     const col = columns.find((c) => c.key === sort.key);
     return [...data].sort((a, b) => {
+      // Optional `sortValue` lets columns sort derived/numeric values (e.g. `sortValue: (row) => row.updatedAtMs`)
       const av = col?.sortValue ? col.sortValue(a) : a[sort.key];
       const bv = col?.sortValue ? col.sortValue(b) : b[sort.key];
       if (av === bv) return 0;
@@ -429,11 +454,20 @@ export function useTable({ data, columns, getRowId = (row) => row.id, initialSor
     });
   }
 
-  const allSelected = sortedRows.length > 0 && sortedRows.every((r) => selectedIds.has(getRowId(r)));
-  const someSelected = sortedRows.some((r) => selectedIds.has(getRowId(r)));
+  // Single-pass scan (for huge 100k+ tables, consider an inverted selection mode: { mode: 'all', excludedIds })
+  const { allSelected, someSelected } = useMemo(() => {
+    let selectedCount = 0;
+    for (let i = 0; i < sortedRows.length; i++) {
+      if (selectedIds.has(getRowId(sortedRows[i]))) selectedCount++;
+    }
+    return {
+      allSelected: sortedRows.length > 0 && selectedCount === sortedRows.length,
+      someSelected: selectedCount > 0,
+    };
+  }, [sortedRows, selectedIds, getRowId]);
 
   function toggleAll() {
-    setSelectedIds((prev) => {
+    setSelectedIds(() => {
       if (allSelected) return new Set();
       return new Set(sortedRows.map(getRowId));
     });
@@ -455,6 +489,10 @@ export function useTable({ data, columns, getRowId = (row) => row.id, initialSor
 ```
 
 ### 3. Virtualized table consuming `useTable` (`src/components/VirtualizedTable.jsx`)
+
+*(Why `div[role="grid"]` instead of `<table>`? Native `<table>` rows don't behave predictably with `position: absolute` / `translateY` windowing inside a fixed-height scroll container across browsers — CSS Grid `<div>`s with `role="grid"` / `role="row"` / `role="gridcell"` + `aria-rowcount` preserve smooth 60fps scrolling **and** screen-reader table semantics!)*
+
+*(Quick API note: **`ResizeObserver`** is a browser API that automatically fires whenever the scroll container resizes so `viewportHeight` stays accurate on window resize or split-screen changes.)*
 
 ```jsx
 import { useEffect, useRef, useState } from 'react';
@@ -494,61 +532,66 @@ export function VirtualizedTable({ table, rowHeight = 40, overscan = 5, height =
 
   return (
     <div style={{ border: '1px solid #d4d4d8', borderRadius: 8, overflow: 'hidden' }}>
-      {/* Fixed Header Grid */}
-      <div
-        role="row"
-        style={{
-          display: 'grid',
-          gridTemplateColumns: `40px repeat(${table.columns.length}, 1fr)`,
-          background: '#fafafa',
-          borderBottom: '1px solid #d4d4d8',
-          fontWeight: 600,
-        }}
-      >
-        <div role="columnheader" style={{ padding: '10px 8px' }}>
-          <input
-            ref={selectAllRef}
-            type="checkbox"
-            checked={table.allSelected}
-            onChange={table.toggleAll}
-            aria-label="Select all rows"
-          />
-        </div>
-        {table.columns.map((col) => {
-          const isSorted = table.sort?.key === col.key;
-          const ariaSort = isSorted
-            ? table.sort.dir === 'asc'
-              ? 'ascending'
-              : 'descending'
-            : 'none';
-          return (
-            <div key={col.key} role="columnheader" aria-sort={ariaSort} style={{ padding: '10px 8px' }}>
-              {col.sortable ? (
-                <button type="button" onClick={() => table.toggleSort(col.key)}>
-                  {col.header} {isSorted ? (table.sort.dir === 'asc' ? '↑' : '↓') : ''}
-                </button>
-              ) : (
-                col.header
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Virtualized Scroll Viewport */}
+      {/* ARIA grid wraps BOTH the sticky header row and the virtualized body rows */}
       <div
         ref={scrollRef}
         role="grid"
-        aria-rowcount={totalRows}
+        aria-rowcount={totalRows + 1}
         tabIndex={0}
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         style={{ height, overflowY: 'auto', position: 'relative' }}
       >
+        {/* Sticky Header Row (CSS Grid repeat(N, 1fr) = N equal flexible columns) */}
+        <div
+          role="row"
+          aria-rowindex={1}
+          style={{
+            position: 'sticky',
+            top: 0,
+            zIndex: 2,
+            display: 'grid',
+            gridTemplateColumns: `40px repeat(${table.columns.length}, 1fr)`,
+            background: '#fafafa',
+            borderBottom: '1px solid #d4d4d8',
+            fontWeight: 600,
+          }}
+        >
+          <div role="columnheader" style={{ padding: '10px 8px' }}>
+            <input
+              ref={selectAllRef}
+              type="checkbox"
+              checked={table.allSelected}
+              onChange={table.toggleAll}
+              aria-label="Select all rows"
+            />
+          </div>
+          {table.columns.map((col) => {
+            const isSorted = table.sort?.key === col.key;
+            const ariaSort = isSorted
+              ? table.sort.dir === 'asc'
+                ? 'ascending'
+                : 'descending'
+              : 'none';
+            return (
+              <div key={col.key} role="columnheader" aria-sort={ariaSort} style={{ padding: '10px 8px' }}>
+                {col.sortable ? (
+                  <button type="button" onClick={() => table.toggleSort(col.key)}>
+                    {col.header} {isSorted ? (table.sort.dir === 'asc' ? '↑' : '↓') : ''}
+                  </button>
+                ) : (
+                  col.header
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Virtualized Body Stage */}
         <div style={{ height: totalHeight, position: 'relative' }}>
           <div style={{ transform: `translateY(${offsetY}px)` }}>
             {visibleRows.map((row, i) => {
               const id = table.getRowId(row);
-              const rowIndex = startIndex + i + 1;
+              const rowIndex = startIndex + i + 2; // +1 for 1-based, +1 for header row
               return (
                 <div
                   key={id}
@@ -560,7 +603,7 @@ export function VirtualizedTable({ table, rowHeight = 40, overscan = 5, height =
                     gridTemplateColumns: `40px repeat(${table.columns.length}, 1fr)`,
                     alignItems: 'center',
                     borderBottom: '1px solid #f4f4f5',
-                    boxSizing: 'border-box',
+                    boxSizing: 'border-box', // includes 1px border inside rowHeight so 100k rows don't drift by 100,000px!
                   }}
                 >
                   <div role="gridcell" style={{ padding: '0 8px' }}>
@@ -587,7 +630,34 @@ export function VirtualizedTable({ table, rowHeight = 40, overscan = 5, height =
 }
 ```
 
-Notice `aria-rowcount={totalRows}` and `aria-rowindex={rowIndex}`: even though only ~20 rows exist in the DOM at once, screen readers know the true dataset size (`100,000`) and each row's exact position!
+Notice `aria-rowcount={totalRows + 1}` (including the header row) and `aria-rowindex={rowIndex}`: even though only ~20 rows exist in the DOM at once, screen readers know the true dataset size (`100,000` data rows + `1` header row) and each row's exact position!
+
+### 4. Bonus: Variable-Height Virtualization & Arrow-Key Grid Navigation
+
+Two upgrades you'll encounter in real design systems (explored further in [Mastery 7 · Advanced Performance & Memory Engineering](../../../react-curriculum/mastery/07-advanced-performance-and-memory-engineering/)):
+
+- **Variable-height rows (`prefixSums` + binary search):** When rows have dynamic heights (e.g. wrapped chat messages), store a cumulative `offsets[]` array where `offsets[i]` is the top pixel offset of row `i`. On scroll, **binary search** `offsets` in `O(log n)` time to find `startIndex` instead of dividing by a fixed `rowHeight`, then measure mounted rows with `ResizeObserver` and adjust offsets.
+- **Basic arrow-key grid navigation:** Track `{ row, col }` in state, give the active cell `tabIndex={0}` (and all others `tabIndex={-1}` — roving `tabIndex`), and move focus on `ArrowDown`/`ArrowUp`/`ArrowLeft`/`ArrowRight`:
+
+<details>
+<summary>Optional sketch: basic arrow-key grid navigation handler</summary>
+
+```jsx
+// Store cell refs in a ref map: cellRefs.current.get(`${row}:${col}`) = el
+const focusCell = (r, c, setActiveCell, cellRefs) => {
+  setActiveCell({ row: r, col: c });
+  cellRefs.current.get(`${r}:${c}`)?.focus();
+};
+
+function handleGridKeyDown(e, rowIdx, colIdx, maxRow, maxCol, setActiveCell, cellRefs) {
+  if (e.key === 'ArrowDown') { e.preventDefault(); focusCell(Math.min(maxRow, rowIdx + 1), colIdx, setActiveCell, cellRefs); }
+  if (e.key === 'ArrowUp') { e.preventDefault(); focusCell(Math.max(0, rowIdx - 1), colIdx, setActiveCell, cellRefs); }
+  if (e.key === 'ArrowRight') { e.preventDefault(); focusCell(rowIdx, Math.min(maxCol, colIdx + 1), setActiveCell, cellRefs); }
+  if (e.key === 'ArrowLeft') { e.preventDefault(); focusCell(rowIdx, Math.max(0, colIdx - 1), setActiveCell, cellRefs); }
+}
+```
+
+</details>
 
 > 📖 **Primary source:** [React docs: `useMemo`](https://react.dev/reference/react/useMemo) and [MDN: `ResizeObserver`](https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver).
 

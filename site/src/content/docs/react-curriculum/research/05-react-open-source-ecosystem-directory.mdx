@@ -1,0 +1,283 @@
+---
+title: React Open-Source Ecosystem Directory
+description: An actionable contribution directory of 27 major React open-source repositories across Core, Meta-Frameworks, Data & State, UI & Styling, Testing & Tooling, and Alternative Renderers — with architecture entry points, contribution difficulty ratings, and realistic first-PR ideas.
+sidebar:
+  label: '5 · OSS Ecosystem Directory'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+Contributing to "React" does not have to mean starting in `react-reconciler`. The broader React ecosystem is where **most developers land their highest-impact open-source PRs** — often with faster review cycles, modern TypeScript codebases, and focused scope.
+
+Below is a curated directory of **27 major repositories** organized by architectural layer. For every repo you get: what problem it solves, contribution difficulty, the exact directory to open first, and 1–2 realistic first-PR ideas.
+
+```mermaid
+flowchart TB
+  CORE["1. Core, Types & Specs<br/>react · react.dev · rfcs · DefinitelyTyped"]
+  FW["2. Meta-Frameworks<br/>next.js · react-router · TanStack Router"]
+  DATA["3. Data & State<br/>Query · Table · Virtual · Zustand · Jotai · RTK · Relay · RHF"]
+  UI["4. UI & Styling<br/>Radix · React Aria/Spectrum · Base UI · StyleX"]
+  TOOL["5. Testing & Tooling<br/>RTL · Vitest · Vite · Parcel · plugin-rsc"]
+  ALT["6. Alternative Renderers<br/>React Native · React Three Fiber · Ink"]
+
+  CORE --> FW
+  CORE --> DATA
+  CORE --> UI
+  CORE --> ALT
+  TOOL -.->|"tests & builds"| FW
+  TOOL -.->|"tests & builds"| DATA
+  TOOL -.->|"tests & builds"| UI
+```
+
+## Quick Filter: Match Repo Size to Your Weekly Time
+
+| Time Available | Recommended Starting Layer | Example Repos | Why They Fit |
+| --- | --- | --- | --- |
+| **2–3 hrs / week** | Docs, specs, tiny utilities | `reactjs/react.dev`, `pmndrs/zustand`, `testing-library/react-testing-library`, `vadimdemedes/ink` | Small codebase you can read completely in one sitting; fast feedback loops |
+| **5–8 hrs / week** | Focused ecosystem libraries | `TanStack/query`, `TanStack/virtual`, `radix-ui/primitives`, `mui/base-ui`, `pmndrs/jotai`, `react-hook-form` | Modular monorepo packages with isolated Vitest/Playwright specs |
+| **10+ hrs / week** | Core runtime, compilers, meta-frameworks | `facebook/react`, `vercel/next.js`, `facebook/relay`, `facebook/stylex`, `vitejs/vite`, `facebook/react-native` | Deep invariants, custom build scripts, higher review bar, massive leverage |
+
+---
+
+## Layer 1 — Core, Docs & Specifications
+
+These **four** repositories define React itself, its TypeScript definitions, how the world learns it, and how its public contracts evolve.
+
+| Repository | Difficulty | What It Solves | Architecture Entry Point | Realistic First-PR Ideas |
+| --- | --- | --- | --- | --- |
+| [`facebook/react`](https://github.com/facebook/react) | Advanced | Core runtime, Fiber reconciler, DOM/RSC, DevTools, ESLint plugin, React Compiler (TS + Rust) | `packages/react-reconciler/src/`, `packages/shared/ReactFeatureFlags.js`, `compiler/packages/`, `compiler/crates/` | • Turn an unconfirmed bug into a clean Jest regression test.<br/>• Improve a confusing `eslint-plugin-react-hooks` error message or add a fixture case. |
+| [`reactjs/react.dev`](https://github.com/reactjs/react.dev) | Starter | Official documentation, interactive code sandboxes, API references, blog | `src/content/reference/react/`, `src/content/learn/` | • Fix outdated React 18 patterns in reference examples where React 19.2/19.3 APIs apply.<br/>• Clarify edge cases in `<Activity>`, `<ViewTransition>`, or Fragment Refs docs. |
+| [`reactjs/rfcs`](https://github.com/reactjs/rfcs) | Intermediate | Written design proposals and public consensus for substantial React changes | `text/`, `0000-template.md`, open PRs | • Contribute a real-world counter-example or SSR/a11y edge case on an active RFC PR.<br/>• Fix broken cross-links or typos in merged historical RFCs. |
+| [`DefinitelyTyped/DefinitelyTyped`](https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react) | Starter–Intermediate | Public TypeScript definitions (`@types/react`, `@types/react-dom`) maintained outside `facebook/react` | `types/react/index.d.ts`, `types/react/test/` | • Fix a missing React 19.2/19.3 prop or generic inference edge case (`npm test react` runs `dtslint`, the type-assertion test runner). |
+
+<CardGrid>
+  <Card title="Best low-risk entry: react.dev">
+    Runs locally with a fast Next.js/MDX dev server. Focus on **correctness and clarity**, not sweeping tone rewrites of entire learn pages.
+  </Card>
+  <Card title="Best high-signal entry: ESLint rules">
+    `packages/eslint-plugin-react-hooks/` inside `facebook/react` lets you ship real compiler/Rules-of-React improvements without risking Fiber regressions.
+  </Card>
+</CardGrid>
+
+---
+
+## Layer 2 — Meta-Frameworks & Routing
+
+Modern React frameworks push React's newest primitives (RSC, Streaming SSR, PPR, Transitions, View Transitions) into production first.
+
+| Repository | Difficulty | What It Solves | Architecture Entry Point | Realistic First-PR Ideas |
+| --- | --- | --- | --- | --- |
+| [`vercel/next.js`](https://github.com/vercel/next.js) | Advanced | Full-stack React framework (App Router, RSC, Turbopack, PPR, Server Actions) | `packages/next/src/server/`, `packages/next/src/client/`, `docs/`, `test/e2e/` | • Add a missing edge-case note or corrected snippet in `docs/`.<br/>• Write a minimal `test/e2e/` reproduction for a triaged App Router issue. |
+| [`remix-run/react-router`](https://github.com/remix-run/react-router) | Intermediate | Standard web-fetch routing for SPAs, SSR, and framework/RSC modes | `packages/react-router/`, `packages/react-router-dom/`, `docs/` | • Add unit test coverage for tricky nested route/search-param edge cases.<br/>• Clarify migration guides or type exports across framework vs library mode. |
+| [`TanStack/router`](https://github.com/TanStack/router) | Intermediate | 100% type-safe routing with built-in search-param validation, caching, and loaders | `packages/router-core/`, `packages/react-router/`, `docs/router/` | • Fix a subtle TypeScript inference edge case in `search` param validators.<br/>• Add an example showing integration with React 19 Transitions or TanStack Query. |
+
+**Why framework PRs teach deep React skills:**
+- You encounter **real Flight serialization bugs** (non-serializable props, closure captures, `"use server"` edge cases).
+- You see how routers coordinate **pending states, `startTransition`, `<ViewTransition>`, and `<Activity>`** for instant back/forward navigation.
+- You learn how **client/server module graph splitting** actually behaves across Node, Edge, and browser runtimes.
+
+---
+
+## Layer 3 — Data Fetching, Collections & State Management
+
+State and data libraries sit directly on the fault line of **concurrent rendering, tearing, Suspense, and TypeScript inference**.
+
+| Repository | Difficulty | What It Solves | Architecture Entry Point | Realistic First-PR Ideas |
+| --- | --- | --- | --- | --- |
+| [`TanStack/query`](https://github.com/TanStack/query) | Intermediate | Async server-state caching, deduplication, background refetching, optimistic updates | `packages/query-core/src/`, `packages/react-query/src/` | • Add a framework-agnostic test in `query-core` for retry/cancellation edge cases.<br/>• Improve ESLint plugin rules in `packages/eslint-plugin-query/`. |
+| [`TanStack/table`](https://github.com/TanStack/table) | Intermediate | Headless, type-safe datagrid state (sorting, filtering, grouping, pagination) | `packages/table-core/src/features/` | • Fix edge-case behavior in a single isolated feature module (e.g., `rowSelection.ts` or `columnFiltering.ts`).<br/>• Add a reproducible StackBlitz-backed example. |
+| [`TanStack/virtual`](https://github.com/TanStack/virtual) | Intermediate | Headless virtualization for massive lists, grids, and sticky headers | `packages/virtual-core/src/index.ts`, `packages/react-virtual/` | • Test dynamic row measurement (`measureElement`) edge cases with ResizeObserver.<br/>• Improve docs for smooth scrolling / dynamic overscan. |
+| [`pmndrs/zustand`](https://github.com/pmndrs/zustand) | Starter | Minimal, unopinionated external state store (~1 kB) with middleware | `src/vanilla.ts`, `src/react.ts`, `src/middleware/` | • Add a test or fix for `persist` / `devtools` middleware edge cases.<br/>• Small codebase — you can read literally *all* of `src/` in one afternoon! |
+| [`pmndrs/jotai`](https://github.com/pmndrs/jotai) | Intermediate | Atomic bottom-up React state inspired by Recoil, ideal for derived graphs | `src/vanilla/`, `src/react/`, `tests/` | • Add a test verifying Suspense/async atom error recovery.<br/>• Fix TypeScript overload edge cases in `src/vanilla/atom.ts`. |
+| [`reduxjs/redux-toolkit`](https://github.com/reduxjs/redux-toolkit) | Intermediate | Batteries-included Redux: slices, Immer *(write mutable draft syntax safely)* updates, RTK Query, entity adapters | `packages/toolkit/src/`, `packages/toolkit/src/query/` | • Improve RTK Query docs or invalidation examples.<br/>• Add unit tests for `createListenerMiddleware` cancellation paths. |
+| [`facebook/relay`](https://github.com/facebook/relay) | Advanced | Production-grade, compiler-driven GraphQL client built for massive apps | `packages/react-relay/`, `compiler/crates/` (requires Rust `cargo` toolchain) | • Good stepping stone if you want Rust compiler experience on a focused GraphQL target.<br/>• Fix doc snippets or Flow/TS type mismatches in `packages/react-relay/`. |
+| [`react-hook-form/react-hook-form`](https://github.com/react-hook-form/react-hook-form) | Intermediate | Performant uncontrolled-first forms with minimal re-renders and schema resolvers | `src/logic/`, `src/useForm.ts`, `src/__tests__/` | • Add a unit test for nested `useFieldArray` validation edge cases.<br/>• Fix edge cases with async `defaultValues` reset semantics. |
+
+### The Concurrent-State Research Connection
+
+Every library in Layer 3 is directly affected by the active **Concurrent Stores** frontier from [Lesson 1](../01-active-react-labs-research-frontiers/). When reading `zustand/src/react.ts`, `jotai/src/react/`, or `react-query/src/useBaseQuery.ts`, notice *exactly* where they bridge into `useSyncExternalStore` and how they handle React 19 Suspense/ErrorBoundary recovery. Comparing those three bridges side by side is a masterclass in library engineering.
+
+---
+
+## Layer 4 — UI Primitives, Accessibility & Styling
+
+Design-system primitives require extraordinary rigor around **DOM semantics, focus management, keyboard interactions, portals, and styling compilers**.
+
+| Repository | Difficulty | What It Solves | Architecture Entry Point | Realistic First-PR Ideas |
+| --- | --- | --- | --- | --- |
+| [`radix-ui/primitives`](https://github.com/radix-ui/primitives) | Intermediate | Unstyled, WAI-ARIA compliant accessible UI components (Dialog, Popover, Select) | `packages/react/<primitive>/src/` | • Fix keyboard navigation or focus-trap edge case inside a single isolated package (e.g., `packages/react/tabs/`).<br/>• Verify right-to-left (`dir="rtl"`) arrow-key handling. |
+| [`adobe/react-spectrum`](https://github.com/adobe/react-spectrum) | Intermediate–Advanced | Enterprise-grade adaptive design system + **React Aria** hooks & components | `packages/@react-aria/`, `packages/@react-stately/`, `packages/@react-spectrum/` | • Add screen-reader / keyboard test cases for mobile or Safari VoiceOver quirks.<br/>• Improve locale/i18n strings in `@react-aria/i18n`. |
+| [`mui/base-ui`](https://github.com/mui/base-ui) | Intermediate | Unstyled accessible component primitives (from creators of MUI & Floating UI) | `packages/react/src/` | • Great modern codebase for contributing Playwright/Vitest accessibility specs.<br/>• Explore React 19 ref/Fragment Ref ergonomic cleanups. |
+| [`facebook/stylex`](https://github.com/facebook/stylex) (also `meta/stylex`) | Advanced | Zero-runtime, deterministic atomic CSS-in-JS compiler used across Meta | `packages/stylex/`, `packages/babel-plugin/` | • Add a Babel transform fixture test for edge-case CSS pseudo/media queries.<br/>• Improve compiler error diagnostics for invalid dynamic style values. |
+
+<Aside type="tip" title="Why accessibility PRs are a superpower">
+Most contributors focus on flashy features, leaving subtle keyboard, focus-restoration, and screen-reader bugs open in headless UI libraries. Learning **WAI-ARIA APG** *(Authoring Practices Guide — standard accessible widget keyboard patterns)* and **`asChild`** *(Radix's prop-merging composition pattern)* to ship real fixes in **Radix, React Aria, or Base UI** quickly makes maintainers recognize your name.
+</Aside>
+
+**High-value 2026 opportunity:** React 19.3 shipped **Fragment Refs** (`FragmentInstance` with `.focus()`, `.observeUsing()`, and `.getClientRects()`). Headless component libraries are actively exploring where Fragment Refs can eliminate wrapper elements while preserving accessibility and positioning contracts.
+
+---
+
+## Layer 5 — Testing, Build & Dev Tooling
+
+Tooling maintainers are the unsung heroes enabling the entire React ecosystem to adopt new compiler passes, RSC boundaries, and browser testing modes safely.
+
+*(Framework note: meta-frameworks cited in Lessons 1–2 such as **`expo/expo`** for React Native and **`dai-shi/waku`** for minimal Vite RSC are also great ecosystem study targets!)*
+
+| Repository | Difficulty | What It Solves | Architecture Entry Point | Realistic First-PR Ideas |
+| --- | --- | --- | --- | --- |
+| [`testing-library/react-testing-library`](https://github.com/testing-library/react-testing-library) | Starter | User-centric DOM testing utilities (`render`, `screen`, `act` integration — often abbreviated "RTL") | `src/pure.js`, `src/act-compat.js`, `src/__tests__/` | • Tiny codebase! Verify compatibility tests against React 19.2/19.3 APIs (`<Activity>`, `<ViewTransition>`).<br/>• Improve warning clarity around `act(...)` usage. |
+| [`vitest-dev/vitest`](https://github.com/vitest-dev/vitest) | Intermediate–Advanced | Vite-native ultra-fast test runner (unit, component, browser mode) | `packages/vitest/src/`, `packages/browser/` | • Add a regression test for React component testing in Vitest Browser Mode.<br/>• Improve TypeScript mock helper ergonomics or docs. |
+| [`vitejs/vite`](https://github.com/vitejs/vite) | Advanced | Next-gen frontend dev server, Environment API, and Rolldown integration | `packages/vite/src/node/`, `docs/` | • Test or document Environment API / multi-target SSR edge cases. |
+| [`parcel-bundler/parcel`](https://github.com/parcel-bundler/parcel) | Intermediate–Advanced | Zero-config bundler with first-class `react-server` / `react-client` RSC targets | `packages/transformers/js/`, `packages/runtimes/rsc/` | • Add a minimal fixture test covering `"use client"` / `"use server"` splitting. |
+| [`@vitejs/plugin-rsc`](https://github.com/vitejs/vite-plugin-react/tree/main/packages/plugin-rsc) | Intermediate–Advanced | Bundler-agnostic RSC integration inside `vitejs/vite-plugin-react`, built on Vite's Environment API (`rsc`/`ssr`/`client`) | `packages/plugin-rsc/src/`, `examples/` | • Add an example or regression test for `"use client"` / `"use server"` transform boundaries. |
+
+---
+
+## Layer 6 — Alternative Renderers (Proving React Beyond the DOM)
+
+Working on a non-DOM renderer is the single best way to truly understand `react-reconciler`'s **HostConfig** boundary.
+
+| Repository | Difficulty | What It Solves | Architecture Entry Point | Realistic First-PR Ideas |
+| --- | --- | --- | --- | --- |
+| [`facebook/react-native`](https://github.com/facebook/react-native) | Advanced | Native iOS/Android UI rendered via React + Fabric architecture (full native builds require Xcode/Android SDK) | `packages/react-native/Libraries/`, `ReactCommon/` | • Fix JS/TS doc mismatches or add unit tests in `Libraries/Components/`.<br/>• Reproduce and bisect regressions on `good first issue` / `Help Wanted` labels. |
+| [`pmndrs/react-three-fiber`](https://github.com/pmndrs/react-three-fiber) | Intermediate | Declarative React reconciler renderer for Three.js WebGL/WebGPU scenes | `packages/fiber/src/core/reconciler.tsx`, `packages/fiber/src/core/renderer.ts` | • Read `reconciler.tsx` to see a *real* custom `react-reconciler` host config in action.<br/>• Add test cases for event propagation or disposal edge cases. |
+| [`vadimdemedes/ink`](https://github.com/vadimdemedes/ink) | Starter | React renderer for interactive CLI terminal UIs using **Yoga** *(Meta's C++/WASM flexbox layout engine)* | `src/reconciler.ts`, `src/render-node-to-output.ts` | • Remarkably small and readable! Great sandbox for learning `react-reconciler` without DOM baggage.<br/>• Fix ANSI wrapping or focus-management edge cases in terminal components. |
+
+---
+
+## Six Spotlight File Tours (Where to Set Your First Breakpoint)
+
+Tables tell you *which* repo to visit; knowing the exact files to read first removes the blank-page anxiety completely:
+
+<CardGrid>
+  <Card title="1. pmndrs/zustand (~1 kB store)">
+    - `src/vanilla.ts` — the entire listener set + `setState` / `getState` store (~60 lines).
+    - `src/react.ts` — `useSyncExternalStore` bridge into React (paired with `useShallow` in v5).
+    - `src/middleware/persist.ts` — async storage hydration edge cases.
+    - **Test cmd:** `pnpm test` · **Study goal:** Returning a fresh object literal (`(s) => ({ a: s.a })`) breaks `Object.is` in `useSyncExternalStore` — React thinks the snapshot changed on every call and loops infinitely unless wrapped in `useShallow`.
+  </Card>
+  <Card title="2. testing-library/react-testing-library">
+    - `src/pure.js` — `render()`, `cleanup()`, container mounting, React 18/19 `createRoot` wiring.
+    - `src/act-compat.js` — how `act()` works cleanly across React versions.
+    - `src/__tests__/render.js` — idiomatic test structure to copy for new PRs.
+    - **Test cmd:** `npm test` · **Study goal:** See how `user-event` coordinates with React's event batching and `act`.
+  </Card>
+  <Card title="3. TanStack/query">
+    - `packages/query-core/src/query.ts` — state machine for `pending` / `error` / `success` / retries.
+    - `packages/query-core/src/queryObserver.ts` — subscription diffing & `select` memoization.
+    - `packages/react-query/src/useBaseQuery.ts` — Suspense promise throwing + `useSyncExternalStore`.
+    - **Test cmd:** `pnpm test:lib` · **Study goal:** Notice how cleanly the core logic stays framework-agnostic!
+  </Card>
+  <Card title="4. radix-ui/primitives">
+    - `packages/react/primitive/src/primitive.tsx` — polymorphic `asChild` / `Slot` composition.
+    - `packages/react/roving-focus/src/` — keyboard arrow navigation used across Tabs, Menus, RadioGroup.
+    - `packages/react/focus-scope/src/` — modal focus trapping and restoration on unmount.
+    - **Test cmd:** `pnpm test` · **Study goal:** Learn how a single well-factored primitive powers 15+ accessible widgets.
+  </Card>
+  <Card title="5. vadimdemedes/ink">
+    - `src/reconciler.ts` — full `react-reconciler` HostConfig in one readable file.
+    - `src/dom.ts` — minimal virtual terminal DOM tree backed by Yoga layout nodes.
+    - `src/render-node-to-output.ts` — converts laid-out boxes into ANSI escape strings.
+    - **Test cmd:** `npm test` · **Study goal:** Compare directly against our Mini-React Fiber engine in Lesson 6.
+  </Card>
+  <Card title="6. @vitejs/plugin-rsc">
+    - `packages/plugin-rsc/src/plugin.ts` — Vite Environment API hooks for `rsc`, `ssr`, and `client`.
+    - `packages/plugin-rsc/src/transforms/` — AST transforms for `"use client"` & `"use server"` boundaries.
+    - `examples/` — minimal end-to-end starter apps without monolithic framework magic.
+    - **Test cmd:** `pnpm test` · **Study goal:** Understand how bundlers split one file graph into server and browser chunks.
+  </Card>
+</CardGrid>
+
+### Licensing, Governance & Ecosystem Compatibility Checklist
+
+Before investing heavy effort into any ecosystem repository, verify four quick health signals on GitHub:
+
+| Signal | Healthy Green Flag | Caution Flag |
+| --- | --- | --- |
+| **Commit & release cadence** | Releases within the last 1–3 months; CI green on default branch | Last release > 12 months ago with dozens of failing PR checks |
+| **Maintainer response time** | External PRs get initial triage within 1–2 weeks | Hundreds of unreviewed PRs sitting idle for 6+ months |
+| **React 19 compatibility** | Tests explicitly cover React 19 (and ideally Canary/Experimental in CI) | Peer dependencies still pinned strictly to `^17 || ^18` |
+| **Contribution docs** | Clear `CONTRIBUTING.md`, single-command test setup, MIT/Apache-2.0 license | Undocumented monorepo scripts or unclear CLA terms |
+
+---
+
+## How to Pick *Your* Best Second Home
+
+<Think id="pick-oss-repo" prompt="Suppose you want to become a React core contributor within 6 months, and you love TypeScript and state management. Which two ecosystem repos from this directory give you the highest leverage before touching facebook/react?">
+Start with <strong><code>pmndrs/zustand</code></strong> or <strong><code>pmndrs/jotai</code></strong> (tiny codebases that let you wrestle directly with <code>useSyncExternalStore</code>, tearing, subscriptions, and TypeScript inference), paired with <strong><code>testing-library/react-testing-library</code></strong> (tiny codebase teaching <code>act()</code>, React 19 release-channel compatibility, and strict DOM testing). Once maintainers trust your PRs there, stepping into <code>facebook/react</code> with real concurrent-store insights feels natural.
+</Think>
+
+### The "Read Before You Write" Playbook
+
+For any repo above, spend **20 minutes** doing this before picking an issue:
+
+<Steps>
+1. **Run `git log -n 20 --oneline`.** See the *actual* size, scope, and commit style of recently merged PRs (e.g., **Conventional Commits** like `fix(scope): ...` — structured prefixes used to generate changelogs).
+2. **Open the 5 most recently merged community PRs** (filter `is:pr is:merged` excluding core maintainers). Look at how maintainers asked for tests, **Changesets** *(tiny markdown files declaring `patch`/`minor`/`major` release intent)*, or doc updates.
+3. **Check the test command before writing code.** Confirm you can run a single test file in under 5 seconds so iteration stays joyful.
+4. **Match repo conventions ruthlessly.** If the repo uses Vitest, Changesets, or Playwright, don't introduce alternative helpers or unrequested refactors.
+</Steps>
+
+### Turning One First PR Into Long-Term Trust
+
+Landing one PR is great; becoming a **repeat contributor** (and eventually a triager or maintainer) follows a predictable compounding loop:
+
+- **PR #1:** Tiny fix, doc improvement, or regression test (proves you respect repo conventions and CI).
+- **PR #2–3:** Related edge cases in the *same module* (builds deep local context so maintainers stop explaining architecture to you).
+- **Issue triage:** Reproduce 3–5 bugs clearly for maintainers — triagers save maintainers hours every week and earn fast review priority on their own PRs.
+- **Maintainer review:** After 5–10 high-signal contributions, ask if you can help review incoming PRs or own a small sub-package.
+
+## Hands-On OSS Exercise
+
+Run the **"20-Minute Read Before You Write"** drill on **one** small repo from this directory (`pmndrs/zustand`, `testing-library/react-testing-library`, or `vadimdemedes/ink`):
+
+1. Inspect `git log -n 20 --oneline` (or the Commits page on GitHub) and write down the repo's commit naming convention.
+2. Open **2 recently merged community PRs** and note: (a) how many lines they changed, (b) whether they included tests, and (c) what automated checks ran.
+3. Open **1 open issue** labeled `good first issue` or `bug` and identify the single entry-point file from the directory above where the fix likely lives.
+
+<details>
+<summary>Hint</summary>
+
+Start with `pmndrs/zustand` if you want the fastest possible win: its entire core store (`src/vanilla.ts`) and React bridge (`src/react.ts`) together are smaller than a single average page component!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Example output for **`pmndrs/zustand`**:
+- **Commit style:** Conventional Commits (`fix(persist): ...`, `test: ...`, `docs: ...`).
+- **Typical merged community PR:** ~15–60 lines total, usually 1 small source change + 1 focused Vitest test file, passing CI checks (`typecheck`, `lint`, `test`, `build`).
+- **Entry-point mapping:** Store listener/update logic -> `src/vanilla.ts`; `useSyncExternalStore` hook subscription & selector tearing behavior -> `src/react.ts`; hydration/storage edge cases -> `src/middleware/persist.ts`.
+</details>
+
+<Quiz
+  question="You want to read a compact, real-world custom react-reconciler host config without thousands of DOM quirks. Which repo is the clearest study target?"
+  options={[
+    "vercel/next.js",
+    "vadimdemedes/ink (or pmndrs/react-three-fiber)",
+    "facebook/stylex",
+    "reduxjs/redux-toolkit"
+  ]}
+  answer={1}
+>
+  Both <code>vadimdemedes/ink</code> (terminal UI) and <code>pmndrs/react-three-fiber</code> (Three.js 3D scenes) implement custom host configs directly on top of <code>react-reconciler</code> — letting you see the exact contract between Fiber and a host platform in just a few hundred lines.
+</Quiz>
+
+<Quiz
+  question="Which repository in Layer 5 implements bundler-agnostic React Server Components on top of Vite's Environment API?"
+  options={[
+    "testing-library/react-testing-library",
+    "@vitejs/plugin-rsc (inside vitejs/vite-plugin-react)",
+    "vitest-dev/vitest",
+    "pmndrs/zustand"
+  ]}
+  answer={1}
+>
+  <code>@vitejs/plugin-rsc</code> leverages Vite's Environment API to separate <code>client</code>, <code>ssr</code>, and <code>rsc</code> module graphs cleanly for frameworks like Waku and React Router.
+</Quiz>
+
+Next up: [Lesson 6 — Hands-On Research Projects & 90-Day OSS Roadmap](../06-research-projects-and-oss-roadmap/).

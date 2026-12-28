@@ -1,0 +1,192 @@
+---
+title: 'React: Complete Guide (6 Parts)'
+description: A unified 6-part, 59-page React hub — overview, Preface (Why React & the 20/80 Rule), 137-term Glossary & Cheat Sheet, 37 curriculum lessons (Basic to Research), 11 UI component deep dives (Level 1 to Level 4), and 8 Maths Duel + Go hands-on lessons.
+sidebar:
+  label: Overview & learning path
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+Welcome to the unified **React** hub — **59 pages across 6 parts**: this overview, **[0 · Preface: Why React & the 20/80 Rule](./preface/)**, the **Glossary & Cheat Sheet**, **37 progressive curriculum lessons** (11 Basic, 10 Intermediate, 10 Mastery, 6 Research), **11 UI component deep dives** (overview + 10 Level 1 → Level 4 guides), and **8 hands-on Maths Duel + Go pages** (overview, knowledge map, and 6 full-stack lessons over HTTP, Vite proxy, and WebSockets).
+
+```mermaid
+flowchart LR
+  P["0 · Preface (Why React & 20/80 Rule)"] --> B["1 · Pure Basic (11 lessons): Zero → Portfolio"]
+  B --> I["2 · Intermediate (10 lessons): ShopStack E-Commerce"]
+  I --> M["3 · Mastery (10 lessons): Google and Meta Staff"]
+  M --> R["4 · Research and OSS (6 lessons): React Labs → PRs"]
+  I -.-> C["5 · All About Components (11 pages): L1 → L4 UI Kit"]
+  B -.-> G["6 · Maths Duel + Go (8 pages): HTTP and WebSocket"]
+```
+
+*New to React? Ignore Parts 3–6 until you finish your first project in Part 1!*
+
+<Aside type="note" title="Start here: 0 · Preface — Why React & the 20/80 Rule">
+  Before writing your first line of JSX, read **[0 · Preface: Why React & the 20/80 Rule](./preface/)** to see why React dominates, 50 real-world comparisons where it shines, and the vital 20% of concepts that unlocks 80% of everything you will build.
+</Aside>
+
+<Aside type="tip" title="Bookmark the Glossary & Cheat Sheet">
+  New term or hook? Keep the **[Glossary & Quick-Reference Cheat Sheet](./glossary/)** open in another tab — **137 plain-English definitions** split into **Core A–Z** (`[Basic]`/`[Intermediate]`) and **Advanced A–Z** (`[UI Kit]`/`[Mastery]`/`[Research]`), with a Starter 15 quick-glance box, analogies, 1-line examples, the core 18 React 19 hooks & primitives, and immutable recipes.
+</Aside>
+
+<Aside type="tip" title="Stuck on a tricky concept?">
+  Confusing topics across the course — like `useEffect`, `key` reconciliation, Context re-renders, Fiber, and RSC — include curated, verified YouTube video links and deep-dive articles right inside the lesson so you can see the idea explained from another angle without leaving your flow.
+</Aside>
+
+<Aside type="tip" title="Never stay stuck: anchor-linked refreshers">
+  This curriculum avoids repeating beginner explanations inside advanced lessons. Whenever an **Intermediate** or **Mastery** lesson relies on a foundational concept (for example, immutable array updates, callback props, `useEffect` cleanup, or `vite.config.js` base paths), it links straight back to the exact **Pure Basic** section anchor (`#heading-id`). Click through for a 60-second refresher, then jump right back into the production pattern.
+</Aside>
+
+## Choose your starting point
+
+<CardGrid>
+  <Card title="1 · Pure Basic (Zero → Portfolio)" icon="rocket">
+    **11 lessons · Zero → Deployed site.** Starts before Day 1 with terminal, VS Code, HTML/CSS basics, and reading error messages calmly, then builds up through modern JS, Vite, Tailwind CSS v4, JSX, props, state, forms, effects, and refs. Ends with a live responsive Portfolio on GitHub Pages.
+  </Card>
+  <Card title="2 · Intermediate (E-Commerce App)" icon="laptop">
+    **10 lessons · Basics → Production frontend.** Opens with a zero-stress TypeScript & Debugging bridge, then builds **ShopStack**, a TypeScript storefront with multi-page routing (React Router v7), shared state (`useReducer` + Context), custom hooks, cached API data (TanStack Query v5), validated checkout forms (React Hook Form + Zod), profiling, testing, and CI/CD.
+  </Card>
+  <Card title="3 · Mastery (Google & Meta Staff)" icon="setting">
+    **10 lessons · Practitioner → Staff engineer.** Deep internals and trade-offs (skip these on Week 1!): how React schedules work internally (*Fiber & Lanes*), concurrent rendering, React 19.2 `<Activity>` & React 19.3 `<ViewTransition>`, Server Components (*Flight* streaming format), React Compiler v1.0, large-app state, reusable accessible UI systems, speed & memory debugging (*INP*), web security (*Trusted Types*), monorepos, and 3 Staff system design capstones.
+  </Card>
+  <Card title="4 · Research & Open Source" icon="open-book">
+    **6 lessons · Advanced user → Core contributor.** Active React Labs research (2025–2026+), the React Foundation & RFC proposal process, touring the `facebook/react` monorepo, landing your first PR, an 18+ repo OSS directory, and a runnable Mini-React Fiber lab with a 90-day contributor roadmap.
+  </Card>
+  <Card title="5 · All About Components (UI Deep Dives)" icon="puzzle">
+    **11 pages · Level 1 → Level 4 UI engineering.** Progressive deep dives across 10 everyday widgets — Button, Input/Forms, Skeleton/Empty State, Modal/Dialog, Combobox, Dropdown/Popover, Tabs/Accordion, Toast, Card/Layout, and Virtualized Data Table — climbing from beginner JSX up to full keyboard-accessible, library-grade APIs.
+  </Card>
+  <Card title="6 · Hands-On Track: Maths Duel + Go" icon="random">
+    **8 pages · React + Go full-stack game.** Optional duel track: build the real-time two-player **Maths Duel** browser UI from scratch, connect it to a Go `net/http` + WebSocket server via Vite `server.proxy`, and explore the full concept dependency map.
+  </Card>
+</CardGrid>
+
+## Which path should I take? (Part 1 vs Part 5 vs Part 6)
+
+Because this hub unifies two hands-on tracks plus a component library guide, use this quick rule to avoid repeating beginner material:
+
+| Track | Canonical role | Who should take it & what to skip |
+|---|---|---|
+| **Part 1 · Pure Basic** (`basic/`, 11 lessons) | **Canonical zero-React track** | Start here if you are learning React from scratch (Lesson 0 if new to terminals/HTML/CSS; Lesson 1 if you know C/Java/Python basics). |
+| **Part 5 · All About Components** (`react/all-about-components/`, 11 pages) | **Widget craftsmanship track** | **Levels 1–2 use plain `.jsx`** and are friendly right after Part 1; **Levels 3–4 add production/TypeScript-style patterns** building on Part 2 (`intermediate/`). |
+| **Part 6 · Maths Duel + Go** (`react/`, 8 pages) | **Optional Go + React project track** | Take if you are pairing React with a Go backend. **If you already completed Part 1, skip `0001–0004`** and start directly at `0005` (duel UI) and `0006` (HTTP/WebSocket + Go). |
+
+## How to pick your path
+
+| If you are here today... | Start at | Milestone you will reach |
+|---|---|---|
+| Start here if you want to know why React dominates, 50 comparisons where it shines, and the vital 20% that unlocks 80% of everything | **[0 · Preface: Why React & the 20/80 Rule](./preface/)** | Clear mental model of where React wins and the core 20% to master first |
+| Completely new to terminals, VS Code, HTML/CSS, or browser DevTools | **[Part 1 · Lesson 0](./basic/00-zero-to-ready-tools-and-debugging/)** | Confident navigating the terminal, VS Code, and red error messages before writing React |
+| Comfortable with loops, functions, and arrays in C/Java/Python, new to React | **[Part 1 · Lesson 1](./basic/01-from-college-code-to-react/)** | A live React + Vite + Tailwind CSS v4 Portfolio on GitHub Pages |
+| Comfortable with JSX & `useState`, but nervous about TypeScript or DevTools | **[Part 2 · Lesson 0](./intermediate/00-typescript-and-debugging-bridge/)** | Zero-stress TypeScript types, error decoding, and React DevTools / Network debugging |
+| Already comfortable with JSX, `useState`, `useEffect`, props, and basic TypeScript | **[Part 2 · Lesson 1](./intermediate/01-ecommerce-architecture-and-setup/)** | A tested, routed TypeScript **ShopStack** E-Commerce app with CI/CD |
+| Shipping production React apps and targeting Staff-level systems depth | **[Part 3 · Lesson 1](./mastery/01-react-fiber-architecture-and-reconciliation/)** | Mental models for Fiber, RSC, Compiler, security, scale, and RADIO design |
+| Ready to follow React Labs research, write RFCs, or contribute upstream | **[Part 4 · Lesson 1](./research/01-active-react-labs-research-frontiers/)** | Working Mini-React Fiber engine, RFC template, and first OSS PR plan |
+| Focused on building accessible, production-grade UI components & design systems | **[Part 5 · All About Components](../react/all-about-components/)** | 10 hardened UI primitives with WAI-ARIA, portals, focus traps, roving `tabIndex`, and virtualization |
+| Pairing React with a Go backend over HTTP, Vite proxy, and WebSockets | **[Part 6 · Maths Duel + Go](../react/)** | Live two-player **Maths Duel** React UI talking to a Go server via `/api` and `/ws` |
+
+## Complete syllabus (59 pages across 6 parts)
+
+Every page links directly below: **Overview** + **[0 · Preface: Why React & the 20/80 Rule](./preface/)** + **[Glossary & Quick-Reference Cheat Sheet](./glossary/)** + **37 curriculum lessons** + **11 UI component deep dives** + **8 Maths Duel + Go pages**. Navigate any part using the **React** section in the left sidebar.
+
+### Part 1 · Pure Basic (Zero → Portfolio)
+
+Build a solid first-principles foundation with React 19+, Vite, and Tailwind CSS v4 — finishing with a complete deployed Portfolio website.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 0 | [Before Day 1: Tools, HTML/CSS & Debugging](./basic/00-zero-to-ready-tools-and-debugging/) | How websites work, 10 essential terminal commands, VS Code setup, reading red errors & DevTools without panicking |
+| 1 | [From college code to React](./basic/01-from-college-code-to-react/) | ES6+ essentials for C/Java/Python devs, imperative DOM vs declarative `UI = f(state)`, Virtual DOM mental model |
+| 2 | [Project setup: Vite, npm, and Tailwind](./basic/02-project-setup-vite-npm-tailwind/) | Node LTS, `package.json`, Vite scaffolding, Tailwind CSS v4 (`@tailwindcss/vite`), dev server vs production build |
+| 3 | [JSX and components](./basic/03-jsx-and-components/) | Component functions, JSX compilation & syntax rules, Fragments, `className`/`htmlFor`, composition with `children` |
+| 4 | [Props, lists, and conditionals](./basic/04-props-lists-and-conditionals/) | One-way data flow, callback props, lifting state up, conditional rendering traps, `.map()` & stable `key` props |
+| 5 | [State and events](./basic/05-state-and-events/) | Event handlers, `useState`, snapshots & functional updates, immutable object/array updates, derived state |
+| 6 | [Forms and user input](./basic/06-forms-and-user-input/) | Controlled inputs, multi-field state, validation & ARIA accessibility, React 19 Form Actions & `useActionState` |
+| 7 | [Effects, refs, and lifecycle](./basic/07-effects-refs-and-lifecycle/) | Pure rendering vs lifecycle, `useEffect` dependencies, cleanup & `AbortController`, avoiding unnecessary effects, `useRef` |
+| 8 | [Styling with Tailwind and responsive UI](./basic/08-styling-tailwind-and-responsive-ui/) | Utility-first workflow, mobile-first Flexbox & Grid, dark mode toggle (`@custom-variant dark`), reusable primitives |
+| 9 | [Capstone: Portfolio website](./basic/09-capstone-portfolio-website/) | Full React 19 + Vite + Tailwind v4 portfolio with filterable projects, accessible modal, contact form, and dark mode |
+| 10 | [Deploy to GitHub Pages](./basic/10-deploy-to-github-pages/) | Vite `base` path, automated GitHub Actions deploy workflow, comparison with this site, blank-page/404 troubleshooting |
+
+### Part 2 · Intermediate (E-Commerce App)
+
+Level up to TypeScript and real application architecture by building **ShopStack**, a multi-page e-commerce app. Every lesson includes a **Prerequisites & Basic Refreshers** callout linking straight back to Tier 1 anchors.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 0 | [Bridge: Zero-Stress TypeScript & Debugging](./intermediate/00-typescript-and-debugging-bridge/) | TypeScript in 15 minutes, typing props/state/refs/events, decoding 8 scary TS errors, React DevTools & Network debugging |
+| 1 | [E-Commerce architecture and setup](./intermediate/01-ecommerce-architecture-and-setup/) | Feature-based folder architecture (`catalog`, `cart`, `checkout`, `orders`), TypeScript for React, env config & mock API |
+| 2 | [Client-side routing](./intermediate/02-client-side-routing/) | React Router v7 library mode, nested layouts & `<Outlet />`, `/products/:slug`, `useSearchParams`, route guards, lazy splitting |
+| 3 | [Complex state: reducer and Context](./intermediate/03-complex-state-reducer-and-context/) | Discriminated-union `useReducer` cart state machine, split state/dispatch contexts, validated `localStorage` persistence |
+| 4 | [Custom hooks and reusable logic](./intermediate/04-custom-hooks-and-reusable-logic/) | Rules of Hooks & call-order internals, `useDebounce`, `useLocalStorage`, `useMediaQuery`, `useIntersectionObserver`, `useAsync` |
+| 5 | [Server state and data fetching](./intermediate/05-server-state-and-data-fetching/) | Server vs UI state, TanStack Query v5 (`useQuery`, `useMutation`, keys, `staleTime`/`gcTime`), optimistic updates & prefetching |
+| 6 | [Forms, checkout, and validation](./intermediate/06-forms-checkout-and-validation/) | Multi-step checkout wizard with React Hook Form + Zod, `useOptimistic`, and server-side total re-verification |
+| 7 | [Performance fundamentals and DevTools](./intermediate/07-performance-fundamentals-and-devtools/) | React DevTools Profiler flamegraphs, state colocation, `children` bailout, `memo`/`useMemo`/`useCallback`, Web Vitals (LCP/INP/CLS) |
+| 8 | [Testing React apps](./intermediate/08-testing-react-apps/) | Testing trophy, Vitest + React Testing Library (`getByRole`, `userEvent`), MSW network mocking, Playwright E2E checkout |
+| 9 | [Capstone: E-Commerce build and deploy](./intermediate/09-capstone-ecommerce-build-and-deploy/) | Complete **ShopStack** wiring, cart drawer, coupons, order history, GitHub Actions CI, and SPA deployment |
+
+### Part 3 · Mastery (Google & Meta Staff)
+
+Engineering depth focused on internals, failure modes, performance budgets, security boundaries, and large-scale organizational architecture.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 1 | [React Fiber architecture and reconciliation](./mastery/01-react-fiber-architecture-and-reconciliation/) | Fiber struct, double buffering (`current`/`workInProgress`), Render vs Commit phases, 31-bit Lanes, `scheduler` min-heap |
+| 2 | [Concurrent React, transitions, and Suspense](./mastery/02-concurrent-react-transitions-and-suspense/) | `useTransition` vs `useDeferredValue`, render-as-you-fetch, `use()`, tearing & `useSyncExternalStore`, `<Activity>`, `<ViewTransition>`, `useEffectEvent` |
+| 3 | [React Server Components and streaming SSR](./mastery/03-react-server-components-and-streaming-ssr/) | CSR/SSR/Streaming/RSC matrix, `'use client'` & `'use server'` boundaries, Flight protocol, Server Function security & `taintObjectReference` |
+| 4 | [React Compiler and automatic memoization](./mastery/04-react-compiler-and-automatic-memoization/) | Compiler v1.0 pipeline (HIR → CFG → SSA → reactive scopes → `useMemoCache`), Rules of React soundness, rollout & opt-outs |
+| 5 | [Enterprise state architecture](./mastery/05-enterprise-state-architecture/) | Decision matrix across Zustand, Redux Toolkit + RTK Query, Jotai atomic DAGs, XState v5 statecharts, and Meta's Relay |
+| 6 | [Design systems and headless architecture](./mastery/06-design-systems-and-headless-architecture/) | Tokens → primitives → headless hooks → components, `as` vs Radix `asChild`, React Aria / Base UI, WCAG 2.2, StyleX vs Tailwind v4 |
+| 7 | [Advanced performance and memory engineering](./mastery/07-advanced-performance-and-memory-engineering/) | INP budgets, `scheduler.yield()`, React 19.2 Performance Tracks & `captureOwnerStack`, virtualization math, Web Workers, heap leaks |
+| 8 | [Security, resilience, and error architecture](./mastery/08-security-resilience-and-error-architecture/) | XSS vectors, W3C Trusted Types (React 19.3), CSP nonces/SRI, HttpOnly/SameSite auth, Error Boundaries, OpenTelemetry RUM & canaries |
+| 9 | [Large-scale architecture: monorepos & micro-frontends](./mastery/09-large-scale-architecture-monorepos-and-microfrontends/) | Feature-Sliced Design, ESLint boundaries, Turborepo/Nx remote caching, Module Federation trade-offs, custom `react-reconciler` hosts |
+| 10 | [Staff frontend system design and capstone](./mastery/10-staff-frontend-system-design-and-capstone/) | RADIO framework with 3 full designs: News Feed, Collaborative Canvas (CRDT/OT), and Real-Time Trading Dashboard |
+
+### Part 4 · Research & Open Source
+
+Move beyond consuming libraries to understanding where React is heading, how decisions are made, and how to contribute upstream.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 1 | [Active React Labs research frontiers](./research/01-active-react-labs-research-frontiers/) | `<Activity>`, `<ViewTransition>`, Concurrent Stores, Automatic Effect Deps, Performance Tracks, Fragment Refs, RSC vs Signals vs Resumability |
+| 2 | [React governance, RFCs, and Foundation](./research/02-react-governance-rfcs-and-foundation/) | Linux Foundation's React Foundation, business vs technical governance, release channels, Working Groups, RFC lifecycle & landmark RFCs |
+| 3 | [Inside the `facebook/react` monorepo](./research/03-inside-the-facebook-react-monorepo/) | Guided tour of `packages/` and `compiler/`, feature flags & release forks, Flow vs TS, reading `ReactFiberWorkLoop` & `ReactFiberHooks` |
+| 4 | [Contributing to React core step by step](./research/04-contributing-to-react-core-step-by-step/) | Dev setup, `yarn build`/`test`/`flow`/`lint`, finding starter issues, minimal repros, CLA, PR review etiquette & common mistakes |
+| 5 | [React open-source ecosystem directory](./research/05-react-open-source-ecosystem-directory/) | 18+ ecosystem repos across core, meta-frameworks, state/data, UI/styling, testing/tooling, and native/3D/CLI renderers with first-PR ideas |
+| 6 | [Research projects and OSS roadmap](./research/06-research-projects-and-oss-roadmap/) | Annotated runnable Mini-React Fiber engine from scratch, benchmark design, RFC template, publishing typed React packages & 90-day plan |
+
+### Part 5 · All About Components (10 UI Component Deep Dives)
+
+Production UI engineering guides climbing from **Level 1 (Basic)** to **Level 4 (Staff / Radix / React Aria)** across 10 everyday widgets (11 pages including the overview).
+
+| # | Guide | Core concepts & engineering patterns |
+|---|---|---|
+| — | [All about components (overview)](../react/all-about-components/) | How the Level 1 → Level 4 progression works across buttons, overlays, menus, forms, and data views |
+| 1 | [1 · Button](../react/all-about-components/01-button/) | `type="button"` trap, variant maps, React 19 ref forwarding, double-click protection, Radix-style `asChild` Slot |
+| 2 | [2 · Input & Form Controls](../react/all-about-components/02-input-and-forms/) | Accessible `TextField`, `Select`, `Checkbox`, `Switch`, `useControllableState`, blur-then-change validation, compound `Field` API |
+| 3 | [3 · Placeholder, Skeleton & Empty State](../react/all-about-components/03-placeholder-skeleton-and-empty-state/) | Avoiding CLS and flicker with `Skeleton`, `Avatar` fallbacks, 200ms `useDelayedLoading`, `Suspense`, `prefers-reduced-motion`, `AsyncBoundary` |
+| 4 | [4 · Modal & Dialog](../react/all-about-components/04-modal-and-dialog/) | `createPortal`, backdrop click, `Escape`, scroll lock, focus trap & restoration, nested stack manager, native `<dialog>` + `inert`, compound `Dialog` |
+| 5 | [5 · Autocomplete & Combobox](../react/all-about-components/05-autocomplete-and-combobox/) | Debounced Go API search, `AbortController`, WAI-ARIA `aria-activedescendant` keyboard navigation, headless `useCombobox`, `Map` LRU cache, multi-select chips |
+| 6 | [6 · Dropdown Menu, Popover & Tooltip](../react/all-about-components/06-dropdown-menu-and-popover/) | `pointerdown` outside-click, roving `tabIndex` with typeahead, viewport collision flipping, safe-triangle submenus, compound `Menu` APIs |
+| 7 | [7 · Tabs & Accordion](../react/all-about-components/07-tabs-and-accordion/) | Controllable state, lazy vs keep-mounted panels, full WAI-ARIA roving `tabIndex`, compound Context APIs, URL query sync, sliding indicators |
+| 8 | [8 · Toast & Notifications](../react/all-about-components/08-toast-and-notifications/) | Auto-dismissing live regions, hover-pausing FIFO queues, imperative `toast()` pub-sub store with `useSyncExternalStore`, Portals, deduplication IDs |
+| 9 | [9 · Card & Layout Composition](../react/all-about-components/09-card-and-layout-composition/) | Slot props, margin-free layout primitives (`Stack`, `Cluster`, `Container`), compound `Card`, CSS `@container` queries, stretched links, 3-tier tokens, `as`/`asChild` |
+| 10 | [10 · Data Table & Virtualized List](../react/all-about-components/10-data-table-and-virtual-list/) | Reusable column schemas, indeterminate select-all, Go cursor pagination, sticky ARIA headers, 60fps 100k-row windowing, headless `useTable` |
+
+### Part 6 · Hands-On Track: Maths Duel + Go (HTTP & WebSocket)
+
+The full-stack hands-on track building the browser UI for the real-time two-player **Maths Duel** game paired with a Go `net/http` + WebSocket server (8 pages total).
+
+| # | Page | Core concepts & deliverable |
+|---|---|---|
+| — | [React: from scratch (overview)](../react/) | Track roadmap for building the **Maths Duel** React UI and wiring it to Go |
+| — | [The knowledge map](../react/map/) | Visual dependency map of every React concept in this track and the lesson that teaches it |
+| 1 | [1 · Components, JSX and props](../react/0001-components-jsx-and-props/) | UI as plain JS functions, JSX rules, read-only props, safe list & conditional rendering |
+| 2 | [2 · State, events and useState](../react/0002-state-and-events-usestate/) | Why local variables fail, `useState` snapshots, controlled inputs, immutable array & object updates |
+| 3 | [3 · Side effects, useEffect and useRef](../react/0003-effects-and-hooks-useeffect/) | Pure render vs side effects, `useEffect` dependency modes & cleanup (`AbortController`, StrictMode), `useRef` |
+| 4 | [4 · Starting a React project with Vite](../react/0004-starting-the-react-project/) | Why browsers need compilation, Vite scaffolding, `index.html` → `createRoot` → `App.jsx`, HMR vs prod build |
+| 5 | [5 · Building the duel UI components](../react/0005-building-components/) | Maths Duel component tree, lifting state to `App`, callback props & `children`, derived state, playable local duel |
+| 6 | [6 · Connecting React to Go (HTTP & WebSocket)](../react/0006-talking-to-the-go-server/) | HTTP `fetch` gotchas, loading/error/duel states, Vite `server.proxy` for `/api` & `/ws`, `WebSocket` in `useEffect` with cleanup |
+
+<Aside type="note" title="Ready to start?">
+  Start with the big picture in **[0 · Preface: Why React & the 20/80 Rule](./preface/)**, then follow the guided arc from **[Part 1 · Lesson 1 · From college code to React](./basic/01-from-college-code-to-react/)**. Jump into **[Part 2 · ShopStack E-Commerce](./intermediate/01-ecommerce-architecture-and-setup/)** if you know the basics, **[Part 5 · All About Components](../react/all-about-components/)** for UI widget mastery, or **[Part 6 · Maths Duel + Go](../react/)** to build with a Go backend.
+</Aside>

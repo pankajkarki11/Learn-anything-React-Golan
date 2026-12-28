@@ -1,0 +1,634 @@
+---
+title: "Concurrent React, Transitions & Suspense"
+description: "Deep engineering guide to concurrent rendering semantics, useTransition vs useDeferredValue, Suspense render-as-you-fetch, React 19 use(), external store tearing, React 19.2 Activity and useEffectEvent, and React 19.3 ViewTransition & addTransitionType."
+sidebar:
+  label: "02 · Concurrent React & Suspense"
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+This lesson builds directly on [Fiber lanes and double buffering](../01-react-fiber-architecture-and-reconciliation/), [component lifecycle and pure rendering](../../basic/07-effects-refs-and-lifecycle/#component-lifecycle-and-pure-rendering), and [server state fundamentals](../../intermediate/05-server-state-and-data-fetching/).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Imagine an **ER triage desk** paired with a **paused workshop whose lights are dimmed**. Concurrent React behaves like a triage nurse: a slow background task (switching to a heavy Analytics tab) stays in the waiting room while urgent care (the letter you just typed into a search box) gets treated immediately—and React rebases the waiting tab so it never shows stale info. Meanwhile, `<Activity mode="hidden">` is like dimming the lights in a workshop tab instead of bulldozing the building: your half-finished notes and scroll position stay intact on the workbench, while noisy power tools (timers, WebSockets, effects) switch off until you walk back in. `<ViewTransition>` then slides the workshop doors smoothly so your eyes never lose context. Review terms like **Time Slicing** and **Tearing** anytime in the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+**Concurrency in React is not parallelism.** There are no background worker threads rendering JSX. Concurrency means React can hold *multiple in-progress versions of the UI* in memory at once (`current` vs interrupted `workInProgress`), prioritize urgent user interactions over non-urgent transitions, and reveal async boundaries coherently instead of flashing loading spinners everywhere.
+
+---
+
+## Concurrent Rendering Semantics: What Actually Happens
+
+When an urgent update (e.g., typing `'r'`) interrupts an in-progress `TransitionLane` render (e.g., filtering results for `''`), React executes a precise sequence:
+
+```mermaid
+sequenceDiagram
+  participant User
+  participant Main as "Main Thread (React)"
+  participant DOM as "Browser DOM"
+
+  User->>Main: Click Tab "Analytics" (startTransition)
+  Note over Main: Begins TransitionLane render (WIP #1)
+  Main->>Main: Renders HeavyChart... (4ms elapsed)
+  User->>Main: Types 'k' in SearchBox (SyncLane!)
+  Main-->>Main: Yields & suspends WIP #1
+  Main->>Main: Starts SyncLane render (WIP #2)
+  Main->>DOM: Commits SearchBox='k' immediately (<16ms)
+  Note over Main: Resumes TransitionLane (re-renders WIP #3 with 'k'!)
+  Main->>Main: Finishes Analytics + 'k'
+  Main->>DOM: Atomic Commit of Analytics tab
+```
+
+Notice the critical semantic guarantee: **a transition never commits stale urgent state.** When the `SyncLane` update commits `'k'`, React discards/rebases the pending transition so that when Analytics finally commits, it renders *consistently* with `'k'`.
+
+---
+
+## `useTransition` vs `useDeferredValue`
+
+Both opt an update into a `TransitionLane`, yet they operate on opposite sides of the component boundary.
+
+| Dimension | `useTransition` | `useDeferredValue` |
+| :--- | :--- | :--- |
+| **Control** | You control the state setter (`startTransition(() => setTab(id))`) | You only receive a prop/value (cannot wrap the setter) |
+| **Pending indicator** | Built-in `isPending` boolean | Compare `value !== deferredValue` |
+| **Render count** | Batches urgent + transition cleanly; sets `isPending=true` synchronously | Urgent render with old value, then background render with new value |
+| **Initial value (React 19)** | N/A | Supports `useDeferredValue(value, initialValue)` to skip initial slow render |
+| **Async actions (React 19)** | `startTransition(async () => { await api(); })` natively supported! | Sync value lag only |
+| **Best for** | Tab switches, route navigations, form mutations, filter buttons | Search input driving a heavy child list, props from external libs |
+
+<Aside type="note" title="Quick Term Bridges Before Diving In">
+- **`React.memo(Comp)`:** Skips re-rendering `Comp` when its parent re-renders if shallow prop comparison passes.
+- **Stale closure:** A callback or Effect holding onto an older render's captured variable snapshot instead of the latest state/props.
+- **`getServerSnapshot` & SSR hydration mismatch:** During Server-Side Rendering, React calls `getServerSnapshot` (instead of browser APIs); if the server HTML and the client's first render disagree, React flags a **hydration mismatch** (covered deeply in [Lesson 03](../03-react-server-components-and-streaming-ssr/)).
+</Aside>
+
+### React 19 Async Transitions & Pending State
+
+In React 19, `startTransition` accepts `async` functions. React tracks the returned Promise so `isPending` flips `true` immediately on the next render and stays `true` until the async action settles. **Important JS limitation:** because JavaScript does not yet ship TC39 `AsyncContext`, the synchronous `startTransition` caller frame has already exited (and restored the global lane) before the microtask resumes after a native `await` — so wrap any `setState` call that runs **after** an `await` inside an inner `startTransition` to keep it on a TransitionLane instead of falling back to `DefaultLane`.
+
+```tsx
+import { useState, useTransition } from 'react';
+
+function CheckoutButton({ orderId }: { orderId: string }) {
+  const [error, setError] = useState<string | null>(null);
+  const [isPending, startTransition] = useTransition();
+
+  function handlePurchase() {
+    setError(null);
+    startTransition(async () => {
+      try {
+        const res = await chargeOrder(orderId);
+        // Wrap post-await state updates in startTransition to keep TransitionLane
+        startTransition(() => {
+          navigate(`/orders/${res.receiptId}`);
+        });
+      } catch (err) {
+        startTransition(() => {
+          setError(err instanceof Error ? err.message : 'Payment failed');
+        });
+      }
+    });
+  }
+
+  return (
+    <button disabled={isPending} onClick={handlePurchase}>
+      {isPending ? 'Processing…' : 'Complete Purchase'}
+    </button>
+  );
+}
+```
+
+### `useDeferredValue` + Initial Value Optimization
+
+```tsx
+import { memo, useDeferredValue, useState } from 'react';
+
+// Without memo (or React Compiler), ProductGrid still re-renders during the urgent keystroke!
+const ProductGrid = memo(function ProductGrid({ query }: { query: string }) {
+  const matches = filterHeavyCatalog(query);
+  return <ul>{matches.map((m) => <li key={m.id}>{m.title}</li>)}</ul>;
+});
+
+export function CatalogSearch() {
+  const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query, ''); // renders '' first on mount if query came from URL
+  const isStale = query !== deferredQuery;
+
+  return (
+    <>
+      <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter 10k items" />
+      <div style={{ opacity: isStale ? 0.65 : 1, transition: 'opacity 150ms' }}>
+        <ProductGrid query={deferredQuery} />
+      </div>
+    </>
+  );
+}
+```
+*(Two-render trace typing `'e'` after `'r'`:)* **Render 1 (urgent `SyncLane`):** `query='re'`, `deferredQuery='r'`, `isStale=true` (input updates immediately, grid dims & bails out). **Render 2 (interruptible `TransitionLane`):** `query='re'`, `deferredQuery='re'`, `isStale=false` (grid refreshes smoothly at full opacity).
+
+<Aside type="caution" title="The #1 useDeferredValue Bug">
+If `ProductGrid` is *not* wrapped in `React.memo` (or automatically memoized by the [React Compiler](../04-react-compiler-and-automatic-memoization/)), then typing into `<input>` still re-renders `ProductGrid` synchronously on every keystroke—because `CatalogSearch` re-rendered! `useDeferredValue` only skips the expensive render when the child bails out on unchanged `deferredQuery`.
+</Aside>
+
+---
+
+## Suspense: Render-as-You-Fetch & Eliminating Waterfalls
+
+Classic React data fetching follows **fetch-on-render**:
+
+```text
+Fetch-on-Render Waterfall (Sequential — SLOW):
+  0ms   ──► Mount <Profile /> ──► fetch('/user') starts
+  200ms ◄── /user resolves ──► Mount <Posts /> ──► fetch('/posts') starts
+  450ms ◄── /posts resolves ──► Mount <Comments /> ──► fetch('/comments') starts
+  700ms ◄── Page finally ready! (Total: 700ms)
+
+Render-as-You-Fetch (Parallel — FAST):
+  0ms   ──► Kick off fetch('/user'), fetch('/posts'), fetch('/comments') in route loader / RSC
+  0ms   ──► Render <Profile />, <Posts />, <Comments /> immediately under <Suspense>
+  200ms ◄── /user resolves    ──► Profile streams in!
+  250ms ◄── /posts resolves   ──► Posts stream in!
+  250ms ◄── /comments resolves──► Comments stream in! (Total: 250ms)
+```
+
+### Sibling Suspense Pitfall in React 19
+
+One subtle behavior shift in **React 19** surprises engineers upgrading from React 18:
+
+When a component **suspends** inside a `<Suspense>` boundary, React 19 **immediately stops rendering sibling components inside that same boundary** and commits the fallback right away (pre-warming happens in the background).
+
+```tsx
+// In React 19, if <UserBio /> suspends, <UserPosts /> won't start rendering inside this
+// same Suspense boundary until UserBio resolves — creating a client waterfall!
+<Suspense fallback={<Skeleton />}>
+  <UserBio userId={id} />    {/* fetches inside component -> suspends! */}
+  <UserPosts userId={id} />  {/* delayed if it starts its own fetch on render! */}
+</Suspense>
+```
+
+**Production fix**: Either **hoist both promises** before rendering (so both HTTP requests fire in parallel before either component calls `use()`), or wrap independent sections in **separate `<Suspense>` boundaries**.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Article:** [useTransition – React](https://react.dev/reference/react/useTransition) — Non-blocking UI updates and concurrent transition rules.
+- **Article:** [`<Suspense>` – React](https://react.dev/reference/react/Suspense) — Declarative loading boundaries, streaming, and avoiding waterfalls.
+</Aside>
+
+---
+
+## The React 19 `use()` API & Promise Caching Rules
+
+*(Baseline `<Suspense>` trace:)* `0ms`: `<Suspense fallback={<Skeleton />}><Profile /></Suspense>` suspends and renders `<Skeleton />` → `180ms`: promise resolves → React retries `<Profile />` and swaps `<Skeleton />` with real UI.
+
+Unlike hooks, `use(resource)` can be called **conditionally** inside `if` statements and loops—because it does not allocate a slot on `fiber.memoizedState` (for context, it calls `readContext`; for promises, it tracks wakeables *(thenables — objects with a `.then()` method)* on the fiber's `updateQueue` / `thenableState` list across retries and attaches a listener to the nearest `<Suspense>` boundary, so hook call-order indices never shift!).
+
+When a promise is still pending, React throws an internal Suspense sentinel (`SuspenseException`). That unwinds only the JS call stack out of `beginWork` into React's `handleThrow` / catch loop inside `ReactFiberWorkLoop.js`—the **heap-allocated `workInProgress` Fiber tree stays completely intact** so React can commit the fallback and retry cleanly once the wakeable resolves!
+
+```tsx
+import { use, Suspense } from 'react';
+
+interface Metrics { dau: number; latencyP99: number }
+
+function MetricsPanel({ metricsPromise }: { metricsPromise: Promise<Metrics> | null }) {
+  // Valid! use() may be called conditionally (unlike useState/useContext).
+  if (!metricsPromise) return <p>Select a service to inspect metrics.</p>;
+
+  const metrics = use(metricsPromise);
+  return (
+    <dl>
+      <dt>DAU</dt><dd>{metrics.dau.toLocaleString()}</dd>
+      <dt>p99 Latency</dt><dd>{metrics.latencyP99}ms</dd>
+    </dl>
+  );
+}
+```
+
+### The Iron Rule: Never Create Uncached Promises in Render
+
+```tsx
+// ❌ INFINITE LOOP!
+// Every render creates a brand new Promise instance. React suspends, waits for it to
+// resolve, re-renders the component, creates ANOTHER Promise, and suspends forever!
+function BrokenProfile({ userId }: { userId: string }) {
+  const user = use(fetch(`/api/users/${userId}`).then((r) => r.json()));
+  return <h1>{user.name}</h1>;
+}
+```
+
+**Where promises passed to `use()` must originate**:
+1. **A Server Component** passing a serialized streaming promise prop across the RSC boundary (see [Lesson 03](../03-react-server-components-and-streaming-ssr/)).
+2. **A route loader or event handler** storing the promise in state or a cache (tiny `Map` example):
+   ```ts
+   const userCache = new Map<string, Promise<User>>();
+   export const getUserPromise = (id: string) =>
+     userCache.get(id) ?? (userCache.set(id, fetch(`/api/users/${id}`).then((r) => r.json())), userCache.get(id)!);
+   ```
+3. **A Suspense-compatible cache library** (TanStack Query `useSuspenseQuery`, Relay `loadQuery`, Next.js `fetch` cache, or React's server `cache()`).
+
+<Aside type="tip" title="Try/Catch Limitation with use()">
+You **cannot** wrap `use(promise)` in a JavaScript `try/catch` block. Suspense works by unwinding the render stack with a thrown promise/special sentinel. Handle rejections via `promise.catch(fallbackValue)` *(turns a rejected promise into a fulfilled promise resolving to `fallbackValue`, so nothing throws!)* or an **Error Boundary** (minimal class sketch):
+
+```tsx
+class QueryErrorBoundary extends React.Component<{ fallback: React.ReactNode; children: React.ReactNode }, { hasError: boolean }> {
+  state = { hasError: false };
+  static getDerivedStateFromError() { return { hasError: true }; }
+  render() { return this.state.hasError ? this.props.fallback : this.props.children; }
+}
+```
+</Aside>
+
+---
+
+## Visual Tearing & `useSyncExternalStore`
+
+When React worked synchronously, reading a mutable global variable (`window.store.theme`) during render was ugly but *consistent*: the entire tree finished rendering before any JS could mutate `window.store`.
+
+In **Concurrent React**, React yields midway through rendering! Look what happens if an external store mutates while React paused:
+
+```text
+Frame 1: React renders <Sidebar />   ──► reads externalStore.theme === "light"
+         [ React yields to browser! ]
+         User clicks "Dark Mode" ──► externalStore.theme mutates to "dark"
+Frame 2: React resumes <Header />    ──► reads externalStore.theme === "dark"
+COMMIT:  Sidebar is LIGHT, Header is DARK.  <-- VISUAL TEARING!
+```
+
+`useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot?)` solves tearing:
+
+```tsx
+import { useSyncExternalStore } from 'react';
+
+function subscribeToOnline(onStoreChange: () => void) {
+  window.addEventListener('online', onStoreChange);
+  window.addEventListener('offline', onStoreChange);
+  return () => {
+    window.removeEventListener('online', onStoreChange);
+    window.removeEventListener('offline', onStoreChange);
+  };
+}
+
+export function useIsOnline(): boolean {
+  return useSyncExternalStore(
+    subscribeToOnline,
+    () => navigator.onLine, // Client snapshot: must return stable ref when unchanged!
+    () => true              // Server snapshot: prevents SSR hydration mismatch
+  );
+}
+```
+
+### How React Detects Mid-Render Store Mutations (`checkIfSnapshotChanged`)
+
+Before finishing commit (and whenever `subscribe` fires), React re-reads `getSnapshot()` and checks it against the value read during render using `Object.is`:
+
+```ts
+// Conceptual commit-time check inside ReactFiberHooks.js
+function checkIfSnapshotChanged<T>(inst: { value: T; getSnapshot: () => T }): boolean {
+  const latestGetSnapshot = inst.getSnapshot;
+  const prevValue = inst.value;
+  try {
+    return !Object.is(prevValue, latestGetSnapshot());
+  } catch {
+    return true; // Force a synchronous retry so Error Boundary or fresh read handles it
+  }
+}
+```
+
+### The Hidden Trade-Off of `useSyncExternalStore`
+
+When `subscribe` detects a mutation during a concurrent render, React **forces the update to re-render synchronously**, opting that tree *out* of non-blocking time slicing to guarantee zero tearing. That means:
+- For **small, high-consistency stores** (Zustand, Redux, router state, browser media queries): `useSyncExternalStore` is ideal.
+- For **returning objects from `getSnapshot`**: returning `{ x: store.x }` creates a new object reference every call and triggers an **infinite re-render loop** (`Object.is` fails). Always return primitives, stable references, or memoized selectors.
+- For **high-frequency transitions**: prefer React state (`useState` / `useReducer`) or `startTransition`-aware stores so concurrent preemption stays intact.
+
+---
+
+## React 19.2: `<Activity mode="visible" | "hidden">`
+
+Historically, apps had two bad choices for tabs, drawers, and route prefetching:
+
+1. **Conditional rendering (`{isActive && <Tab />}`)**: Destroys DOM, scroll position, input drafts, and React state on every switch.
+2. **CSS `display: none`**: Preserves state, *but* keeps all `useEffect` subscriptions, video playback, and timers firing—and re-renders hidden subtrees at full priority, tanking active tab FPS.
+
+React 19.2 stabilized **`<Activity>`** (formerly `<Offscreen>`):
+
+```tsx
+import { Activity, useState } from 'react';
+
+type Tab = 'feed' | 'messages' | 'settings';
+
+export function WorkspaceTabs() {
+  const [activeTab, setActiveTab] = useState<Tab>('feed');
+
+  return (
+    <>
+      <nav>
+        {(['feed', 'messages', 'settings'] as const).map((tab) => (
+          <button key={tab} onClick={() => setActiveTab(tab)}>{tab}</button>
+        ))}
+      </nav>
+
+      {/* Hidden activities:
+          1. Apply display: none !important (DOM preserved, scroll & input drafts kept!)
+          2. Run Effect cleanups (pauses subscriptions, timers, media, WebSockets!)
+          3. Schedule re-renders on OffscreenLane (lowest priority — only when idle!) */}
+      <Activity mode={activeTab === 'feed' ? 'visible' : 'hidden'}>
+        <FeedPane />
+      </Activity>
+      <Activity mode={activeTab === 'messages' ? 'visible' : 'hidden'}>
+        <MessagesPane />
+      </Activity>
+      <Activity mode={activeTab === 'settings' ? 'visible' : 'hidden'}>
+        <SettingsPane />
+      </Activity>
+    </>
+  );
+}
+```
+
+### Staff Engineering Gotchas with `<Activity>`
+
+- **Hidden effects unmount, state persists**: Because `<Activity>` keeps the Fiber node mounted in the tree (never deleting it!), `fiber.memoizedState` (Hooks state) stays intact even as React runs Effect cleanups on transition to `hidden`. Any component relying on `useEffect` cleanup for "destroy session forever" will run that cleanup every time the user switches tabs! Cleanups must be **reversible** so re-showing the tab cleanly re-subscribes.
+- **Hidden `<video>` / `<audio>` elements**: DOM playback doesn't stop from `display: none` alone—explicitly pause media inside a `useLayoutEffect` cleanup (which *also* runs when transitioning to `hidden`).
+- **Pre-rendering next routes**: Render `<Activity mode="hidden"><NextPage /></Activity>` during idle time to make click-through navigations feel instantaneous without starving the current screen.
+- **DOM bloat memory budget**: Keeping 15 giant virtualized tabs mounted as hidden DOM nodes increases heap usage. Cap warm activities with an **LRU cache** of 2–4 routes at Meta/Netflix scale.
+
+---
+
+## React 19.2: `useEffectEvent`
+
+Previously, reading fresh reactive state inside a `useEffect` without re-triggering the effect required ugly `useRef` mirrors or lying to `eslint-plugin-react-hooks` (causing stale-closure bugs).
+
+React 19.2 ships **`useEffectEvent`** stably (paired with `eslint-plugin-react-hooks` v6):
+
+```tsx
+import { useEffect, useEffectEvent } from 'react';
+
+function ChatRoom({ roomId, theme }: { roomId: string; theme: 'light' | 'dark' }) {
+  // Non-reactive Effect Event: ALWAYS sees latest `theme`, yet never re-triggers the effect!
+  const onConnected = useEffectEvent(() => {
+    showToast(`Joined ${roomId}`, { theme });
+  });
+
+  useEffect(() => {
+    const conn = connectWebSocket(roomId);
+    conn.on('connected', () => onConnected());
+    return () => conn.disconnect();
+  }, [roomId]); // Switching `theme` no longer disconnects & reconnects the WebSocket!
+
+  return null;
+}
+```
+
+### Strict Rules for `useEffectEvent`
+
+*Under the hood:* React stores an internal mutable event slot on the Fiber (`event.impl`) and updates it during the Commit phase before Effects fire — similar in spirit to a manual `useRef` mirror, *except* React forbids reading it during render and guarantees it always holds the latest committed closure without violating purity.
+
+1. **Only call inside Effects** (never inside render, JSX handlers, or pass as props to other components).
+2. **Never include Effect Events in the dependency array**—ESLint v6 enforces this automatically.
+3. **Never use it to hide a true reactive dependency**: if `roomId` changes, the socket *must* reconnect, so `roomId` stays in `[roomId]`.
+
+---
+
+## React 19.3: `<ViewTransition>` & `addTransitionType`
+
+React 19.3 stabilizes **`<ViewTransition>`** and **`addTransitionType`**, integrating React's Commit phase directly with the browser's native View Transitions API (`document.startViewTransition`).
+
+### The Golden Rule
+
+The browser's `document.startViewTransition()` captures a raster **before-snapshot**, runs React's synchronous DOM commit, captures an **after-snapshot**, and smoothly morphs/cross-fades between them on the compositor thread. `<ViewTransition>` **only animates when the state update runs inside a Transition** (`startTransition`, `<Suspense>` reveal, or `useDeferredValue`). Urgent `setState` updates skip animation so clicks and typing stay instant.
+
+```tsx
+import { addTransitionType, startTransition, useState, ViewTransition } from 'react';
+
+export function SlideDeck({ slides }: { slides: { id: string; title: string }[] }) {
+  const [index, setIndex] = useState(0);
+
+  function go(delta: -1 | 1) {
+    startTransition(() => {
+      // Tag WHY this transition happened so CSS can slide forward vs backward!
+      addTransitionType(delta > 0 ? 'nav-forward' : 'nav-back');
+      setIndex((i) => Math.max(0, Math.min(slides.length - 1, i + delta)));
+    });
+  }
+
+  return (
+    <div>
+      <button onClick={() => go(-1)}>Prev</button>
+      <button onClick={() => go(1)}>Next</button>
+
+      {/* Changing key={slides[index].id} triggers ViewTransition's exit/enter animations! */}
+      <ViewTransition
+        key={slides[index].id}
+        enter={{ 'nav-forward': 'slide-from-right', 'nav-back': 'slide-from-left', default: 'fade-in' }}
+        exit={{ 'nav-forward': 'slide-to-left', 'nav-back': 'slide-to-right', default: 'fade-out' }}
+      >
+        <article className="slide">
+          <h2>{slides[index].title}</h2>
+        </article>
+      </ViewTransition>
+    </div>
+  );
+}
+```
+
+### Shared Element Transitions & Accessibility
+
+Assign matching ``name={`hero-${id}`}`` on two `<ViewTransition>` wrappers across list/detail routes to smoothly morph thumbnails into full-bleed headers across route transitions — styling the named animation classes with standard CSS pseudo-elements while honoring `prefers-reduced-motion`:
+
+```css
+/* Class-targeted pseudo-elements match enter/exit prop classes (vs named hero-* groups!) */
+::view-transition-new(.slide-from-right) { animation: slideIn 220ms ease-out; }
+::view-transition-old(.slide-to-left)    { animation: slideOut 220ms ease-in; }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none; }
+}
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [View Transitions and Activity](https://www.youtube.com/watch?v=G9xD6lHgrMM) (React Conf) — Official React Conf talk covering `<ViewTransition>` and `<Activity>` concurrency primitives.
+- **Article:** [`<Activity>` – React](https://react.dev/reference/react/Activity) — Official reference for preserving state/effects across hidden/visible UI modes.
+</Aside>
+
+---
+
+<Think id="mastery-02-think" prompt="Your team wraps a live collaborative notification toast theme inside useEffect([roomId, theme]), causing the WebSocket to disconnect every time the user toggles dark mode. A junior proposes disabling eslint-plugin-react-hooks and removing `theme`. Why is `useEffectEvent` strictly safer?">
+Removing `theme` from `[roomId, theme]` with a lint disable causes a **stale closure**: the `connected` handler captures the initial `theme` forever and shows wrong-themed toasts on reconnect—and future maintainers might accidentally drop `roomId` too, introducing a subtle room-leak bug. `useEffectEvent` gives React a guaranteed fresh reference to the latest `theme` on every invocation *without* re-running the effect, while keeping `eslint-plugin-react-hooks` strict on true reactive dependencies like `roomId`.
+</Think>
+
+<Quiz
+  question="Why does React 19's useSyncExternalStore force a synchronous re-render when the external store mutates during an interrupted concurrent render?"
+  options={[
+    "Because external stores cannot be subscribed to inside useEffect",
+    "To prevent visual tearing where two components render inconsistent snapshots of the same mutable store",
+    "Because MessageChannel does not support reading window properties",
+    "To bypass React Compiler memoization slots"
+  ]}
+  answer={1}
+>
+Without synchronous bailout on detected external mutation, a paused concurrent render could commit Component A reading version `N` and Component B reading version `N+1` in the same frame (**visual tearing**). Re-rendering synchronously guarantees one consistent snapshot.
+</Quiz>
+
+<Quiz
+  question="What happens when an <Activity> boundary switches from mode='visible' to mode='hidden' in React 19.2?"
+  options={[
+    "Its DOM nodes and React state are unmounted immediately to free memory",
+    "Its Effects stay mounted and run at normal priority while CSS hides the DOM",
+    "Its DOM and React state are preserved, display is hidden, Effect cleanups run, and background updates drop to OffscreenLane",
+    "It automatically pauses all descendant <video> elements without any Effect cleanup"
+  ]}
+  answer={2}
+>
+Hidden `<Activity>` preserves DOM/state, hides visibility, unmounts/cleans up Effects (so timers and subscriptions pause), and schedules any updates on `OffscreenLane`. Media elements like `<video>` still need an explicit `.pause()` in a layout effect cleanup!
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Eliminate a React 19 Sibling Suspense Waterfall
+
+On a user profile page in React 19, QA reports that `/users/42` takes `900ms` to finish loading even though `/api/bio` takes `400ms` and `/api/activity` takes `500ms`:
+
+```tsx
+function ProfilePage({ userId }: { userId: string }) {
+  return (
+    <Suspense fallback={<ProfileSkeleton />}>
+      <UserBio userId={userId} />
+      <UserActivity userId={userId} />
+    </Suspense>
+  );
+}
+
+function UserBio({ userId }: { userId: string }) {
+  const bio = use(fetchBio(userId)); // creates promise inside render!
+  return <section>{bio.text}</section>;
+}
+
+function UserActivity({ userId }: { userId: string }) {
+  const items = use(fetchActivity(userId)); // creates promise inside render!
+  return <ul>{items.map((i) => <li key={i.id}>{i.label}</li>)}</ul>;
+}
+```
+
+**Your task:** Identify the **two** critical bugs here (one infinite-loop/cache bug, one React 19 waterfall bug) and rewrite `ProfilePage` so both requests fire in parallel (`~500ms` total) and never re-fetch on re-render.
+
+<details>
+<summary>Hint</summary>
+
+Remember two rules: (1) what happens in React 19 to a sibling inside the *same* `<Suspense>` boundary the instant the first sibling suspends? (2) Why is calling `fetchBio(userId)` directly inside render unsafe with `use()`?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**Two bugs:**
+1. **Uncached promises inside render:** Calling `fetchBio(userId)` / `fetchActivity(userId)` inside the component body creates a brand-new `Promise` on every re-render, causing `use()` to suspend repeatedly in an infinite loop.
+2. **React 19 sibling Suspense waterfall:** When `<UserBio />` suspends inside the shared `<Suspense>` boundary, React 19 immediately commits the fallback and stops rendering `<UserActivity />` until `bio` resolves—turning a `max(400, 500) = 500ms` parallel fetch into a `400 + 500 = 900ms` sequential waterfall.
+
+**Fix:** Kick off and cache/hoist **both** promises before rendering (in a route loader, Server Component, or cache keyed by `userId`), and optionally wrap independent sections in separate `<Suspense>` boundaries so the faster `bio` reveals at `400ms`:
+
+```tsx
+function ProfilePage({
+  bioPromise,
+  activityPromise,
+}: {
+  bioPromise: Promise<{ text: string }>;
+  activityPromise: Promise<{ id: string; label: string }[]>;
+}) {
+  return (
+    <>
+      <Suspense fallback={<BioSkeleton />}>
+        <UserBio bioPromise={bioPromise} />
+      </Suspense>
+      <Suspense fallback={<ActivitySkeleton />}>
+        <UserActivity activityPromise={activityPromise} />
+      </Suspense>
+    </>
+  );
+}
+
+function UserBio({ bioPromise }: { bioPromise: Promise<{ text: string }> }) {
+  const bio = use(bioPromise);
+  return <section>{bio.text}</section>;
+}
+
+function UserActivity({ activityPromise }: { activityPromise: Promise<{ id: string; label: string }[]> }) {
+  const items = use(activityPromise);
+  return <ul>{items.map((i) => <li key={i.id}>{i.label}</li>)}</ul>;
+}
+```
+</details>
+
+### Drill 2: Fix an Infinite `useSyncExternalStore` Loop
+
+A teammate writes a viewport-size hook using `useSyncExternalStore`, and the browser tab immediately freezes with *"Maximum update depth exceeded"*:
+
+```ts
+export function useViewportSize() {
+  return useSyncExternalStore(
+    (cb) => {
+      window.addEventListener('resize', cb);
+      return () => window.removeEventListener('resize', cb);
+    },
+    () => ({ width: window.innerWidth, height: window.innerHeight }),
+    () => ({ width: 1280, height: 720 })
+  );
+}
+```
+
+**Your task:** Explain why this loops infinitely even when the window is **not** being resized, and provide a tear-free, allocation-free fix.
+
+<details>
+<summary>Hint</summary>
+
+How does `useSyncExternalStore` compare the snapshot returned before commit with a fresh call to `getSnapshot()`?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**Root cause:** `getSnapshot` returns a **brand-new object literal** `{ width, height }` on every call. `useSyncExternalStore` checks equality with `Object.is(prev, next)`. Because `{}` !== `{}`, React concludes the external store mutated continuously and re-renders forever until hitting the update-depth limit.
+
+**Fix:** Return a **primitive** (like a serialized string or separate hooks for `width` and `height`), or cache the snapshot object and replace it only when dimensions actually change:
+
+```ts
+let cached = { width: 1280, height: 720 };
+
+function getSnapshot() {
+  if (typeof window === 'undefined') return cached;
+  if (cached.width !== window.innerWidth || cached.height !== window.innerHeight) {
+    cached = { width: window.innerWidth, height: window.innerHeight };
+  }
+  return cached;
+}
+
+const serverSnapshot = { width: 1280, height: 720 };
+
+export function useViewportSize() {
+  return useSyncExternalStore(
+    (cb) => {
+      window.addEventListener('resize', cb);
+      return () => window.removeEventListener('resize', cb);
+    },
+    getSnapshot,
+    () => serverSnapshot
+  );
+}
+```
+</details>
+
+---
+
+## Primary Sources
+
+- [React 19.2 Release Post (`<Activity>`, `useEffectEvent`, Performance Tracks)](https://react.dev/blog/2025/10/01/react-19-2)
+- [React 19.3 Release Post (`<ViewTransition>`, `addTransitionType`, Fragment Refs, Trusted Types)](https://react.dev/blog/2026/09/09/react-19-3)
+- [React Reference: `use()`](https://react.dev/reference/react/use)
+- [React Reference: `useSyncExternalStore`](https://react.dev/reference/react/useSyncExternalStore)
+- [React Reference: `useEffectEvent`](https://react.dev/reference/react/useEffectEvent)
+- [React Reference: `<Activity>`](https://react.dev/reference/react/Activity)
+- Next: [03 · React Server Components & Streaming SSR →](../03-react-server-components-and-streaming-ssr/)

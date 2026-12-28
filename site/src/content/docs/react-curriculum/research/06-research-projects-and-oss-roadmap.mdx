@@ -1,0 +1,712 @@
+---
+title: Research Projects, Mini-React Fiber & 90-Day OSS Roadmap
+description: Build a complete 388-line runnable Mini-React Fiber engine from scratch, design rigorous INP/hydration/memory benchmarks, write strong RFCs using a production template, publish a typed React OSS package, and follow a 90-day contributor roadmap.
+sidebar:
+  label: '6 · Research Lab & Roadmap'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, Card, CardGrid } from '@astrojs/starlight/components';
+
+Theory turns into core-engineer intuition the moment you **build, measure, propose, and ship** something real. This final lesson is your hands-on research workbench containing five artifacts you can execute immediately:
+
+1. A **complete, runnable 388-line Mini-React Fiber engine** (time-slicing, reconciliation, commit phase, and `useState` hook queue).
+2. A guide to **rigorous React benchmarking** without synthetic micro-benchmark traps.
+3. A **ready-to-copy RFC Markdown template** modeled on `reactjs/rfcs`.
+4. A **checklist for publishing a typed React OSS package** (ESM/CJS/DTS, `"use client"`, Changesets).
+5. A structured **90-Day React Researcher & OSS Contributor Roadmap**.
+
+---
+
+## 1. Build Lab: Mini-React Fiber Engine (388 Total Lines / 347 Non-Blank, Zero Deps)
+
+Save this as `mini-react.js` and load it with the `index.html` runner right below — it works in **Chrome, Firefox, and Safari** (with a `setTimeout` fallback where `requestIdleCallback` is unavailable). Every major Fiber concept from [Lesson 3](../03-inside-the-facebook-react-monorepo/) appears here in crystal-clear form: **element creation**, **double-buffered `alternate` trees**, **cooperative `workLoop`**, **`PLACEMENT` / `UPDATE` / `DELETION` reconciliation**, **atomic `commitRoot`**, and a **persistent `useState` hook queue**.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Rodrigo Pombo - Build your own React - jsday 2019](https://www.youtube.com/watch?v=8Kc2REHdwnQ) (GrUSP) — Companion conference talk building Didact from scratch (Fiber + Hooks).
+- **Article:** [Build your own React](https://pomb.us/build-your-own-react/) (Rodrigo Pombo) — Iconic step-by-step tutorial implementing `createElement`, Fibers, reconciliation, and hooks (expanded here to 388 lines with cleanup fixes).
+</Aside>
+
+```js
+// mini-react.js — Complete runnable Mini-React Fiber engine (educational, zero deps)
+
+// 1. Element creation (JSX compiles to createElement calls)
+function createElement(type, props, ...children) {
+  return {
+    type,
+    props: {
+      ...props,
+      children: children
+        .flat()
+        .filter((c) => c !== null && c !== undefined && c !== false && c !== true)
+        .map((child) =>
+          typeof child === 'object' ? child : createTextElement(child),
+        ),
+    },
+  };
+}
+
+function createTextElement(text) {
+  return {
+    type: 'TEXT_ELEMENT',
+    props: { nodeValue: String(text), children: [] },
+  };
+}
+
+// 2. DOM helpers (analogous to react-dom-bindings)
+const isEvent = (key) => key.startsWith('on');
+const isProperty = (key) => key !== 'children' && key !== 'key' && key !== 'ref' && !isEvent(key);
+const isNew = (prev, next) => (key) => prev[key] !== next[key];
+const isGone = (_prev, next) => (key) => !(key in next);
+
+function createDom(fiber) {
+  const dom =
+    fiber.type === 'TEXT_ELEMENT'
+      ? document.createTextNode('')
+      : document.createElement(fiber.type);
+  updateDom(dom, {}, fiber.props);
+  return dom;
+}
+
+function updateDom(dom, prevProps, nextProps) {
+  // Remove old or changed event listeners
+  Object.keys(prevProps)
+    .filter(isEvent)
+    .filter((k) => !(k in nextProps) || isNew(prevProps, nextProps)(k))
+    .forEach((name) => {
+      dom.removeEventListener(name.toLowerCase().slice(2), prevProps[name]);
+    });
+
+  // Clear removed props
+  Object.keys(prevProps)
+    .filter(isProperty)
+    .filter(isGone(prevProps, nextProps))
+    .forEach((name) => {
+      dom[name] = '';
+    });
+
+  // Set new or changed props
+  Object.keys(nextProps)
+    .filter(isProperty)
+    .filter(isNew(prevProps, nextProps))
+    .forEach((name) => {
+      dom[name] = nextProps[name];
+    });
+
+  // Attach new event listeners
+  Object.keys(nextProps)
+    .filter(isEvent)
+    .filter(isNew(prevProps, nextProps))
+    .forEach((name) => {
+      dom.addEventListener(name.toLowerCase().slice(2), nextProps[name]);
+    });
+}
+
+// 3. Global work-in-progress state (double-buffered trees)
+let nextUnitOfWork = null;
+let currentRoot = null;
+let wipRoot = null;
+let deletions = null;
+let wipFiber = null;
+let hookIndex = 0;
+
+// 4. Commit phase (synchronous & uninterruptible so UI never tears)
+function drainCommittedQueues(fiber) {
+  if (!fiber) return;
+  if (fiber.hooks) {
+    fiber.hooks.forEach((h) => {
+      if (h._consumed > 0) {
+        h.queueBox.pending.splice(0, h._consumed);
+        h._consumed = 0;
+      }
+    });
+  }
+  drainCommittedQueues(fiber.child);
+  drainCommittedQueues(fiber.sibling);
+}
+
+function commitRoot() {
+  // Delete old fibers without ever mutating live currentRoot.effectTag during Render!
+  deletions.forEach((fiber) => {
+    let domParentFiber = fiber.parent;
+    while (!domParentFiber.dom) domParentFiber = domParentFiber.parent;
+    commitDeletion(fiber, domParentFiber.dom);
+  });
+  commitWork(wipRoot.child);
+  // Drain queued updates ONLY once this tree actually commits (never drop on interrupted rebase!)
+  drainCommittedQueues(wipRoot.child);
+  currentRoot = wipRoot;
+  // Break old alternate chain so previous Fiber trees can be garbage-collected!
+  currentRoot.alternate = null;
+  wipRoot = null;
+}
+
+// Find the first committed host DOM node anywhere inside a subtree
+function findFirstDom(fiber) {
+  if (!fiber) return null;
+  if (fiber.dom && fiber.effectTag !== 'PLACEMENT') return fiber.dom;
+  if (fiber.dom && fiber.effectTag === 'PLACEMENT') return null;
+  let child = fiber.child;
+  while (child) {
+    const found = findFirstDom(child);
+    if (found) return found;
+    child = child.sibling;
+  }
+  return null;
+}
+
+// Find the nearest already-mounted host DOM node after `fiber` inside `domParent`
+function getNextDomSibling(fiber) {
+  let cursor = fiber;
+  while (cursor) {
+    let sib = cursor.sibling;
+    while (sib) {
+      const found = findFirstDom(sib);
+      if (found) return found;
+      sib = sib.sibling;
+    }
+    cursor = cursor.parent && !cursor.parent.dom ? cursor.parent : null;
+  }
+  return null;
+}
+
+function commitWork(fiber) {
+  if (!fiber) return;
+
+  // Function components have no host DOM node — climb to nearest host ancestor
+  let domParentFiber = fiber.parent;
+  while (!domParentFiber.dom) {
+    domParentFiber = domParentFiber.parent;
+  }
+  const domParent = domParentFiber.dom;
+
+  if (fiber.effectTag === 'PLACEMENT' && fiber.dom != null) {
+    // Use insertBefore when placing ahead of an existing sibling (not just trailing appendChild!)
+    const beforeNode = getNextDomSibling(fiber);
+    if (beforeNode) {
+      domParent.insertBefore(fiber.dom, beforeNode);
+    } else {
+      domParent.appendChild(fiber.dom);
+    }
+  } else if (fiber.effectTag === 'UPDATE' && fiber.dom != null) {
+    updateDom(fiber.dom, fiber.alternate.props, fiber.props);
+  }
+
+  commitWork(fiber.child);
+  commitWork(fiber.sibling);
+}
+
+function commitDeletion(fiber, domParent) {
+  if (fiber.dom) {
+    domParent.removeChild(fiber.dom);
+  } else {
+    let child = fiber.child;
+    while (child) {
+      commitDeletion(child, domParent);
+      child = child.sibling;
+    }
+  }
+}
+
+// 5. Render entry & cooperative workLoop (Safari-safe idle scheduler; stops polling when idle!)
+const scheduleIdle =
+  typeof requestIdleCallback === 'function'
+    ? requestIdleCallback
+    : (cb) => setTimeout(() => cb({ timeRemaining: () => 50 }), 1);
+
+let idleScheduled = false;
+function ensureScheduled() {
+  if (!idleScheduled) {
+    idleScheduled = true;
+    scheduleIdle(workLoop);
+  }
+}
+
+function render(element, container) {
+  wipRoot = {
+    dom: container,
+    props: { children: [element] },
+    alternate: currentRoot,
+  };
+  deletions = [];
+  nextUnitOfWork = wipRoot;
+  ensureScheduled();
+}
+
+function workLoop(deadline) {
+  idleScheduled = false;
+  let shouldYield = false;
+  while (nextUnitOfWork && !shouldYield) {
+    nextUnitOfWork = performUnitOfWork(nextUnitOfWork);
+    shouldYield = deadline.timeRemaining() < 1;
+  }
+
+  if (!nextUnitOfWork && wipRoot) {
+    commitRoot();
+  }
+  if (nextUnitOfWork) {
+    ensureScheduled(); // Only keep scheduling while work actually remains!
+  }
+}
+
+// 6. Render phase: process one Fiber node and return the next unit of work
+function performUnitOfWork(fiber) {
+  const isFunctionComponent = fiber.type instanceof Function;
+  if (isFunctionComponent) {
+    updateFunctionComponent(fiber);
+  } else {
+    updateHostComponent(fiber);
+  }
+
+  // Depth-first traversal: child -> sibling -> uncle (parent's sibling)
+  if (fiber.child) return fiber.child;
+  let nextFiber = fiber;
+  while (nextFiber) {
+    if (nextFiber.sibling) return nextFiber.sibling;
+    nextFiber = nextFiber.parent;
+  }
+  return null;
+}
+
+function updateFunctionComponent(fiber) {
+  wipFiber = fiber;
+  hookIndex = 0;
+  wipFiber.hooks = [];
+  const raw = fiber.type(fiber.props);
+  const children = [raw]
+    .flat()
+    .filter((c) => c !== null && c !== undefined && c !== false && c !== true)
+    .map((child) =>
+      typeof child === 'object' ? child : createTextElement(child),
+    );
+  reconcileChildren(fiber, children);
+}
+
+function updateHostComponent(fiber) {
+  if (!fiber.dom) {
+    fiber.dom = createDom(fiber);
+  }
+  reconcileChildren(fiber, fiber.props.children);
+}
+
+// 7. Reconciliation (diffing elements against alternate Fiber children)
+function reconcileChildren(wipFiber, elements) {
+  let index = 0;
+  let oldFiber = wipFiber.alternate && wipFiber.alternate.child;
+  let prevSibling = null;
+  wipFiber.child = null;
+
+  while (index < elements.length || oldFiber != null) {
+    const element = elements[index];
+    let newFiber = null;
+    const sameType = oldFiber && element && element.type === oldFiber.type;
+
+    if (sameType) {
+      newFiber = {
+        type: oldFiber.type,
+        props: element.props,
+        dom: oldFiber.dom,
+        parent: wipFiber,
+        alternate: oldFiber,
+        effectTag: 'UPDATE',
+      };
+    }
+    if (element && !sameType) {
+      newFiber = {
+        type: element.type,
+        props: element.props,
+        dom: null,
+        parent: wipFiber,
+        alternate: null,
+        effectTag: 'PLACEMENT',
+      };
+    }
+    if (oldFiber && !sameType) {
+      // Push to deletions queue WITHOUT mutating live currentRoot fibers during Render!
+      deletions.push(oldFiber);
+    }
+
+    if (oldFiber) oldFiber = oldFiber.sibling;
+
+    if (newFiber !== null) {
+      if (prevSibling === null) {
+        wipFiber.child = newFiber;
+      } else {
+        prevSibling.sibling = newFiber;
+      }
+      prevSibling = newFiber;
+    }
+    index++;
+  }
+}
+
+// 8. Hooks: useState with shared persistent queue (safe across async/stale setState calls!)
+function useState(initial) {
+  const oldHook =
+    wipFiber.alternate &&
+    wipFiber.alternate.hooks &&
+    wipFiber.alternate.hooks[hookIndex];
+
+  // Reuse ONE shared queue box across renders so a stale/async setState closure
+  // never pushes updates onto a discarded old hook object!
+  // Compute against a snapshot length; drain inside commitRoot() so interrupted rebases never drop updates!
+  const queueBox = oldHook ? oldHook.queueBox : { pending: [] };
+  const hook = {
+    state: oldHook ? oldHook.state : initial,
+    queueBox,
+    _consumed: queueBox.pending.length,
+  };
+
+  for (let i = 0; i < hook._consumed; i++) {
+    const action = queueBox.pending[i];
+    hook.state = typeof action === 'function' ? action(hook.state) : action;
+  }
+
+  const setState = (action) => {
+    // Guard before pushing so pre-commit calls stay a true no-op (matching divergence table!)
+    if (!currentRoot) return;
+    queueBox.pending.push(action);
+    wipRoot = {
+      dom: currentRoot.dom,
+      props: currentRoot.props,
+      alternate: currentRoot,
+    };
+    nextUnitOfWork = wipRoot;
+    deletions = [];
+    ensureScheduled();
+  };
+
+  wipFiber.hooks.push(hook);
+  hookIndex++;
+  return [hook.state, setState];
+}
+
+// --- Try it! ---
+const MiniReact = { createElement, render, useState };
+
+function Details() {
+  return [
+    MiniReact.createElement('p', null, 'Fiber reconciliation is active.'),
+    MiniReact.createElement('p', null, 'Both sibling nodes unmount cleanly!'),
+  ];
+}
+
+function Counter() {
+  const [count, setCount] = MiniReact.useState(0);
+  const [show, setShow] = MiniReact.useState(true);
+  return MiniReact.createElement(
+    'div',
+    null,
+    MiniReact.createElement(
+      'button',
+      { onClick: () => setCount((c) => c + 1) },
+      `Count: ${count}`,
+    ),
+    ' ',
+    MiniReact.createElement(
+      'button',
+      { onClick: () => setShow((s) => !s) },
+      show ? 'Hide details' : 'Show details',
+    ),
+    show && MiniReact.createElement(Details, null),
+  );
+}
+
+MiniReact.render(
+  MiniReact.createElement(Counter, null),
+  document.getElementById('root'),
+);
+```
+
+### Quick Runner: `index.html` (Works in Chrome, Firefox & Safari)
+
+Save this right next to `mini-react.js` and double-click `index.html` to open it in any browser — no Vite, no bundler, no npm required:
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mini-React Fiber Playground</title>
+  </head>
+  <body>
+    <main style="font-family: system-ui, sans-serif; padding: 2rem;">
+      <h1>Mini-React Fiber Demo</h1>
+      <div id="root"></div>
+    </main>
+    <script src="./mini-react.js"></script>
+  </body>
+</html>
+```
+
+**2-line live experiment:** Click **Hide details** and inspect `<div id="root">` in DevTools Elements (`F12`) — both `<p>` siblings disappear together (`DELETION` walks `child.sibling`). Click **Show details** to watch `PLACEMENT` re-insert them without resetting `Count`.
+
+### Where Real React Diverges From Our Mini-React
+
+| Concept | Our Mini-React | Real `facebook/react` |
+| --- | --- | --- |
+| **Scheduling** | `requestIdleCallback` (throttled in background tabs; Safari fallback `setTimeout(..., 1)` always reports `timeRemaining() = 50`, so it never truly slices!) | Custom `scheduler` package with `MessageChannel` macrotasks + 5 ms slices + expiration times |
+| **Priorities** | Single global FIFO work root | **31-bit Lane bitmask** (Sync, InputContinuous, Default, Transition, Offscreen, Idle) |
+| **Reconciliation** | Index-only matching (`oldFiber.sibling`) | Two-pass **keyed** reconciliation using a `Map` on reorders |
+| **Effect Tracking** | Global `deletions` array + full commit walk | Bitwise `flags` & bubbled `subtreeFlags` (skips untouched subtrees in O(changed)) |
+| **Hooks Storage** | Array `wipFiber.hooks[hookIndex]` | Singly linked list on `fiber.memoizedState` with phase-specific dispatchers |
+| **Events** | Direct `addEventListener` per DOM node; naive `updateDom` (no `style` object diff, boolean/`aria-*`, or `onDoubleClick` normalization) | Root-level **event delegation** with priority-aware SyntheticEvents and full property handling |
+| **Missing Primitives** | `setState` before first commit is a no-op | `useEffect`/`useLayoutEffect`, `useEffectEvent`, Error Boundaries, Suspense, `<Activity>`, `<ViewTransition>`, RSC |
+
+**Stretch exercises for researchers:** Add `key` matching to `reconcileChildren` (note: also add a dedicated `MOVE` or `PLACEMENT`-reorder path for `UPDATE` fibers whose key shifted position — Challenge B!), add `useEffect` passive effect flushing after paint, or swap `requestIdleCallback` for a `MessageChannel` scheduler and measure smoothness while rendering 5,000 rows!
+
+---
+
+## 2. Designing Rigorous React Benchmarks
+
+Synthetic micro-benchmarks (`for (let i = 0; i < 100000; i++) render()`) routinely **lie** about real React performance because they ignore JIT warmup, GC pauses, browser layout/style recalc, and user perception.
+
+### Benchmark Rules of Thumb
+
+1. **Always measure production builds** (`NODE_ENV=production`). Dev builds run double renders, Owner Stack capture, and warning checks that skew numbers 3x–10x.
+2. **Isolate the bottleneck metric you actually care about:**
+   - **INP (Interaction to Next Paint):** Input delay + render/commit JS + browser style/layout/paint. Best measured via Chrome DevTools Performance Tracks (React 19.2+) or `web-vitals`.
+   - **Hydration & startup:** Total Blocking Time (TBT), Long Tasks (`> 50 ms`), script parse/compile cost, and Flight payload bytes transferred.
+   - **Memory / retention:** JS heap snapshot delta across 20 mount/unmount cycles (especially important when testing `<Activity mode="hidden">`).
+3. **Control hardware & CPU throttling:** Record median + p95 across 10+ runs with **4x CPU slowdown** so mobile regressions jump off the screen.
+4. **Never compare apples to oranges:** Pin identical DOM output, identical browser flags, and include **baseline vanilla DOM** or **unoptimized React** controls.
+
+```ts
+// Tiny real-user Web Vitals + User Timing harness (install: `npm i web-vitals`)
+import { onINP, onLCP, onCLS } from 'web-vitals';
+
+onINP((metric) => console.info('INP (ms):', metric.value, metric.rating), { reportAllChanges: true });
+onLCP((metric) => console.info('LCP (ms):', metric.value, metric.rating));
+onCLS((metric) => console.info('CLS:', metric.value, metric.rating));
+
+// Double-rAF: first rAF runs right BEFORE this frame paints; the second fires AFTER pixels hit screen!
+// (Note: for async Transitions or Suspense reveals, pair with onINP() / DevTools Performance Tracks.)
+export function measureUpdate(label: string, fn: () => void) {
+  performance.mark(`${label}:start`);
+  fn();
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      performance.mark(`${label}:paint`);
+      performance.measure(label, `${label}:start`, `${label}:paint`);
+    });
+  });
+}
+// Example: benchmark switching tabs under <Activity mode="hidden"> vs unmount
+// measureUpdate('activity-tab-switch', () => setActiveTab('analytics'));
+// Repeat 20x, compare JS heap delta (Memory tab) & median INP!
+```
+
+<Think id="bench-trap" prompt="You benchmark a new state library by updating a single counter 100,000 times inside a synchronous loop and measuring Date.now(). Why might that result completely mislead real app teams?">
+Two major traps: first, React batches updates inside event handlers/transitions, so a synthetic loop may either skip rendering or hit an artificial worst-case path unlike real clicks. Second, <code>Date.now()</code> misses <strong>browser style/layout/paint cost, GC pauses, and main-thread input starvation (INP)</strong> — the things users actually feel.
+</Think>
+
+---
+
+## 3. Production RFC Markdown Template
+
+When you are ready to propose a substantial change in [`reactjs/rfcs`](https://github.com/reactjs/rfcs), copy `0000-template.md` as `text/0000-short-name.md` and make every section concrete:
+
+````markdown
+- Start Date: 2026-XX-XX
+- RFC PR: (leave empty — filled after opening PR)
+- React Issue: (leave empty or link motivating issues)
+
+# Summary
+One crisp paragraph explaining what is proposed and who benefits.
+
+# Basic example
+```jsx
+// Minimal realistic code snippet showing the proposed API in use
+```
+
+# Motivation
+- What concrete real-world problem fails today?
+- Show why existing APIs (e.g., useTransition, Activity, userland libraries) are insufficient.
+- Who benefits (app devs, design systems, meta-frameworks, React Native)?
+
+# Detailed design
+Specify exact runtime invariants, edge cases, TypeScript/Flow semantics, and interactions with:
+- Concurrent rendering & Transitions (can this tear? can it suspend?)
+- Strict Mode & <Activity> (what happens on effect pause/resume?)
+- SSR / Streaming / RSC boundaries (serializable? server-safe?)
+- DevTools & warnings
+
+# Drawbacks
+Be brutally honest about bundle size, mental-model weight, runtime overhead, or ecosystem migration cost.
+
+# Alternatives
+Compare at least 2–3 serious alternative designs (including "do nothing / keep in userland") and explain why this design wins.
+
+# Adoption strategy
+- Is it backwards compatible?
+- Codemods, ESLint rules, deprecation timeline, or feature flag rollout path?
+
+# How we teach this
+Explain how react.dev would describe the mental model in 3 sentences without referencing Fiber internals.
+
+# Unresolved questions
+List open design questions to resolve during RFC review or experimental dogfooding.
+````
+
+---
+
+## 4. Publishing a Typed React OSS Package (2026 Checklist)
+
+Shipping your own small, focused React hook or component library is one of the best ways to practice API design, semantic versioning, and community maintenance.
+
+<Tabs>
+  <TabItem label="package.json essentials">
+    ```json
+    {
+      "name": "@your-scope/use-example",
+      "version": "0.1.0",
+      "type": "module",
+      "sideEffects": false,
+      "main": "./dist/client.cjs",
+      "module": "./dist/client.js",
+      "types": "./dist/client.d.ts",
+      "exports": {
+        ".": {
+          "types": "./dist/client.d.ts",
+          "react-server": {
+            "types": "./dist/server-safe.d.ts",
+            "import": "./dist/server-safe.js",
+            "require": "./dist/server-safe.cjs"
+          },
+          "import": "./dist/client.js",
+          "require": "./dist/client.cjs"
+        }
+      },
+      "files": ["dist", "README.md", "LICENSE"],
+      "peerDependencies": {
+        "react": "^18.0.0 || ^19.0.0"
+      },
+      "devDependencies": {
+        "@types/react": "^19.0.0",
+        "react": "^19.3.0",
+        "tsup": "^8.0.0",
+        "typescript": "^5.7.0",
+        "vitest": "^3.0.0",
+        "@changesets/cli": "^2.27.0"
+      }
+    }
+    ```
+  </TabItem>
+  <TabItem label="Checklist before v1.0">
+    - **Dual ESM + CJS + DTS:** Build with `tsup` or `unbuild` so Vite, Next.js, Jest, and Node all resolve cleanly (always put `"types"` **first** in each `exports` branch!). Verify with [`publint`](https://publint.dev/) and `npx @arethetypeswrong/cli --pack .`.
+    - **`peerDependencies` for React:** *Never* put `react` in `dependencies` — bundling a second copy causes the dreaded "Invalid hook call" crash. *(If declaring `^18.0.0 || ^19.0.0`, test **both** versions in your CI matrix!)*
+    - **`"use client"` directive banner:** If your package exports hooks or event-handling components intended for RSC apps, preserve `"use client";` at the top of the built client entry file (verify your bundler doesn't strip it!).
+    - **Example `tsup.config.ts` preserving `"use client"` *(scope banner ONLY to client entrypoints so server-safe helpers stay usable in Server Components!)*:**
+      ```ts
+      import { defineConfig } from 'tsup';
+
+      export default defineConfig([
+        { entry: ['src/client.ts'], format: ['esm', 'cjs'], dts: true, clean: true, banner: { js: '"use client";' } },
+        { entry: ['src/server-safe.ts'], format: ['esm', 'cjs'], dts: true }, // No "use client" banner!
+      ]);
+      ```
+    - **React Compiler compatibility:** Ensure every hook and component obeys the Rules of React and passes `eslint-plugin-react-hooks` recommended rules.
+    - **Bundle size guard:** Track gzipped output with `size-limit` in CI.
+    - **Automated releases:** Use **Changesets** (`@changesets/cli`) so PRs declare `patch` / `minor` / `major` intent and generate crisp changelogs automatically.
+    - **License & provenance:** Ship MIT license and enable npm provenance publishing via GitHub Actions OIDC.
+  </TabItem>
+</Tabs>
+
+---
+
+## 5. Your 90-Day React Researcher & OSS Contributor Roadmap
+
+<CardGrid>
+  <Card title="Days 1–30: Internals & First Merges">
+    - Build and extend the **Mini-React Fiber** engine above (add `key` reconciliation + passive `useEffect`: save `{ tag: 'EFFECT', create, deps }` on each hook, compare `deps` with `Object.is`, and flush cleanups + callbacks in a `setTimeout` after `commitRoot`).
+    - Read `ReactFiberWorkLoop.js`, `ReactFiberBeginWork.js`, and `ReactFiberHooks.js` alongside the [Lesson 3 map](../03-inside-the-facebook-react-monorepo/).
+    - Land **2–3 small PRs** in `reactjs/react.dev`, `DefinitelyTyped`, or a compact ecosystem repo (`zustand`, `ink`, `react-testing-library`).
+    - Follow [`thereactfoundation/leadership-council`](https://github.com/thereactfoundation/leadership-council) and skim open PRs in `reactjs/rfcs`.
+    - **Exit criterion:** 2+ merged PRs (docs/types/tests) and a working extended `mini-react.js`.
+  </Card>
+  <Card title="Days 31–60: Ecosystem Depth & Repros">
+    - Clone `facebook/react`, align `.nvmrc`, run `yarn test --release-channel=experimental` and `yarn flow`.
+    - Triage **3 unconfirmed issues** across `facebook/react` or a Layer 2–4 repo by building minimal StackBlitz/Jest reproductions.
+    - Ship **1–2 bug-fix or accessibility PRs** with regression tests in Radix, React Aria, Base UI, TanStack Query, or Vite/RSC tooling.
+    - Publish one deeply researched technical post tracing a real React 19.2/19.3 behavior using Performance Tracks.
+    - **Exit criterion:** 1+ tested bug-fix/a11y PR merged + 3 clear issue reproductions posted.
+  </Card>
+  <Card title="Days 61–90: Original Research & Leadership">
+    - Pick **one active frontier** from [Lesson 1](../01-active-react-labs-research-frontiers/) (Concurrent Stores, `<Activity>` memory profiling, Fragment Refs in headless UI, or Rust Compiler passes).
+    - Build a reproducible **benchmark suite** or **prototype package** (shipped with ESM/CJS/DTS + `"use client"` + Changesets).
+    - Comment substantively on **2+ open RFCs** with data from your prototype or real app.
+    - Land your first **runtime/compiler/devtools PR** in `facebook/react` — or co-author a well-scoped RFC draft!
+    - **Exit criterion:** Public benchmark/prototype repo + 2 evidence-backed RFC reviews (or 1 core PR opened).
+  </Card>
+</CardGrid>
+
+<Aside type="tip" title="Part-Time Pacing (3–5 Hours / Week)">
+Doing this alongside a full-time job or classes? **Double the calendar to 6 months**: spend **Days 1–60** on Phase 1, **61–120** on Phase 2, and **121–180** on Phase 3 — consistency (`1 focused session/week`) beats weekend burnout every time.
+</Aside>
+
+<Quiz
+  question="In our Mini-React Fiber engine, why does commitRoot() run synchronously in one pass while workLoop() can yield between units of work?"
+  options={[
+    "Because document.createElement() is forbidden inside requestIdleCallback",
+    "So the browser never paints a half-updated, inconsistent DOM tree while work is paused",
+    "Because useState queues only work synchronously",
+    "To disable event listeners during rendering"
+  ]}
+  answer={1}
+>
+  Rendering (computing the next Fiber tree and diffing props) is pure and interruptible — pausing leaves the visible DOM untouched. Once the whole <code>wipRoot</code> finishes, <code>commitRoot()</code> applies DOM mutations atomically so the user never sees a torn or half-constructed screen.
+</Quiz>
+
+<Quiz
+  question="Why should a React hook library list react under peerDependencies rather than dependencies?"
+  options={[
+    "To make npm install download TypeScript automatically",
+    "So the consuming app provides one single React instance, avoiding Invalid Hook Call errors",
+    "Because npm forbids listing React in dependencies",
+    "To enable React Server Components automatically"
+  ]}
+  answer={1}
+>
+  Hooks rely on a single shared <code>ReactSharedInternals</code> dispatcher between the app's renderer and every hook call. Bundling a duplicate React copy under <code>dependencies</code> splits that dispatcher and breaks hooks at runtime.
+</Quiz>
+
+## Hands-On Extension Challenge
+
+Extend your local `mini-react.js` with **one** of these real reconciler features:
+
+1. **Challenge A (Beginner-Research):** Add a `MaybeNote` function component that returns `'Count X is odd!'` when `count % 2 === 1` and `null` when `count % 2 === 0`, and verify no crash or `"true"`/`"false"` text node appears.
+2. **Challenge B (Stretch):** Support **keyed reconciliation** in `reconcileChildren` (build a `Map` of `oldFiber.props.key` → `oldFiber` so reordering items updates existing DOM nodes instead of recreating them).
+
+<details>
+<summary>Hint</summary>
+
+For Challenge A, `updateFunctionComponent` already normalizes primitives with `createTextElement(child)` and strips `null`/`undefined`/`false`/`true` before calling `reconcileChildren`. For Challenge B, track `lastPlacedIndex`: build `map = new Map(oldFibers.map((f, i) => [f.props.key !== undefined ? 'k:' + f.props.key : 'i:' + i, { fiber: f, index: i }]))` (namespacing `'k:'` vs `'i:'` prevents `key={0}` from colliding with unkeyed index `0`!), reuse matches (`effectTag: 'UPDATE'`) and **delete** matched keys from `map`, set a separate **`needsMove: true`** flag whenever `matched.index < lastPlacedIndex` (or update `lastPlacedIndex = matched.index` when `>=`) so prop diffs aren't skipped, add a **`needsMove` branch in `commitWork`** (calling `insertBefore(fiber.dom, getNextDomSibling(fiber))`) and update **`findFirstDom`** to skip `needsMove` fibers too (not only `PLACEMENT`), and push remaining unmatched `map.values()` into `deletions`!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Example `MaybeNote` for Challenge A:
+```js
+function MaybeNote({ count }) {
+  return count % 2 === 1 ? `Count ${count} is odd!` : null;
+}
+// Render inside Counter: MiniReact.createElement(MaybeNote, { count })
+```
+When `count` toggles from `1` → `2`, `updateFunctionComponent(MaybeNote)` produces `[]`, `reconcileChildren` pushes the old `TEXT_ELEMENT` fiber into `deletions`, and `MaybeNote.child` stays `null` without dereferencing a null `prevSibling`.
+</details>
+
+## Where to Go Next
+
+- Revisit any foundation across the full curriculum:
+  - [Pure Basic Track](../../basic/01-from-college-code-to-react/)
+  - [Mastery Track — Fiber Architecture](../../mastery/01-react-fiber-architecture-and-reconciliation/)
+  - [Research Lesson 1 — Active React Labs Frontiers](../01-active-react-labs-research-frontiers/)
+  - [Research Lesson 2 — Governance, RFCs & React Foundation](../02-react-governance-rfcs-and-foundation/)
+- Follow official channels to stay current:
+  - [React Blog (`react.dev/blog`)](https://react.dev/blog)
+  - [`facebook/react` Releases](https://github.com/facebook/react/releases)
+  - [`thereactfoundation/leadership-council`](https://github.com/thereactfoundation/leadership-council)

@@ -1,0 +1,463 @@
+---
+title: Performance Fundamentals & React DevTools
+description: Measure before optimizing with React DevTools Profiler flamegraphs, apply state colocation and children composition bailouts, know when memo/useMemo/useCallback help vs hurt (and how React Compiler changes the game), split bundles, prevent CLS, and optimize Core Web Vitals for product grids.
+sidebar:
+  label: '7 · Performance & DevTools'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Understanding *why* components re-render is half the battle. Revisit these Pure Basic lessons if anything feels fuzzy:
+- [The DOM and why React exists](../../basic/01-from-college-code-to-react/#the-dom-and-why-react-exists)
+- [Composing components with children](../../basic/03-jsx-and-components/#composing-components-with-children)
+- [Rendering lists and the key prop](../../basic/04-props-lists-and-conditionals/#rendering-lists-and-the-key-prop)
+- [Component lifecycle and pure rendering](../../basic/07-effects-refs-and-lifecycle/#component-lifecycle-and-pure-rendering)
+</Aside>
+
+A beginner mistake is slapping `React.memo`, `useMemo`, and `useCallback` on every component and function "just in case." Memoization has real memory and comparison costs — and often hides the *structural* reason a page feels sluggish.
+
+The golden rule of React performance is: **Measure → Fix the structure → Memoize only proven bottlenecks.**
+
+## Reading React DevTools Profiler Flamegraphs
+
+Install the **React Developer Tools** browser extension, open DevTools → **Profiler** tab, click the gear icon and enable **"Record why each component rendered while profiling"** + (in Components settings) **"Highlight updates when components render"**. Then click **Record**, interact with ShopStack (e.g., type in the search bar or open the cart drawer), and click **Stop**. *(Want to trigger a visible orange bar immediately? Jump down to `FilterableCatalog` and seed it with the 2,000-item `BIG_CATALOG` snippet! Note: ShopStack runs **without** React Compiler enabled so you can see how manual memoization behaves.)*
+
+### Step-by-Step Guide to Reading the Screen
+
+```text
+┌─ React DevTools · Profiler ──────────────────────────────────────────────────┐
+│ [● Record]  [Flamegraph | Ranked]   Commits: ▁ ▂ █ ▁ ▂   (Commit #4: 182ms)  │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ [ CatalogPage · 182ms (orange) — Why? State changed: draftSearch         ]  │
+│  ├─[ SearchInput · 2ms (green) ]  [ ProductGrid · 178ms (orange) — 48×   ]  │
+│  └─ (After colocation: ProductGrid turns [gray/hatched — did not render]!)  │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+1. **Color bar meanings:**
+   - **Yellow / orange** = slowest components in this commit (investigate these first!).
+   - **Green / teal** = fast components.
+   - **Gray / hatched** = components that **did not render** during this commit (ideal!).
+2. **Switch commits in the top-right bar chart:** Each vertical bar is one React commit. Tall yellow bars mean expensive renders — click a tall bar to zoom into that exact interaction.
+3. **Toggle Flamegraph vs Ranked chart:** *Flamegraph* shows the parent→child tree (who triggered whom); *Ranked* sorts every rendered component strictly from **slowest to fastest** so you spot outliers in 1 second.
+4. **Before vs After reading example:** Before fixing state colocation, Commit #4 shows `CatalogPage` (182 ms, yellow) → `ProductGrid` (178 ms, orange, 48 cards re-rendered because *parent rendered*). After moving `draftSearch` into `SearchInput`, Commit #4 drops to `SearchInput` (2 ms, green) while `ProductGrid` turns **gray (skipped)**.
+
+<Aside type="tip" title="Dev mode Profiler vs production Lighthouse">
+Development builds include extra checks and StrictMode double-renders (see [component lifecycle and pure rendering](../../basic/07-effects-refs-and-lifecycle/#component-lifecycle-and-pure-rendering)). **React DevTools Profiler requires dev mode (or a special `react-dom/profiling` build)** — standard `npm run build && npm run preview` strips profiling hooks, so use `npm run build && npm run preview` for **Lighthouse / bundle size / Core Web Vitals** timings, and dev mode (or a profiling build) for Profiler flamegraphs!
+</Aside>
+
+<Stepper
+  caption="Follow the 4-step performance debugging workflow in ShopStack"
+  steps={[
+    {
+      title: '1. Reproduce a real slowdown',
+      art: `User types "mech" in Catalog search bar\n→ Noticeable ~180ms keystroke lag (feels sticky!)`,
+      note: 'Never optimize imaginary problems — start with an interaction a human actually feels.',
+    },
+    {
+      title: '2. Record a single Profiler commit',
+      art: `Commit #4 (182ms total):\n  CatalogPage        182ms  (state changed: draftSearch)\n  ├── SearchInput      2ms\n  └── ProductGrid    178ms  (48 cards × 3.7ms — WHY? parent rendered!)`,
+      note: 'The flamegraph instantly reveals the culprit is ProductGrid, not SearchInput.',
+    },
+    {
+      title: '3. Fix structure FIRST (colocate state)',
+      art: `Move draftSearch state inside SearchInput:\n  SearchInput          2ms\n  ProductGrid        [gray — skipped!]`,
+      note: 'Zero memoization needed — typing drops from 182ms to 2ms.',
+    },
+    {
+      title: '4. Re-measure & stop when fast',
+      art: `INP < 50ms ✓  (Google "Good" target is <= 200ms)`,
+      note: 'Always verify the win with a second Profiler recording before committing.',
+    },
+  ]}
+/>
+
+## Step 1: Structural Fixes Beat Memoization
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [How To Maximize Performance In Your React Apps](https://www.youtube.com/watch?v=Qwb-Za6cBws) (*Web Dev Simplified*) — Live walkthrough of React DevTools Profiler to find real bottlenecks.
+- **Video:** [Intro to re-renders - Advanced React Course, Episode1](https://www.youtube.com/watch?v=qTDnwmMF5q8) (*Developer Way*) — Nadia Makarevich explains what actually triggers re-renders and debunks common myths.
+- **Article:** [Why React Re-Renders](https://www.joshwcomeau.com/react/why-react-re-renders/) (*Josh W. Comeau*) — Interactive visual explanation of parent re-renders vs. prop changes.
+- **Article:** [React re-renders guide: everything, all at once](https://www.developerway.com/posts/react-re-renders-guide) (*Developer Way*) — Comprehensive reference of composition patterns to try before reaching for `useMemo`.
+</Aside>
+
+Before writing a single `memo()`, check two zero-cost structural patterns:
+
+### A. State Colocation (Push State Down)
+
+If a live search preview tooltip or hover timer lives at the top of `CatalogPage`, every tick re-renders the entire 48-card `ProductGrid`. Move that state **down** into the smallest component that actually needs it (`SearchBox`). Now typing only re-renders `SearchBox` — the 48 cards stay untouched!
+
+### B. The `children` Composition Bailout Trick
+
+Because `props.children` is created by the **grandparent**, updating state inside a wrapper component does **not** give `children` a new element reference — so React skips re-rendering the entire subtree automatically! This is an awesome bonus of [composing components with children](../../basic/03-jsx-and-components/#composing-components-with-children):
+
+```tsx
+// Bad: scrollY state lives right above <ExpensiveProductGrid />
+function CatalogPageBad() {
+  const [scrollY, setScrollY] = useState(0);
+  // Every scroll event re-renders ExpensiveProductGrid!
+  return (
+    <div onScroll={(e) => setScrollY(e.currentTarget.scrollTop)}>
+      <StickyHeader scrollY={scrollY} />
+      <ExpensiveProductGrid />
+    </div>
+  );
+}
+
+// Good: state lives inside ScrollShell; children is passed from outside
+function ScrollShell({ children }: { children: React.ReactNode }) {
+  const [scrollY, setScrollY] = useState(0);
+  return (
+    <div onScroll={(e) => setScrollY(e.currentTarget.scrollTop)}>
+      <StickyHeader scrollY={scrollY} />
+      {children} {/* Same React element reference → skipped! */}
+    </div>
+  );
+}
+
+function CatalogPageGood() {
+  return (
+    <ScrollShell>
+      <ExpensiveProductGrid />
+    </ScrollShell>
+  );
+}
+```
+
+## Step 2: `React.memo`, `useMemo`, and `useCallback`
+
+When structural fixes aren't enough (for example, a parent genuinely owns state *and* renders a heavy sibling), memoization tools step in:
+
+| API | What it caches | When it genuinely helps | When it wastes effort |
+| --- | --- | --- | --- |
+| `React.memo(Comp)` | Rendered output for identical props (shallow compare) | Heavy card/row rendered in a list whose parent updates frequently | Cheap leaf components, or when a parent passes a fresh inline object/function prop every render |
+| `useMemo(fn, deps)` | Computed value between renders | Filtering/sorting 2,000+ items; preserving object identity passed into a `memo` child or `useEffect` dep | Simple math (`price * qty`), small arrays (10 items) |
+| `useCallback(fn, deps)` | Function reference between renders | Callback passed to a `React.memo` child or listed in a `useEffect` dep array | Inline `onClick` on native `<button>` elements or non-memoized children |
+
+Notice the classic trap: wrapping `ProductCard` in `React.memo` does **nothing** if the parent passes `onAdd={() => handleAdd(product)}` — that inline arrow function creates a new reference on every render, defeating shallow comparison!
+
+```tsx
+import { memo, useCallback, useState } from 'react';
+import type { Product } from '../features/catalog/types';
+
+const ProductCardMemo = memo(function ProductCard({
+  product,
+  onSelect,
+}: {
+  product: Product;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <button type="button" onClick={() => onSelect(product.id)}>
+      {product.name}
+    </button>
+  );
+});
+
+export function ProductList({ products }: { products: Product[] }) {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Safe with `[]` only because `setSelectedId` is stable — never read outer state inside `[]`!
+  // Broken stale-closure example:
+  // const bad = useCallback(() => console.log(selectedId), []); // ALWAYS logs initial `null`!
+  const handleSelect = useCallback((id: string) => {
+    setSelectedId(id);
+  }, []);
+  return (
+    <div>
+      {products.map((p) => <ProductCardMemo key={p.id} product={p} onSelect={handleSelect} />)}
+      {selectedId && <p>Selected: {selectedId}</p>}
+    </div>
+  );
+}
+```
+
+*(Tip: in Lesson 9's `CatalogPage`, moving `draftSearch` state into a small `<SearchInput />` child component keeps the whole product grid from re-rendering on every keystroke!)*
+
+<Aside type="note" title="What about React Compiler?">
+React 19's **React Compiler** automatically inserts fine-grained memoization at build time, removing most manual `useMemo`/`useCallback`/`memo` boilerplate. Even so, you still need these fundamentals to reason about reference stability, diagnose third-party code, and read existing codebases (and we deep-dive into the Compiler in the Mastery track!).
+</Aside>
+
+## Step 3: Bundle Splitting & Lazy Loading
+
+Keep ShopStack's initial JS bundle small:
+- Split routes with `React.lazy` + `<Suspense>` (Lesson 2).
+- Lazy-load heavy optional UI like a chart dashboard or invoice PDF exporter only when the user clicks "Export Invoice".
+- Watch out for importing whole icon/utility libraries (`import _ from 'lodash'`); use named ESM imports (`import { ShoppingBag } from 'lucide-react'`).
+- Check bundle composition visually with `rollup-plugin-visualizer` inside Vite. Install it first:
+
+```bash
+npm install -D rollup-plugin-visualizer
+```
+
+*(Note: if you already have a `test: { ... }` block in `vite.config.ts` from Lesson 8, keep `import { defineConfig } from 'vitest/config'` and merge the `plugins` and `build` keys right alongside `test`.)*
+
+```ts
+// vite.config.ts — inspect chunk sizes with `npm run build`
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+import { visualizer } from 'rollup-plugin-visualizer';
+
+export default defineConfig({
+  plugins: [
+    react(),
+    tailwindcss(),
+    visualizer({
+      filename: 'dist/stats.html',
+      gzipSize: true,
+      brotliSize: true,
+    }),
+  ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router'],
+          'query-vendor': ['@tanstack/react-query'],
+        },
+      },
+    },
+  },
+});
+```
+
+### How to Read `dist/stats.html` (4 Quick Checks)
+
+Run `npm run build`, then open the generated `dist/stats.html` directly in your browser (double-click the file or run `start dist/stats.html` on Windows / `open dist/stats.html` on macOS):
+
+- **Look at the biggest rectangles first:** One huge block (e.g. `lodash` or `moment`) inside your initial entry chunk is almost always the easiest win.
+- **Read `gzip` / `brotli` size, not raw size:** Browsers download compressed bytes — focus on keeping your initial entry chunk lean over the wire.
+- **Verify route-split chunks are separate:** `CheckoutPage` and `zod` should live in their own lazy chunk, *not* inside `index-*.js` or `react-vendor`.
+- **Check for accidental duplicates:** Seeing two versions of the same library side by side means a mismatched dependency is inflating your bundle.
+
+Separating `react-vendor` and `query-vendor` lets returning ShopStack shoppers keep those stable vendor chunks cached across deployments when only a single feature file changes!
+
+## Core Web Vitals for Product Grids
+
+Users don't care about Virtual DOM stats — they care whether ShopStack **loads fast, responds instantly, and stays still**. Google's three Core Web Vitals measure exactly that:
+
+```mermaid
+flowchart LR
+  LCP["LCP (Largest Contentful Paint) — Target: ≤ 2.5s"]
+  INP["INP (Interaction to Next Paint) — Target: ≤ 200ms"]
+  CLS["CLS (Cumulative Layout Shift) — Target: ≤ 0.1"]
+
+  LCP --- L1["Hero image eager + fetchPriority='high' + small JS bundle"]
+  INP --- I1["Colocate state, debounce search, avoid blocking main thread"]
+  CLS --- C1["Fixed aspect-ratio on images + matching skeleton sizes"]
+```
+
+### Concrete Fix: Measuring Memoization on a 2,000-Product Filter
+
+When ShopStack's catalog grows to thousands of items, `useMemo` genuinely pays off by skipping redundant filter + sort passes when an unrelated UI state (like `isHelpOpen`) toggles. *(To trigger a visible orange Profiler bar locally, seed 2,000 items with `const BIG_CATALOG = Array.from({ length: 2000 }, (_, i) => ({ ...MOCK_PRODUCTS[i % MOCK_PRODUCTS.length]!, id: 'p_' + i }));` — safe fallback when `MOCK_PRODUCTS` is non-empty! Temporarily remove `useMemo` to compare the slow "before" commit against the fast "after" commit.)*
+
+```tsx
+import { useMemo, useState } from 'react';
+import type { Product, SortOption } from '../features/catalog/types';
+
+export function FilterableCatalog({
+  products,
+  search,
+  sort,
+}: {
+  products: Product[];
+  search: string;
+  sort: SortOption;
+}) {
+  const [isHelpOpen, setIsHelpOpen] = useState(false);
+
+  // Recomputes ONLY when products, search, or sort changes — NOT when isHelpOpen toggles
+  const visibleProducts = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    const filtered = term
+      ? products.filter((p) => p.name.toLowerCase().includes(term))
+      : [...products];
+
+    if (sort === 'price-asc') filtered.sort((a, b) => a.priceCents - b.priceCents);
+    if (sort === 'price-desc') filtered.sort((a, b) => b.priceCents - a.priceCents);
+    if (sort === 'rating') filtered.sort((a, b) => b.rating - a.rating);
+    return filtered;
+  }, [products, search, sort]);
+
+  return (
+    <section className="space-y-4">
+      <div className="flex items-center justify-between">
+        <p className="text-sm text-slate-500">{visibleProducts.length} matching items</p>
+        <button
+          type="button"
+          onClick={() => setIsHelpOpen((open) => !open)}
+          className="text-sm text-indigo-600 underline"
+        >
+          {isHelpOpen ? 'Hide sizing guide' : 'Show sizing guide'}
+        </button>
+      </div>
+      {isHelpOpen && (
+        <p className="rounded-lg bg-slate-100 p-3 text-sm dark:bg-slate-800">
+          All keyboards support ANSI keycap sets; monitors ship with VESA 100×100 mounts.
+        </p>
+      )}
+      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+        {visibleProducts.map((product) => (
+          <article key={product.id} className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+            <h3 className="font-semibold">{product.name}</h3>
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+}
+```
+
+*(Tip: for 2,000+ visible cards, pair `useMemo` with virtualization — see [Part 5 · 10 · Data Table & Virtual List](../../../react/all-about-components/10-data-table-and-virtual-list/) and [Mastery 7](../../mastery/07-advanced-performance-and-memory-engineering/).)*
+
+### Preventing Image CLS & Slow LCP
+
+On an e-commerce product grid built with [responsive layouts with Flexbox and Grid](../../basic/08-styling-tailwind-and-responsive-ui/#responsive-layouts-with-flexbox-and-grid), two tiny attributes transform perceived speed:
+
+```tsx
+// Above-the-fold hero banner → load eagerly at high priority
+<img
+  src="/hero-desk.jpg"
+  alt="ShopStack workspace setup"
+  width={1600}
+  height={900}
+  fetchPriority="high"
+  className="aspect-[16/9] w-full rounded-2xl object-cover"
+/>
+
+// Below-the-fold product card images → lazy load + reserve exact box!
+<img
+  src={product.imageUrl}
+  alt={product.name}
+  loading="lazy"
+  decoding="async"
+  width={800}
+  height={600}
+  className="aspect-[4/3] w-full object-cover"
+/>
+```
+
+Why both `width`/`height` **and** Tailwind `aspect-[4/3]`? Before the image bytes finish downloading, the browser already reserves the exact `4:3` rectangle — zero page jumping (CLS = 0.00!) when 24 product photos pop in.
+
+And always give list items stable database IDs as keys (never array indices — see [rendering lists and the key prop](../../basic/04-props-lists-and-conditionals/#rendering-lists-and-the-key-prop)) so sorting or filtering reuses DOM nodes cleanly.
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Fix a Re-Rendering Header Clock
+
+A `Navbar` component holds `const [now, setNow] = useState(Date.now())` with a 1-second `setInterval` to display a flash-sale countdown next to `<Logo />`, `<NavLinks />`, and `<CartButton />`. Refactor it using **state colocation** (zero `memo`!) so the rest of `Navbar` stops re-rendering every second.
+
+<details>
+<summary>Hint</summary>
+
+Extract the `now` state and `useEffect` interval into a small leaf component `<SaleCountdown />` rendered inside `Navbar`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+function SaleCountdown({ endsAt }: { endsAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const secondsLeft = Math.max(0, Math.floor((endsAt - now) / 1000));
+  return <span className="text-xs font-medium text-amber-600">Sale ends in {secondsLeft}s</span>;
+}
+
+export function Navbar({ endsAt }: { endsAt: number }) {
+  return (
+    <header className="flex items-center justify-between px-4 py-3">
+      <Logo />
+      <SaleCountdown endsAt={endsAt} />
+      <NavLinks />
+      <CartButton />
+    </header>
+  );
+}
+```
+</details>
+
+### Stretch: Eliminate CLS on a Product Thumbnail Card
+
+Inspect this card snippet and fix the two performance/CLS bugs (hint: images jump when loading, and below-the-fold cards eagerly download high-res assets):
+
+```tsx
+<img src={product.imageUrl} alt={product.name} className="w-full" />
+```
+
+Then write a tiny `React.lazy` wrapper to defer loading an optional `InvoicePdfButton` component until a user opens their order confirmation page.
+
+<details>
+<summary>Hint</summary>
+
+Add `width`, `height`, `aspect-[4/3] object-cover`, `loading="lazy"`, and `decoding="async"` on the image. Use `const InvoicePdfButton = lazy(() => import('./InvoicePdfButton'))` inside `<Suspense fallback={...}>`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+// 1. Zero-CLS lazy product image
+<img
+  src={product.imageUrl}
+  alt={product.name}
+  width={800}
+  height={600}
+  loading="lazy"
+  decoding="async"
+  className="aspect-[4/3] w-full object-cover"
+/>
+
+// 2. Lazy-loaded optional invoice exporter
+import { lazy, Suspense } from 'react';
+
+const InvoicePdfButton = lazy(() => import('./InvoicePdfButton'));
+
+export function OrderActions({ orderId }: { orderId: string }) {
+  return (
+    <Suspense fallback={<span className="text-xs text-slate-400">Loading exporter…</span>}>
+      <InvoicePdfButton orderId={orderId} />
+    </Suspense>
+  );
+}
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="You wrap `ProductCard` in `React.memo`, yet React DevTools Profiler shows every single card still re-renders when the parent updates an unrelated timer. What is the most likely cause?"
+  options={[
+    "React.memo only works on class components",
+    "The parent passes a new inline object or arrow function prop (like `onAdd={() => ...}`) on every render, failing shallow equality",
+    "StrictMode disables React.memo in all environments",
+    "Tailwind utility classes force React to ignore memoization"
+  ]}
+  answer={1}
+>
+  `React.memo` compares props with `Object.is`. A fresh inline `{ ... }` or `() => ...` fails `Object.is(prevProp, nextProp)` every render — stabilize the prop with `useCallback`/`useMemo` or pass only primitives and `dispatch`.
+</Quiz>
+
+<Think
+  id="int-07-cls-fix"
+  prompt="On ShopStack's mobile catalog page, shoppers accidentally tap the wrong product because images pop in and push cards downward 200ms after the page renders. Which Core Web Vital is failing, and which two HTML/CSS changes fix it?"
+>
+  **CLS (Cumulative Layout Shift)** is failing. Fix it by adding explicit `width` and `height` attributes (or CSS `aspect-ratio` / Tailwind `aspect-[4/3]`) on product images, and ensuring your loading skeletons match the exact height and spacing of the real cards.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [React DevTools Profiler Overview](https://react.dev/learn/react-developer-tools)
+- [React: `memo`, `useMemo`, and `useCallback`](https://react.dev/reference/react/memo)
+- [web.dev: Core Web Vitals (LCP, INP, CLS)](https://web.dev/articles/vitals)
+- [MDN: Lazy Loading Images](https://developer.mozilla.org/en-US/docs/Web/Performance/Lazy_loading)

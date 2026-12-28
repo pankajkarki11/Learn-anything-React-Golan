@@ -1,0 +1,1080 @@
+---
+title: Capstone — Build & Deploy ShopStack E-Commerce
+description: Wire every piece of the Intermediate track into the complete ShopStack E-Commerce storefront — full FileTree, catalog with URL filters, PDP, slide-over cart drawer with coupons & totals, checkout, order confirmation & history, GitHub Actions CI, and SPA deployment.
+sidebar:
+  label: '9 · ShopStack Capstone'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This capstone combines every Intermediate lesson with your core Tailwind and deployment skills from Pure Basic:
+- [Tailwind utility workflow in React](../../basic/08-styling-tailwind-and-responsive-ui/#tailwind-utility-workflow-in-react) & [Responsive layouts with Flexbox and Grid](../../basic/08-styling-tailwind-and-responsive-ui/#responsive-layouts-with-flexbox-and-grid)
+- [Dark mode and reusable UI primitives](../../basic/08-styling-tailwind-and-responsive-ui/#dark-mode-and-reusable-ui-primitives)
+- [Configuring Vite base path for GitHub Pages](../../basic/10-deploy-to-github-pages/#configuring-vite-base-path-for-github-pages)
+- [Automating deploys with GitHub Actions](../../basic/10-deploy-to-github-pages/#automating-deploys-with-github-actions)
+- [Troubleshooting deployed React apps](../../basic/10-deploy-to-github-pages/#troubleshooting-deployed-react-apps)
+</Aside>
+
+Time to put it all together. In this capstone, you assemble **ShopStack** into a complete, tested, CI-verified, deployable e-commerce storefront:
+
+- **Typed feature architecture** (Lesson 1)
+- **React Router v7** nested layouts, dynamic `/products/:slug`, URL query filters, protected checkout/orders, lazy chunks (Lesson 2)
+- **`useReducer` + split Context** cart state machine with Zod-validated `localStorage` persistence (Lesson 3)
+- **Custom hooks** including `useDebounce` for live search (Lesson 4)
+- **TanStack Query v5** catalog caching, hover prefetching, skeleton loaders, order mutations & invalidation (Lesson 5)
+- **React Hook Form + Zod** multi-step checkout sending only product IDs + quantities + coupon (Lesson 6)
+- **Performance hygiene** — image `aspect-ratio` CLS prevention, `loading="lazy"`, state colocation, route splitting (Lesson 7)
+- **Vitest + RTL + MSW + Playwright** test suite (Lesson 8)
+- **GitHub Actions CI & SPA deployment** (this lesson!)
+
+## Complete ShopStack Architecture & `<FileTree>`
+
+*(Files inside `lib/`, `types.ts`, `cartReducer.ts`, `CheckoutWizard.tsx`, `useDebounce.ts`, and `test/` carry over straight from Lessons 1–8; this lesson writes `CartDrawer.tsx`, `CatalogPage.tsx`, `ordersApi.ts`, `OrdersPage.tsx`, and the glue files `CheckoutPage.tsx`, `ProductDetailPage.tsx`, `providers.tsx`, `router.tsx`, and `ci-deploy.yml`.)*
+
+```mermaid
+flowchart LR
+  Router["React Router v7 (URL params & lazy routes)"]
+  Query["TanStack Query Cache (products, PDP, orders)"]
+  Cart["Cart Context + useReducer (Zod localStorage)"]
+  Checkout["Checkout Wizard (RHF + Zod)"]
+  API["Mock / REST API (server recomputes totals)"]
+  CI["GitHub Actions (tsc, lint, vitest, build, deploy)"]
+
+  Router --> Query
+  Router --> Cart
+  Router --> Checkout
+  Cart --> Checkout
+  Query --> API
+  Checkout --> API
+  API -->|"invalidate orders"| Query
+  CI -->|"gates main"| Router
+```
+
+<FileTree>
+- shopstack/
+  - .github/workflows/ci-deploy.yml
+  - e2e/checkout.spec.ts
+  - index.html
+  - package.json
+  - tsconfig.app.json
+  - vite.config.ts
+  - src/
+    - main.tsx
+    - index.css
+    - app/
+      - providers.tsx
+      - router.tsx
+      - RootLayout.tsx
+      - RequireAuth.tsx
+      - HomePage.tsx
+      - NotFoundPage.tsx
+    - components/ui/
+      - Button.tsx
+      - Skeleton.tsx
+    - features/
+      - auth/
+        - AuthContext.tsx
+        - LoginPage.tsx
+        - index.ts
+      - catalog/
+        - api/
+          - catalogApi.ts
+          - catalogKeys.ts
+        - components/
+          - ProductCard.tsx
+          - ProductFilters.tsx # optional filter drawer split-out from CatalogPage
+        - useCatalogParams.ts
+        - useProductsQuery.ts
+        - useProductDetailQuery.ts # from Lesson 5 Stretch
+        - CatalogPage.tsx
+        - ProductDetailPage.tsx
+        - types.ts
+        - index.ts
+      - cart/
+        - cartReducer.ts
+        - cartReducer.test.ts
+        - CartContext.tsx
+        - CartDrawer.tsx
+        - types.ts
+        - index.ts
+      - checkout/
+        - schema.ts
+        - CheckoutWizard.tsx
+        - CheckoutPage.tsx
+        - index.ts
+      - orders/
+        - api/ordersApi.ts
+        - OrdersPage.tsx
+        - types.ts
+        - index.ts
+    - hooks/
+      - useDebounce.ts
+      - useMediaQuery.ts # optional responsive hook from Lesson 4
+    - lib/
+      - apiClient.ts
+      - asyncState.ts
+      - env.ts
+      - money.ts
+      - mockData.ts
+    - test/
+      - setup.ts
+      - mswServer.ts
+      - renderWithProviders.tsx
+</FileTree>
+
+## 1. Slide-Over `CartDrawer` (Coupons, Subtotal, Tax & Shipping)
+
+Accessible slide-over dialog with Escape-key closing, live quantity steppers, coupon entry (`SAVE10`, `WELCOME20`, `FREESHIP`), and a full price breakdown computed from `selectCartTotals` — styled with [Tailwind utility workflow in React](../../basic/08-styling-tailwind-and-responsive-ui/#tailwind-utility-workflow-in-react) and [dark mode and reusable UI primitives](../../basic/08-styling-tailwind-and-responsive-ui/#dark-mode-and-reusable-ui-primitives):
+
+```tsx
+// src/features/cart/CartDrawer.tsx
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link } from 'react-router';
+import { Minus, Plus, Trash2, X } from 'lucide-react';
+import { useCart } from './CartContext';
+import { formatMoney } from '../../lib/money';
+import { Button } from '../../components/ui/Button';
+
+export function CartDrawer() {
+  const {
+    items,
+    coupon,
+    couponError,
+    isDrawerOpen,
+    subtotalCents,
+    discountCents,
+    shippingCents,
+    taxCents,
+    totalCents,
+    updateQty,
+    removeItem,
+    applyCoupon,
+    removeCoupon,
+    closeCart,
+  } = useCart();
+
+  const [couponInput, setCouponInput] = useState('');
+
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') closeCart();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDrawerOpen, closeCart]);
+
+  if (!isDrawerOpen) return null;
+
+  function handleApplyCoupon(e: FormEvent) {
+    e.preventDefault();
+    applyCoupon(couponInput);
+    setCouponInput('');
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end">
+      <div
+        className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs"
+        onClick={closeCart}
+        aria-hidden="true"
+      />
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label="Shopping cart"
+        className="relative z-10 flex h-full w-full max-w-md flex-col bg-white shadow-2xl dark:bg-slate-900"
+      >
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <h2 className="text-lg font-semibold">Your Cart</h2>
+          <button
+            type="button"
+            onClick={closeCart}
+            aria-label="Close cart"
+            className="rounded-lg p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-5 py-4">
+          {items.length === 0 ? (
+            <div className="py-12 text-center text-slate-500">
+              <p>Your cart is empty.</p>
+              <Link
+                to="/products"
+                onClick={closeCart}
+                className="mt-3 inline-block font-medium text-indigo-600 hover:underline"
+              >
+                Browse catalog
+              </Link>
+            </div>
+          ) : (
+            <ul className="space-y-4">
+              {items.map((item) => (
+                <li
+                  key={item.productId}
+                  className="flex gap-3 border-b border-slate-100 pb-4 dark:border-slate-800"
+                >
+                  <img
+                    src={item.imageUrl}
+                    alt={item.name}
+                    className="h-16 w-16 rounded-lg object-cover"
+                  />
+                  <div className="flex-1 space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <Link
+                        to={`/products/${item.slug}`}
+                        onClick={closeCart}
+                        className="text-sm font-medium hover:underline"
+                      >
+                        {item.name}
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => removeItem(item.productId)}
+                        aria-label={`Remove ${item.name}`}
+                        className="text-slate-400 hover:text-rose-600"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <p className="text-sm text-slate-600 dark:text-slate-400">
+                      {formatMoney(item.unitPriceCents)}
+                    </p>
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        aria-label={`Decrease quantity of ${item.name}`}
+                        onClick={() => updateQty(item.productId, item.quantity - 1)}
+                        className="rounded border border-slate-300 p-1 dark:border-slate-700"
+                      >
+                        <Minus className="h-3 w-3" />
+                      </button>
+                      <span className="w-6 text-center text-sm tabular-nums">{item.quantity}</span>
+                      <button
+                        type="button"
+                        aria-label={`Increase quantity of ${item.name}`}
+                        disabled={item.quantity >= item.maxStock}
+                        onClick={() => updateQty(item.productId, item.quantity + 1)}
+                        className="rounded border border-slate-300 p-1 disabled:opacity-40 dark:border-slate-700"
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {items.length > 0 && (
+          <div className="space-y-4 border-t border-slate-200 px-5 py-4 dark:border-slate-800">
+            <form onSubmit={handleApplyCoupon} className="flex gap-2">
+              <label htmlFor="coupon-input" className="sr-only">Coupon code</label>
+              <input
+                id="coupon-input"
+                value={couponInput}
+                onChange={(e) => setCouponInput(e.target.value)}
+                placeholder="Coupon (e.g. SAVE10)"
+                className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+              />
+              <Button type="submit" variant="secondary" size="sm">Apply</Button>
+            </form>
+            {couponError && <p role="alert" className="text-xs text-rose-600">{couponError}</p>}
+            {coupon && (
+              <div className="flex items-center justify-between rounded-lg bg-emerald-50 px-3 py-1.5 text-xs text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
+                <span>Applied <strong>{coupon.code}</strong>: {coupon.label}</span>
+                <button type="button" onClick={removeCoupon} className="underline">Remove</button>
+              </div>
+            )}
+
+            <dl className="space-y-1 text-sm">
+              <div className="flex justify-between">
+                <dt className="text-slate-500">Subtotal</dt>
+                <dd className="tabular-nums">{formatMoney(subtotalCents)}</dd>
+              </div>
+              {discountCents > 0 && (
+                <div className="flex justify-between text-emerald-600">
+                  <dt>Discount</dt>
+                  <dd className="tabular-nums">−{formatMoney(discountCents)}</dd>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <dt className="text-slate-500">Shipping</dt>
+                <dd className="tabular-nums">{shippingCents === 0 ? 'Free' : formatMoney(shippingCents)}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-500">Estimated tax (8%)</dt>
+                <dd className="tabular-nums">{formatMoney(taxCents)}</dd>
+              </div>
+              <div className="flex justify-between border-t border-slate-200 pt-2 text-base font-semibold dark:border-slate-800">
+                <dt>Estimated total</dt>
+                <dd className="tabular-nums">{formatMoney(totalCents)}</dd>
+              </div>
+            </dl>
+
+            <Link
+              to="/checkout"
+              onClick={closeCart}
+              className="block w-full rounded-lg bg-indigo-600 py-2.5 text-center text-sm font-semibold text-white hover:bg-indigo-700"
+            >
+              Proceed to Checkout
+            </Link>
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}
+```
+
+## 2. `CatalogPage` with URL Filters & Responsive Grid
+
+Wire `useCatalogParams`, `useDebounce`, `useProductsQuery`, `ProductCardSkeleton`, and `ProductCard` into a responsive grid (see [responsive layouts with Flexbox and Grid](../../basic/08-styling-tailwind-and-responsive-ui/#responsive-layouts-with-flexbox-and-grid)):
+
+```tsx
+// src/features/catalog/CatalogPage.tsx
+import { useEffect, useState } from 'react';
+import { useDebounce } from '../../hooks/useDebounce';
+import { useCatalogParams } from './useCatalogParams';
+import { useProductsQuery } from './useProductsQuery';
+import { ProductCard } from './components/ProductCard';
+import { ProductCardSkeleton } from '../../components/ui/Skeleton';
+
+const CATEGORIES = ['all', 'keyboards', 'audio', 'monitors', 'accessories'] as const;
+
+export default function CatalogPage() {
+  const { query, updateParams } = useCatalogParams();
+  // Note: URL param `q` maps to `query.search` inside useCatalogParams()
+  const [draftSearch, setDraftSearch] = useState(query.search ?? '');
+  const debouncedSearch = useDebounce(draftSearch, 300);
+
+  // Keep search input synced when the user clicks browser Back/Forward
+  useEffect(() => {
+    setDraftSearch(query.search ?? '');
+  }, [query.search]);
+
+  useEffect(() => {
+    if (debouncedSearch !== (query.search ?? '')) {
+      updateParams({ q: debouncedSearch, page: '1' }, true);
+    }
+  }, [debouncedSearch, query.search, updateParams]);
+
+  const { data, isPending, isError, isFetching, refetch } = useProductsQuery(query);
+
+  return (
+    <section className="space-y-6">
+      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Catalog</h1>
+          <p className="text-sm text-slate-500">
+            {data ? `${data.total} product(s) found` : 'Browse our curated hardware'}
+            {isFetching && !isPending ? ' · Updating…' : ''}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            type="search"
+            value={draftSearch}
+            onChange={(e) => setDraftSearch(e.target.value)}
+            placeholder="Search products…"
+            aria-label="Search products"
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+          />
+          <select
+            aria-label="Sort products"
+            value={query.sort ?? 'featured'}
+            onChange={(e) => updateParams({ sort: e.target.value, page: '1' })}
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+          >
+            <option value="featured">Featured</option>
+            <option value="price-asc">Price: Low to High</option>
+            <option value="price-desc">Price: High to Low</option>
+            <option value="rating">Top Rated</option>
+          </select>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        {CATEGORIES.map((category) => {
+          const active = (query.category ?? 'all') === category;
+          return (
+            <button
+              key={category}
+              type="button"
+              onClick={() => updateParams({ category, page: '1' })}
+              className={`rounded-full px-3.5 py-1.5 text-sm font-medium capitalize transition ${
+                active
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-200 text-slate-700 hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-200'
+              }`}
+            >
+              {category}
+            </button>
+          );
+        })}
+      </div>
+
+      {isError && (
+        <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 p-4 text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+          Could not load products.{' '}
+          <button type="button" onClick={() => void refetch()} className="font-semibold underline">
+            Retry
+          </button>
+        </div>
+      )}
+
+      {isPending ? (
+        <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <ProductCardSkeleton key={i} />
+          ))}
+        </div>
+      ) : data && data.items.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-slate-300 py-16 text-center text-slate-500 dark:border-slate-700">
+          No products match your filters. Try clearing your search.
+        </p>
+      ) : (
+        <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+          {data?.items.map((product) => (
+            <ProductCard key={product.id} product={product} />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+```
+
+## 3. Orders API, Confirmation Banner & Order History Page
+
+In mock mode, `createOrder` recalculates the authoritative total from `MOCK_PRODUCTS` (demonstrating Lesson 6's server-side rule!) and saves the order in memory/storage so `/orders?confirmed=<id>` displays immediately:
+
+```ts
+// src/features/orders/api/ordersApi.ts
+import { z } from 'zod';
+import { COUPONS } from '../../cart/cartReducer';
+import { MOCK_PRODUCTS } from '../../../lib/mockData';
+import type { CheckoutFormValues } from '../../checkout/schema';
+
+const orderSchema = z.object({
+  id: z.string(),
+  createdAt: z.string(),
+  status: z.enum(['processing', 'shipped', 'delivered']),
+  items: z.array(
+    z.object({
+      productId: z.string(),
+      name: z.string(),
+      quantity: z.number().int().positive(),
+      unitPriceCents: z.number().int().nonnegative(),
+    }),
+  ),
+  verifiedTotalCents: z.number().int().nonnegative(),
+  shippingCity: z.string(),
+});
+
+export type Order = z.infer<typeof orderSchema>;
+
+const ORDERS_KEY = 'shopstack:orders:v1';
+
+export async function fetchOrders(): Promise<Order[]> {
+  try {
+    const raw = window.localStorage.getItem(ORDERS_KEY);
+    if (!raw) return [];
+    const parsed = z.array(orderSchema).safeParse(JSON.parse(raw));
+    if (!parsed.success) {
+      window.localStorage.removeItem(ORDERS_KEY);
+      return [];
+    }
+    return parsed.data;
+  } catch {
+    return [];
+  }
+}
+
+export async function createOrder(payload: {
+  form: CheckoutFormValues;
+  items: Array<{ productId: string; quantity: number }>;
+  couponCode?: string;
+}): Promise<{ orderId: string }> {
+  // Server-side authoritative recomputation (ignore any client prices!)
+  const verifiedItems = payload.items.map(({ productId, quantity }) => {
+    const product = MOCK_PRODUCTS.find((p) => p.id === productId);
+    if (!product) throw new Error(`Product ${productId} no longer exists`);
+    return {
+      productId: product.id,
+      name: product.name,
+      quantity,
+      unitPriceCents: product.priceCents,
+    };
+  });
+
+  const subtotal = verifiedItems.reduce((sum, i) => sum + i.unitPriceCents * i.quantity, 0);
+  const coupon = payload.couponCode ? COUPONS[payload.couponCode.toUpperCase()] : undefined;
+  const discount =
+    coupon?.kind === 'percent'
+      ? Math.round((subtotal * coupon.value) / 100)
+      : coupon?.kind === 'fixed'
+        ? Math.min(coupon.value, subtotal)
+        : 0;
+  const discounted = Math.max(0, subtotal - discount);
+  const shipping = discounted >= 15000 || coupon?.kind === 'free-shipping' ? 0 : 999;
+  const tax = Math.round(discounted * 0.08);
+
+  const order: Order = {
+    id: `ORD-${Math.floor(100000 + Math.random() * 900000)}`,
+    createdAt: new Date().toISOString(),
+    status: 'processing',
+    items: verifiedItems,
+    verifiedTotalCents: discounted + shipping + tax,
+    shippingCity: payload.form.shipping.city,
+  };
+
+  const existing = await fetchOrders();
+  window.localStorage.setItem(ORDERS_KEY, JSON.stringify([order, ...existing]));
+  return { orderId: order.id };
+}
+```
+
+And `OrdersPage` displays both the confirmation banner (when `?confirmed=...` is present) and the full order history via TanStack Query:
+
+```tsx
+// src/features/orders/OrdersPage.tsx
+import { Link, useSearchParams } from 'react-router';
+import { useQuery } from '@tanstack/react-query';
+import { fetchOrders } from './api/ordersApi';
+import { formatMoney } from '../../lib/money';
+
+export default function OrdersPage() {
+  const [searchParams] = useSearchParams();
+  const confirmedId = searchParams.get('confirmed');
+  const { data: orders = [], isPending, isError } = useQuery({
+    queryKey: ['orders'],
+    queryFn: fetchOrders,
+  });
+
+  return (
+    <section className="space-y-6">
+      <h1 className="text-3xl font-bold tracking-tight">Your Orders</h1>
+
+      {confirmedId && (
+        <div
+          role="status"
+          className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
+        >
+          <strong>Order confirmed!</strong> Confirmation number: <code>{confirmedId}</code>.
+        </div>
+      )}
+
+      {isPending ? (
+        <p className="text-slate-500">Loading order history…</p>
+      ) : isError ? (
+        <p role="alert" className="text-rose-600">Could not load order history.</p>
+      ) : orders.length === 0 ? (
+        <p className="text-slate-500">
+          No orders yet.{' '}
+          <Link to="/products" className="text-indigo-600 underline">Start shopping</Link>.
+        </p>
+      ) : (
+        <div className="space-y-4">
+          {orders.map((order) => (
+            <article
+              key={order.id}
+              className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-semibold">{order.id}</h2>
+                  <p className="text-xs text-slate-500">
+                    {new Date(order.createdAt).toLocaleDateString()} · Shipping to {order.shippingCity}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="font-semibold tabular-nums">{formatMoney(order.verifiedTotalCents)}</p>
+                  <span className="inline-block rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-medium capitalize text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                    {order.status}
+                  </span>
+                </div>
+              </div>
+              <ul className="mt-3 space-y-1 border-t border-slate-100 pt-3 text-sm dark:border-slate-800">
+                {order.items.map((item) => (
+                  <li key={item.productId} className="flex justify-between">
+                    <span>{item.name} × {item.quantity}</span>
+                    <span className="tabular-nums">{formatMoney(item.unitPriceCents * item.quantity)}</span>
+                  </li>
+                ))}
+              </ul>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+```
+
+## 3B. Glue Files: `CheckoutPage`, `ProductDetailPage`, `providers.tsx` & `router.tsx`
+
+These four concise files wire every ShopStack feature together cleanly:
+
+<Tabs>
+  <TabItem label="CheckoutPage.tsx">
+```tsx
+// src/features/checkout/CheckoutPage.tsx
+import { useQueryClient } from '@tanstack/react-query';
+import { CheckoutWizard } from './CheckoutWizard';
+import { createOrder } from '../orders/api/ordersApi';
+
+export function CheckoutPage() {
+  const queryClient = useQueryClient();
+
+  // Calls createOrder directly (Parameters<typeof createOrder>[0] reuses createOrder's exact payload type without repeating it!)
+  // Tip: wrap in Lesson 5's usePlaceOrderMutation().mutateAsync if you want shared isPending/retry state.
+  async function handlePlaceOrder(payload: Parameters<typeof createOrder>[0]) {
+    const result = await createOrder(payload);
+    await queryClient.invalidateQueries({ queryKey: ['orders'] });
+    return result;
+  }
+
+  return (
+    <section className="mx-auto max-w-2xl space-y-6">
+      <h1 className="text-3xl font-bold tracking-tight">Checkout</h1>
+      <CheckoutWizard onPlaceOrder={handlePlaceOrder} />
+    </section>
+  );
+}
+```
+  </TabItem>
+  <TabItem label="ProductDetailPage.tsx">
+```tsx
+// src/features/catalog/ProductDetailPage.tsx
+import { useParams, Link } from 'react-router';
+import { useProductDetailQuery } from './useProductDetailQuery';
+import { useCart } from '../cart';
+import { formatMoney } from '../../lib/money';
+import { Button } from '../../components/ui/Button';
+
+export function ProductDetailPage() {
+  const { slug } = useParams<{ slug: string }>();
+  const { data: product, isPending, isError } = useProductDetailQuery(slug);
+  const { addItem } = useCart();
+
+  if (isPending) return <p className="py-12 text-slate-500">Loading product…</p>;
+  if (isError || !product) {
+    return (
+      <div className="py-12 text-center">
+        <p>Product not found.</p>
+        <Link to="/products" className="text-indigo-600 underline">Back to catalog</Link>
+      </div>
+    );
+  }
+
+  return (
+    <article className="grid gap-8 md:grid-cols-2">
+      <img src={product.imageUrl} alt={product.name} className="aspect-square w-full rounded-2xl object-cover" />
+      <div className="space-y-4">
+        <h1 className="text-3xl font-bold">{product.name}</h1>
+        <p className="text-2xl font-semibold">{formatMoney(product.priceCents)}</p>
+        <p className="text-slate-600 dark:text-slate-300">{product.description}</p>
+        <Button onClick={() => addItem(product)} disabled={product.stock === 0}>
+          {product.stock > 0 ? 'Add to Cart' : 'Out of Stock'}
+        </Button>
+      </div>
+    </article>
+  );
+}
+```
+  </TabItem>
+  <TabItem label="providers.tsx">
+```tsx
+// src/app/providers.tsx
+import { useState, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { AuthProvider } from '../features/auth/AuthContext';
+import { CartProvider } from '../features/cart';
+
+export function AppProviders({ children }: { children: ReactNode }) {
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: { queries: { staleTime: 60_000, gcTime: 5 * 60_000, retry: 1 } },
+      }),
+  );
+
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <CartProvider>{children}</CartProvider>
+      </AuthProvider>
+    </QueryClientProvider>
+  );
+}
+```
+  </TabItem>
+  <TabItem label="router.tsx">
+```tsx
+// src/app/router.tsx — CatalogPage/OrdersPage/LoginPage use default exports; ProductDetailPage/CheckoutPage use named exports (.then wrapper!)
+import { lazy, Suspense, type ReactNode } from 'react';
+import { createBrowserRouter } from 'react-router';
+import { RootLayout } from './RootLayout';
+import { RequireAuth } from './RequireAuth';
+import { HomePage } from './HomePage';
+import { NotFoundPage } from './NotFoundPage';
+
+const CatalogPage = lazy(() => import('../features/catalog/CatalogPage'));
+const ProductDetailPage = lazy(() =>
+  import('../features/catalog/ProductDetailPage').then((m) => ({ default: m.ProductDetailPage })),
+);
+const CheckoutPage = lazy(() =>
+  import('../features/checkout/CheckoutPage').then((m) => ({ default: m.CheckoutPage })),
+);
+const OrdersPage = lazy(() => import('../features/orders/OrdersPage'));
+const LoginPage = lazy(() => import('../features/auth/LoginPage'));
+
+const withSuspense = (el: ReactNode) => (
+  <Suspense fallback={<div className="py-16 text-center text-slate-500">Loading…</div>}>{el}</Suspense>
+);
+
+export const router = createBrowserRouter(
+  [
+    {
+      path: '/',
+      element: <RootLayout />,
+      errorElement: <NotFoundPage />,
+      children: [
+        { index: true, element: <HomePage /> },
+        { path: 'products', element: withSuspense(<CatalogPage />) },
+        { path: 'products/:slug', element: withSuspense(<ProductDetailPage />) },
+        { path: 'checkout', element: <RequireAuth>{withSuspense(<CheckoutPage />)}</RequireAuth> },
+        { path: 'orders', element: <RequireAuth>{withSuspense(<OrdersPage />)}</RequireAuth> },
+        { path: 'login', element: withSuspense(<LoginPage />) },
+        { path: '*', element: <NotFoundPage /> },
+      ],
+    },
+  ],
+  { basename: import.meta.env.BASE_URL },
+);
+```
+  </TabItem>
+</Tabs>
+
+## 4. Production Resilience: Error Boundary & Portal Modal
+
+Before shipping to real users, add two lightweight production safety nets (covered at Staff depth in [Mastery 8 · Security, Resilience & Error Architecture](../../mastery/08-security-resilience-and-error-architecture/) and [Part 5 · 4 · Modal & Dialog](../../../react/all-about-components/04-modal-and-dialog/)):
+
+- **Error Boundary (`npm install react-error-boundary`):** Wrap `<RouterProvider>` right inside `src/main.tsx` (or inside `App`) so a single unexpected runtime throw renders a friendly fallback + Retry button instead of a blank white screen:
+  ```tsx
+  // src/main.tsx
+  import { ErrorBoundary } from 'react-error-boundary';
+  <AppProviders>
+    <ErrorBoundary fallbackRender={({ resetErrorBoundary }) => (
+      <button onClick={resetErrorBoundary}>Something broke — Reload</button>
+    )}>
+      <RouterProvider router={router} />
+    </ErrorBoundary>
+  </AppProviders>
+  ```
+- **Portal Escape Hatch (`createPortal`):** Render overlays like toasts or confirm dialogs straight into `document.body` (`createPortal(<Toast />, document.body)`) so ancestor `overflow: hidden` or `z-index` contexts never clip them.
+
+<details>
+<summary>ShopStack Missing Glue &amp; Config Reference (package.json, unified vite.config.ts, env.ts, AuthContext, LoginPage)</summary>
+
+```json
+// package.json (key scripts + main deps installed across Lessons 1–9)
+{
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "eslint .",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@hookform/resolvers": "...",
+    "@tanstack/react-query": "...",
+    "lucide-react": "...",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-error-boundary": "...",
+    "react-hook-form": "...",
+    "react-router": "^7.0.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "...",
+    "@tailwindcss/vite": "...",
+    "@testing-library/jest-dom": "...",
+    "@testing-library/react": "...",
+    "@testing-library/user-event": "...",
+    "@vitejs/plugin-react": "...",
+    "jsdom": "...",
+    "msw": "^2.0.0",
+    "tailwindcss": "...",
+    "vitest": "..."
+  }
+}
+```
+
+```ts
+// vite.config.ts (unified: React + Tailwind v4 + Vitest + base path)
+import { defineConfig } from 'vitest/config';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+
+export default defineConfig({
+  base: process.env.VITE_BASE_PATH ?? '/', // match GH Pages repo subpath when deploying!
+  plugins: [react(), tailwindcss()],
+  test: {
+    environment: 'jsdom',
+    globals: true,
+    setupFiles: ['./src/test/setup.ts'],
+    exclude: ['e2e/**', 'node_modules/**'],
+    css: false,
+  },
+});
+```
+
+```ts
+// src/lib/env.ts
+export const env = {
+  apiBaseUrl: import.meta.env.VITE_API_BASE_URL ?? '/api/v1',
+  useMockApi: import.meta.env.VITE_USE_MOCK_API !== 'false',
+  appName: import.meta.env.VITE_APP_NAME ?? 'ShopStack',
+} as const;
+```
+
+```tsx
+// src/features/auth/AuthContext.tsx (persists demo session in localStorage across refreshes!)
+import { createContext, useContext, useState, type ReactNode } from 'react';
+interface User { name: string; email: string }
+const AUTH_KEY = 'shopstack:demo-user';
+const AuthCtx = createContext<{ user: User | null; isInitializing: boolean; signIn: (email: string) => void; signOut: () => void } | null>(null);
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(() => {
+    try { const raw = window.localStorage.getItem(AUTH_KEY); return raw ? (JSON.parse(raw) as User) : null; } catch { return null; }
+  });
+  function signIn(email: string) {
+    const next = { name: email.split('@')[0] ?? 'Shopper', email };
+    setUser(next);
+    try { window.localStorage.setItem(AUTH_KEY, JSON.stringify(next)); } catch { /* ignore storage errors */ }
+  }
+  function signOut() {
+    setUser(null);
+    try { window.localStorage.removeItem(AUTH_KEY); } catch { /* ignore storage errors */ }
+  }
+  return <AuthCtx.Provider value={{ user, isInitializing: false, signIn, signOut }}>{children}</AuthCtx.Provider>;
+}
+export function useAuth() {
+  const ctx = useContext(AuthCtx);
+  if (!ctx) throw new Error('useAuth must be used inside <AuthProvider>');
+  return ctx;
+}
+```
+
+```tsx
+// src/features/auth/LoginPage.tsx (preserves both pathname AND ?search query params!)
+import { useLocation, useNavigate } from 'react-router';
+import { useAuth } from './AuthContext';
+import { LoginForm } from './LoginForm';
+export default function LoginPage() {
+  const { signIn } = useAuth();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const rawFrom = (location.state as { from?: string | { pathname: string; search?: string } } | null)?.from;
+  const from = typeof rawFrom === 'string' ? rawFrom : rawFrom ? `${rawFrom.pathname}${rawFrom.search ?? ''}` : '/orders';
+  return <LoginForm onSignIn={async (email) => { signIn(email); navigate(from, { replace: true }); }} />;
+}
+```
+
+```js
+// eslint.config.js (minimal flat-config starter for `npm run lint`)
+import js from '@eslint/js';
+import tseslint from 'typescript-eslint';
+export default tseslint.config(js.configs.recommended, ...tseslint.configs.recommended);
+```
+
+*(Windows PowerShell note: replace `cp dist/index.html dist/404.html` with `node -e "require('fs').copyFileSync('dist/index.html','dist/404.html')"`, and optionally merge `manualChunks` / `visualizer` from Lesson 7 into `vite.config.ts`.)*
+
+</details>
+
+## 5. Automated CI Pipeline (Typecheck → Lint → Test → Build)
+
+Building on [automating deploys with GitHub Actions](../../basic/10-deploy-to-github-pages/#automating-deploys-with-github-actions), add quality gates so broken TypeScript types or failing tests **block** deployment automatically:
+
+```yaml
+# .github/workflows/ci-deploy.yml
+name: ShopStack CI & Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc -b --noEmit
+      - run: npm run lint
+      - run: npx vitest run
+      # 1. Build at root path once, then reuse ./dist for Playwright (`reuseExistingServer` or preview-only webServer avoids rebuilding!)
+      - run: VITE_BASE_PATH=/ npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      # 2. Rebuild with your GitHub Pages repo subpath for deployment (set `webServer.command` to `npm run preview -- --port 4173` in CI to skip a 3rd build!)
+      - run: VITE_BASE_PATH=/${{ github.event.repository.name }}/ npm run build
+      - run: cp dist/index.html dist/404.html # SPA fallback (note: serves app with HTTP 404 status!)
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        with:
+          path: ./dist
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+```
+
+### Choosing Your SPA Hosting Platform
+
+```text
+VITE_BASE_PATH  ──▶  vite.config.ts `base`  ──▶  router.tsx `basename: import.meta.env.BASE_URL`  ──▶  Host rewrite (404.html [HTTP 404] or _redirects/vercel.json [HTTP 200])
+```
+
+*(On GitHub Pages, remember to set **Repository Settings → Pages → Source: GitHub Actions** once so `deploy-pages` publishes cleanly!)*
+
+| Host | SPA refresh rewrite | Preview PR deploys? | Subpath config needed? |
+| --- | --- | --- | --- |
+| **GitHub Pages** | Needs `404.html` copy or `createHashRouter` | No (built-in) | Yes — `base: '/<repo>/'` ([guide](../../basic/10-deploy-to-github-pages/#configuring-vite-base-path-for-github-pages)) |
+| **Vercel** | `vercel.json` `rewrites` → `/index.html` (HTTP 200) | Automatic per PR | No (root domain) |
+| **Netlify** | `public/_redirects` (`/* /index.html 200`) | Automatic per PR | No (root domain) |
+| **Cloudflare Pages** | Built-in SPA fallback | Automatic per PR | No (root domain) |
+
+<Tabs>
+  <TabItem label="Vercel (vercel.json)">
+```json
+{
+  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+}
+```
+  </TabItem>
+  <TabItem label="Netlify (public/_redirects)">
+```text
+/* /index.html 200
+```
+  </TabItem>
+  <TabItem label="GitHub Pages (vite.config.ts + 404.html)">
+```ts
+// vite.config.ts (matches the unified config above!)
+export default defineConfig({
+  base: process.env.VITE_BASE_PATH ?? '/',
+});
+```
+
+```bash
+# macOS / Linux:
+VITE_BASE_PATH=/<repo>/ npm run build && cp dist/index.html dist/404.html
+# Windows PowerShell 5.1:
+$env:VITE_BASE_PATH='/<repo>/'; npm run build; node -e "require('fs').copyFileSync('dist/index.html','dist/404.html')"
+# (GitHub Pages serves 404.html with HTTP status 404, though React Router still renders the page.)
+```
+  </TabItem>
+</Tabs>
+
+If anything renders blank or 404s after deploying, walk through the checklist in [troubleshooting deployed React apps](../../basic/10-deploy-to-github-pages/#troubleshooting-deployed-react-apps).
+
+## Troubleshooting ShopStack
+
+When something breaks locally or in CI, scan this table before digging through random files:
+
+| Symptom | Most Likely Cause | Quick Fix |
+| --- | --- | --- |
+| **404 when refreshing `/products/studio-anc-headphones` in production** | Static host looks for a physical HTML file instead of serving `index.html`. | Add Vercel `rewrites`, Netlify `public/_redirects` (`/* /index.html 200`), or copy `dist/index.html` to `dist/404.html` on GitHub Pages (or use `createHashRouter`). |
+| **`npx tsc -b --noEmit` fails in CI while `npm run build` passes locally** | Vite strips TypeScript syntax with esbuild and skips full type checking. | Run `npx tsc -b --noEmit` locally before pushing; fix the reported TS error instead of removing the CI gate. |
+| **MSW requests fail or hit the live network in tests / browser** | Service worker or Node server is not registered before the first `fetch`, or URL glob doesn't match `VITE_API_BASE_URL`. | Verify `server.listen()` runs in `src/test/setup.ts` (Vitest) — or, if you optionally enabled MSW's browser worker, that `worker.start()` finishes before `createRoot().render(...)` — and match routes with `'*/products'`. |
+| **Cart crashes on load or displays `NaN` totals after a code update** | Stale/corrupted JSON in `localStorage` doesn't match the new `CartItem` shape. | Validate parsed data with `persistedCartSchema.safeParse(...)` (Lesson 3) and clear `shopstack:cart:v1` if parsing fails. |
+| **CORS error in Chrome Console against local dev API** | `localhost:5173` calls another origin (e.g. `localhost:3000`) without `Access-Control-Allow-Origin`. | Add `server.proxy` for `/api` in `vite.config.ts` during development, or enable CORS headers for your frontend origin on the backend. |
+| **`import.meta.env.API_BASE_URL` is `undefined`** | Vite only exposes env vars prefixed with `VITE_` to client code. | Rename the variable to `VITE_API_BASE_URL` in `.env*` and `src/vite-env.d.ts` (and remember: never store secrets in `VITE_*`). |
+
+## Check Your Understanding
+
+<Quiz
+  question="Your ShopStack app works fine on `npm run dev`, and clicking from Home to `/products/studio-anc-headphones` works in production — until you hit browser Refresh and see a 404. What fixes this on Netlify or Vercel?"
+  options={[
+    "Remove React.lazy from router.tsx",
+    "Configure a SPA rewrite rule so unknown paths serve index.html",
+    "Change every <Link> to a standard <a> tag",
+    "Set gcTime to Infinity in QueryClient"
+  ]}
+  answer={1}
+>
+  Refreshing sends an HTTP GET straight to the static host for `/products/studio-anc-headphones`. Adding a rewrite (`vercel.json` or `public/_redirects`) tells the host to return `index.html` so React Router can take over and render the product page.
+</Quiz>
+
+<Quiz
+  question="When ShopStack's Checkout submits an order in mock or production mode, where are the final price, discount, tax, and shipping calculated?"
+  options={[
+    "Strictly inside CheckoutWizard and sent as totalCents in the POST body",
+    "Read directly from localStorage['shopstack:cart:v1'] without validation",
+    "Recomputed on the server (or createOrder API layer) from authoritative product IDs, quantities, and coupon code",
+    "Calculated inside the browser's CSS stylesheet using calc()"
+  ]}
+  answer={2}
+>
+  Client-computed totals (`selectCartTotals`) are only for fast UI previews. The backend must always fetch real prices, validate coupon eligibility, and calculate the authoritative total before charging or creating the order.
+</Quiz>
+
+## Capstone Checklist & Next Steps
+
+Before shipping ShopStack to your portfolio, verify every item:
+- [ ] `npx tsc -b --noEmit` exits with zero errors.
+- [ ] Searching, filtering, and sorting update the URL and survive a hard browser refresh.
+- [ ] Adding items, stepping quantity, applying `SAVE10`, and refreshing persists cart state cleanly.
+- [ ] Checkout rejects invalid postal codes and conditional billing addresses, and disables "Place Order" while submitting.
+- [ ] `npx vitest run` and `npx playwright test` both pass in CI.
+
+<Think
+  id="int-09-ci-order"
+  prompt="Why does ShopStack's CI workflow run `npx tsc -b --noEmit` separately even though `npm run build` (Vite) is already in the pipeline?"
+>
+  Vite uses esbuild/Rollup to strip TypeScript syntax for speed — it **does not perform full type checking**. Without a separate `tsc --noEmit` step, type mismatches (like passing a string where `Cents` is expected or forgetting a discriminated-union branch) can silently ship to production!
+</Think>
+
+## Where to Go Next
+
+You have graduated from single-page React components to full-featured, tested, production-ready frontend engineering! Ready to think like a Google or Meta Staff Frontend Engineer? Continue straight to the **Mastery track**: [React Fiber Architecture & Reconciliation](../../mastery/01-react-fiber-architecture-and-reconciliation/).
+
+## Primary Sources & Further Reading
+
+- [GitHub Actions: Deploying Vite to GitHub Pages](https://vite.dev/guide/static-deploy#github-pages)
+- [Vercel SPA Rewrites](https://vercel.com/docs/projects/project-configuration#rewrites)
+- [Netlify Redirects for SPAs](https://docs.netlify.com/routing/redirects/rewrites-proxies/#history-pushstate-and-single-page-apps)
+- [Cloudflare Pages SPA Routing](https://developers.cloudflare.com/pages/configuration/serving-pages/#single-page-application-spa-rendering)

@@ -1,0 +1,618 @@
+---
+title: '1 · From College Code to React'
+description: Bridge C, Java, and Python fundamentals to modern ES6+ JavaScript, see why manual DOM updates break down, and adopt React's core mental model — UI as a pure function of state.
+sidebar:
+  label: '1 · College Code to React'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 1 · Zero React assumed">
+You already know variables, `if` statements, loops, functions, and arrays/maps from C, Java, or Python. In this lesson you will translate those instincts into **modern ES6+ JavaScript**, see **why** the browser DOM pushed engineers toward React, and lock in the single equation behind every React app: `UI = f(state)`.
+</Aside>
+
+When you build a console program in C, Java, or Python, your code runs top-to-bottom, prints output, and exits. A **web frontend** stays alive for minutes or hours, reacting to clicks, keystrokes, timers, and network responses without ever losing what is on the screen.
+
+That difference explains almost every design choice in React. Before writing a single React component, you need three bridges: modern JavaScript syntax, how the browser turns HTML into the DOM, and why describing the *desired* UI beats micromanaging DOM mutations.
+
+<Aside type="note" title="Two-part lesson pacing">
+  - **Part A (this first half):** Modern JavaScript essentials + 4 core JS axioms you can test right inside your browser DevTools Console (`F12` → **Console**) or by saving `test.js` and running `node test.js`.
+  - **Part B (second half):** The browser DOM, declarative UI, and `UI = f(state)`. Take a 2-minute breather between Part A and Part B!
+</Aside>
+
+## JavaScript Essentials for College Programmers
+
+JavaScript looks superficially like Java or C, but its idioms feel closer to Python with first-class functions and immutable array pipelines. You do not need to memorize the entire ECMAScript spec — these eight features appear in nearly every React file you will ever read.
+
+### 1. Bindings: `const` and `let` (skip `var`)
+
+In React, you reach for `const` by default and `let` only when a variable will be reassigned. Think of `const` like `final` in Java: it locks the *binding* (which reference the name points to), not the interior of an array or object.
+
+```js
+const maxRetries = 3;        // cannot be reassigned
+let currentAttempt = 0;      // can be reassigned
+currentAttempt += 1;
+
+const tags = ['react', 'vite'];
+tags.push('tailwind');       // allowed! `const` locks the variable's reference, not the array's contents
+// tags = ['other'];         // TypeError: Assignment to constant variable (reassignment is blocked)
+```
+
+Avoid `var` — it ignores block scope (`if`/`for` blocks) and **hoists** unexpectedly *(JavaScript silently lifts `var` declarations to the top of the function before running, letting you read `undefined` before the line even runs)*, which creates subtle bugs inside loops and callbacks.
+
+### 2. Functions and Arrow Functions
+
+Functions in JavaScript are values — you can store them in variables, pass them as arguments, and return them from other functions (like Python `lambda` or Java lambdas).
+
+<Tabs>
+  <TabItem label="JavaScript (Arrow)">
+```js
+// Traditional declaration
+function add(a, b) {
+  return a + b;
+}
+
+// Arrow function (block body)
+const multiply = (a, b) => {
+  return a * b;
+};
+
+// Arrow function (implicit return — used constantly in React)
+const square = (n) => n * n;
+
+// Implicitly returning an object literal requires parentheses!
+// Without `()`, JS thinks `{ ... }` is a function body block, not an object.
+const makeUser = (name, role) => ({ name, role });
+// Predict: makeUser('Ada', 'Dev') -> { name: 'Ada', role: 'Dev' }
+```
+  </TabItem>
+  <TabItem label="C">
+```c
+int add(int a, int b) {
+    return a + b;
+}
+
+int square(int n) {
+    return n * n;
+}
+/* Note: C has no built-in anonymous lambdas — you pass function pointers instead! */
+```
+  </TabItem>
+  <TabItem label="Python">
+```python
+def add(a, b):
+    return a + b
+
+multiply = lambda a, b: a * b
+square = lambda n: n * n
+make_user = lambda name, role: {"name": name, "role": role}
+```
+  </TabItem>
+  <TabItem label="Java">
+```java
+int add(int a, int b) {
+    return a + b;
+}
+
+BiFunction<Integer, Integer, Integer> multiply = (a, b) -> a * b;
+Function<Integer, Integer> square = n -> n * n;
+```
+  </TabItem>
+</Tabs>
+
+### 3. Template Literals and Shorthand Objects
+
+Instead of `"Hello, " + name + " (" + count + ")"`, use backticks and `${...}`. When an object property name matches a variable name, you only write it once.
+
+```js
+const name = 'Asha';
+const credits = 16;
+
+const label = `${name} is taking ${credits} credits`;
+const student = { name, credits }; // same as { name: name, credits: credits }
+```
+
+### 4. Destructuring Objects and Arrays
+
+Destructuring unpacks fields out of objects or positions out of arrays in one line — very similar to tuple unpacking in Python (`a, b = pair`). React relies on this heavily for **props** and **`useState`**.
+
+```js
+// Object destructuring (matches by property name)
+const project = { title: 'Weather CLI', language: 'Python', stars: 42 };
+const { title, stars, license = 'MIT' } = project; // license defaults to 'MIT'
+
+// Rename while destructuring
+const { title: projectTitle } = project;
+
+// Array destructuring (matches by position)
+const coords = [27.7172, 85.324];
+const [latitude, longitude] = coords;
+
+// Destructuring right inside function parameters
+function formatProject({ title, language }) {
+  return `${title} [${language}]`;
+}
+// Predict: formatProject({ title: 'Quiz', language: 'JS' }) -> 'Quiz [JS]'
+```
+
+### 5. Spread (`...`) and Rest (`...`)
+
+The three-dot syntax copies elements into a new array or object without modifying the original. This is the backbone of immutable state updates in React.
+
+```js
+const baseSkills = ['HTML', 'CSS'];
+const allSkills = [...baseSkills, 'JavaScript', 'React']; // new array; baseSkills unchanged
+
+const user = { name: 'Rohan', year: 2, theme: 'light' };
+const updatedUser = { ...user, theme: 'dark' }; // new object; later keys overwrite earlier ones
+
+// Rest collects remaining arguments or properties
+const { theme, ...profileOnly } = updatedUser; // profileOnly = { name: 'Rohan', year: 2 }
+```
+
+*(Quick 3-line console check — try in `F12` → Console: `const u = { name: 'Ada', role: 'Dev' }; const u2 = { ...u, role: 'Lead' }; console.log(u.role, u2.role);` → prints `'Dev' 'Lead'`!)*
+
+<Aside type="caution" title="Shallow copy trap">
+Spread (`...`) performs a **shallow copy**. Nested objects or arrays inside `user` still share the same memory reference unless you also spread those nested levels. We will practice nested immutable updates in [Lesson 5](../05-state-and-events/).
+</Aside>
+
+### 6. Array Pipelines: `.map()`, `.filter()`, and `.reduce()`
+
+In C or Java, you often write a `for` loop that allocates a list and calls `.add()`. In React, JSX expects **expressions** that return values, so you transform arrays with pure methods that leave the original array untouched.
+
+| Method | What it does | Output length | React superpower |
+|---|---|---|---|
+| `.map(fn)` | Transforms every item | Same as input | Turning data arrays into lists of components |
+| `.filter(fn)` | Keeps items where `fn` is truthy | `<=` input | Search bars, category pills, deleting an item |
+| `.find(fn)` | Returns first matching item or `undefined` | 1 item or none | Opening a modal for a selected project ID |
+| `.reduce(fn, init)` | Folds all items into one value | 1 value | Totals, cart subtotals, counts, grouping |
+
+```js
+const courses = [
+  { code: 'CS101', title: 'Intro to C', credits: 3, completed: true },
+  { code: 'CS204', title: 'Data Structures', credits: 4, completed: true },
+  { code: 'CS310', title: 'Web Systems', credits: 3, completed: false },
+];
+
+// 1. Names of completed courses
+const completedTitles = courses
+  .filter((course) => course.completed)
+  .map((course) => course.title);
+// ['Intro to C', 'Data Structures']
+
+// 2. Total completed credits
+const completedCredits = courses
+  .filter((course) => course.completed)
+  .reduce((sum, course) => sum + course.credits, 0);
+// 7
+
+// 3. Always use strict equality (===), never loose (==)
+const dataStructuresCourse = courses.find((c) => c.code === 'CS204');
+// Predict: courses.map((c) => c.code) -> ['CS101', 'CS204', 'CS310']
+```
+
+**Tiny `.reduce()` step-by-step trace** (computing `completedCredits` for `[CS101 (3), CS204 (4)]`, starting with `0`):
+
+| Step | `sum` (accumulator) | `course` | Returned `sum + course.credits` |
+|---|---:|---|---:|
+| Start | `0` *(initial value)* | — | — |
+| Item 1 | `0` | `CS101` (`credits: 3`) | `0 + 3 = 3` |
+| Item 2 | `3` | `CS204` (`credits: 4`) | `3 + 4 = 7` |
+| Final | **`7`** | *(done)* | **`7`** |
+
+*(Quick 3-line console check: `console.log([2, 5, 8].filter(n => n > 3).map(n => n * 2));` → prints `[10, 16]`! Same logic as a `for` loop: `const out = []; for (const n of [2, 5, 8]) if (n > 3) out.push(n * 2);`)*
+
+### 7. Optional Chaining, Nullish Coalescing, and Modules
+
+API data and user objects often have missing fields. JavaScript gives you concise guards:
+
+```js
+// Optional chaining (?.): returns undefined instead of throwing if a middle step is null/undefined
+const city = student.address?.city;
+
+// Nullish coalescing (??): falls back ONLY on null or undefined (keeps 0 and '')
+const bio = student.bio ?? 'No bio added yet.';
+const studentWithZero = { score: 0 };
+const score = studentWithZero.score ?? 100; // stays 0 (NOT 100!) because 0 is neither null nor undefined
+```
+
+And every modern React file is an **ES module** (just like Python `import` or Java `import`), using explicit `export` and `import` statements:
+
+```js
+// mathUtils.js
+export const PI = 3.14159;               // named export
+export function clamp(val, min, max) {   // named export
+  return Math.min(Math.max(val, min), max);
+}
+export default function formatScore(n) { // at most one default export per file
+  return `${n} pts`;
+}
+
+// app.js
+import formatScore, { PI, clamp } from './mathUtils.js';
+```
+
+### 8. Deep JS Note (Skim Now, Revisit Before Lesson 7)
+
+<details>
+<summary>Optional deep dive: `async`/`await`, Closures & the JS Event Loop (skim on Day 1!)</summary>
+
+You do **not** need to master async networking or the event loop before writing your first React components in Lessons 2–6. Open this whenever you are curious — or come back right before [Lesson 7](../07-effects-refs-and-lifecycle/).
+
+#### Async/Await and Promises
+
+Fetching data from an API does not block the browser tab (blocking would freeze buttons and scrolling!). Instead, `fetch()` returns a **Promise** — an object representing a future value. `async` / `await` lets you write asynchronous code that reads sequentially like synchronous Python/Java:
+
+```js
+async function loadProfile(username) {
+  try {
+    const response = await fetch(`https://api.github.com/users/${username}`);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: could not load profile`);
+    }
+    const data = await response.json();
+    return data;
+  } catch (err) {
+    console.error('Could not load profile:', err.message);
+    return null;
+  }
+}
+```
+
+*(React tip for Lesson 7: never write `useEffect(async () => ...)` — an `async` function returns a Promise instead of a cleanup function! Always define an `async function load()` inside the effect and call it.)*
+
+#### Lexical Closures
+
+A function remembers the variables that existed *when it was created*:
+
+```js
+function makeGreeter(greeting) {
+  return (name) => `${greeting}, ${name}!`; // closes over `greeting`
+}
+const sayHi = makeGreeter('Hi');
+sayHi('Asha'); // 'Hi, Asha!' — remembers 'Hi' even after makeGreeter returned
+```
+
+*(Later in Lessons 5 & 7, this explains why a timer callback can accidentally read an old state "snapshot" — a **stale closure**.)*
+
+#### The JS Event Loop (in 10 seconds)
+
+JavaScript runs your main code on one **Call Stack**. When it finishes, it drains urgent **microtasks** (resolved `Promise` / `await` continuations) *before* running the next **macrotask** (`setTimeout`, `setInterval`, UI click). That is why `console.log('A'); setTimeout(() => console.log('B'), 0); Promise.resolve().then(() => console.log('C'));` always prints **`A` → `C` → `B`**!
+
+</details>
+
+### 9. Two Essential JS Rules You Will Use Every Day
+
+1. **Value vs. Reference Equality** *(primitives compare by value; objects/arrays compare by **memory address**)*:
+   ```js
+   5 === 5;                 // true  (same number value)
+   'hi' === 'hi';           // true  (same string value)
+   ({ a: 1 } === { a: 1 }); // false! (two DIFFERENT objects in memory)
+   const same = { a: 1 };
+   same === same;           // true  (same memory address)
+   ```
+   React checks whether state changed by comparing references (`Object.is` — nearly identical to `===`, except `Object.is(NaN, NaN)` is `true` and `Object.is(+0, -0)` is `false`), which is why Lesson 5 teaches making *new copies* (`[...arr, item]`) instead of mutating arrays in place.
+
+2. **Truthy & Falsy Rules**: In conditions (`if`, `&&`, `? :`), JavaScript treats **exactly 8 values as falsy**: `false`, `0`, `-0`, `0n`, `""` (empty string), `null`, `undefined`, and `NaN`. Everything else — including `[]`, `{}`, and `'0'` — is **truthy**!
+
+### Quick Translation Sheet
+
+| Concept | C / Java / Python | Modern JavaScript |
+|---|---|---|
+| Constant | `const` / `final` / convention | `const` |
+| Primitive equality | `==` / `==` / `==` | `===` and `!==` (strict) |
+| Object/list content equality | custom / `.equals()` / `==` | **No built-in deep `===`!** `{ a: 1 } === { a: 1 }` is `false` (compares memory address) |
+| Absence | `NULL` / `null` / `None` | `null` and `undefined` |
+| Dictionary / Map | `struct` / `HashMap` / `dict` | `{ key: value }` or `new Map()` |
+| Formatted string | `printf` / `String.format` / `f"..."` | `` `${expr}` `` |
+| Print to console | `printf` / `System.out.println` / `print` | `console.log(...)` |
+| Unique set / Key-value map | `HashSet`/`HashMap` / `set`/`dict` | `new Set()` / `new Map()` |
+| Convert object to `[k, v]` pairs | `.entrySet()` / `.items()` | `Object.entries(obj)` |
+| Serialize / parse JSON | `json.dumps` / `json.loads` | `JSON.stringify(x)` / `JSON.parse(str)` |
+| Safe non-mutating sort | `sorted(list)` (Python) | `arr.toSorted(cmp)` *(or `[...arr].sort(cmp)`)* |
+
+> 📖 **Primary source:** [MDN: A re-introduction to JavaScript (JavaScript guide)](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide) and [MDN: Array methods](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array).
+
+<Quiz
+  question="You have const items = [{ name: 'A', active: true }, { name: 'B', active: false }]. Which expression returns a new array containing only the names of active items?"
+  options={[
+    "items.map(i => i.active).filter(i => i.name)",
+    "items.filter(i => i.active).map(i => i.name)",
+    "items.reduce(i => i.active ? i.name : null)",
+    "items.forEach(i => i.active && i.name)"
+  ]}
+  answer={1}
+>
+  `filter` narrows the array to `[{ name: 'A', active: true }]`, and `map` transforms each surviving object into its `name` string (`['A']`). `forEach` always returns `undefined`, and calling `map(i => i.active)` first discards the `name` field!
+</Quiz>
+
+<Aside type="tip" title="Breather checkpoint — Part A complete! Now Part B: DOM & React">
+  Stand up, stretch for 30 seconds, and switch gears: below you will see why updating web pages manually gets messy and how React turns UI into a simple pure function.
+</Aside>
+
+## The DOM and Why React Exists
+
+When a browser downloads an `index.html` file, it parses the HTML tags into a live tree of objects in memory called the **Document Object Model (DOM)**. Every heading, button, paragraph, and text node is a node in that tree.
+
+```mermaid
+flowchart TD
+  doc["document"] --> html["html"]
+  html --> head["head (title, meta, link)"]
+  html --> body["body"]
+  body --> main["main"]
+  main --> h1["h1: Portfolio"]
+  main --> ul["ul.skills"]
+  ul --> li1["li: React"]
+  ul --> li2["li: Tailwind"]
+```
+
+You *can* update this tree directly with vanilla JavaScript. That approach is called **imperative UI programming**: you give the browser step-by-step instructions to find nodes and mutate them.
+
+Look at what happens even for a tiny "favorite counter" widget built imperatively:
+
+```js
+// Imperative DOM code: YOU manage every node and every transition
+let likes = 9;
+let isLiked = false;
+
+const button = document.querySelector('#like-btn');
+const countSpan = document.querySelector('#like-count');
+const badge = document.querySelector('#trending-badge');
+
+button.addEventListener('click', () => {
+  isLiked = !isLiked;
+  likes += isLiked ? 1 : -1;
+
+  // Manually remember EVERY element that depends on likes / isLiked:
+  countSpan.textContent = String(likes);
+  button.textContent = isLiked ? 'Unlike' : 'Like';
+  button.classList.toggle('active', isLiked);
+  badge.hidden = likes < 10;
+});
+```
+
+Now imagine adding a "Reset" button, a "Sync from server" response, and a duplicate counter in the navbar. Every new event handler must remember to update **all four DOM nodes** in the exact same way. Forget one line in one handler, and the UI falls out of sync with the data — the notorious "stale UI bug."
+
+Compare that with **declarative UI programming** in React:
+
+```jsx
+import { useState } from 'react';
+
+export default function LikeWidget() {
+  const [isLiked, setIsLiked] = useState(false);
+  const baseLikes = 9;
+  const likes = baseLikes + (isLiked ? 1 : 0);
+
+  return (
+    <div>
+      <button
+        type="button"
+        className={isLiked ? 'active' : ''}
+        onClick={() => setIsLiked((prev) => !prev)}
+      >
+        {isLiked ? 'Unlike' : 'Like'}
+      </button>
+      <span>{likes}</span>
+      {likes >= 10 && <span>Trending</span>}
+    </div>
+  );
+}
+```
+
+<Aside type="note" title="Peek ahead — don't worry about memorizing these 3 details yet!">
+  Just read the shape of `LikeWidget` above. You will learn each piece properly in upcoming lessons:
+  - `useState(false)` & `(prev) => !prev` give the button memory across clicks *(Lesson 5)*.
+  - `{likes >= 10 && <span>Trending</span>}` shows the badge only when `likes >= 10` is `true` *(Lesson 4)*.
+  - `type="button"` stops a button from accidentally submitting a surrounding `<form>` *(Lesson 6)*.
+</Aside>
+
+You never call `querySelector`. You never call `classList.toggle`. You never forget to hide the badge on a reset. You simply declare **what the UI looks like for any given state**, and React handles turning your description into the minimal DOM updates needed.
+
+| Dimension | Imperative (Vanilla DOM) | Declarative (React) |
+|---|---|---|
+| Core question | *How* do I mutate node X into Y? | *What* should the screen show for this state? |
+| Bug class | Forgetting to update one dependent node | Rare — every render re-derives the entire view |
+| Scaling to 50+ widgets | `O(events × nodes)` manual wiring | Composable, isolated component functions |
+| HTML escaping | Easy to introduce XSS with `innerHTML` | Text inside `{...}` is escaped by default |
+
+<Aside type="note" title="Is vanilla JavaScript dead?">
+Not at all. React *is* JavaScript — it uses the real DOM under the hood and still relies on browser APIs like `fetch`, `localStorage`, and `addEventListener` (for global events like `Escape`). Learning React makes you better at vanilla JS, not worse.
+</Aside>
+
+## UI as a Pure Function of State
+
+Computer scientists already have a clean abstraction for declarative systems: a **pure function**. Given the same inputs, it returns the same output and causes no hidden side effects.
+
+React models your entire user interface as one pure equation:
+
+```text
+UI = f(state)
+```
+
+In a React app:
+1. **State** is the minimal data that changes over time (for example: active filter category, search query, modal open/closed, dark mode).
+2. **`f`** is your tree of component functions.
+3. **UI** is a lightweight tree of JavaScript objects describing the DOM you *want* — often called the **Virtual DOM** (more precisely, React's internal **Fiber** tree).
+
+Notice what React does *not* do: it does **not** wipe out and rebuild the entire browser DOM on every click (that would lose keyboard focus, scroll position, and CSS animations). Instead, React compares the previous tree description with the new one and applies only the exact DOM mutations that changed. This process is called **reconciliation**.
+
+<Stepper
+  caption="Step through one button click in React: Render → Diff (Reconcile) → Commit"
+  steps={[
+    {
+      title: 'Initial Render (likes = 9, isLiked = false)',
+      art: `State: { isLiked: false }
+  │
+  ▼  React calls LikeWidget()
+Virtual Tree (JS objects):
+  div
+   ├─ button ("Like")
+   ├─ span ("9")
+   └─ null
+  │
+  ▼  Commit (first mount)
+Real DOM creates <div>, <button>, <span>`,
+      note: 'On initial load, React builds the real DOM nodes matching your returned JSX description.'
+    },
+    {
+      title: 'User Clicks "Like" → State Updates',
+      art: `onClick fires → setIsLiked(true)
+  │
+  │  React schedules a re-render with { isLiked: true }
+  ▼  (Real DOM has NOT changed yet!)
+Virtual Tree v2:
+  div
+   ├─ button.active ("Unlike")
+   ├─ span ("10")
+   └─ span ("Trending")`,
+      note: 'Your component function runs again as a pure calculation. Calling setIsLiked does not mutate the DOM directly.'
+    },
+    {
+      title: 'Reconciliation (Diffing Old Tree vs New Tree)',
+      art: `Old Tree                  New Tree                  Diff Patch
+────────                  ────────                  ──────────
+div                       div                       (keep node)
+ ├─ button ("Like")        ├─ button.active         patch class + text
+ ├─ span ("9")             ├─ span ("10")           patch text only
+ └─ null                   └─ span ("Trending")     insert new <span>`,
+      note: 'React walks both trees and computes the smallest list of real DOM changes.'
+    },
+    {
+      title: 'Commit Phase (Minimal Real DOM Update)',
+      art: `Real DOM updates ONLY:
+  1. button.className = "active"; button.textContent = "Unlike"
+  2. span.textContent = "10"
+  3. div.appendChild(<span>Trending</span>)
+
+Result: screen is 100% consistent with state. Focus stays on <button>!`,
+      note: 'Because React kept the exact same <button> DOM element, keyboard focus and hover state are preserved automatically.'
+    }
+  ]}
+/>
+
+### Why the Virtual DOM Is a Mental Model, Not Magic
+
+First-year students often hear "the Virtual DOM is always faster than the real DOM." That is a myth. Diffing two JavaScript trees takes CPU work *on top of* touching the real DOM.
+
+The real win of the Virtual DOM is **maintainability and safety**: it lets you *think* as if the entire UI redraws from scratch on every state change (simple, bug-free pure functions), while still staying fast enough for complex, interactive apps without hand-tuning every single `document.getElementById` call.
+
+> 📖 **Primary source:** [React docs: Render and Commit](https://react.dev/learn/render-and-commit) and [React docs: Thinking in React](https://react.dev/learn/thinking-in-react).
+
+<Aside type="tip" title="Further Help (Verified Official Docs & Fast Overviews)">
+  - 🎥 [React in 100 Seconds](https://www.youtube.com/watch?v=Tn6-PIqc4UM) *(Fireship)* — Rapid visual recap of the declarative React mental model.
+  - 📖 [Quick Start – React](https://react.dev/learn) — Official interactive 80/20 introduction if you want extra sandbox practice.
+</Aside>
+
+<Think
+  id="basic-01-why-virtual-dom"
+  prompt="Suppose a portfolio page shows 12 project cards and a user toggles a single 'Featured only' switch so only 3 cards should show. Explain in 2–3 sentences why rewriting the whole container with innerHTML would hurt UX compared to React reconciling the element tree."
+>
+  Rewriting `container.innerHTML` destroys and recreates every DOM node from scratch, wiping out keyboard focus, active CSS transitions, loaded image state, and scroll positions — and risks **XSS (Cross-Site Scripting)** vulnerabilities *(sneaking malicious `<script>` code onto the page via unescaped user text)* if any text is unescaped. React compares the previous tree with the new 3-card tree, keeps the matching DOM nodes in place, updates only what differs, removes the 9 hidden nodes, and escapes text expressions automatically.
+</Think>
+
+<Quiz
+  question="In React's equation UI = f(state), what happens first when the user clicks a button that calls a state setter?"
+  options={[
+    "React immediately deletes the entire <body> and parses index.html again",
+    "React schedules a re-render, calls your component with the new state, diffs the result against the previous tree, and commits only changed DOM nodes",
+    "Your browser ignores React and updates innerHTML directly",
+    "React mutates the previous Virtual DOM object in place without calling your component function"
+  ]}
+  answer={1}
+>
+  React treats your component as a pure function of state: state update → re-render (call function) → reconcile (diff) → commit (minimal DOM patch).
+</Quiz>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Filter and Format Your Courses
+
+*(Where to run it: open your browser DevTools Console via `F12` → **Console**, paste the array and your expressions, and press Enter — OR save it in `practice.js` and run `node practice.js`!)*
+
+Given this array, write two ES6+ expressions **without** using any `for` loop:
+1. `inProgressTitles` — an array of titles where `completed` is `false`.
+2. `totalCredits` — the sum of `credits` across **all** courses.
+
+```js
+const courses = [
+  { code: 'CS101', title: 'Intro to C', credits: 3, completed: true },
+  { code: 'CS204', title: 'Data Structures', credits: 4, completed: true },
+  { code: 'CS310', title: 'Web Systems', credits: 3, completed: false },
+  { code: 'CS320', title: 'Databases', credits: 4, completed: false },
+];
+```
+
+<details>
+<summary>Hint</summary>
+
+Chain `.filter((c) => !c.completed)` with `.map(...)` for the titles. For the total, use `.reduce((sum, c) => sum + c.credits, 0)` — do not forget the initial `0`!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```js
+const inProgressTitles = courses
+  .filter((course) => !course.completed)
+  .map((course) => course.title);
+// ['Web Systems', 'Databases']
+
+const totalCredits = courses.reduce((sum, course) => sum + course.credits, 0);
+// 14
+```
+</details>
+
+### Stretch: Add a Reset Button Declaratively
+
+In the `LikeWidget` example above, pretend the user clicked **Like** once (`isLiked` is `true`, count shows `10`, and `Trending` appears). Update the component so a second button labeled **Reset** sets `isLiked` back to `false` — and verify mentally that **all three** pieces of UI (button text, count, and badge) automatically stay in sync without touching the DOM directly.
+
+<details>
+<summary>Hint</summary>
+
+Because `likes` and the `Trending` badge are computed from `isLiked` inside the component body, your Reset button only needs one `onClick` handler calling `setIsLiked(false)`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+import { useState } from 'react';
+
+export default function LikeWidget() {
+  const [isLiked, setIsLiked] = useState(false);
+  const baseLikes = 9;
+  const likes = baseLikes + (isLiked ? 1 : 0);
+
+  return (
+    <div>
+      <button
+        type="button"
+        className={isLiked ? 'active' : ''}
+        onClick={() => setIsLiked((prev) => !prev)}
+      >
+        {isLiked ? 'Unlike' : 'Like'}
+      </button>
+      <button type="button" onClick={() => setIsLiked(false)}>
+        Reset
+      </button>
+      <span>{likes}</span>
+      {likes >= 10 && <span>Trending</span>}
+    </div>
+  );
+}
+```
+
+Notice you did **not** write a single line to hide the badge or change the counter manually — React re-runs `LikeWidget()`, derives `likes = 9`, and updates only what changed.
+</details>
+
+## Key Takeaways
+
+- Lean on modern ES6+ defaults: `const`, arrow functions, destructuring, spread `...`, `.filter()`/`.map()`/`.reduce()`, optional chaining `?.`, strict equality `===`, and ES modules *(plus `async`/`await`, closures, and the Event Loop inside the optional Section 8 `<details>` drawer when you reach Lesson 7)*.
+- The **DOM** is the live browser tree; mutating it imperatively across many event handlers creates stale-UI bugs.
+- React lets you write **declarative** UI functions (`UI = f(state)`). On every state change, React re-runs your function, reconciles the tree, and commits only the minimal real DOM changes.
+
+**Next:** [Lesson 2 · Project Setup with Vite, npm & Tailwind CSS](../02-project-setup-vite-npm-tailwind/) — turn these concepts into a real React 19 project running locally on your machine.

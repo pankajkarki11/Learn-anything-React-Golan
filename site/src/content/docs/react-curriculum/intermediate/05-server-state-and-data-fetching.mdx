@@ -1,0 +1,562 @@
+---
+title: Server State & Data Fetching with TanStack Query v5
+description: Separate server state from client UI state using TanStack Query v5 — configure QueryClient, structured query keys, staleTime vs gcTime, dependent & parallel queries, cache invalidation, optimistic wishlist mutations with rollback, hover prefetching, and skeleton states.
+sidebar:
+  label: '5 · Server State & Query'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+TanStack Query replaces manual fetch effects with a battle-tested cache. Review these Pure Basic foundations first:
+- [Understanding useEffect and dependencies](../../basic/07-effects-refs-and-lifecycle/#understanding-useeffect-and-dependencies)
+- [Cleanup functions and AbortController](../../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+- [When you do not need useEffect](../../basic/07-effects-refs-and-lifecycle/#when-you-do-not-need-useeffect)
+</Aside>
+
+Most React apps drown in boilerplate the moment they fetch data with raw `useEffect`: duplicate requests across components, spinners flashing on every Back-button press, stale product stock after checkout, and race conditions. The root cause is mixing up two fundamentally different kinds of state.
+
+## Server State ≠ Client UI State
+
+| Property | Client UI State (Cart drawer, theme) | Server State (Products, orders, stock) |
+| --- | --- | --- |
+| Who owns it? | This browser tab | Remote database / backend API |
+| Always up to date? | Yes — synchronous in memory | No — snapshot from when you fetched it |
+| Shared across users? | No | Yes — another shopper can buy the last item |
+| Best tool in ShopStack | `useState` / `useReducer` + Context | **TanStack Query v5** |
+
+If you remember [when you do not need useEffect](../../basic/07-effects-refs-and-lifecycle/#when-you-do-not-need-useeffect), server-state management is the single biggest category where dedicated libraries outperform hand-rolled effects.
+
+## Installing & Configuring `QueryClient`
+
+```bash
+npm install @tanstack/react-query
+npm install -D @tanstack/react-query-devtools
+```
+
+Create a single `QueryClient` with sensible e-commerce defaults and wrap your app in `<QueryClientProvider>` inside `src/app/providers.tsx`. *(Why `useState(() => new QueryClient(...))`? Because a lazy initializer runs **only once** on mount — calling `new QueryClient()` directly inside the component body would wipe your entire cache on every parent re-render!)*
+
+```tsx
+// src/app/providers.tsx
+import { useState, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ReactQueryDevtools } from '@tanstack/react-query-devtools';
+import { CartProvider } from '../features/cart';
+
+export function AppProviders({ children }: { children: ReactNode }) {
+  const [queryClient] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: {
+          queries: {
+            staleTime: 60_000, // 1 min: treat catalog data as fresh
+            gcTime: 5 * 60_000, // 5 min: keep unused cache entries in memory
+            retry: 1,
+            refetchOnWindowFocus: true,
+          },
+        },
+      }),
+  );
+
+  return (
+    <QueryClientProvider client={queryClient}>
+      <CartProvider>{children}</CartProvider>
+      <ReactQueryDevtools initialIsOpen={false} />
+    </QueryClientProvider>
+  );
+}
+```
+
+*(In `src/main.tsx`, replace `<CartProvider><RouterProvider router={router} /></CartProvider>` with `<AppProviders><RouterProvider router={router} /></AppProviders>` so you don't double-wrap `<CartProvider>`! Click the floating TanStack Query icon in dev mode to watch queries transition live from **`fresh → stale → fetching`**.)*
+
+### `staleTime` vs `gcTime` (The #1 Concept People Confuse)
+
+These two timers answer completely different questions:
+- **`staleTime`** (default `0` ms): *How long is cached data considered fresh?* While fresh, mounting another component with the same query key serves instantly from cache with **zero** network request. Once stale, it still serves cached data immediately while refetching silently in the background (*stale-while-revalidate*).
+- **`gcTime`** (garbage collection time, default `5 min`): *How long is an **unused** (zero active observers) query kept in memory before deletion?* If the user returns within 5 minutes, they see cached data instantly instead of a blank skeleton.
+
+```mermaid
+flowchart LR
+  Fetch["Fetched (fresh)"]
+  Stale["staleTime elapsed (stale, still cached)"]
+  Inactive["All components unmount (gcTime starts)"]
+  Deleted["Garbage collected (removed from cache)"]
+
+  Fetch -->|"staleTime: 60s"| Stale -->|"0 observers"| Inactive -->|"gcTime: 5m"| Deleted
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Start here (Video):** [Simple As Possible TanStack Query Tutorial (React Query)](https://www.youtube.com/watch?v=w9r55wd2CAk) (*LearnWebCode*) — Beginner-friendly framing of caching and server state vs. client state.
+- **Video:** [Five Clever Hacks for React-Query and SWR](https://www.youtube.com/watch?v=JaM2rExmmqs) (*Jack Herrington*) — Real-world patterns that go beyond basic `fetch`.
+- **Article:** [Practical React Query](https://tkdodo.eu/blog/practical-react-query) (*TkDodo*) — Gold-standard series covering `staleTime` vs. `gcTime`, query keys, and mutations.
+- **Article:** [Overview | TanStack Query React Docs](https://tanstack.com/query/latest/docs/framework/react/overview) — Official docs and architectural overview of TanStack Query.
+</Aside>
+
+## Query Key Factories (Avoid String-Typo Bugs)
+
+First, here is the smallest possible `useQuery` call (10 lines — no key factory yet!):
+
+```tsx
+const { data, isPending, isError } = useQuery({
+  queryKey: ['products'],
+  queryFn: ({ signal }) => fetchProducts({}, signal), // from Lesson 1's catalogApi.ts
+});
+if (isPending) return <p>Loading…</p>;
+if (isError) return <p>Failed to load products.</p>;
+```
+
+Once an app has multiple filters and product detail pages, scattering raw arrays like `['products', filter]` everywhere causes subtle typo bugs. Centralize them in a **query key factory** so invalidation always matches:
+
+```ts
+// src/features/catalog/api/catalogKeys.ts
+import type { CatalogQuery } from '../types';
+
+export const catalogKeys = {
+  all: ['catalog'] as const,
+  lists: () => [...catalogKeys.all, 'list'] as const,
+  list: (query: CatalogQuery) => [...catalogKeys.lists(), query] as const,
+  details: () => [...catalogKeys.all, 'detail'] as const,
+  detail: (slug: string) => [...catalogKeys.details(), slug] as const,
+  reviews: (productId: string) => [...catalogKeys.all, 'reviews', productId] as const,
+};
+```
+
+Look how clean hierarchical invalidation becomes *(note: `as const` freezes each tuple like `['catalog', 'list']` as an exact literal type so TanStack Query knows the key shape precisely — e.g. `catalogKeys.lists()` returns `['catalog', 'list']`, `catalogKeys.detail('studio-anc-headphones')` returns `['catalog', 'detail', 'studio-anc-headphones']`)*:
+- `queryClient.invalidateQueries({ queryKey: catalogKeys.lists() })` refreshes **every** catalog filter/page query.
+- `queryClient.invalidateQueries({ queryKey: catalogKeys.detail('studio-anc-headphones') })` refreshes **only** that single product detail page.
+
+## Queries, `placeholderData`, and Automatic Cancellation
+
+TanStack Query passes an `AbortSignal` right into `queryFn` (building on [cleanup functions and AbortController](../../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)). When the user switches filters quickly, TanStack Query cancels the stale request automatically!
+
+```tsx
+// src/features/catalog/useProductsQuery.ts
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { fetchProducts } from './api/catalogApi';
+import { catalogKeys } from './api/catalogKeys';
+import type { CatalogQuery } from './types';
+
+export function useProductsQuery(query: CatalogQuery) {
+  return useQuery({
+    queryKey: catalogKeys.list(query),
+    queryFn: ({ signal }) => fetchProducts(query, signal),
+    // Keep page 1 visible while page 2 loads — no jarring layout flash!
+    placeholderData: keepPreviousData,
+  });
+}
+```
+
+### Dependent & Parallel Queries
+
+- **Parallel queries**: Simply call two `useQuery` hooks in the same component — React Query fires both simultaneously. *(For a dynamic list of IDs, use `useQueries({ queries: ids.map((id) => ({ queryKey: ['product', id], queryFn: () => fetchProductBySlug(id) })) })`.)*
+- **Dependent queries**: Gate the second query with `enabled: Boolean(productId)` so reviews wait until the product lookup yields its `productId`:
+
+```tsx
+const productQuery = useQuery({
+  queryKey: catalogKeys.detail(slug),
+  queryFn: ({ signal }) => fetchProductBySlug(slug, signal),
+  enabled: Boolean(slug),
+});
+const productId = productQuery.data?.id;
+
+// Helper stub — replace with GET /products/:id/reviews when your backend exposes it
+async function fetchProductReviews(id: string, signal?: AbortSignal) {
+  await new Promise((r) => setTimeout(r, 150));
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  return [{ id: `rev_${id}_1`, author: 'Ada', rating: 5, comment: 'Solid build!' }];
+}
+
+const reviewsQuery = useQuery({
+  // Note: key never triggers a fetch while `enabled: false` (it's just a placeholder until productId resolves)
+  queryKey: catalogKeys.reviews(productId ?? ''),
+  queryFn: ({ signal }) => {
+    if (!productId) throw new Error('Missing productId');
+    return fetchProductReviews(productId, signal);
+  },
+  enabled: Boolean(productId), // waits for productQuery to resolve
+});
+```
+
+### Complete `ProductGrid`: `isPending` vs `isFetching` vs `isError` vs `data`
+
+Here is one complete component showing how all four TanStack Query states work together cleanly in ShopStack *(TanStack Query v5 migration note: v4's `isLoading` for "no cached data yet" was renamed to **`isPending`** in v5! Create `ProductCardSkeleton` from the Skeleton section below at `src/components/ui/Skeleton.tsx` first.)*:
+
+```tsx
+// src/features/catalog/components/ProductGrid.tsx
+import { useProductsQuery } from '../useProductsQuery';
+import { ProductCard } from './ProductCard';
+import { ProductCardSkeleton } from '../../../components/ui/Skeleton';
+import type { CatalogQuery } from '../types';
+
+export function ProductGrid({ query }: { query: CatalogQuery }) {
+  const { data, isPending, isFetching, isError, error, refetch } = useProductsQuery(query);
+
+  if (isPending) {
+    return (
+      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <ProductCardSkeleton key={i} /> // static loading skeletons — index key is safe here!
+        ))}
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 p-4 text-rose-800">
+        <p>{error instanceof Error ? error.message : 'Failed to load products.'}</p>
+        <button type="button" onClick={() => void refetch()} className="mt-2 font-semibold underline">
+          Retry
+        </button>
+      </div>
+    );
+  }
+  // (`void refetch()` intentionally ignores the returned Promise to satisfy ESLint no-floating-promises)
+
+  return (
+    <div className="space-y-3">
+      {/* Background refetch indicator — keeps existing cards visible! */}
+      {isFetching && <p className="text-xs text-slate-500">Refreshing prices &amp; stock…</p>}
+      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+        {data.items.map((product) => (
+          <ProductCard key={product.id} product={product} />
+        ))}
+      </div>
+    </div>
+  );
+}
+```
+
+## Hover Prefetching for Instant Product Pages
+
+You know how Amazon or Linear pages feel instantaneous when clicked? When a shopper hovers over (or focuses) a `ProductCard`, call `queryClient.prefetchQuery` — by the time their mouse button releases (~150 ms later), the product JSON is already warm in cache! *(Uses `Link` from `react-router`, installed in Lesson 2; `void` before `prefetchQuery(...)` intentionally ignores the returned Promise to satisfy lint rules.)*
+
+```tsx
+// src/features/catalog/components/ProductCard.tsx
+import { Link } from 'react-router';
+import { useQueryClient } from '@tanstack/react-query';
+import { fetchProductBySlug } from '../api/catalogApi';
+import { catalogKeys } from '../api/catalogKeys';
+import type { Product } from '../types';
+import { formatMoney } from '../../../lib/money';
+
+export function ProductCard({ product }: { product: Product }) {
+  const queryClient = useQueryClient();
+
+  function prefetch() {
+    void queryClient.prefetchQuery({
+      queryKey: catalogKeys.detail(product.slug),
+      queryFn: ({ signal }) => fetchProductBySlug(product.slug, signal),
+      staleTime: 60_000,
+    });
+  }
+
+  return (
+    <article
+      onMouseEnter={prefetch}
+      onFocus={prefetch}
+      className="overflow-hidden rounded-xl border border-slate-200 bg-white transition hover:shadow-md dark:border-slate-800 dark:bg-slate-900"
+    >
+      <Link to={`/products/${product.slug}`} className="block">
+        {/* Deferred image loading — explained in Lesson 7 */}
+        <img
+          src={product.imageUrl}
+          alt={product.name}
+          loading="lazy"
+          className="aspect-[4/3] w-full object-cover"
+        />
+        <div className="space-y-1 p-4">
+          <h3 className="font-semibold text-slate-900 dark:text-slate-100">{product.name}</h3>
+          <p className="text-sm font-medium text-indigo-600">{formatMoney(product.priceCents)}</p>
+        </div>
+      </Link>
+    </article>
+  );
+}
+```
+
+## Mutations, Cache Invalidation & Optimistic Updates with Rollback
+
+### A. Pessimistic Mutation (Wait for Server Confirmation)
+
+Use a **pessimistic** `useMutation` for irreversible actions like placing an order — wait for the server to confirm, then invalidate stale order history so `/orders` refetches automatically:
+
+```ts
+// src/features/orders/usePlaceOrderMutation.ts
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+
+export function usePlaceOrderMutation(placeOrderFn: (payload: { items: Array<{ productId: string; quantity: number }> }) => Promise<{ orderId: string }>) {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: placeOrderFn,
+    onSuccess: () => {
+      // Refresh order history only AFTER the server succeeds
+      void queryClient.invalidateQueries({ queryKey: ['orders'] });
+    },
+  });
+}
+```
+
+### B. Optimistic Mutation (Instant UI + Rollback on Error)
+
+When a shopper clicks the **Wishlist ❤️** heart on a product, waiting 400 ms for the server to respond feels sluggish. An **optimistic update** flips the heart immediately in the cache, sends the request in the background, and **rolls back cleanly** if the server returns an error.
+
+<Aside type="tip" title="Confused by Optimistic Updates? Watch & Read">
+- **Video:** [Learn React Query In 50 Minutes](https://www.youtube.com/watch?v=r8Dg0KVnfMA) (*Web Dev Simplified*) — See the *Mutations & Optimistic Updates* chapter of the video for a live demo.
+- **Article:** [Optimistic Updates – TanStack Query Docs](https://tanstack.com/query/latest/docs/framework/react/guides/optimistic-updates) — Canonical walkthrough of `cancelQueries`, snapshots, and rollback.
+</Aside>
+
+```ts
+// src/features/wishlist/useToggleWishlist.ts
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+
+export const wishlistKeys = {
+  ids: ['wishlist', 'ids'] as const,
+};
+
+// Local mock store so toggling & simulated failures actually work end-to-end
+export const mockWishlist = new Set<string>(['prod_kb_01']);
+
+async function toggleWishlistApi(
+  productId: string,
+  options?: { simulateFailure?: boolean },
+): Promise<string[]> {
+  await new Promise((r) => setTimeout(r, 350));
+  if (options?.simulateFailure) {
+    throw new Error('Server 500: could not update wishlist');
+  }
+  if (mockWishlist.has(productId)) {
+    mockWishlist.delete(productId);
+  } else {
+    mockWishlist.add(productId);
+  }
+  return Array.from(mockWishlist);
+}
+
+export function useToggleWishlist(simulateFailure = false) {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (productId: string) => toggleWishlistApi(productId, { simulateFailure }),
+
+    // 1. Runs BEFORE the network request completes
+    onMutate: async (productId: string) => {
+      // Cancel any in-flight wishlist refetches so they don't overwrite our optimistic write
+      await queryClient.cancelQueries({ queryKey: wishlistKeys.ids });
+
+      // Snapshot current cache so we can restore it on failure
+      const previousIds = queryClient.getQueryData<string[]>(wishlistKeys.ids) ?? [];
+
+      const exists = previousIds.includes(productId);
+      const optimisticIds = exists
+        ? previousIds.filter((id) => id !== productId)
+        : [...previousIds, productId];
+
+      queryClient.setQueryData<string[]>(wishlistKeys.ids, optimisticIds);
+      return { previousIds };
+    },
+
+    // 2. If the server rejects, `context` is the `{ previousIds }` snapshot returned by `onMutate` above — restore it!
+    onError: (_err, _productId, context) => {
+      if (context?.previousIds) {
+        queryClient.setQueryData(wishlistKeys.ids, context.previousIds);
+      }
+    },
+
+    // 3. Always re-sync with authoritative server truth
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: wishlistKeys.ids });
+    },
+  });
+}
+```
+
+Wiring the mutation to a clickable heart button (`src/features/wishlist/WishlistButton.tsx`):
+
+```tsx
+import { useState } from 'react';
+import { Heart } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { useToggleWishlist, wishlistKeys, mockWishlist } from './useToggleWishlist';
+
+export function WishlistButton({ productId }: { productId: string }) {
+  // Read live mockWishlist so onSettled invalidation reflects every toggle (never snaps back!)
+  const { data: ids = [] } = useQuery({
+    queryKey: wishlistKeys.ids,
+    queryFn: async () => [...mockWishlist],
+  });
+  // Pass `true` to simulate a 500 error and watch the optimistic heart snap back cleanly!
+  const [simulateFailure, setSimulateFailure] = useState(false);
+  const toggleWishlist = useToggleWishlist(simulateFailure);
+  const isSaved = ids.includes(productId);
+
+  return (
+    <div className="inline-flex items-center gap-2">
+      <button
+        type="button"
+        aria-label={isSaved ? 'Remove from wishlist' : 'Save to wishlist'}
+        aria-pressed={isSaved}
+        disabled={toggleWishlist.isPending}
+        onClick={() => toggleWishlist.mutate(productId)}
+        className="rounded-lg border p-2 hover:bg-slate-100 disabled:opacity-50"
+      >
+        <Heart className={`h-4 w-4 ${isSaved ? 'fill-rose-500 text-rose-500' : 'text-slate-500'}`} />
+      </button>
+      <label className="text-xs text-slate-500">
+        <input type="checkbox" checked={simulateFailure} onChange={(e) => setSimulateFailure(e.target.checked)} /> Fail next
+      </label>
+      {toggleWishlist.isError && (
+        <span role="alert" className="text-xs text-rose-600">Save failed — reverted!</span>
+      )}
+    </div>
+  );
+}
+```
+
+<Stepper
+  caption="Step through an optimistic wishlist toggle when the server fails (500)"
+  steps={[
+    {
+      title: 'Click heart → onMutate runs instantly',
+      art: `previousIds = ['prod_kb_01']\nsetQueryData → ['prod_kb_01', 'prod_au_01']\nUI fills the heart immediately (0 ms perceived latency!)`,
+      note: 'In-flight refetches are cancelled first so stale responses cannot clobber the update.',
+    },
+    {
+      title: 'Server returns 500 Internal Server Error',
+      art: `POST /wishlist/toggle  ✗ 500`,
+      note: 'Something went wrong on the backend.',
+    },
+    {
+      title: 'onError rolls back + onSettled re-syncs',
+      art: `setQueryData(previousIds) → ['prod_kb_01']  (heart un-fills)\ninvalidateQueries(['wishlist', 'ids'])`,
+      note: 'Cache matches the real database state again — never lies to the user.',
+    },
+  ]}
+/>
+
+## Skeleton Loading States (Reserve Exact Layout Space)
+
+Instead of a centered spinner that jumps when content arrives, render skeleton cards that mirror the real `ProductCard` dimensions (`aspect-[4/3]`, matching padding):
+
+```tsx
+// src/components/ui/Skeleton.tsx
+export function ProductCardSkeleton() {
+  return (
+    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <div className="aspect-[4/3] w-full animate-pulse bg-slate-200 dark:bg-slate-800" />
+      <div className="space-y-2 p-4">
+        <div className="h-4 w-3/4 animate-pulse rounded bg-slate-200 dark:bg-slate-800" />
+        <div className="h-4 w-1/4 animate-pulse rounded bg-slate-200 dark:bg-slate-800" />
+      </div>
+    </div>
+  );
+}
+```
+
+Note the distinction between `isPending` (no cached data yet — show skeletons) and `isFetching` (any network activity, including background revalidation — show a subtle top progress indicator, **never** wipe out the visible product grid!).
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Write a `useProductDetailQuery` Hook
+
+Extract a reusable `useProductDetailQuery(slug?: string)` hook using `catalogKeys.detail` that safely disables itself when `slug` is undefined and treats product details as fresh for 2 minutes.
+
+<details>
+<summary>Hint</summary>
+
+Use `enabled: Boolean(slug)`, `staleTime: 2 * 60_000`, and pass `signal` into `fetchProductBySlug(slug!, signal)`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// src/features/catalog/useProductDetailQuery.ts
+import { useQuery } from '@tanstack/react-query';
+import { fetchProductBySlug } from './api/catalogApi';
+import { catalogKeys } from './api/catalogKeys';
+
+export function useProductDetailQuery(slug?: string) {
+  return useQuery({
+    queryKey: catalogKeys.detail(slug ?? ''),
+    queryFn: ({ signal }) => fetchProductBySlug(slug!, signal),
+    enabled: Boolean(slug),
+    staleTime: 2 * 60_000,
+  });
+}
+```
+</details>
+
+### Stretch: Add a "Mark as Recently Viewed" Mutation with Cache Seeding
+
+After `useProductDetailQuery` fetches a `product`, seed it into `queryClient.setQueryData` or write a custom `useWarmCatalogCache` helper that seeds each product from the paginated `fetchProducts` result into its `catalogKeys.detail(product.slug)` cache entry so clicking any card renders instantly even without hovering first.
+
+<details>
+<summary>Hint</summary>
+
+Inside `useProductsQuery`'s `queryFn` (or a `useEffect` on `data`), loop over `response.items` and call `queryClient.setQueryData(catalogKeys.detail(product.slug), product)` only if no newer cache entry exists (or pass it as `initialData` on the detail query).
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// src/features/catalog/useProductsQuery.ts
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import { fetchProducts } from './api/catalogApi';
+import { catalogKeys } from './api/catalogKeys';
+import type { CatalogQuery } from './types';
+
+export function useProductsQuery(query: CatalogQuery) {
+  const queryClient = useQueryClient();
+
+  return useQuery({
+    queryKey: catalogKeys.list(query),
+    queryFn: async ({ signal }) => {
+      const response = await fetchProducts(query, signal);
+      for (const product of response.items) {
+        const key = catalogKeys.detail(product.slug);
+        if (!queryClient.getQueryData(key)) {
+          queryClient.setQueryData(key, product);
+        }
+      }
+      return response;
+    },
+    placeholderData: keepPreviousData,
+  });
+}
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="A query has `staleTime: 60_000` and `gcTime: 300_000`. A user leaves `/products` for 2 minutes and comes back. What happens?"
+  options={[
+    "The cache was deleted, so they see a blank skeleton until the network finishes",
+    "Cached products render immediately (still inside gcTime), AND a background refetch runs because 2 min > staleTime",
+    "Zero network request runs because 2 min < gcTime",
+    "TanStack Query throws a StaleDataError"
+  ]}
+  answer={1}
+>
+  `staleTime` controls freshness (when to refetch in the background), while `gcTime` controls retention (when unused data is garbage-collected). At 2 minutes, the data is stale *and* still in cache — giving the best of both speed and freshness!
+</Quiz>
+
+<Think
+  id="int-05-optimistic-vs-pessimistic"
+  prompt="Optimistic updates are great for toggling a wishlist heart. Why should you use a *pessimistic* mutation (wait for server confirmation) when placing a final credit-card checkout order?"
+>
+  A wishlist toggle is low-risk and easily reversible if the server fails. Charging a credit card, reserving final stock, and issuing an order number are **irreversible financial actions** — showing "Order Confirmed #12345!" before the bank authorizes the payment could mislead the user if the card is declined or an item just sold out.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [TanStack Query v5 Documentation](https://tanstack.com/query/latest/docs/framework/react/overview)
+- [TanStack Query: Important Defaults (`staleTime` vs `gcTime`)](https://tanstack.com/query/latest/docs/framework/react/guides/important-defaults)
+- [TanStack Query: Optimistic Updates](https://tanstack.com/query/latest/docs/framework/react/guides/optimistic-updates)

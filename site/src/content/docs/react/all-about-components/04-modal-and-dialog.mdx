@@ -86,7 +86,7 @@ At first glance this works on a blank page. Inside a real app, it breaks in **th
 
 1. **The `transform` / `filter` containing-block trap:** Under the CSS specification, `position: fixed` attaches to the viewport *unless* an ancestor has `transform`, `filter`, `perspective`, `backdrop-filter`, or `will-change: transform`. The moment a card has a hover animation (`transform: translateY(-2px)`), that card becomes the fixed element's **containing block**!
 2. **`overflow: hidden` clipping:** Combined with that containing block, `overflow: hidden` on the 140px-tall card slices your "full-screen" modal in half.
-3. **Stacking context ceiling:** If the parent card has `z-index: 1` (or `opacity: 0.99`, or `isolation: isolate`), it creates a **local stacking context**. Your modal's `zIndex: 9999` only competes *inside* that card—a sticky navbar with `z-index: 2` outside the card will paint right on top of your modal!
+3. **Stacking context ceiling:** If the parent card has `z-index: 1` (or `opacity: 0.99`, or `isolation: isolate`), it creates a **local stacking context** *(an isolated paint layer whose children's `z-index` values can only compete against siblings inside that same layer)*. Your modal's `zIndex: 9999` only competes *inside* that card—a sticky navbar with `z-index: 2` outside the card will paint right on top of your modal!
 
 ```mermaid
 flowchart TB
@@ -177,6 +177,8 @@ export function PortalModal({ open, onClose, title, children }) {
 
 ## Level 3 · Production: WAI-ARIA, full focus trap, and restoring focus
 
+> *Pacing gate:* **Stop here after Part 1 (`basic/`)** if you're new to React — **Levels 3–4 resume cleanly after Part 2 (`intermediate/`).** *(In callers, wrap `onClose` in `useCallback` — `const handleClose = useCallback(() => setOpen(false), []);` — so inline arrows don't re-run the focus effect on unrelated parent re-renders!)*
+
 Unplug your mouse and try using `PortalModal` with only `Tab`, `Shift+Tab`, and `Enter`. You will immediately hit **three** accessibility failures:
 
 1. **Focus stays outside on the trigger button:** Pressing `Tab` walks right behind the dark backdrop through every link on the page!
@@ -184,7 +186,7 @@ Unplug your mouse and try using `PortalModal` with only `Tab`, `Shift+Tab`, and 
 3. **Focus is lost on close:** When the modal unmounts, the focused "Confirm" button disappears from the DOM, so the browser resets focus all the way back to `<body>`.
 
 A production modal enforces the **WAI-ARIA Modal Dialog Pattern**:
-- Give the dialog `role="dialog"`, `aria-modal="true"`, `aria-labelledby={titleId}`, and `tabIndex={-1}` as a fallback focus target if the dialog contains no interactive controls.
+- Give the dialog `role="dialog"`, `aria-modal="true"`, `aria-labelledby={titleId}` *(`useId()` generates a guaranteed-unique HTML ID per dialog instance so multiple modals never collide)*, and `tabIndex={-1}` *(makes the container focusable programmatically via `.focus()`, without adding it to the `Tab` order)* as a fallback focus target if the dialog contains no interactive controls.
 - On open, snapshot `document.activeElement` in a ref, then move focus to the first focusable descendant (or the panel itself).
 - Intercept `Tab` and `Shift+Tab` inside the dialog:
   - Pressing `Tab` on the **last** focusable element wraps back to the **first**.
@@ -326,6 +328,7 @@ export function AccessibleModal({ open, onClose, title, children }) {
           padding: 24,
           borderRadius: 12,
           width: 'min(440px, 92vw)',
+          // Pair outline: 'none' with a CSS :focus-visible rule so keyboard users see where focus landed!
           outline: 'none',
         }}
       >
@@ -339,8 +342,9 @@ export function AccessibleModal({ open, onClose, title, children }) {
 ```
 
 Notice two subtle production details above:
-- Using **`onMouseDown`** (`e.target === e.currentTarget`) instead of `onClick` on the backdrop stops a common annoyance: if a user clicks inside the modal to select text and drags their mouse slightly outside onto the backdrop before releasing, `onClick` would fire on the backdrop and accidentally close the modal! `onMouseDown` checks where the press *started*.
+- Using **`onMouseDown`** (`e.target === e.currentTarget`) instead of `onClick` on the backdrop stops a common annoyance: if a user clicks inside the modal to select text and drags their mouse slightly outside onto the backdrop before releasing, `onClick` would fire on the backdrop and accidentally close the modal! **`e.target`** is the exact element clicked; **`e.currentTarget`** is the backdrop the listener is attached to — checking equality guarantees the press started on the backdrop itself.
 - Checking `prev.isConnected` before calling `prev.focus()` avoids attempting to focus a detached node if the trigger was removed while the modal was open.
+- **`el.getClientRects().length > 0`** filters out elements hidden via `display: none` or collapsed ancestors (so focus never lands on an invisible control).
 
 > 📖 **Primary source:** [WAI-ARIA Authoring Practices: Dialog (Modal) Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/).
 
@@ -425,12 +429,15 @@ export function NativeDialog({ open, onClose, title, children }) {
         onClose();
       }}
       onClick={(e) => {
+        // Because padding lives on the INNER <div> (not <dialog>), e.target === dialogRef.current means an exact backdrop click!
         if (e.target === dialogRef.current) onClose();
       }}
-      style={{ border: 'none', borderRadius: 12, padding: 24, maxWidth: 420 }}
+      style={{ border: 'none', borderRadius: 12, padding: 0, maxWidth: 420 }}
     >
-      <h2 style={{ marginTop: 0 }}>{title}</h2>
-      {children}
+      <div style={{ padding: 24 }}>
+        <h2 style={{ marginTop: 0 }}>{title}</h2>
+        {children}
+      </div>
     </dialog>
   );
 }
@@ -438,10 +445,12 @@ export function NativeDialog({ open, onClose, title, children }) {
 
 ### 3. Compound `<Dialog>` API (`Dialog.Root`, `Dialog.Trigger`, `Dialog.Content`, `Dialog.Title`, `Dialog.Close`)
 
-Instead of passing 12 configuration props (`triggerLabel`, `titleText`, `hideCloseButton`, `footerButtons`), library authors expose **compound components** sharing state through React Context:
+Instead of passing 12 configuration props (`triggerLabel`, `titleText`, `hideCloseButton`, `footerButtons`), library authors expose **compound components** sharing state through React Context (`createContext` lets `Dialog.Root` share `open`, `setOpen`, and refs with nested subcomponents without prop drilling; see [useReducer & Context](../../../react-curriculum/intermediate/03-complex-state-reducer-and-context/)).
+
+Notice also the **controlled-vs-uncontrolled** pattern (`controlledOpen !== undefined`): callers can either let `Dialog.Root` manage its own open state internally, *or* pass `open` + `onOpenChange` to control it from outside.
 
 ```jsx
-import { createContext, useContext, useEffect, useId, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { isTopModal, pushModal, removeModal, stackDepth } from './modalStack';
 
@@ -458,18 +467,36 @@ function Root({ open: controlledOpen, onOpenChange, children }) {
   const isControlled = controlledOpen !== undefined;
   const open = isControlled ? controlledOpen : uncontrolledOpen;
 
-  const setOpen = (next) => {
-    const value = typeof next === 'function' ? next(open) : next;
-    if (!isControlled) setUncontrolledOpen(value);
-    onOpenChange?.(value);
-  };
+  // Keep latest values in refs (latest-ref pattern) synced in useEffect so setOpen stays STABLE without bending render purity!
+  // Also note `document.getElementById('root')` assumes Vite's default mount node ID `#root` when setting `inert`.
+  // Without stability, re-rendering Root would re-run Content's useEffect and yank focus back to triggerRef.
+  const openRef = useRef(open);
+  const onOpenChangeRef = useRef(onOpenChange);
+  useEffect(() => {
+    openRef.current = open;
+    onOpenChangeRef.current = onOpenChange;
+  });
+
+  const setOpen = useCallback(
+    (next) => {
+      const value = typeof next === 'function' ? next(openRef.current) : next;
+      if (!isControlled) setUncontrolledOpen(value);
+      onOpenChangeRef.current?.(value);
+    },
+    [isControlled],
+  );
 
   const id = useId();
   const titleId = `${id}-title`;
   const triggerRef = useRef(null);
 
+  const value = useMemo(
+    () => ({ id, open, setOpen, titleId, triggerRef }),
+    [id, open, setOpen, titleId],
+  );
+
   return (
-    <DialogContext.Provider value={{ id, open, setOpen, titleId, triggerRef }}>
+    <DialogContext.Provider value={value}>
       {children}
     </DialogContext.Provider>
   );
@@ -504,8 +531,17 @@ function Content({ children }) {
     const appRoot = document.getElementById('root');
     if (appRoot) appRoot.inert = true;
 
+    // Fallback to previously focused element when opened without <Dialog.Trigger>
+    const previousFocus = document.activeElement;
     const panel = panelRef.current;
-    panel?.focus();
+    const focusablesSelector = 'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const getVisibleFocusables = () =>
+      panel
+        ? Array.from(panel.querySelectorAll(focusablesSelector)).filter((el) => el.getClientRects().length > 0)
+        : [];
+
+    const initial = getVisibleFocusables();
+    (initial[0] ?? panel)?.focus();
 
     function onKeyDown(e) {
       if (!isTopModal(id)) return;
@@ -514,9 +550,7 @@ function Content({ children }) {
         setOpen(false);
       }
       if (e.key === 'Tab' && panel) {
-        const focusables = Array.from(
-          panel.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'),
-        );
+        const focusables = getVisibleFocusables();
         if (focusables.length === 0) {
           e.preventDefault();
           return;
@@ -538,7 +572,10 @@ function Content({ children }) {
       document.removeEventListener('keydown', onKeyDown);
       removeModal(id);
       if (appRoot && stackDepth() === 0) appRoot.inert = false;
-      triggerRef.current?.focus();
+      const returnTarget = triggerRef.current ?? previousFocus;
+      if (returnTarget && typeof returnTarget.focus === 'function' && returnTarget.isConnected) {
+        returnTarget.focus();
+      }
     };
   }, [open, id, setOpen, triggerRef]);
 

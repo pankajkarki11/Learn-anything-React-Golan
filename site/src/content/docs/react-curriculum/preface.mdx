@@ -1,0 +1,650 @@
+---
+title: '0 · Preface: Why React & the 20/80 Rule'
+description: Why React dominates frontend engineering, 50 technical comparisons where React shines, and the vital 20% of concepts that unlock 80% of real-world React.
+sidebar:
+  label: '0 · Preface: Why React & the 20/80 Rule'
+  order: 0.5
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="New to React? Jump straight to Lesson 0 and come back later!">
+  You do **not** need to memorize a single hook or comparison before writing code. Read **Why React Exists** (2 minutes) and skim **The 20% That Unlocks 80%**, then jump straight to **[Part 1 · Lesson 0: Before Day 1 — Tools, HTML/CSS & Debugging](../basic/00-zero-to-ready-tools-and-debugging/)** (or **[Lesson 1](../basic/01-from-college-code-to-react/)** if you know basic loops and functions). Come back to the **50 Comparisons** drawer anytime!
+</Aside>
+
+If you open the React documentation today, it is easy to think you need to memorize twenty hooks, Fiber scheduling, Server Components, and compiler passes before building anything real. **You do not.** Roughly **20% of React's surface area — ten small mental models and APIs — powers 80% of the code shipped in real production apps**, from personal portfolios to billion-user dashboards. Master those ten deeply, and every advanced topic later in this course clicks as a natural extension of the same core equation: **`UI = f(state)`**.
+
+```mermaid
+flowchart LR
+  Core["The Vital 20% (10 Core Concepts)"] --> State["Data Flow: Props, State & Derived Values"]
+  Core --> Sync["Escape Hatches: useEffect & useRef"]
+  Core --> Scale["Architecture: Composition, Reducer, Context & Server State"]
+  State --> Eighty["80% of Real-World React Apps"]
+  Sync --> Eighty
+  Scale --> Eighty
+  Eighty --> Deep["Remaining 20%: Fiber, Concurrent UI, RSC & Compiler"]
+```
+
+---
+
+## Why React Exists (And What Makes It Fun to Learn)
+
+Before React arrived in 2013, building an interactive web page meant acting like a micromanager. Toggle between the two tabs below to feel the shift from **choreographing every DOM edit** to **describing the screen for any state snapshot**:
+
+<Tabs>
+  <TabItem label="Imperative DOM / jQuery">
+```js
+// YOU choreograph every transition between screen A and screen B
+function addToCart(item) {
+  cart.push(item);
+  document.querySelector('#cart-count').textContent = String(cart.length);
+  const li = document.createElement('li');
+  li.textContent = `${item.name} — $${item.price}`;
+  document.querySelector('#cart-list').appendChild(li);
+  document.querySelector('#empty-banner').hidden = true;
+  document.querySelector('#subtotal').textContent = formatTotal(cart);
+}
+
+// Now write removeFromCart(), applyCoupon(), clearCart(), undo()...
+// Miss ONE line in ANY handler and the UI silently drifts out of sync.
+```
+  </TabItem>
+  <TabItem label="Declarative React (UI = f(state))">
+```jsx
+// Describe what the screen SHOULD look like for ANY cart array
+function Cart({ items }) {
+  const subtotal = items.reduce((sum, item) => sum + item.price, 0);
+
+  return (
+    <section>
+      <h2>Cart ({items.length})</h2>
+      {items.length === 0 ? (
+        <p>Your cart is empty.</p>
+      ) : (
+        <ul>
+          {items.map((item) => (
+            <li key={item.id}>{item.name} — ${item.price}</li>
+          ))}
+        </ul>
+      )}
+      <strong>Subtotal: ${subtotal.toFixed(2)}</strong>
+    </section>
+  );
+}
+```
+  </TabItem>
+</Tabs>
+
+The imperative version works for three elements. At thirty elements — with Undo, coupon codes, mobile drawers, optimistic server updates, and error banners — bugs explode. You remove an item in one handler and forget to re-show `#empty-banner`. You end up with **two competing sources of truth**: the JavaScript data in memory and whatever stale text happens to sit inside the HTML right now.
+
+React flipped the problem upside down with one deceptively simple idea:
+
+> **Stop describing *how to transition* from screen A to screen B. Describe *what the screen should look like* for any given state — and let React figure out the DOM updates.**
+
+That is **`UI = f(state)`**. Instead of ten fragile transition functions, you write one pure description of the cart from the current array of items. Remove an item, update the array, and the badge count, row list, empty banner, and subtotal **cannot** drift out of sync because they are all computed from the same snapshot.
+
+What makes React genuinely fun to learn is that it rewards **transferable engineering instincts**, not trivia:
+
+<CardGrid>
+  <Card title="Composition over inheritance" icon="puzzle">
+    Snap small functions together like LEGO bricks (`<Card><Price /><BuyButton /></Card>`) instead of wrestling rigid class hierarchies.
+  </Card>
+  <Card title="One-way data flow" icon="right-arrow">
+    Data travels down via props; events travel up via callbacks. When a value looks wrong on screen, there is only one direction to trace.
+  </Card>
+  <Card title="Pure functions & snapshots" icon="approve-check">
+    Separating pure computation from side effects, deriving values instead of duplicating them, and keeping state minimal improves your Python, Go, and SQL too.
+  </Card>
+  <Card title="JavaScript all the way down" icon="laptop">
+    No proprietary `ng-for` or `v-if` template mini-language. If you know `.map()`, `.filter()`, ternaries, and functions, you already know React's control flow.
+  </Card>
+</CardGrid>
+
+---
+
+## The 20% of React That Unlocks 80% of Everything
+
+Here is the core promise of this page. Memorize the **mechanics** of these ten concepts — not twenty obscure hooks — and you will understand roughly **80% of any real-world React codebase** you open. *(Preview snippets below briefly show .reduce(), AbortController, .then()/.catch(), switch, and .toSorted() — don't worry if they look new; Part 1–2 explain each one step by step!)*
+
+| # | Concept (The Vital 20%) | The Core Question It Answers | Where You'll Use It |
+|---|---|---|---|
+| **1** | Components & `UI = f(state)` | How do I break a screen into reusable pieces? | Every single file |
+| **2** | JSX & Composition | How do I combine markup, JS expressions, and wrapper slots? | Every single file |
+| **3** | Props & One-Way Data Flow | How do parents and children talk without chaos? | Every multi-component UI |
+| **4** | Lists (`key`) & Conditionals | How do I render dynamic arrays and branching UI safely? | Tables, feeds, menus, empty states |
+| **5** | `useState` & Immutable Updates | How does a component remember data across clicks? | Forms, toggles, filters, modals |
+| **6** | Derived State | How do I avoid duplicate state that drifts out of sync? | Totals, filtered lists, form validity |
+| **7** | `useEffect` (Synchronization) | How do I sync with timers, listeners, or external systems? | Subscriptions, WebSockets, DOM APIs |
+| **8** | `useRef` (DOM & Mutable Box) | How do I focus an input or store an ID without re-rendering? | Focus management, measuring, timers |
+| **9** | Shared vs. Server State | Where should app-wide UI data vs. backend API data live? | Real multi-page apps & dashboards |
+| **10** | Purity & Rules of React | Why must renders be predictable and Hooks stay top-level? | Bug-free Concurrent React & Compiler |
+
+### 1. Components & `UI = f(state)`
+
+- **Plain-English meaning:** A component is a JavaScript function whose name starts with a **capital letter** and that returns JSX describing what the UI should look like right now.
+- **Everyday analogy:** A **rubber stamp blueprint** — define the card shape once, then stamp out as many independent copies as you want with different data.
+
+```jsx
+function WelcomeBanner({ name }) {
+  return <h2>Welcome back, {name}!</h2>;
+}
+```
+
+- **#1 beginner trap:** Naming a component lowercase (`function card()`). React treats lowercase tags as built-in HTML elements like `<div>`, not your function.
+- **Go deeper:** [Part 1 · Lesson 1: From college code to React](../basic/01-from-college-code-to-react/) · [Part 1 · Lesson 3: JSX and components](../basic/03-jsx-and-components/) · [react.dev: Your First Component](https://react.dev/learn/your-first-component)
+- **Watch:** [Full React Tutorial #3 - Components & Templates](https://www.youtube.com/watch?v=9D1x7-2FmTA) (Net Ninja)
+
+---
+
+### 2. JSX & Composition (`children`, Fragments, `{expressions}`)
+
+- **Plain-English meaning:** JSX is syntactic sugar inside JavaScript that compiles to function calls creating UI descriptions. Curly braces `{expr}` escape back into JavaScript; `children` lets wrapper components hold any nested JSX; Fragments (`<>...</>`) group siblings without adding extra `<div>` clutter.
+- **Everyday analogy:** Picture frames (`Card`) don't care what painting (`children`) you hang inside them — photo, chart, or another frame.
+
+```jsx
+function Card({ title, children }) {
+  return (
+    <>
+      <h3>{title}</h3>
+      <div className="rounded-lg border p-4">{children}</div>
+    </>
+  );
+}
+
+// Usage: compose anything inside!
+<Card title="Today">
+  <p>3 tasks remaining</p>
+</Card>
+```
+
+- **#1 beginner trap:** Using HTML attribute names like `class` or `for` instead of `className` and `htmlFor`, or trying to put statements (`if (...) {}`) directly inside `{}` instead of expressions (ternaries, `&&`, function calls).
+- **Go deeper:** [Part 1 · Lesson 3: JSX and components](../basic/03-jsx-and-components/) · [react.dev: Writing Markup with JSX](https://react.dev/learn/writing-markup-with-jsx)
+- **Watch:** [Learn React With This One Project](https://www.youtube.com/watch?v=Rh3tobg7hEo) (Web Dev Simplified)
+
+---
+
+### 3. Props & One-Way Data Flow (Callback Props & Lifting State Up)
+
+- **Plain-English meaning:** Props are the read-only function arguments passed from a **parent** down to a **child**. When two sibling components need to share or update the same data, you **lift the state up** to their closest common parent and pass both the value and a callback function (`onSelect`) back down.
+- **Everyday analogy:** Water flows downhill (props). To ask someone upstairs to turn on the faucet, you yell up the intercom (callback function).
+
+```jsx
+function SearchBox({ query, onQueryChange }) {
+  return (
+    <input
+      value={query}
+      onChange={(e) => onQueryChange(e.target.value)}
+      placeholder="Search lessons..."
+    />
+  );
+}
+```
+
+- **#1 beginner trap:** Trying to modify `props.count++` inside a child component. Props are read-only snapshots — always call the parent's callback instead.
+- **Go deeper:** [Part 1 · Lesson 4: Props, lists, and conditionals](../basic/04-props-lists-and-conditionals/) · [react.dev: Passing Props](https://react.dev/learn/passing-props-to-a-component) · [react.dev: Sharing State](https://react.dev/learn/sharing-state-between-components)
+- **Watch:** [Learn React In 30 Minutes](https://www.youtube.com/watch?v=hQAHSlTtcmY) (Web Dev Simplified — covers props, callbacks & state together)
+
+---
+
+### 4. Lists (`.map()` + Stable `key`) & Conditional Rendering
+
+- **Plain-English meaning:** Turn arrays of data into JSX with `.map()`, giving every sibling item a **stable, unique `key`** from your data (like `item.id`) so React tracks *which* row moved, stayed, or got deleted. Render branches conditionally with ternaries (`cond ? <A /> : <B />`), early returns, or boolean `&&`.
+- **Everyday analogy:** Student roll-call numbers (`key={student.id}`) follow the same person even if they swap seats — seat numbers (`key={index}`) mix up everyone's homework the moment someone inserts at the front.
+
+```jsx
+function TaskList({ tasks }) {
+  if (tasks.length === 0) return <p>Nothing left to do!</p>;
+
+  return (
+    <ul>
+      {tasks.map((task) => (
+        <li key={task.id}>
+          {task.done ? 'Done: ' : 'Todo: '}
+          {task.title}
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+- **#1 beginner trap:** Using array `index` as `key` on lists you can sort, filter, or delete from — **or** writing `{items.length && <List />}` (which literally renders the number `0` on screen when `items` is empty!). Always convert the left side to a real boolean:
+
+```jsx
+// Trap: renders "0" in the UI when items is []
+{items.length && <TaskList tasks={items} />}
+
+// Clean: renders nothing when items is []
+{items.length > 0 && <TaskList tasks={items} />}
+```
+
+- **Go deeper:** [Part 1 · Lesson 4: Props, lists, and conditionals](../basic/04-props-lists-and-conditionals/) · [react.dev: Rendering Lists](https://react.dev/learn/rendering-lists) · [react.dev: Conditional Rendering](https://react.dev/learn/conditional-rendering) · [Developer Way: React key attribute](https://www.developerway.com/posts/react-key-attribute)
+- **Watch:** [Why you should NEVER use index as key in React Lists](https://www.youtube.com/watch?v=SRjN8SHOS6U) (Code with Ahsan)
+
+---
+
+### 5. `useState`, Render Snapshots, Batching & Immutable Updates
+
+- **Plain-English meaning:** `useState` gives a component memory that survives across renders. Calling its setter does **not** change the variable right now — it schedules a **brand-new render** with the updated snapshot. For objects and arrays, always pass a **new copy** (using spread `{ ...user }` or `.map()` / `.filter()`), never mutate in place.
+- **Everyday analogy:** Calling `setCount(count + 1)` is like ordering a fresh photo print — the photo currently in your hand stays unchanged until the next print arrives.
+
+```jsx
+import { useState } from 'react';
+
+function Counter() {
+  const [count, setCount] = useState(0);
+
+  function addThree() {
+    // Functional updater reads the latest queued value every time
+    setCount((c) => c + 1);
+    setCount((c) => c + 1);
+    setCount((c) => c + 1);
+  }
+
+  return <button onClick={addThree}>Count: {count}</button>;
+}
+```
+
+- **#1 beginner trap:** Mutating an object or array in place keeps the same memory reference, so React assumes nothing changed and skips re-rendering — and calling `setCount(count + 1)` three times only adds `+1` because `count` is frozen for the current snapshot:
+
+```jsx
+// Trap: mutates the existing array — React often skips re-rendering!
+items.push(newItem);
+setItems(items);
+
+// Clean: creates a brand-new array copy
+setItems((prev) => [...prev, newItem]);
+```
+
+- **Go deeper:** [Part 1 · Lesson 5: State and events](../basic/05-state-and-events/) · [Glossary: Immutable Recipes](../glossary/#immutable-array--object-cheat-sheet) · [react.dev: State as a Snapshot](https://react.dev/learn/state-as-a-snapshot) · [react.dev: Updating Objects in State](https://react.dev/learn/updating-objects-in-state)
+- **Watch:** [Learn useState In 15 Minutes - React Hooks Explained](https://www.youtube.com/watch?v=O6P86uwfdR0) (Web Dev Simplified)
+
+---
+
+### 6. Derived State (Don't Store What You Can Compute!)
+
+- **Plain-English meaning:** If a value can be calculated directly from existing props or state during render — like a cart total, filtered list, or `fullName` — **compute it in a plain `const` variable**. Do **not** mirror it in another `useState` or synchronize it inside `useEffect`.
+- **Everyday analogy:** Checking your basket subtotal at the register by adding up the items inside, instead of carrying a second sticky note that goes stale every time you drop back a box of cereal.
+
+```jsx
+function CartSummary({ items, query }) {
+  // Derived directly during render — zero extra state, zero sync bugs
+  const visible = items.filter((item) =>
+    item.name.toLowerCase().includes(query.toLowerCase()),
+  );
+  const total = visible.reduce((sum, item) => sum + item.price, 0);
+
+  return <p>{visible.length} matching items — ${total.toFixed(2)}</p>;
+}
+```
+
+- **#1 beginner trap:** Mirroring derived values in a second `useState` and trying to keep them aligned with `useEffect` — that adds an extra wasted render frame and creates subtle out-of-sync bugs:
+
+```jsx
+// Trap: extra state + extra effect + extra wasted render frame
+const [total, setTotal] = useState(0);
+useEffect(() => {
+  setTotal(items.reduce((sum, i) => sum + i.price, 0));
+}, [items]);
+
+// Clean: compute it right during render in one line
+const total = items.reduce((sum, i) => sum + i.price, 0);
+```
+
+- **Go deeper:** [Part 1 · Lesson 5: State and events](../basic/05-state-and-events/) · [react.dev: Choosing the State Structure](https://react.dev/learn/choosing-the-state-structure) *(read this first for avoiding redundant state!)*
+
+---
+
+### 7. `useEffect` (Synchronization, Dependencies, Cleanup & Restraint)
+
+- **Plain-English meaning:** `useEffect` is an **escape hatch to synchronize** your component with an **external system** outside React — a browser timer, WebSocket, `window` event listener, third-party map widget, or network request. Return a cleanup function to undo what you started, and list **every** reactive value the effect reads in the dependency array.
+- **Everyday analogy:** Checking out of a hotel room — if your effect turns on the AC (`addEventListener`, `setInterval`, `fetch`), your cleanup function turns it off (`removeEventListener`, `clearInterval`, `ac.abort()`) before re-running or unmounting.
+
+```jsx
+import { useEffect, useState } from 'react';
+
+function UserProfile({ userId }) {
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`/api/users/${userId}`, { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then(setUser)
+      .catch((err) => {
+        if (err.name !== 'AbortError') console.error(err);
+      });
+    return () => controller.abort();
+  }, [userId]);
+
+  return <p>{user ? user.name : 'Loading...'}</p>;
+}
+```
+
+- **#1 beginner trap:** Using `useEffect` for things that are **not** external synchronization — like computing derived data or reacting to a button click (handle click logic inside `onClick`, not in an effect!) — or lying to the dependency array and creating stale-closure bugs.
+- **Go deeper:** [Part 1 · Lesson 7: Effects, refs, and lifecycle](../basic/07-effects-refs-and-lifecycle/) · [react.dev: Synchronizing with Effects](https://react.dev/learn/synchronizing-with-effects) · [react.dev: You Might Not Need an Effect](https://react.dev/learn/you-might-not-need-an-effect) · [Overreacted: A Complete Guide to useEffect](https://overreacted.io/a-complete-guide-to-useeffect/)
+- **Watch:** [Learn useEffect In 13 Minutes](https://www.youtube.com/watch?v=0ZJgIjIuY7U) (Web Dev Simplified) · [Goodbye, useEffect - David Khourshid](https://www.youtube.com/watch?v=bGzanfKVFeU) (BeJS)
+
+---
+
+### 8. `useRef` (DOM Handles & Mutable Boxes Without Re-render)
+
+- **Plain-English meaning:** `useRef` gives you a persistent JavaScript object `{ current: initialValue }` that survives across renders — and **changing `.current` does NOT trigger a re-render**. Use it for two jobs: holding a real DOM node (to focus an input or measure scroll height), or storing a behind-the-scenes value like a timer ID.
+- **Everyday analogy:** A sticky note taped underneath your desk — you can scribble on it anytime without redrawing the whiteboard in front of the room.
+
+```jsx
+import { useRef } from 'react';
+
+function FocusInput() {
+  const inputRef = useRef(null);
+
+  return (
+    <>
+      <input ref={inputRef} placeholder="Click button to focus" />
+      <button onClick={() => inputRef.current?.focus()}>Focus</button>
+    </>
+  );
+}
+```
+
+- **#1 beginner trap:** Reading or mutating `ref.current` to render UI text on screen (React won't know it changed!) or accessing `ref.current` during render before React has attached the DOM node. In **React 19**, function components accept `ref` directly as a regular prop — no more `forwardRef` boilerplate!
+- **Go deeper:** [Part 1 · Lesson 7: Effects, refs, and lifecycle](../basic/07-effects-refs-and-lifecycle/) · [react.dev: Referencing Values with Refs](https://react.dev/learn/referencing-values-with-refs)
+- **Watch:** [Learn useRef in 11 Minutes](https://www.youtube.com/watch?v=t2ypzz6gJm0) (Web Dev Simplified)
+
+---
+
+### 9. Shared State (`useReducer` + Context) vs. Server State (TanStack Query)
+
+- **Plain-English meaning:** As apps grow, stop cramming everything into prop chains or raw `useEffect` fetches. Use **`useReducer` + Context** for **shared client/UI state** (theme, logged-in user, multi-step cart state machine) and a **server-state cache** like **TanStack Query** for data that lives on your backend API (products, orders, comments).
+- **Everyday analogy:** Client state is the whiteboard on *your* desk (you own it completely). Server state is a **photocopy** of a spreadsheet stored at headquarters — it needs caching, background refresh, deduplication, and refetching after edits.
+
+```jsx
+// Client UI state transition: pure reducer function
+function cartReducer(state, action) {
+  switch (action.type) {
+    case 'add':
+      return [...state, action.item];
+    case 'remove':
+      return state.filter((i) => i.id !== action.id);
+    default:
+      return state;
+  }
+}
+
+// Server state: cached, deduped, auto-refetched (TanStack Query)
+// const { data, isPending, error } = useQuery({ queryKey: ['products'], queryFn: fetchProducts });
+```
+
+- **#1 beginner trap:** Using Context as a dumping ground for fast-changing API data (forcing unrelated components to re-render on every fetch) or rewriting loading/error/caching logic by hand with `useEffect` on every page.
+- **Go deeper:** [Part 2 · Lesson 3: Reducer & Context](../intermediate/03-complex-state-reducer-and-context/) · [Part 2 · Lesson 5: Server state & TanStack Query](../intermediate/05-server-state-and-data-fetching/) · [react.dev: Scaling Up with Reducer and Context](https://react.dev/learn/scaling-up-with-reducer-and-context) · [TanStack Query Docs](https://tanstack.com/query/latest)
+- **Watch:** [Learn useReducer In 20 Minutes](https://www.youtube.com/watch?v=kK_Wqx3RnHk) (Web Dev Simplified) · [Learn useContext In 13 Minutes](https://www.youtube.com/watch?v=5LrDIWkK_Bc) (Web Dev Simplified) · [Simple As Possible TanStack Query Tutorial (React Query)](https://www.youtube.com/watch?v=w9r55wd2CAk) (LearnWebCode)
+
+---
+
+### 10. Purity & Rules of React (Why Concurrent React & React Compiler Work)
+
+- **Plain-English meaning:** During **render**, a component must behave like a **pure math function**: same props/state/context in → same JSX out, with **zero side effects** (don't mutate external arrays, don't write `document.title`, don't start fetches inside render). And **always call Hooks at the top level** of a component or custom hook — never inside `if`, loops, or nested callbacks *(exception: React 19's `use()` **API**, which is not a Hook, may be called conditionally)*.
+- **Everyday analogy:** A chef following a recipe must not secretly walk out and charge the customer's credit card mid-prep — because React may pause, discard, or re-run the prep step (`StrictMode` calls it twice in development to prove it's safe!).
+
+```jsx
+// Pure: only computes from inputs, never mutates props or global vars
+function Badge({ label, count }) {
+  if (count === 0) return null;
+  return <span>{label}: {count}</span>;
+}
+```
+
+- **#1 beginner trap:** Calling `useState` after an early `if (!user) return null;` (breaks React's positional Hook list!) or mutating an array prop with `.sort()` directly inside render (use `.toSorted()`, or `[...items].sort()` for older browsers). Follow these rules and **React Compiler v1.0** can automatically optimize your app safely.
+- **Go deeper:** [Part 2 · Lesson 4: Custom hooks & Rules of Hooks](../intermediate/04-custom-hooks-and-reusable-logic/) · [Part 3 · Lesson 4: React Compiler](../mastery/04-react-compiler-and-automatic-memoization/) · [react.dev: Keeping Components Pure](https://react.dev/learn/keeping-components-pure) · [react.dev: Rules of React](https://react.dev/reference/rules) · [react.dev: Rules of Hooks](https://react.dev/reference/rules/rules-of-hooks)
+- **Watch:** [Forget About Memo | Lauren Tan](https://www.youtube.com/watch?v=lvhPq5chokM) (React Conf)
+
+### And What Can You Safely Skip on Week 1? (The Other 80%)
+
+Knowing what to **ignore** right now keeps you moving fast. Save these for when a real problem forces you to reach for them:
+
+| API / Topic | Why It Can Wait | When You'll Meet It |
+|---|---|---|
+| `useMemo`, `useCallback`, `React.memo` | Premature optimization — measure first, and React Compiler v1.0 automates most of this | [Part 2 · Lesson 7](../intermediate/07-performance-fundamentals-and-devtools/) & [Part 3 · Lesson 4](../mastery/04-react-compiler-and-automatic-memoization/) |
+| `useTransition`, `useDeferredValue`, `Suspense` | Needed mainly for heavy renders, route splits, and async boundaries at scale | [Part 3 · Lesson 2](../mastery/02-concurrent-react-transitions-and-suspense/) |
+| React Server Components (RSC) & Flight | Framework-level full-stack architecture — master client React first! | [Part 3 · Lesson 3](../mastery/03-react-server-components-and-streaming-ssr/) |
+| `useLayoutEffect`, `useImperativeHandle`, `useSyncExternalStore` | Specialized library-author escape hatches for DOM measurement & external stores | [Part 3 · Lesson 6](../mastery/06-design-systems-and-headless-architecture/) |
+| Class components & `forwardRef` | Legacy patterns — modern React uses function components and `ref` as a regular prop | Only when maintaining older codebases |
+| Fiber lanes, double buffering & custom renderers | Fascinating internals that make debugging deep issues effortless *after* fundamentals click | [Part 3 · Lesson 1](../mastery/01-react-fiber-architecture-and-reconciliation/) & [Part 4](../research/01-active-react-labs-research-frontiers/) |
+
+---
+
+## Why React Is the Most Popular Frontend Library
+
+Popularity alone does not make a tool technically "best," but in software engineering **adoption creates real technical leverage**: better libraries, richer tooling, faster hiring, stronger documentation, and longer shelf life. Here is where React stands today across independent surveys, package registries, and governance:
+
+| Signal | Metric (Verified) | Why It Matters |
+|---|---|---|
+| **Developer usage (broad)** | **44.7%** of developers used React in the [2025 Stack Overflow Developer Survey](https://survey.stackoverflow.co/2025/technology) (up from ~39.5% overall / ~41.6% pro in 2024); **52.1%** admiration & **30.7%** desired | More than double Angular (~18.2%) and Vue (~17.6%) in the same survey |
+| **JS specialist reach** | **~82%** career usage, **~78%** building web apps, **~75%** retention, **~100%** awareness ([State of React](https://stateofreact.com/en-US/usage) / [State of JS 2024](https://2024.stateofjs.com/en-US/libraries/front-end-frameworks/)) | Virtually every working JavaScript engineer knows React's idioms |
+| **Package velocity** | **~250M–291M weekly** npm downloads (~1.1B+ monthly) for [`react`](https://www.npmjs.com/package/react) | Massive real-world dependency gravity (includes CI/CD & meta-frameworks) |
+| **Battle-tested scale** | Powers Meta's flagship apps (Facebook, Instagram, Threads, Messenger web) alongside React Native apps across Amazon, Microsoft, Shopify, and Discord | Compiler optimizations & Fiber scheduling are forged under real billion-user traffic |
+| **Vendor-neutral governance** | Announced Oct 7, 2025; officially launched **Feb 24, 2026** as the **[React Foundation](https://react.dev/blog/2026/02/24/the-react-foundation-a-new-home-for-react-hosted-by-the-linux-foundation)** under the [Linux Foundation](https://www.linuxfoundation.org/press/linux-foundation-announces-official-launch-of-the-react-foundation) | Backed by 8 Platinum founding members: Amazon, Callstack, Expo, Huawei, Meta, Microsoft, Software Mansion, and Vercel |
+| **Modern platform milestones** | **[React 19](https://react.dev/blog/2024/12/05/react-19)** stable (Dec 5, 2024) + **[React Compiler v1.0](https://react.dev/blog/2025/10/07/react-compiler-1)** stable (Oct 7, 2025; originally TypeScript/Babel, with its Rust port merged in June 2026 via PR `#36173` for native SWC/Oxc/Turbopack integration) | Built-in Actions, `use()`, ref-as-prop, Server Components, and automatic memoization |
+
+<Aside type="note" title="Reading npm download numbers honestly">
+  Raw npm counts (250M+ weekly downloads on `react`) are inflated by automated CI/CD builds, monorepo installs, AI coding sandboxes, and meta-frameworks that depend on React transitively. Do **not** read "291M downloads" as "291M humans." Read it as a **ratio**: React consistently pulls roughly an order of magnitude more weekly package traffic than Vue, Angular, or Svelte.
+</Aside>
+
+Four structural forces keep that lead compounding:
+
+1. **Meta-framework gravity:** Full-stack frameworks like **Next.js**, **React Router**, **TanStack Start**, and **Expo** all share the same component model. You learn React once and deploy SSR sites, SPAs, local-first dashboards, and native iOS/Android apps.
+2. **Headless ecosystem depth:** Accessible UI primitives (Radix UI, React Aria, Base UI), tables (TanStack Table), data fetching (TanStack Query), charts, rich-text editors, and canvas renderers routinely ship **React-first** APIs.
+3. **Neutral long-term stewardship:** Moving React, React Native, and JSX into the Linux Foundation's React Foundation removes the old enterprise fear of *"what if one company changes direction or license?"* (see [Part 4 · Governance & RFCs](../research/02-react-governance-rfcs-and-foundation/)).
+4. **AI coding tool synergy:** Because React's public corpus is the largest in frontend engineering — and its patterns (`props`, hooks, TypeScript types, strict purity rules) are explicit and local — LLM coding assistants generate, refactor, and test React components with noticeably fewer hallucinations than smaller DSL-heavy frameworks.
+
+---
+
+## 50 Comparisons Where React Excels
+
+Choosing a frontend tool is always about **trade-offs**, not declaring one framework "best" at everything. The collapsed drawer below holds **50 concrete technical and ecosystem comparisons** (using terms you will meet later in Parts 2–4). **Skip it on Day 1** and open it whenever you want to compare React against Vanilla JS, jQuery, Angular, Vue, Svelte, Solid, Qwik, HTMX, Flutter/Native, or server templates.
+
+<details>
+<summary>Big-Picture Reference: 50 Comparisons Where React Excels (Skip on Day 1 — lots of Part 2–4 terms!)</summary>
+
+### A. Mental Model & Developer Experience (1–7)
+
+1. **Declarative UI vs. Vanilla JS / jQuery:** Vanilla JS and jQuery force you to mutate DOM nodes step by step (`appendChild`, `classList.toggle`), which causes drift bugs as screens grow. React lets you declare the final UI for any state snapshot and handles DOM patching automatically. *(Trade-off: React adds a runtime and build step that tiny static pages don't need.)*
+2. **Single language vs. Angular / Vue / Svelte template DSLs:** Angular (`@if`, `@for`), Vue (`v-if`, `v-for`), and Svelte (`{#if}`, `{#each}`) require learning framework-specific template directives. React uses plain JavaScript expressions, `.map()`, and ternaries inside JSX. *(Trade-off: JSX still has a few small quirks like `className`, `htmlFor`, and `key` props.)*
+3. **Explicit reactivity vs. Svelte / Vue hidden compiler magic:** Vue refs and Svelte runes can blur which variable reads establish subscriptions across helper files. React's explicit render model guarantees that every UI update traces directly to a `setState` call or prop change. *(Trade-off: you sometimes think more about re-renders — and if you opt into **React Compiler** in `#35`, React itself introduces build-time optimization magic while keeping plain JS rules.)*
+4. **Explicit snapshot semantics vs. jQuery shared mutable DOM:** jQuery code reads and writes live DOM state interchangeably, creating hard-to-reproduce race bugs. React binds every render and event handler to an immutable snapshot of **props and `useState` values** *(note: `useRef().current` and module-level globals are still mutable and excluded from snapshots)*.
+5. **First-class TypeScript ergonomics vs. template strings (Django/Rails/PHP/JSP):** Server templates check variable names and types loosely or at runtime. TSX gives end-to-end compile-time type checking from component props all the way through event handlers and `children`.
+6. **Low conceptual core vs. Angular's ceremony:** Angular expects modules/DI tokens, decorators, RxJS pipelines, and framework-specific lifecycle conventions before large apps feel idiomatic. React's core API is a handful of plain functions and hooks.
+7. **Component-as-value power vs. rigid slot DSLs:** In Vue or Angular, passing dynamic UI chunks often relies on named slots or content-projection syntax. In React, JSX elements are plain values you can store in variables, pass as any prop (`header={<Nav />}`), or return from helper functions.
+
+### B. Component Composition & Reusability (8–14)
+
+8. **Arbitrary prop injection vs. HTML-only templates (HTMX / server templates):** Server partials excel at returning HTML fragments, but struggle to express reusable headless widgets like a keyboard-navigable combobox that accepts custom item renderers. React render props and `children` compose arbitrary behavior and markup cleanly.
+9. **Custom hooks vs. Angular services / Vue mixins:** Sharing stateful UI logic (debouncing, focus trapping, media queries) across unrelated widgets is boilerplate-heavy with class inheritance or DI. React custom hooks package state + effects into plain composable `use*` functions.
+10. **Strict one-way data flow vs. two-way binding (`[(ngModel)]` / `v-model`):** Two-way binding saves keystrokes in simple forms, but makes it harder to trace *who* mutated shared state inside complex multi-widget screens. React's props-down, callbacks-up rule keeps data mutations auditable.
+11. **Co-located markup, logic, and styles vs. classic MVC file splits:** Server templates and older Angular apps split one logical widget across three separate files and languages. React puts a component's rendering, state, and interaction logic in one cohesive unit that you can delete or refactor cleanly.
+12. **Headless behavior separation vs. monolithic UI kits:** React pioneered headless component architecture (Radix, React Aria, TanStack Table), separating accessibility, keyboard navigation, and state machines from visual CSS — far more mature than equivalent ecosystems in Svelte, Solid, or Qwik.
+13. **Error Boundaries & Suspense vs. jQuery / Vanilla JS try-catch gaps:** Vanilla JS lets one uncaught render exception leave half the page broken. React lets you wrap any subtree in declarative `<ErrorBoundary>` and `<Suspense>` boundaries to isolate failures and coordinate loading states.
+14. **Portals for escape-hatch DOM placement vs. naive `z-index` wars:** In Django/Rails templates or manual DOM scripts, rendering a modal cleanly above clipped `overflow: hidden` ancestors takes fragile DOM reparenting. `createPortal` keeps modals visually at `document.body` while preserving React Context and event bubbling.
+
+### C. Ecosystem, Libraries & Community Gravity (15–21)
+
+15. **Largest accessible UI primitive catalog vs. Vue / Svelte / Solid / Qwik:** Teams building enterprise apps get battle-tested WCAG/WAI-ARIA primitives (dialogs, menus, comboboxes, date pickers) out of the box from Radix, React Aria, Base UI, and shadcn/ui — saving months of accessibility engineering.
+16. **Rich data-fetching libraries vs. framework-locked tooling:** TanStack Query, SWR, Apollo Client, and Relay solve caching, deduplication, pagination, and optimistic updates with deep maturity in React, far outpacing smaller ecosystems.
+17. **Complex data visualization & canvas ecosystems:** Libraries like Recharts, Visx, Nivo, React Flow (node graphs), TipTap/Lexical (rich text), and React Three Fiber (WebGL) consistently launch React-first with superior docs and community recipes.
+18. **Unmatched Q&A and debugging corpus:** Whether you hit an obscure Safari focus bug or a hydration mismatch, Stack Overflow, GitHub issues, blog posts, and real-world postmortems almost always have an exact React answer before any newer framework does.
+19. **Instant starter templates & SaaS boilerplates:** Auth, billing, multi-tenant dashboards, email templates (`react-email`), and PDF generation (`@react-pdf/renderer`) target React first — turning weekend prototypes into shipped products faster.
+20. **Design-system vendor support:** Major companies (Atlassian, Adobe Spectrum, GitHub Primer, Shopify Polaris, Material UI, Stripe) publish official React packages as their primary tier-1 SDKs, while other frameworks often rely on community ports.
+21. **Strongest AI coding assistant fluency:** Coding agents have seen orders of magnitude more idiomatic React + TypeScript + Tailwind code than Solid, Qwik, or Svelte 5 runes, yielding higher first-try accuracy and cleaner automated refactors.
+
+### D. Cross-Platform & Multi-Target Rendering (22–27)
+
+22. **React Native vs. Flutter's custom canvas engine:** React Native renders **genuine platform-native iOS and Android UI views** while letting web React teams reuse hooks, state logic, and engineers — whereas Flutter draws custom Skia/Impeller pixels and requires adopting Dart.
+23. **Shared web-to-mobile mental model vs. Swift / Kotlin silos:** One React product team can own web (`react-dom`), mobile (`react-native` / Expo), and desktop surfaces using a single component language instead of maintaining three disconnected codebases.
+24. **Custom renderer architecture vs. DOM-only frameworks:** Because `react-reconciler` decouples component scheduling from the DOM, the same React API drives CLI terminals (**Ink**), WebGL scenes (**React Three Fiber**), email HTML, PDFs, smart TVs, and native AR/VR headsets.
+25. **Universal design tokens & cross-platform libraries:** Expo, Tamagui, and React Native for Web let teams share business logic, validation schemas, and even UI primitives across iOS, Android, and web — beyond what HTMX or server templates can target.
+26. **Incremental brownfield adoption vs. Flutter / full-page rewrites:** You can drop a single React widget into a legacy Rails, Django, PHP, or jQuery page with `createRoot(el)`, or embed a single React Native screen inside an existing native iOS/Android app — no all-or-nothing rewrite required.
+27. **Desktop apps with web-grade ecosystems:** Combining React with Tauri or Electron powers production desktop apps (VS Code extensions, Discord, Slack, Notion, Linear) with instant access to mature editor, table, and shortcut libraries.
+
+### E. State Management & Architecture at Scale (28–33)
+
+28. **Right-sized state spectrum vs. Angular's heavyweight defaults:** Small React apps thrive with `useState`; medium apps scale cleanly to `useReducer` + Context; massive apps pick Zustand, Jotai, Redux Toolkit, or XState. You never pay architectural tax until you need it.
+29. **Strict separation of client vs. server state vs. template-embedded data:** Classic Django/Rails/PHP views blend fetched DB data with view logic, while naive SPAs dump API caches into global stores. React's TanStack Query / Server Component conventions cleanly separate ephemeral UI state from async cached server data.
+30. **Deterministic time-travel & state-machine debugging:** Because state updates are explicit and immutable, Redux DevTools and `useReducer` transitions let teams inspect, replay, and reproduce exact bug sequences — impossible in tangled jQuery event soup.
+31. **Predictable state isolation on unmount vs. global Vanilla JS variables:** Vanilla JS event listeners and module globals leak across client navigations. React binds component state lifetimes to the component tree and destroys them cleanly on unmount.
+32. **Explicit update batching vs. cascading imperative repaints:** Calling three setters inside a click handler in naive DOM code triggers three separate reflows. React automatically batches state updates — including inside async callbacks, promises, and timeouts *(automatic async batching arrived in React 18)* — into a single coherent render and commit. *(Modern frameworks like Vue, Svelte, and Solid also batch DOM updates on microtasks.)*
+33. **Fine-grained Context scoping vs. global singletons:** Unlike global `window` objects or service singletons, React Context scopes dependency injection to *any* subtree — letting you mount two independent dashboards or theme islands side by side on the same page.
+
+### F. Performance, Concurrency & React Compiler (34–39)
+
+34. **Interruptible rendering (Concurrent React) vs. blocking synchronous updates:** Heavy re-renders in older frameworks or naive Vanilla JS loops freeze typing and clicks. React Fiber breaks rendering into interruptible units of work so urgent keystrokes preempt slow background filtering (`useTransition`).
+35. **Automatic memoization via React Compiler v1.0 vs. manual optimization:** React Compiler (stable Oct 2025) analyzes data flow at build time and caches unchanged computations automatically, closing much of the ergonomic gap with Svelte/Solid without abandoning plain JavaScript semantics. *(Trade-off: adds a build step and requires following the Rules of React strictly, unlike `#3`'s zero-compiler manual model.)*
+36. **Built-in optimistic UI (`useOptimistic`) vs. manual rollback plumbing:** Vanilla JS, HTMX, and server templates require custom client scripts to fake instant likes/saves and revert on errors. React 19 ties optimistic display to the transition/action lifecycle so UI automatically reconciles back to real state once the action settles *(you still add explicit error/rejection handling to show error messages or prevent uncaught rejections)*.
+37. **React Server Components (RSC) vs. heavy client-only SPAs:** Classic Angular/Vue/React SPAs ship every markdown parser, formatter, and query helper to the browser. RSC executes zero-bundle server components directly beside the database and streams only lightweight serialized UI.
+38. **Selective hydration & Streaming SSR vs. all-or-nothing SSR (Django/Rails/PHP):** Classic server templates wait for the slowest SQL query before sending bytes (or require manual AJAX follow-ups). React streams the fast shell immediately and hydrates interactive islands as users click them. *(Note: modern Rails Hotwire/Turbo Streams also brings streaming HTML frames to server-rendered apps.)*
+39. **Battle-tested virtualization at massive row counts:** TanStack Virtual and `react-window` render 100,000+ row financial grids, chat logs, and spreadsheets smoothly with mature scroll restoration and keyboard support — harder to match in smaller ecosystems.
+
+### G. Tooling, Testing & Meta-Frameworks (40–45)
+
+40. **Multiple competing production meta-frameworks vs. single-vendor lock-in:** Vue primarily centers on Nuxt, Svelte on SvelteKit, Angular on Angular CLI. React offers healthy competition between **Next.js**, **React Router v7**, **TanStack Start**, **Astro (React islands)**, and **Vite SPAs**.
+41. **Behavior-first testing standard (React Testing Library) vs. fragile DOM selectors:** RTL encourages testing by accessible roles (`getByRole('button')`) instead of internal class names or CSS IDs, catching real accessibility regressions that jQuery/Selenium class-selector tests miss.
+42. **Rich first-party profiling (React DevTools & Performance Tracks):** Flamegraphs show *exactly* which component rendered, how many milliseconds it took, and which prop or state change triggered it — far richer than generic browser stack traces for Vanilla JS apps.
+43. **Fast modern build pipelines (Vite, Rspack, Turbopack, SWC):** React stays unbundled from any single build tool, benefiting immediately from Rust-based bundlers, Fast Refresh (preserving component state across live edits), and instant HMR.
+44. **Static rule enforcement (`eslint-plugin-react-hooks` & Compiler lints):** Automated lint rules catch missing effect dependencies, illegal mutations during render, and conditional hook calls *in your editor* before bugs ever reach staging.
+45. **First-class visual component workbenches (Storybook & Ladle):** Designers and engineers build, inspect, screenshot-test, and document isolated UI states (loading, empty, error, dark mode, RTL) with the deepest addon ecosystem in the industry.
+
+### H. Career, Hiring & Long-Term Governance (46–50)
+
+46. **Largest frontend job market worldwide:** Across startups, big tech, agencies, and enterprise banks, React accounts for the single largest pool of paid frontend and full-stack roles — making it the highest-ROI first framework for career leverage.
+47. **Fastest team onboarding velocity:** Hiring senior engineers who already know React, Hooks, TypeScript, and TanStack Query cuts ramp-up time from months to days compared to niche frameworks like Qwik, Solid, or proprietary internal templates.
+48. **Multi-company neutral governance (React Foundation):** Unlike frameworks controlled largely by one BDFL or a single vendor, React (since Feb 2026) is stewarded inside the Linux Foundation by eight competing Platinum members — insulating your codebase from single-company risk.
+49. **13+ years of disciplined backwards compatibility:** Code written with React patterns from 2018 still runs and upgrades smoothly today via official codemods and clear deprecation cycles, whereas major framework rewrites historically split ecosystems in half.
+50. **Proven migration ramps, not dead ends:** Whether a product starts as a static portfolio, evolves into an interactive SaaS dashboard, adopts RSC for SEO/speed, or expands to iOS/Android via Expo, React scales across every stage without forcing a rewrite.
+
+</details>
+
+<Aside type="note" title="Engineering honesty: when NOT to pick React">
+  Great engineers know when *not* to use their favorite tool. **Skip React** when:
+  - You are building a **content-first blog, docs site, or marketing page** with minimal interactivity → use plain HTML/CSS or **Astro** (this very site uses Astro!).
+  - You have a **classic Django/Rails/Go server-rendered app** needing tiny sprinkles of live UI (inline edits, search boxes) → **HTMX** or **Alpine.js** delivers 90% of the benefit with almost zero JS bundle.
+  - You want **maximum fine-grained runtime efficiency with zero Virtual DOM** or minimal boilerplate for a small, self-contained team → **Svelte** or **Solid** can feel noticeably leaner and faster to write.
+  - You need **pixel-identical custom graphics across web, iOS, Android, and desktop** with a team that already prefers Dart → **Flutter** shines there.
+</Aside>
+
+---
+
+## Watch & Read: High-Signal Overviews
+
+Before jumping into Lesson 0, queue up a fast video overview and bookmark these verified primary references from the React team and ecosystem educators:
+
+### Fast 20/80 Video Overviews (Verified)
+
+| Resource | Creator | Why Watch It |
+|---|---|---|
+| **[Day 1]** **[React in 100 Seconds](https://www.youtube.com/watch?v=Tn6-PIqc4UM)** | Fireship | Rapid big-picture mental model before writing your first component. |
+| **[Day 1]** **[Learn React In 30 Minutes](https://www.youtube.com/watch?v=hQAHSlTtcmY)** | Web Dev Simplified | Fast end-to-end crash course tying JSX, props, state, and effects together. |
+| **[Peek Ahead]** **[Lin Clark - A Cartoon Intro to Fiber - React Conf 2017](https://www.youtube.com/watch?v=ZCuYPiUIONs)** | Meta Developers | Iconic visual explanation of stack vs. Fiber scheduling (save until Part 3!). |
+| **[Peek Ahead]** **[React Server Components Made Easy (With Examples and Demo)](https://www.youtube.com/watch?v=5DZvdoMogys)** | tapaScript by Tapas Adhikary | Accessible walkthrough contrasting RSC with traditional SSR and CSR (save until Part 3!). |
+| **[Peek Ahead]** **[React Conf 2025 Day 1](https://www.youtube.com/watch?v=zyVRg2QR6LA)** | React Conf | Official keynote covering React 19.2, Compiler v1.0, and the React Foundation. |
+
+### Essential Reading
+
+<CardGrid>
+  <Card title="Official Quick Start (react.dev)" icon="open-book">
+    Interactive sandbox walkthrough covering components, props, state, and core patterns: **[react.dev/learn](https://react.dev/learn)** · **[Thinking in React](https://react.dev/learn/thinking-in-react)**
+  </Card>
+  <Card title="Why React Re-Renders" icon="rocket">
+    Visual mental model of React's render cascade and state triggers by Josh W. Comeau: **[Why React Re-Renders](https://joshwcomeau.com/react/why-react-re-renders/)**
+  </Card>
+  <Card title="Common Beginner Mistakes" icon="warning">
+    Practical tour of `async` effects, missing keys, and mutation traps: **[Common Beginner Mistakes with React](https://joshwcomeau.com/react/common-beginner-mistakes/)**
+  </Card>
+  <Card title="React as a UI Runtime" icon="setting">
+    Dan Abramov's classic first-principles essay explaining host trees, rendering, and scheduling: **[overreacted.io/react-as-a-ui-runtime](https://overreacted.io/react-as-a-ui-runtime/)**
+  </Card>
+</CardGrid>
+
+---
+
+## Quick Sanity Check
+
+Test the **big-picture mental model** from this preface right now (zero hook memorization required!). If you want to test `useState`, `useEffect`, and `AbortController` race conditions too, open the bonus drawer **after you finish Lesson 7**.
+
+<Quiz
+  question="In plain English, what does React's core equation UI = f(state) mean?"
+  options={[
+    "You must write manual document.querySelector calls for every element that changes.",
+    "Your screen is a direct result of your current data (state): update the data, and React figures out the DOM changes.",
+    "You can only use React if your app has fewer than 10 buttons.",
+    "State can only live inside a remote SQL database."
+  ]}
+  answer={1}
+>
+  **Option B is right.** Instead of choreographing step-by-step transitions (`addToCart`, `removeFromCart`, `applyCoupon`), you describe what the screen should look like for *any* state snapshot — keeping badges, lists, and subtotals permanently in sync.
+</Quiz>
+
+<Quiz
+  question="Why does this preface recommend learning just 20% of React (10 core concepts) first?"
+  options={[
+    "Because the other 80% of React is deprecated and scheduled for deletion.",
+    "Because those 10 core mental models power roughly 80% of real-world React code; advanced APIs only solve specific scale problems.",
+    "Because Vite blocks advanced hooks until you buy a license.",
+    "Because TypeScript refuses to compile more than 10 concepts per project."
+  ]}
+  answer={1}
+>
+  **Option B is right.** Internals like Fiber Lanes, RSC, and manual memoization are valuable later, but components, JSX, props, lists/keys, `useState`, derived state, `useEffect`, `useRef`, shared/server state, and purity unlock the vast majority of everyday React apps.
+</Quiz>
+
+<details>
+<summary>Bonus Sanity Check — Come back after Lesson 7 (`useState`, Derived State & `AbortController`)</summary>
+
+<Quiz
+  question="A cart shows a list of items in state (const [items, setItems] = useState([...])). You also need to display the cart total price. What is the cleanest React approach?"
+  options={[
+    "Store total in a second useState(0) and update it inside a useEffect watching [items].",
+    "Compute const total = items.reduce((sum, i) => sum + i.price, 0) directly during render.",
+    "Store total inside a useRef and mutate totalRef.current whenever someone clicks Add.",
+    "Mutate items.total = ... directly inside the click handler before calling setItems(items)."
+  ]}
+  answer={1}
+>
+  **Option B is right.** Because `total` can be computed purely from `items`, it is **derived state**. Storing a duplicate copy in `useState` + `useEffect` causes an extra wasted render and invites out-of-sync bugs; `useRef` won't trigger a re-render when changed; mutating `items` in place keeps the same reference so React may skip re-rendering.
+</Quiz>
+
+<Quiz
+  question="You write a button that runs three lines: setCount(count + 1); setCount(count + 1); setCount(count + 1); starting from count = 0. What will count be after the next render?"
+  options={[
+    "3, because React executes each setter immediately and increments count in place.",
+    "1, because count is a fixed snapshot (0) for the entire current render; use setCount(c => c + 1) for +3.",
+    "0, because React ignores duplicate calls to the same setter inside one event handler.",
+    "An error, because you can only call a state setter once per event handler."
+  ]}
+  answer={1}
+>
+  **Option B is right.** Inside a single event handler, `count` is frozen at that render's snapshot (`0`), so you queued `setCount(1)` three times. Passing an updater function `setCount((c) => c + 1)` tells React to compute each update from the previous **queued** value, producing `3`.
+</Quiz>
+
+<Think
+  id="preface-20-80-effect"
+  prompt="Your teammate writes a SearchUsers component with two useState hooks (query and results) and a useEffect that fetches /api/users?q=query whenever query changes — with no cleanup function. Name ONE real user-facing bug this can cause when typing fast, and name ONE library or React pattern that solves it cleanly."
+>
+  **Classic race condition:** Typing `"a"` then `"ab"` fires two overlapping network requests. If the slower response for `"a"` arrives *after* the faster response for `"ab"`, it overwrites the UI with stale results for `"a"`. You can fix it in raw `useEffect` with an `AbortController` (or an `ignore` boolean flag) returned in the cleanup function — or, better yet in production apps, hand async caching and race cancellation over to **TanStack Query** (`useQuery`).
+</Think>
+
+</details>
+
+---
+
+## Where to Go Next
+
+You now have the whole map in your head. Pick your exact starting line:
+
+- **Brand new to terminals, VS Code, HTML/CSS, or reading red error messages?** Start at **[Part 1 · Lesson 0: Before Day 1 — Tools, HTML/CSS & Debugging](../basic/00-zero-to-ready-tools-and-debugging/)**.
+- **Comfortable with variables, loops, and functions in C/Java/Python/JS?** Jump straight into **[Part 1 · Lesson 1: From college code to React](../basic/01-from-college-code-to-react/)**.
+- **Keep the reference tab open:** Bookmark the **[Glossary & Quick-Reference Cheat Sheet](../glossary/)** (137 plain-English terms + Starter 15 + Core vs Advanced split + core React 19 hooks & immutability recipes).
+- **Curious where React is heading next?** Peek ahead at **[Part 3 · Lesson 4: React Compiler](../mastery/04-react-compiler-and-automatic-memoization/)** or **[Part 4 · Lesson 2: Governance & RFCs](../research/02-react-governance-rfcs-and-foundation/)**.

@@ -1,0 +1,323 @@
+---
+title: React Governance, RFCs, and the React Foundation
+description: How React is governed under the Linux Foundation (2026), the split between business and technical leadership, release channels, Working Groups, and the complete RFC lifecycle with lessons from landmark proposals.
+sidebar:
+  label: '2 · Governance & RFCs'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+Technical excellence alone does not land a proposal in React. Every major API change moves through a **social, institutional, and release-engineering system** that matured dramatically between 2025 and 2026 — culminating in the creation of the **React Foundation** under the Linux Foundation.
+
+Understanding how power, funding, review bandwidth, and consensus actually work lets you invest your time in proposals that can succeed.
+
+<Aside type="tip" title="Plain-English Intuition First">
+Picture the **React Foundation** like a well-run public museum: the **Governing Board** pays for the building, security, and events, while the **Leadership Council** (made of curators from each Working Group) decides what actually goes on the walls. An **RFC** is simply a written blueprint posted in public so everyone can spot flaws *before* builders pour concrete. Whenever governance or proposal jargon pops up, jump to the [React Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+## 1. The React Foundation Under the Linux Foundation (2026)
+
+For React's first twelve years, core stewardship lived inside Meta. While Meta open-sourced the code and collaborated widely, enterprises and competing platform vendors always had to ask: *what happens if one company's priorities shift?*
+
+Two milestones changed that permanently:
+- **October 7, 2025:** Meta and the Linux Foundation announced intent to form the React Foundation ([announcement post](https://react.dev/blog/2025/10/07/introducing-the-react-foundation)).
+- **February 24, 2026:** The **React Foundation** officially launched under the Linux Foundation, transitioning React, React Native, and supporting ecosystem projects (including JSX) into vendor-neutral stewardship ([official launch post](https://react.dev/blog/2026/02/24/the-react-foundation-a-new-home-for-react-hosted-by-the-linux-foundation), [Linux Foundation press release](https://www.linuxfoundation.org/press/linux-foundation-announces-official-launch-of-the-react-foundation)).
+
+### The Eight Platinum Founding Members
+
+The Governing Board is anchored by eight Platinum founding members representing infrastructure, frameworks, mobile, and hyperscale consumers:
+
+<CardGrid>
+  <Card title="Platform & Cloud">Amazon · Huawei · Meta Platforms · Microsoft</Card>
+  <Card title="Frameworks & Mobile Tooling">Callstack · Expo · Software Mansion · Vercel</Card>
+</CardGrid>
+
+**Seth Webster** (former Head of React at Meta) serves as the Foundation's Executive Director.
+
+### Strict Separation: Business vs Technical Governance
+
+The most important architectural decision in the React Foundation charter is the **firewall between who pays and who decides technical direction**.
+
+```mermaid
+flowchart TD
+  LF["Linux Foundation (Legal Host)"] --> GB["Governing Board (Platinum Members)"]
+  LF --> LC["Leadership Council (Technical Governance)"]
+
+  GB --> GB1["Funding, grants & scholarships"]
+  GB --> GB2["Trademarks, GitHub/CI infra & legal"]
+  GB --> GB3["React Conf & community events"]
+
+  LC --> WG1["Compiler (TS/Rust)"]
+  LC --> WG2["Fiber & Runtime"]
+  LC --> WG3["Server / RSC"]
+  LC --> WG4["DOM"]
+  LC --> WG5["DX & DevTools"]
+  LC --> WG6["React Native"]
+  LC --> WG7["Docs & Community"]
+  WG2 -.->|"API reviews"| RFCS["reactjs/rfcs (PRs & text/)"]
+  WG3 -.->|"API reviews"| RFCS
+```
+*(Note: Working Group names above represent the **7 core technical domains** summarized in Section 2; check `thereactfoundation/leadership-council` for the live charter roster of officially chartered groups.)*
+
+| Dimension | Governing Board (Business) | Leadership Council (Technical) |
+| --- | --- | --- |
+| **Who sits on it?** | Representatives of Platinum member companies | Representatives designated by each Working Group |
+| **What it owns** | Budget, grants, infrastructure, trademarks, events (React Conf) | Technical charter, architecture direction, React Change Proposals (RCPs), Working Group creation/retirement, community standards |
+| **Can it force an API?** | **No.** Money buys stewardship and stability, not API veto power. | Yes — through technical consensus and public process |
+| **Public home** | Foundation announcements & Linux Foundation governance | [`thereactfoundation/leadership-council`](https://github.com/thereactfoundation/leadership-council) |
+
+<Aside type="note" title="Follow the Leadership Council directly">
+The React Foundation's technical governance docs, charter, proposal processes, and Working Group rosters live in public on GitHub at [`github.com/thereactfoundation/leadership-council`](https://github.com/thereactfoundation/leadership-council). **React Change Proposals (RCPs)** are Foundation-level governance/cross-project technical proposals (e.g., charter amendments, Working Group creation, or multi-repo CI/release policy) — distinct from **`reactjs/rfcs`**, which governs React runtime APIs, hooks, and conventions (e.g., `use()` or `"use client"`) via PRs in `text/`.
+</Aside>
+
+---
+
+## 2. React Core Team & Working Groups
+
+Before you open an RFC or large PR, know which group owns the surface area you are touching. Under the Leadership Council model, technical stewardship is organized into focused **Working Groups** rather than a single monolithic committee:
+
+- **Compiler Working Group:** React Compiler architecture (Rust & TS packages), HIR/SSA optimization passes, `eslint-plugin-react-hooks`, IDE diagnostics, and compiler target runtimes (`react-compiler-runtime`).
+- **Fiber Working Group:** Reconciler scheduling, lane bitmasks, Hooks runtime, `<Activity>`, Suspense semantics, and Concurrent Stores R&D.
+- **Server / RSC Working Group:** Flight wire protocol, `"use client"` / `"use server"` directives, bundler integration contracts, streaming SSR, and Partial Pre-rendering (PPR).
+- **DOM Working Group:** `react-dom`, `react-dom-bindings`, event delegation, `<ViewTransition>`, Fragment Refs, Trusted Types, and alignment with W3C/WHATWG web standards.
+- **DX Working Group:** React DevTools, Owner Stacks (`captureOwnerStack`), Performance Tracks, development warnings, and framework error overlays.
+- **React Native Working Group:** Fabric renderer, TurboModules, shared reconciler/renderer contracts, and web/native API parity.
+- **Docs & Community Working Group:** `react.dev`, learning paths, upgrade guides, community translations, and ecosystem education.
+
+Historically, React also ran focused, invite-based **GitHub Discussion Working Groups** (such as the React 18 Working Group and React 19 feedback channels) so framework authors (Next.js, React Router, Expo, TanStack, Relay) could stress-test breaking changes *before* a stable release shipped.
+
+### What Makes a Working Group Proposal Succeed?
+
+When a Working Group evaluates a new capability, reviewers typically ask five concrete questions:
+
+1. **Cross-platform fitness:** Does this API make sense on both DOM (`react-dom`) and native (`react-native`), or is it intentionally platform-specific?
+2. **Ecosystem readiness:** Can bundlers (Vite, Parcel, Webpack, Turbopack, Rolldown), SSR frameworks, and test libraries support it cleanly without fragile hacks?
+3. **Incremental adoptability:** Can a 500,000-line production app adopt it route by route, or does it require a flag-day rewrite?
+4. **Failure & security model:** How does it behave under Suspense retries, `<Activity>` effect pause/resume, hydration mismatches, and XSS/Trusted Types policies?
+5. **Maintenance burden:** Will this primitive stay coherent five years from now when React Compiler runs on most apps?
+
+---
+
+## 3. React Release Channels
+
+React ships continuously from `main` — every merged PR lands on a spectrum of stability channels. Using the right channel in bug reports, RFCs, and reproduction repos is essential.
+
+| Channel | npm Tag | Versioning | Purpose | Recommended Audience |
+| --- | --- | --- | --- | --- |
+| **Latest** | `@latest` | SemVer (`19.3.0`) | Production-ready stable releases; follows strict SemVer | All production apps & libraries |
+| **Canary** | `@canary` | Date + commit SHA (`19.x.x-canary-...`) | Fully supported pre-release APIs (e.g., features frameworks integrate early) | Meta-frameworks (Next.js, Expo, Waku) & early adopters |
+| **Experimental** | `@experimental` | `0.0.0-experimental-...` | Unfinished research behind experimental feature flags; may break or vanish without notice | Core contributors, researchers, library authors testing R&D |
+| **Next** | `@next` | RC / prerelease | Upcoming SemVer minor/major release candidates (published only during active RC cycles; otherwise may lag `@latest`) | Testing upgrades right before `@latest` |
+
+<Aside type="caution" title="Match Exact Sibling Package SHAs on @canary / @experimental">
+When installing prerelease builds, `react`, `react-dom`, `react-server-dom-webpack`, and any renderer package **must share the exact same date + commit SHA** (e.g., `19.x.x-canary-abc123`). Mismatched SHAs cause subtle `ReactSharedInternals` crashes at runtime!
+</Aside>
+
+### Why Canary Exists Alongside Latest
+
+Before Canary became formal, meta-frameworks faced a painful dilemma: either wait months for a stable SemVer minor/major release (stalling innovation), or pin `@experimental` (risking sudden breakage from unfinished R&D flags).
+
+**Canary** splits that difference cleanly:
+*(Note: `ReactSharedInternals` is the single internal bridge shared by `react` and renderers — explained in [Lesson 3](../03-inside-the-facebook-react-monorepo/).)*
+- APIs promoted to `@canary` are **intentionally ready for real apps** and *only* lack final minor-version packaging/docs polish.
+- Experimental flags (`__EXPERIMENTAL__`) remain **off** in Canary, so frameworks get stability without dragging unfinished research into user apps.
+- If you are authoring a React framework or testing an upcoming minor release, install exact pinned Canary SHAs (`react@19.x.x-canary-...`) rather than floating ranges.
+
+```bash
+# Inspect exact current dist-tags on npm
+npm dist-tag ls react
+
+# Install a pinned canary in a reproduction repo (replace with exact SHA shown by `npm dist-tag ls react`)
+npm install --save-exact react@19.3.0-canary-<sha>-<date> react-dom@19.3.0-canary-<sha>-<date>
+# Debug duplicate/mismatched React peer dependencies across packages:
+npm ls react
+```
+
+<Aside type="tip" title="Always check which channel reproduced your bug">
+Before reporting a bug or filing a PR in `facebook/react`, verify whether it reproduces on `@latest`, `@canary`, or `@experimental`. Experimental-only APIs are intentionally excluded from `Latest` builds via `shared/ReactFeatureFlags.js` (covered in [Lesson 3](../03-inside-the-facebook-react-monorepo/)).
+</Aside>
+
+---
+
+## 4. The Complete RFC Lifecycle (`reactjs/rfcs`)
+
+The **Request for Comments (RFC)** process lives in [`github.com/reactjs/rfcs`](https://github.com/reactjs/rfcs). Its goal is simple: ensure **substantial changes** are debated in writing with clear tradeoffs *before* ecosystem churn happens.
+
+### When You DO (and Don't) Need an RFC
+
+- **RFC required:**
+  - Creating new public API surface area or introducing a new feature flag.
+  - Removing or deprecating features already shipped in a release channel.
+  - Establishing new idiomatic conventions or ecosystem directives (even with zero React runtime code changes — e.g., `"use client"`).
+- **RFC NOT required:**
+  - Bug fixes and edge-case patches.
+  - Performance improvements that preserve existing API semantics.
+  - Refactoring, documentation polish, or minor warning wording tweaks.
+- *(Real-world nuance:)* Some React 19.2/19.3 features (like `<ViewTransition>` and `<Activity>`) graduated via **React Labs blog posts + `@experimental`/`@canary` iteration + partner framework feedback** rather than a single standalone `reactjs/rfcs` PR.
+
+### Step-by-Step Lifecycle
+
+<Stepper
+  caption="Lifecycle of a React RFC in reactjs/rfcs"
+  steps={[
+    {
+      title: "1. Problem & Pre-work",
+      art: "Real app pain -> Prototype / issue / discussion\n  |\n  +--> Verify existing APIs can't solve it\n  +--> Gather concrete data & repro cases",
+      note: "The best RFCs come after hitting a real limitation across multiple apps or frameworks — not from abstract API wishes."
+    },
+    {
+      title: "2. Draft from 0000-template.md",
+      art: "cp 0000-template.md text/0000-my-feature.md\n  - Summary\n  - Basic example\n  - Motivation\n  - Detailed design\n  - Drawbacks\n  - Alternatives\n  - Adoption strategy",
+      note: "Start from github.com/reactjs/rfcs/blob/main/0000-template.md and leave the number as 0000! If merged, it receives the PR number as its permanent RFC ID."
+    },
+    {
+      title: "3. Open PR & Community Critique",
+      art: "Open PR on reactjs/rfcs\n  |\n  +--> Maintainers read submissions within weeks\n  +--> Framework authors & community comment\n  +--> Author revises doc in response to objections",
+      note: "Stay responsive and intellectually honest. Strong rebuttals strengthen the Alternatives and Drawbacks sections."
+    },
+    {
+      title: "4. Final Comment Period (FCP)",
+      art: "Maintainers signal FCP tag + comment\n  |\n  +--> Last window for blocking edge cases\n  +--> Usually leads to Accept or Close",
+      note: "FCP typically runs ~1–2 weeks with explicit maintainer / Leadership Council Working Group sign-off, forcing any silent dissent into the open before consensus is locked."
+    },
+    {
+      title: "5. Resolution: Active or Closed",
+      art: "PR Merged  --> Status: Active (agreed in principle)\nPR Closed  --> Rejected with written rationale",
+      note: "Crucial nuance: merging an RFC does NOT guarantee immediate implementation or ship date. It authorizes the design direction."
+    },
+    {
+      title: "6. Feature-Flagged Implementation",
+      art: "facebook/react PR behind ReactFeatureFlags\n  |\n  +--> Experimental -> Meta dogfooding -> Canary -> Latest",
+      note: "Implementation feedback frequently loops back to amend the RFC before the feature ships in @latest."
+    }
+  ]}
+/>
+
+---
+
+## 5. Anatomy & Lessons from Landmark RFCs
+
+Reading past RFCs is the fastest way to internalize how React core maintainers evaluate design tradeoffs. Notice the recurring pattern: **small primitive, strict invariants, explicit adoption path**. *(Note: proposals like Hooks `#68` and `use()` `#229` link to PRs rather than `text/` files because they stayed active/iterated directly on PR threads instead of merging static prose.)*
+
+| Landmark RFC | Reference | Core Design Decision | Lesson for RFC Authors |
+| --- | --- | --- | --- |
+| **New Context API** | [`0002-new-version-of-context.md`](https://github.com/reactjs/rfcs/blob/main/text/0002-new-version-of-context.md) | Replaced unstable legacy context with `React.createContext()` + explicit `Provider`/`Consumer` | First RFC ever; proved that shipping a safer replacement before deleting the old API minimizes churn. |
+| **React Hooks** | [PR #68 (`0068`)](https://github.com/reactjs/rfcs/pull/68) | Added `useState`, `useEffect`, and custom Hooks to compose stateful logic without classes or wrapper hell | Showed why *negative* constraints (Rules of Hooks: top-level calls only) unlock simpler internals and future compilers. |
+| **Server Components** | [`0188-server-components.md`](https://github.com/reactjs/rfcs/blob/main/text/0188-server-components.md) | Zero-bundle-size server-only components streaming serialized trees to client components | Major architectural shifts need explicit *non-goals* (e.g., not replacing SSR, not requiring a specific database). |
+| **React 18 Plan** | [`0212-react-18.md`](https://github.com/reactjs/rfcs/blob/main/text/0212-react-18.md) | "Intent to ship" RFC aligning concurrency, automatic batching, and Suspense | Sometimes an RFC synthesizes years of experimental research into one crisp upgrade contract. |
+| **Server Module Conventions** | [`0227-server-module-conventions.md`](https://github.com/reactjs/rfcs/blob/main/text/0227-server-module-conventions.md) | Standardized `"use client"`, `"use server"`, `"react-server"` export condition, and `server-only` / `client-only` poisoned packages | Ecosystem interoperability beats runtime cleverness — bundlers needed one tiny, unambiguous contract. |
+| **`use()` Hook / API** | [PR #229 (`use`)](https://github.com/reactjs/rfcs/pull/229) | Resource-reading primitive usable *conditionally* for Promises and Context | Carefully justify every rule exception (`use()` breaking the unconditional Rules of Hooks) by explaining its exact runtime invariant. |
+| **View Transitions** | [React Labs Apr 2025](https://react.dev/blog/2025/04/23/react-labs-view-transitions-activity-and-more) → React 19.3 | Tied declarative `<ViewTransition>` animations strictly to React Transitions rather than every state update | Piggyback on existing web platform specs (`startViewTransition`) and existing React semantics (Transitions) instead of inventing parallel APIs. |
+
+<Think id="rfc-active-meaning" prompt="Suppose an outside contributor opens an RFC, gets consensus, and sees the PR merged as 'active' in reactjs/rfcs. Does that mean the feature is guaranteed to ship in the next minor release of React?">
+No. In <code>reactjs/rfcs</code>, "active" means the core team agrees with the <em>direction and design tradeoffs in principle</em> — it is not a staffing commitment or release-schedule guarantee. Features still need a champion, an implementation PR behind a feature flag in <code>facebook/react</code>, real-world testing on Canary/Experimental (and often inside Meta or partner frameworks), and a final decision to stabilize.
+</Think>
+
+## Why Good RFCs Still Get Closed
+
+Even technically sound ideas get rejected in `reactjs/rfcs`. The most common reasons:
+
+1. **Wrong abstraction layer:** It belongs in a userland library, router, or ESLint rule rather than core React runtime bytes shipped to every app.
+2. **Hidden concurrency cost:** Works cleanly for synchronous renders, but breaks tearing guarantees, Suspense retries, or `<Activity>` effect teardown.
+3. **Ecosystem fragmentation:** Requires every bundler, SSR runtime, and testing tool to implement bespoke behavior without a compelling universal contract.
+4. **Weak migration story:** Breaks millions of existing components with no codemod, deprecation window, or incremental adoption path.
+
+## How to Build Credibility *Before* Writing Your First RFC
+
+If your goal is to eventually author a successful React RFC (or React Change Proposal under the Foundation), follow the path nearly every respected ecosystem contributor takes:
+
+<Steps>
+1. **Become a sharp reviewer first.** Read 5–10 open PRs on `reactjs/rfcs` and leave short, evidence-backed comments covering real production edge cases (SSR streaming, RTL/a11y, TypeScript generics, mobile memory).
+2. **Build a userland prototype.** Prove the API shape against real apps before asking React core to own it forever. Real usage data beats speculation in every RFC thread.
+3. **Write a crisp problem statement without prescribing the solution.** Often maintainers will spot a smaller, more general primitive once the underlying constraint is crystal clear.
+4. **Partner with a Working Group stakeholder.** Share a concise write-up linking your prototype and edge-case matrix — never dump a 3,000-word essay with zero concrete examples.
+</Steps>
+
+### Comparing RFC Processes Across the Ecosystem
+
+Knowing how neighboring repos run proposals helps you recognize where a cross-cutting idea actually belongs:
+
+| Project / Body | Process Name | Best Used For |
+| --- | --- | --- |
+| **`reactjs/rfcs`** | React RFCs | Core React APIs, directives, hooks, conventions |
+| **`thereactfoundation/leadership-council`** | React Change Proposals (RCPs) / Governance | Cross-project technical charter, Working Group creation, ecosystem policy |
+| **TC39 / WHATWG / CSSWG** | Web Standards Proposals | Browser primitives React builds on (e.g., View Transitions, Trusted Types, Async Context) |
+| **Next.js / Vite / React Router** | RFC Discussions / GitHub Issues | Framework routing, bundler Environment APIs, caching layers |
+
+### Milestone Timeline: From Meta Stewardship to Foundation (2013–2026)
+
+| Year / Date | Milestone | Why It Matters |
+| --- | --- | --- |
+| **May 2013** | React open-sourced by Facebook | Established declarative UI & Virtual DOM |
+| **January 2018** | `reactjs/rfcs` launched (`0002-new-version-of-context`) | Formalized public design review before breaking API changes |
+| **June 2021** | React 18 Working Group opened | Pioneered collaborative pre-release feedback with framework maintainers |
+| **December 2024** | React 19.0 released | Actions, `use()`, Document Metadata, RSC stability |
+| **March 2025** | React 19.1 released | Dev-only Owner Stacks (`captureOwnerStack`) |
+| **October 1, 2025** | React 19.2 released | `<Activity>`, `useEffectEvent`, Performance Tracks, PPR |
+| **October 7, 2025** | React Compiler v1.0 & Foundation announced | Stable automatic memoization; transition to vendor-neutral home initiated |
+| **February 24, 2026** | React Foundation officially launched | 8 Platinum founding members under Linux Foundation; Leadership Council live |
+| **June 2026** | Rust port of React Compiler merged (`#36173`) | 3x–10x faster compiler foundation for native toolchains |
+| **September 9, 2026** | React 19.3 released | Stable `<ViewTransition>`, Fragment Refs, `browser()`, Trusted Types |
+
+<Quiz
+  question="Under the React Foundation launched in February 2026, which body decides technical direction and Working Group structure?"
+  options={[
+    "The Governing Board composed of Platinum member companies",
+    "The Leadership Council composed of Working Group representatives",
+    "Meta's internal Frontend Infrastructure team exclusively",
+    "The npm release automation pipeline"
+  ]}
+  answer={1}
+>
+  A core principle of the React Foundation charter is the <strong>strict split between business and technical governance</strong>. The Governing Board (8 Platinum members) handles funding, trademarks, infrastructure, and events, while the independent <strong>Leadership Council</strong> handles technical direction, proposals, and Working Groups.
+</Quiz>
+
+<Quiz
+  question="Which of these changes requires an RFC in reactjs/rfcs before implementation?"
+  options={[
+    "Fixing a crash in useEffect cleanup under Strict Mode",
+    "Optimizing Fiber allocation speed with zero public API changes",
+    "Adding a new directive or public Hook behind a feature flag",
+    "Rewording a React DevTools console warning for clarity"
+  ]}
+  answer={2}
+>
+  Per the <code>reactjs/rfcs</code> README, RFCs are required for substantial changes — new API surface area, feature-flagged capabilities, removals of shipped features, or new idiomatic conventions. Bug fixes, internal refactors, and perf wins without API changes go straight to a PR in <code>facebook/react</code>.
+</Quiz>
+
+## Hands-On Research / OSS Exercise
+
+Go to [`github.com/reactjs/rfcs`](https://github.com/reactjs/rfcs) and inspect **one open RFC PR** (or a merged landmark RFC such as `0227-server-module-conventions.md`). Write a short 5-line design critique using the lens of a React Working Group reviewer:
+
+1. Which **Working Group(s)** own this change?
+2. What is its **non-goal** (what it deliberately refuses to solve)?
+3. Give **one concrete edge case** involving Suspense, SSR streaming, `<Activity>`, or cross-platform support (React Native).
+
+<details>
+<summary>Hint</summary>
+
+Check the RFC's **Drawbacks** and **Alternatives** sections first — strong critiques rarely re-litigate taste; they test invariants (can it tear? does it require a bundler change? can a 500k-line app adopt it incrementally?).
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Example critique for **`0227-server-module-conventions.md` (`"use client"` / `"use server"`)**:
+- **Owning Working Groups:** Server / RSC Working Group + Compiler/Tooling stakeholders.
+- **Explicit non-goal:** Does not prescribe a database, router, or specific bundler implementation — only defines module-boundary directives and the `"react-server"` export condition.
+- **Edge case:** What happens when a third-party npm library exports a component using `useState` *without* a `"use client"` directive at the top of its bundle? Bundlers treat it as server-compatible by default and fail at build/render time unless the library adds the directive (or an app wraps it in a client re-export file).
+</details>
+
+## Key Primary Sources
+
+- [Introducing the React Foundation (Oct 7, 2025)](https://react.dev/blog/2025/10/07/introducing-the-react-foundation)
+- [The React Foundation official launch (Feb 24, 2026)](https://react.dev/blog/2026/02/24/the-react-foundation-a-new-home-for-react-hosted-by-the-linux-foundation)
+- [Linux Foundation press release](https://www.linuxfoundation.org/press/linux-foundation-announces-official-launch-of-the-react-foundation)
+- [React Foundation Leadership Council on GitHub](https://github.com/thereactfoundation/leadership-council)
+- [React RFCs repository (`reactjs/rfcs`)](https://github.com/reactjs/rfcs)
+
+Next up: [Lesson 3 — Inside the `facebook/react` Monorepo](../03-inside-the-facebook-react-monorepo/).

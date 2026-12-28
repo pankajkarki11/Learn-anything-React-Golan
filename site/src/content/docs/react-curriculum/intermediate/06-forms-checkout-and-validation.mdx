@@ -1,0 +1,759 @@
+---
+title: Multi-Step Checkout Forms & Validation
+description: Build ShopStack's multi-step checkout wizard (Shipping → Payment → Review) with React Hook Form + Zod, typed schema inference, cross-field validation, React 19 useActionState/useOptimistic, auth UX, and server-side total verification.
+sidebar:
+  label: '6 · Forms & Checkout'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This lesson builds directly on the form fundamentals from Pure Basic. Review any section below if needed:
+- [Controlled inputs](../../basic/06-forms-and-user-input/#controlled-inputs)
+- [Managing multi-field forms](../../basic/06-forms-and-user-input/#managing-multi-field-forms)
+- [Client-side validation and accessibility](../../basic/06-forms-and-user-input/#client-side-validation-and-accessibility)
+- [React 19 form actions](../../basic/06-forms-and-user-input/#react-19-form-actions)
+</Aside>
+
+In the Basic track, you built a contact form with [controlled inputs](../../basic/06-forms-and-user-input/#controlled-inputs) and manual state handlers. That becomes painful at checkout scale: 15+ fields across **Shipping → Payment → Review**, conditional billing addresses, postal-code formatting, card-expiry checks, accessible inline errors, and double-submit protection.
+
+**React Hook Form (RHF)** uses uncontrolled inputs via refs under the hood so typing in a 20-field form doesn't re-render the whole wizard on every keystroke. Paired with **Zod**, a single schema drives both **runtime validation** and **compile-time TypeScript types**.
+
+```bash
+npm install react-hook-form @hookform/resolvers zod@3
+```
+
+*(Using `zod@3` keeps `z.ZodIssueCode.custom` exact. On Zod v4, replace `code: z.ZodIssueCode.custom` with `code: 'custom'` inside `superRefine`:)*
+
+```ts
+// Zod v3: ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['billingStreet'], message: '...' })
+// Zod v4: ctx.addIssue({ code: 'custom', path: ['billingStreet'], message: '...' })
+```
+
+## Security Rule #1: Never Trust Client-Computed Totals
+
+<Aside type="caution" title="Never send totalCents as the payment amount">
+A user can open DevTools → Network, copy your `POST /api/orders` request, edit `"totalCents": 1` (one penny!), and replay it. Your checkout request must send **only** product IDs, quantities, shipping address, and an optional coupon code string. The **backend server** looks up authoritative prices from the database, verifies stock, validates the coupon, computes subtotal/discount/tax/shipping, and creates the payment intent.
+</Aside>
+
+```mermaid
+sequenceDiagram
+  participant Client as ShopStack Client
+  participant Server as Backend API
+  participant DB as Database
+
+  Client->>Server: POST /api/orders { items: [{ productId, qty }], couponCode, shipping }
+  Note right of Client: NO priceCents, NO totalCents!
+  Server->>DB: Fetch real prices & stock for productIds
+  Server->>Server: Validate coupon, recompute subtotal + tax + shipping
+  Server->>DB: Reserve stock & save order atomically
+  Server-->>Client: 201 Created { orderId, verifiedTotalCents, status }
+```
+
+## Defining the Checkout Schema with Zod
+
+Start with modular schemas for each step, combine them into one `checkoutSchema`, and add **cross-field validation** with `.superRefine()` (calling **`ctx.addIssue(...)`** lets you attach a custom error to *any* specific field path like `['billingStreet']` only when another field demands it):
+
+```ts
+// src/features/checkout/schema.ts
+import { z } from 'zod';
+
+export const shippingSchema = z.object({
+  fullName: z.string().trim().min(2, 'Enter your full name'),
+  email: z.string().trim().email('Enter a valid email address'),
+  street: z.string().trim().min(5, 'Enter a street address'),
+  city: z.string().trim().min(2, 'Enter a city'),
+  postalCode: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9\s-]{3,10}$/, 'Enter a valid postal code'),
+  country: z.enum(['US', 'CA', 'GB', 'IN', 'DE']),
+});
+
+export const paymentSchema = z
+  .object({
+    cardName: z.string().trim().min(2, 'Name on card is required'),
+    // Demo tokenization placeholder — in production use Stripe Elements / hosted fields!
+    last4: z.string().regex(/^\d{4}$/, 'Enter the last 4 digits for this demo'),
+    expiry: z.string().regex(/^(0[1-9]|1[0-2])\/\d{2}$/, 'Use MM/YY format'),
+    sameAsShipping: z.boolean(),
+    billingStreet: z.string().trim().optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.sameAsShipping && (!data.billingStreet || data.billingStreet.length < 5)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['billingStreet'],
+        message: 'Billing street address is required when different from shipping',
+      });
+    }
+  });
+
+export const checkoutSchema = z.object({
+  shipping: shippingSchema,
+  payment: paymentSchema,
+  notes: z.string().max(250, 'Keep delivery notes under 250 characters').optional(),
+});
+
+// Single source of truth for TypeScript!
+export type CheckoutFormValues = z.infer<typeof checkoutSchema>;
+```
+
+<Aside type="tip" title="Real card data never touches your React state">
+In real production stores, **never** collect raw 16-digit PANs or CVVs inside your own form state — that triggers strict PCI-DSS compliance obligations. Use a hosted iframe SDK like Stripe Elements, Adyen Drop-in, or Razorpay Checkout that exchanges card details directly for a safe one-time token. *(Note on Zod versions: `z.ZodIssueCode.custom` is standard in Zod v3; Zod v4 accepts `code: 'custom'` directly as a plain string.)*
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [React Hook Form (+ Zod) - Complete Tutorial](https://www.youtube.com/watch?v=u6PQ5xZAv7Q) (*ByteGrad*) — End-to-end typed schema validation with `zodResolver` and clean error UX.
+- **Video:** [React Hook Form - Complete Tutorial (with Zod)](https://www.youtube.com/watch?v=cc_xmawJ8Kg) (*Cosden Solutions*) — Clear walkthrough of uncontrolled form performance and Zod type inference.
+- **Article:** [Get Started with React Hook Form](https://react-hook-form.com/get-started) — Official API quick start and schema resolver setup.
+- **Article:** [Intro | Zod](https://zod.dev/) — Official TypeScript-first schema validation docs.
+</Aside>
+
+## Building the Multi-Step Checkout Wizard
+
+### Tiny 2-Field RHF + Zod Warm-up (Start Here!)
+
+Before the 3-step `FormProvider` wizard, see how React Hook Form + Zod connect in 20 lines:
+
+```tsx
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
+
+const promoSchema = z.object({
+  email: z.string().email('Enter a valid email'),
+  code: z.string().min(4, 'Code must be at least 4 characters'),
+});
+type PromoValues = z.infer<typeof promoSchema>;
+
+export function TinyPromoForm() {
+  const { register, handleSubmit, formState: { errors } } = useForm<PromoValues>({
+    resolver: zodResolver(promoSchema),
+    defaultValues: { email: '', code: '' },
+  });
+
+  return (
+    <form onSubmit={handleSubmit((data) => console.log(data))} noValidate>
+      <input {...register('email')} placeholder="Email" />
+      {errors.email && <p role="alert">{errors.email.message}</p>}
+      <input {...register('code')} placeholder="Promo code" />
+      {errors.code && <p role="alert">{errors.code.message}</p>}
+      <button type="submit">Claim</button>
+    </form>
+  );
+}
+```
+
+Now scale that exact pattern into the 3-step wizard in three clear pieces:
+
+```text
+Stage 1: ShippingStep  ──▶  Stage 2: PaymentStep (+ superRefine)  ──▶  Stage 3: FormProvider + trigger()
+```
+
+1. **`FieldError` + `ShippingStep` / `PaymentStep`**: Read shared form state via `useFormContext<CheckoutFormValues>()` (no prop drilling!).
+2. **`CheckoutWizard`**: Owns `useForm`, validates the current step with `methods.trigger(fieldGroup)`, and submits only product IDs + quantities + coupon code.
+3. **`watch()` vs `methods.getValues()`**: `watch('payment.sameAsShipping')` **subscribes** and re-renders whenever that checkbox changes, while `methods.getValues()` reads a one-off snapshot during Review rendering without extra subscriptions.
+
+```tsx
+// src/features/checkout/CheckoutWizard.tsx
+import { useState } from 'react';
+import { useForm, FormProvider, useFormContext } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { useNavigate } from 'react-router';
+import { checkoutSchema, type CheckoutFormValues } from './schema';
+import { useCart } from '../cart';
+import { formatMoney } from '../../lib/money';
+import { Button } from '../../components/ui/Button';
+
+type Step = 0 | 1 | 2;
+const STEP_LABELS = ['Shipping', 'Payment', 'Review'] as const;
+
+function FieldError({ id, message }: { id: string; message?: string }) {
+  if (!message) return null;
+  return (
+    <p id={id} role="alert" className="mt-1 text-xs font-medium text-rose-600 dark:text-rose-400">
+      {message}
+    </p>
+  );
+}
+
+function ShippingStep() {
+  const {
+    register,
+    formState: { errors },
+  } = useFormContext<CheckoutFormValues>();
+  const err = errors.shipping;
+
+  return (
+    <div className="grid gap-4 sm:grid-cols-2">
+      <div className="sm:col-span-2">
+        <label htmlFor="fullName" className="block text-sm font-medium">Full name</label>
+        <input
+          id="fullName"
+          autoComplete="name"
+          aria-invalid={Boolean(err?.fullName)}
+          aria-describedby={err?.fullName ? 'fullName-error' : undefined}
+          {...register('shipping.fullName')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+        <FieldError id="fullName-error" message={err?.fullName?.message} />
+      </div>
+
+      <div className="sm:col-span-2">
+        <label htmlFor="email" className="block text-sm font-medium">Email</label>
+        <input
+          id="email"
+          type="email"
+          autoComplete="email"
+          aria-invalid={Boolean(err?.email)}
+          aria-describedby={err?.email ? 'email-error' : undefined}
+          {...register('shipping.email')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+        <FieldError id="email-error" message={err?.email?.message} />
+      </div>
+
+      <div className="sm:col-span-2">
+        <label htmlFor="street" className="block text-sm font-medium">Street address</label>
+        <input
+          id="street"
+          autoComplete="street-address"
+          aria-invalid={Boolean(err?.street)}
+          aria-describedby={err?.street ? 'street-error' : undefined}
+          {...register('shipping.street')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+        <FieldError id="street-error" message={err?.street?.message} />
+      </div>
+
+      <div>
+        <label htmlFor="city" className="block text-sm font-medium">City</label>
+        <input
+          id="city"
+          autoComplete="address-level2"
+          aria-invalid={Boolean(err?.city)}
+          aria-describedby={err?.city ? 'city-error' : undefined}
+          {...register('shipping.city')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+        <FieldError id="city-error" message={err?.city?.message} />
+      </div>
+
+      <div>
+        <label htmlFor="postalCode" className="block text-sm font-medium">Postal code</label>
+        <input
+          id="postalCode"
+          autoComplete="postal-code"
+          aria-invalid={Boolean(err?.postalCode)}
+          aria-describedby={err?.postalCode ? 'postalCode-error' : undefined}
+          {...register('shipping.postalCode')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+        <FieldError id="postalCode-error" message={err?.postalCode?.message} />
+      </div>
+
+      <div>
+        <label htmlFor="country" className="block text-sm font-medium">Country</label>
+        <select
+          id="country"
+          autoComplete="country"
+          aria-invalid={Boolean(err?.country)}
+          aria-describedby={err?.country ? 'country-error' : undefined}
+          {...register('shipping.country')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        >
+          <option value="US">United States</option>
+          <option value="CA">Canada</option>
+          <option value="GB">United Kingdom</option>
+          <option value="IN">India</option>
+          <option value="DE">Germany</option>
+        </select>
+        <FieldError id="country-error" message={err?.country?.message} />
+      </div>
+
+      <div className="sm:col-span-2">
+        <label htmlFor="notes" className="block text-sm font-medium">Delivery notes (optional)</label>
+        <textarea
+          id="notes"
+          rows={2}
+          aria-invalid={Boolean(errors.notes)}
+          aria-describedby={errors.notes ? 'notes-error' : undefined}
+          {...register('notes')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+        <FieldError id="notes-error" message={errors.notes?.message} />
+      </div>
+    </div>
+  );
+}
+
+function PaymentStep() {
+  const {
+    register,
+    watch,
+    formState: { errors },
+  } = useFormContext<CheckoutFormValues>();
+  const sameAsShipping = watch('payment.sameAsShipping');
+  const err = errors.payment;
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <label htmlFor="cardName" className="block text-sm font-medium">Name on card</label>
+        <input
+          id="cardName"
+          aria-invalid={Boolean(err?.cardName)}
+          aria-describedby={err?.cardName ? 'cardName-error' : undefined}
+          {...register('payment.cardName')}
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+        <FieldError id="cardName-error" message={err?.cardName?.message} />
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div>
+          <label htmlFor="last4" className="block text-sm font-medium">Demo card last 4 digits</label>
+          <input
+            id="last4"
+            inputMode="numeric"
+            maxLength={4}
+            placeholder="4242"
+            aria-invalid={Boolean(err?.last4)}
+            aria-describedby={err?.last4 ? 'last4-error' : undefined}
+            {...register('payment.last4')}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+          />
+          <FieldError id="last4-error" message={err?.last4?.message} />
+        </div>
+        <div>
+          <label htmlFor="expiry" className="block text-sm font-medium">Expiry (MM/YY)</label>
+          <input
+            id="expiry"
+            placeholder="08/29"
+            aria-invalid={Boolean(err?.expiry)}
+            aria-describedby={err?.expiry ? 'expiry-error' : undefined}
+            {...register('payment.expiry')}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+          />
+          <FieldError id="expiry-error" message={err?.expiry?.message} />
+        </div>
+      </div>
+
+      <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" {...register('payment.sameAsShipping')} />
+        Billing address same as shipping
+      </label>
+
+      {!sameAsShipping && (
+        <div>
+          <label htmlFor="billingStreet" className="block text-sm font-medium">Billing street address</label>
+          <input
+            id="billingStreet"
+            aria-invalid={Boolean(err?.billingStreet)}
+            aria-describedby={err?.billingStreet ? 'billingStreet-error' : undefined}
+            {...register('payment.billingStreet')}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+          />
+          <FieldError id="billingStreet-error" message={err?.billingStreet?.message} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function CheckoutWizard({
+  onPlaceOrder,
+}: {
+  // In Lesson 9, pass an async handler calling `usePlaceOrderMutation().mutateAsync` (accepting `{ form, items, couponCode }`)!
+  onPlaceOrder: (payload: {
+    form: CheckoutFormValues;
+    items: Array<{ productId: string; quantity: number }>;
+    couponCode?: string;
+  }) => Promise<{ orderId: string }>;
+}) {
+  const [step, setStep] = useState<Step>(0);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const { items, coupon, totalCents, clearCart } = useCart();
+  const navigate = useNavigate();
+
+  const methods = useForm<CheckoutFormValues>({
+    resolver: zodResolver(checkoutSchema),
+    mode: 'onTouched',
+    defaultValues: {
+      shipping: { fullName: '', email: '', street: '', city: '', postalCode: '', country: 'US' },
+      // Empty defaults so Step 2 Zod validation actually fires when fields are left blank!
+      payment: { cardName: '', last4: '', expiry: '', sameAsShipping: true, billingStreet: '' },
+      notes: '',
+    },
+  });
+
+  async function goNext() {
+    const fieldGroup = step === 0 ? 'shipping' : 'payment';
+    const valid = await methods.trigger(fieldGroup);
+    if (valid) setStep((s) => Math.min(2, s + 1) as Step);
+  }
+
+  async function handleFinalSubmit(values: CheckoutFormValues) {
+    setSubmitError(null);
+    try {
+      // Send ONLY product IDs + quantities + coupon code (never client prices!)
+      const result = await onPlaceOrder({
+        form: values,
+        items: items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
+        couponCode: coupon?.code,
+      });
+      clearCart();
+      navigate(`/orders?confirmed=${encodeURIComponent(result.orderId)}`, { replace: true });
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Unable to place order. Please try again.');
+    }
+  }
+
+  const values = methods.getValues();
+
+  return (
+    <FormProvider {...methods}>
+      <form onSubmit={methods.handleSubmit(handleFinalSubmit)} className="space-y-6" noValidate>
+        <ol className="flex items-center gap-4 text-sm">
+          {STEP_LABELS.map((label, idx) => (
+            <li
+              key={label}
+              aria-current={step === idx ? 'step' : undefined}
+              className={`font-medium ${step === idx ? 'text-indigo-600' : 'text-slate-400'}`}
+            >
+              {idx + 1}. {label}
+            </li>
+          ))}
+        </ol>
+
+        {step === 0 && <ShippingStep />}
+        {step === 1 && <PaymentStep />}
+        {step === 2 && (
+          <div className="space-y-3 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+            <h2 className="font-semibold">Review Order</h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              {items.length} line item(s) — Estimated total: <strong>{formatMoney(totalCents)}</strong>
+            </p>
+            <div className="space-y-1 border-t border-slate-100 pt-2 text-sm text-slate-600 dark:border-slate-800 dark:text-slate-300">
+              <p>
+                <strong>Ship to:</strong> {values.shipping.fullName}, {values.shipping.street},{' '}
+                {values.shipping.city} {values.shipping.postalCode} ({values.shipping.country})
+              </p>
+              <p>
+                <strong>Payment:</strong> Card ending in {values.payment.last4} (exp {values.payment.expiry})
+              </p>
+              {values.notes && (
+                <p>
+                  <strong>Notes:</strong> {values.notes}
+                </p>
+              )}
+            </div>
+            <p className="text-xs text-slate-500">
+              Final total is verified by the server before charging.
+            </p>
+          </div>
+        )}
+
+        {submitError && (
+          <p role="alert" className="rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
+            {submitError}
+          </p>
+        )}
+
+        <div className="flex justify-between">
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={step === 0}
+            onClick={() => setStep((s) => (s - 1) as Step)}
+          >
+            Back
+          </Button>
+          {step < 2 ? (
+            <Button type="button" onClick={goNext}>Continue</Button>
+          ) : (
+            <Button type="submit" isLoading={methods.formState.isSubmitting}>
+              Place Order
+            </Button>
+          )}
+        </div>
+      </form>
+    </FormProvider>
+  );
+}
+```
+
+Accessibility details built right in (echoing [client-side validation and accessibility](../../basic/06-forms-and-user-input/#client-side-validation-and-accessibility)):
+- `noValidate` disables inconsistent browser tooltip popups so your styled inline errors render uniformly.
+- `aria-invalid` and `role="alert"` announce validation failures to screen readers.
+- `autoComplete` tokens enable browser autofill and speed up mobile checkout.
+- `isLoading={methods.formState.isSubmitting}` disables the button during submission to prevent accidental double charges!
+
+## Where React 19 `useActionState` & `useOptimistic` Shine
+
+Remember [React 19 form actions](../../basic/06-forms-and-user-input/#react-19-form-actions)? For **compact single-step forms** (like Login, Newsletter signup, or adding a quick product review), React 19's `useActionState` + `useOptimistic` give you clean pending states and instant feedback *without* installing React Hook Form:
+
+```tsx
+// src/features/auth/LoginForm.tsx
+import { useActionState } from 'react';
+
+interface LoginState {
+  error: string | null;
+}
+
+export function LoginForm({ onSignIn }: { onSignIn: (email: string) => Promise<void> }) {
+  const [state, submitAction, isPending] = useActionState<LoginState, FormData>(
+    async (_prev, formData) => {
+      const email = String(formData.get('email') ?? '').trim();
+      if (!email.includes('@')) {
+        return { error: 'Enter a valid email address.' };
+      }
+      try {
+        await onSignIn(email);
+        return { error: null };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : 'Sign-in failed' };
+      }
+    },
+    { error: null },
+  );
+
+  return (
+    <form action={submitAction} className="space-y-4">
+      <label className="block text-sm font-medium">
+        Email
+        <input
+          name="email"
+          type="email"
+          required
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 dark:border-slate-700 dark:bg-slate-900"
+        />
+      </label>
+      {state.error && <p role="alert" className="text-sm text-rose-600">{state.error}</p>}
+      <button
+        type="submit"
+        disabled={isPending}
+        className="w-full rounded-lg bg-indigo-600 py-2 font-medium text-white disabled:opacity-50"
+      >
+        {isPending ? 'Signing in…' : 'Sign in'}
+      </button>
+    </form>
+  );
+}
+```
+
+**Rule of thumb:**
+- Use **React 19 `useActionState`** for simple 1–4 field forms (login, coupon box, quick review).
+- Use **React Hook Form + Zod** for complex multi-step, dynamic-array, or cross-field forms like Checkout.
+
+### Quick `useOptimistic` Example (Instant Review Posting)
+
+| Approach | Best For | How Rollback Works |
+| --- | --- | --- |
+| **TanStack Query `onMutate` (Lesson 5)** | Cached server data shared across routes (wishlist, cart sync) | Snapshot `previous` in `onMutate`, restore in `onError`, re-sync in `onSettled`. |
+| **React 19 `useOptimistic`** | Single-component Form Actions (comment, review, quick rename) | Automatically reverts back to base `reviews` state once the async action finishes/throws! |
+
+When submitting a low-risk product review via a React 19 Form Action, `useOptimistic` shows the new comment immediately while the request is in flight. If `saveReview` throws, we never call `setReviews(...)` — so React **automatically discards** the temporary item once `formAction` finishes! *(Outside a `<form action={...}>`, wrap `addOptimisticReview(...)` + the async call in `startTransition(async () => ...)`.)*
+
+```tsx
+// src/features/catalog/QuickReviewForm.tsx
+import { useOptimistic, useState } from 'react';
+
+interface ReviewItem {
+  id: string;
+  text: string;
+  sending?: boolean;
+}
+
+export function QuickReviewForm({
+  initialReviews,
+  saveReview,
+}: {
+  initialReviews: ReviewItem[];
+  saveReview: (text: string) => Promise<ReviewItem>;
+}) {
+  const [reviews, setReviews] = useState<ReviewItem[]>(initialReviews);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [optimisticReviews, addOptimisticReview] = useOptimistic(
+    reviews,
+    (current, newText: string) => [
+      { id: 'temp-' + Date.now(), text: newText, sending: true },
+      ...current,
+    ],
+  );
+
+  async function formAction(formData: FormData) {
+    const text = String(formData.get('review') ?? '').trim();
+    if (!text) return;
+    setReviewError(null);
+    addOptimisticReview(text);
+    try {
+      const saved = await saveReview(text);
+      setReviews((prev) => [saved, ...prev]);
+    } catch (err) {
+      // useOptimistic automatically rolls back the temp row once formAction finishes!
+      setReviewError(err instanceof Error ? err.message : 'Could not post review. Try again.');
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <form action={formAction} className="flex gap-2">
+        <input name="review" placeholder="Write a quick review…" className="flex-1 rounded-lg border px-3 py-1.5" />
+        <button type="submit" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm text-white">Post</button>
+      </form>
+      {reviewError && <p role="alert" className="text-xs text-rose-600">{reviewError}</p>}
+      <ul className="space-y-1 text-sm">
+        {optimisticReviews.map((r) => (
+          <li key={r.id} className={r.sending ? 'opacity-60' : ''}>
+            {r.text} {r.sending && <em>(Posting…)</em>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+```
+
+## Common Mistakes and Pitfalls
+
+Watch out for these five classic checkout bugs when combining React Hook Form, Zod, and native HTML inputs:
+
+1. **Forgetting `{ valueAsNumber: true }` on numeric inputs.** HTML `<input type="number" />` always produces a **string** (`"3"`), not a number (`3`). If your Zod schema expects `z.number().int().positive()`, validation mysteriously fails until you pass `register('quantity', { valueAsNumber: true })` (or use `z.coerce.number()`).
+2. **Validating too aggressively before the user finishes typing.** Using `mode: 'onChange'` shouts *"Enter a valid email address"* the instant a user types `"a"`. Prefer `mode: 'onTouched'` (or `'onBlur'`) so errors wait until the user leaves the field, then clear immediately once fixed.
+3. **Trusting client-side totals.** Even if `CheckoutWizard` displays `$149.00`, never include `priceCents` or `totalCents` in the `POST /api/orders` payload. Always recalculate prices, coupons, tax, and shipping on the server.
+4. **Omitting `defaultValues` in `useForm`.** Leaving `defaultValues` empty causes fields like checkboxes (`sameAsShipping`), `watch()`, and `reset()` to swing between `undefined` and real values — triggering subtle Zod errors and React uncontrolled-to-controlled warnings.
+5. **Missing `noValidate` on `<form>`.** Without `noValidate`, the browser intercepts submit with ugly, inconsistent native tooltips and prevents your accessible `role="alert"` inline error messages from running.
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Add a Required Delivery Instructions Rule for Express Orders
+
+Extend `checkoutSchema` with `shippingMethod: z.enum(['standard', 'express'])` and make `notes` display a clear inline error if a customer writes fewer than 10 characters when choosing `'express'` delivery and entering any note text.
+
+<details>
+<summary>Hint</summary>
+
+Use `.superRefine((data, ctx) => ...)` on `checkoutSchema` and call `ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['notes'], message: '...' })` when `data.shippingMethod === 'express'`, `data.notes` is non-empty, and `data.notes.trim().length < 10`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+export const checkoutSchema = z
+  .object({
+    shipping: shippingSchema,
+    shippingMethod: z.enum(['standard', 'express']),
+    payment: paymentSchema,
+    notes: z.string().max(250, 'Keep delivery notes under 250 characters').optional(),
+  })
+  .superRefine((data, ctx) => {
+    const trimmed = data.notes?.trim() ?? '';
+    if (data.shippingMethod === 'express' && trimmed.length > 0 && trimmed.length < 10) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['notes'],
+        message: 'Express delivery notes must be at least 10 characters (e.g. gate code).',
+      });
+    }
+  });
+```
+</details>
+
+### Stretch: Add a Numeric Quantity Field Using `valueAsNumber`
+
+Create a quick Zod schema `quickAddSchema = z.object({ quantity: z.number().int().min(1).max(10) })` and wire it into a tiny RHF `<form noValidate>` component that displays `"Enter a number between 1 and 10"` cleanly if someone enters `0`, `15`, or clears the input (`NaN`).
+
+<details>
+<summary>Hint</summary>
+
+Pass `{ valueAsNumber: true }` to `register('quantity', { valueAsNumber: true })`, set `defaultValues: { quantity: 1 }`, and use `z.number({ message: 'Enter a number between 1 and 10' }).int().min(1, '...').max(10, '...')`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+import { useForm } from 'react-hook-form';
+import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
+
+const quickAddSchema = z.object({
+  quantity: z
+    .number({ message: 'Enter a number between 1 and 10' })
+    .int('Use a whole number')
+    .min(1, 'Enter a number between 1 and 10')
+    .max(10, 'Enter a number between 1 and 10'),
+});
+
+type QuickAddValues = z.infer<typeof quickAddSchema>;
+
+export function QuickAddForm({ onAdd }: { onAdd: (qty: number) => void }) {
+  const {
+    register,
+    handleSubmit,
+    formState: { errors },
+  } = useForm<QuickAddValues>({
+    resolver: zodResolver(quickAddSchema),
+    mode: 'onTouched',
+    defaultValues: { quantity: 1 },
+  });
+
+  return (
+    <form onSubmit={handleSubmit((v) => onAdd(v.quantity))} noValidate className="flex items-start gap-2">
+      <div>
+        <label htmlFor="quick-qty" className="sr-only">Quantity</label>
+        <input
+          id="quick-qty"
+          type="number"
+          aria-invalid={Boolean(errors.quantity)}
+          {...register('quantity', { valueAsNumber: true })}
+          className="w-20 rounded-lg border px-3 py-1.5"
+        />
+        {errors.quantity && (
+          <p role="alert" className="mt-1 text-xs text-rose-600">{errors.quantity.message}</p>
+        )}
+      </div>
+      <button type="submit" className="rounded-lg bg-indigo-600 px-3 py-1.5 text-sm text-white">
+        Add
+      </button>
+    </form>
+  );
+}
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="What should the ShopStack frontend send in the POST /api/orders JSON body?"
+  options={[
+    "The complete cart items including unitPriceCents and the computed totalCents",
+    "Only productId, quantity, optional couponCode, and shipping details — the server recomputes prices",
+    "An encrypted localStorage snapshot of the Redux/Context store",
+    "The formatted string '$149.00' so the payment processor parses it cleanly"
+  ]}
+  answer={1}
+>
+  Anything computed on the client can be tampered with in DevTools. Sending only product IDs, quantities, and coupon codes forces the backend to fetch authoritative prices and calculate totals securely.
+</Quiz>
+
+<Think
+  id="int-06-rhf-benefit"
+  prompt="Why does React Hook Form typically re-render fewer times than managing a 15-field form with a single `useState` object like `[form, setForm]`?"
+>
+  With a single controlled `useState` object, every single keystroke updates the parent state and re-renders **all 15 inputs** and any summary panels inside that component. React Hook Form attaches uncontrolled inputs via refs and isolates re-renders to subscribers of specific fields (e.g., error display or `watch('payment.sameAsShipping')`).
+</Think>
+
+## Primary Sources & Further Reading
+
+- [React Hook Form Documentation](https://react-hook-form.com/)
+- [Zod: `superRefine` & `z.infer`](https://zod.dev/)
+- [React: `useActionState`](https://react.dev/reference/react/useActionState)
+- [React: `useOptimistic`](https://react.dev/reference/react/useOptimistic)

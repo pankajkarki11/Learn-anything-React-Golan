@@ -1,0 +1,647 @@
+---
+title: "Staff Frontend System Design & Capstone"
+description: "Complete Google/Meta/Netflix Staff Frontend System Design playbook using the RADIO framework, with three full worked architectures: Facebook/Instagram News Feed, Google Docs/Figma Collaborative Editor, and Real-Time WebSocket Trading Dashboard—plus a Staff evaluation rubric."
+sidebar:
+  label: "10 · Staff System Design Capstone"
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Synthesis">
+This capstone integrates every lesson in the Mastery track: [Fiber internals](../01-react-fiber-architecture-and-reconciliation/), [Concurrent React & `<Activity>`](../02-concurrent-react-transitions-and-suspense/), [RSC & Streaming](../03-react-server-components-and-streaming-ssr/), [React Compiler](../04-react-compiler-and-automatic-memoization/), [Enterprise State](../05-enterprise-state-architecture/), [Design Systems](../06-design-systems-and-headless-architecture/), [Perf & Memory](../07-advanced-performance-and-memory-engineering/), [Security & Resilience](../08-security-resilience-and-error-architecture/), and [Scale & Monorepos](../09-large-scale-architecture-monorepos-and-microfrontends/).
+</Aside>
+
+<Aside type="note" title="React Runtime Contract (5 Primitives Used Here)">
+- **`<Activity mode="hidden">` (React 19.2):** Preserves DOM/scroll/drafts while pausing Effects & dropping updates to `OffscreenLane`.
+- **`useSyncExternalStore`:** Subscribes individual cells to a high-frequency vanilla store without tearing.
+- **Fiber `lastPlacedIndex`:** Prepending items to an unvirtualized list triggers O(n) DOM moves; buffer new posts in a pill instead.
+- **RSC / Streaming SSR:** Streams above-the-fold shell HTML immediately while client islands hydrate selectively.
+- **Error Boundaries:** Wrap every card/widget to isolate malformed payloads from crashing the entire page.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+**Staff System Design (RADIO)** is like **civil engineering before pouring a single drop of concrete**. A junior carpenter immediately grabs a saw and starts framing components; a civil engineer first measures traffic loads (DAU, payloads, p75 INP/LCP budgets), draws load-bearing beams (normalized client data + hot paths outside React), plans earthquake dampers (Error Boundaries, stale banners, rollback flags), and writes down *why* one bridge design beat another inside an **RFC**. That blueprint saves months of painful rework once real users arrive. Check **CRDT / OT**, **RFC**, and **INP / LCP / CLS** in the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+In a **Google / Meta / Netflix / Vercel Staff Frontend System Design** loop (45–60 minutes), interviewers aren't testing whether you can draw boxes labeled "CDN → React → API." They evaluate whether you **drive ambiguity into quantitative constraints**, **design normalized client data models**, **isolate failure modes**, **protect 60fps main-thread budgets**, and **make defensible trade-offs** with clear production metrics.
+
+---
+
+## The RADIO Framework
+
+Structure every design doc and whiteboard interview using **RADIO**:
+
+| Step | Time | What Staff Engineers Explicitly Nail |
+| :--- | :--- | :--- |
+| **R — Requirements** | 5–7 min | Functional + Non-functional (scale, DAU, p75 LCP/INP/CLS budgets, offline, accessibility WCAG 2.2 AA, security/multi-tenancy, browser/device floor) |
+| **A — Architecture** | 10 min | Rendering strategy (CSR/SSR/Streaming/RSC), component/layer boundaries, client/worker/server split, state ownership diagram |
+| **D — Data Model** | 8–10 min | Normalized client entities, IDs, pagination cursors, conflict/sync protocol, cache invalidation, optimistic rollback schema |
+| **I — Interface / API** | 8–10 min | Wire contracts (GraphQL/REST/WebSocket framing), idempotency keys, component API contracts (`headless`, slots), error envelopes |
+| **O — Optimizations & Deep Dives** | 12–15 min | Virtualization math, media preloading, backpressure, memory caps, resilience boundaries, RUM metrics, rollout/A-B flags |
+
+---
+
+## Case A: Facebook / Instagram-Scale News Feed
+
+### R — Requirements & Budgets
+- **Scale**: 500M+ DAU, feed scrolls infinitely through 1,000s of heterogeneous stories (text, carousels, video, ads, polls).
+- **Interactions**: Optimistic like/save/bookmark, inline comment composer, instant tab switching between *For You* / *Following* / *Notifications* preserving scroll & drafts.
+- **Performance Budgets**:
+  - **LCP** `< 2.0s` (p75, 4G mobile)
+  - **INP** `< 150ms` (p75) during rapid scroll + likes
+  - **CLS** `< 0.05` (explicit aspect-ratio placeholders mandatory!)
+  - **Memory cap**: Steady DOM node count (`< 2,500` nodes even after scrolling 500 posts)
+
+### A — Architecture
+
+```mermaid
+flowchart TB
+  SSR["RSC / Streaming SSR Shell\n(Above-the-fold 3 posts)"] --> ClientApp["Client Shell"]
+  ClientApp --> Tabs["Offscreen <Activity> Tabs\n(For You | Following | Notifications)"]
+  Tabs --> Virt["Windowed Feed Virtualizer\n(Variable height + ResizeObserver)"]
+  Virt --> Post["PostCard (Fragment Colocation)\nErrorBoundary per card!"]
+  ClientApp --> Store["Normalized Graph Store\n(Relay RecordSource / Query Cache)"]
+  ClientApp --> MediaMgr["Media Preload & Autoplay Arbiter\n(Max 1 playing video + HLS prefetch)"]
+  Store <--> Net["GraphQL / HTTP2\n(@defer comments, cursor pagination)"]
+```
+
+### D — Normalized Client Data Model
+
+Offset pagination (`?page=4`) **breaks** on live feeds: when 2 new posts arrive at the top, offset `page=2` shifts and shows **duplicate posts**. Use **opaque cursor pagination**:
+
+```ts
+export interface NormalizedFeedStore {
+  entities: {
+    posts: Record<string, {
+      id: string;
+      authorId: string;
+      mediaIds: string[];
+      caption: string;
+      likeCount: number;
+      viewerHasLiked: boolean;
+      createdAt: string;
+    }>;
+    users: Record<string, { id: string; handle: string; avatarUrl: string; verified: boolean }>;
+    media: Record<string, { id: string; kind: 'image' | 'video'; aspectRatio: number; src: string; blurHash: string }>;
+  };
+  feeds: Record<
+    'for-you' | 'following',
+    {
+      orderedPostIds: string[];
+      endCursor: string | null;
+      hasNextPage: boolean;
+      pendingNewPostIds: string[]; // Buffered "3 new posts" pill — never jump scrollTop!
+    }
+  >;
+  // Optimistic overlay prevents double-click race conditions from corrupting server truth!
+  optimisticLikes: Record<string, { desired: boolean; mutationSeq: number }>;
+}
+```
+
+### I — API & Optimistic Mutation Protocol
+
+- **Request**: `GET /graphql?query=FeedPage(feedType, afterCursor, first=10)` with `@stream` / `@defer` for slow nested comment previews.
+- **Optimistic Like (with sequence-number race guard)**:
+  - Each click increments a monotonic `mutationSeq` and sends an **idempotent** `mutation SetPostLike(postId, liked: true, idempotencyKey)` (never `toggleLike()`, because retries double-toggle!).
+  - On response: ignore if `response.seq < current.mutationSeq` (last-intent-wins). On failure: roll back **only** if no newer mutation is in flight, and show a subtle retry toast.
+- **New Posts UX**: WebSocket/polling pushes incoming post IDs into `pendingNewPostIds` and displays a floating *"3 new posts"* pill—**never** prepending directly above the viewport (which destroys scroll position and forces React's `lastPlacedIndex` to emit DOM moves on every row below; see [Lesson 01](../01-react-fiber-architecture-and-reconciliation/)!).
+
+### O — Optimizations, Memory & Failure Modes
+
+1. **Dynamic Virtualization + Image Decoding**:
+   - Render `overscan: 4` viewport heights ahead.
+   - Use `aspect-ratio` derived from `media.aspectRatio` + inline BlurHash placeholder so CLS is **0.00**.
+   - Set `loading="eager"` + `fetchPriority="high"` on Post #1 hero media; `loading="lazy"` + `decoding="async"` on all others.
+   - **Autoplay Arbiter**: Single IntersectionObserver picks *at most one* video intersecting `>= 60%` of the viewport; pauses all others and releases MediaSource buffers for videos `> 5` viewports away.
+2. **Offscreen Tab Switching with `<Activity>`**:
+   - Keep `For You` and `Following` mounted inside React 19.2 `<Activity mode={...}>` (capped at LRU size 3) so switching tabs is instantaneous with preserved scroll offset and half-typed comment drafts—while unmounting Effects pauses video playback and polling automatically!
+3. **Scroll Memory Eviction**:
+   - Keep normalized entities in an LRU/window cap (`~300` off-screen posts cached); evict media decoded bitmaps and distant DOM nodes. **Edge case:** track **reference counts** on shared `users` / `media` records so evicting Post #1 never deletes an author avatar still referenced by visible Post #42!
+4. **Blast-Radius Isolation**:
+   - Wrap *every* `<PostCard>` in a lightweight `<ResilienceBoundary>` so one malformed sponsored ad or corrupted poll never crashes the entire feed!
+   - Log broken cards silently to RUM/Sentry with `postId` and render a minimal skipped spacer.
+
+---
+
+## Case B: Google Docs / Figma-Style Collaborative Canvas & Editor
+
+### R — Requirements & Budgets
+- **Scale**: 50 concurrent editors on one document/canvas with 10,000+ vector nodes or 200-page rich text.
+- **Latency Targets**: Local keystroke/drag echo **`< 16ms`** (optimistic, zero network wait); remote collaborator sync **`< 100ms` p95**; presence cursors at smooth 30–60fps.
+- **Reliability**: Full **offline editing** with automatic merge on reconnect—zero lost keystrokes!
+
+### A — Architecture (Splitting Hot Path Out of React!)
+
+The fatal rookie mistake is storing every keystroke, vector drag `(x, y)`, and 50 remote cursors in React `useState`. **React renders chrome (toolbars, sidebars, comments); the Canvas / CRDT engine owns the hot path!**
+
+```mermaid
+flowchart LR
+  subgraph HotPath["60fps Hot Path (OUTSIDE React Render Loop)"]
+    Input["Pointer / Keyboard Events"] --> Engine["Canvas / ProseMirror / CRDT Engine\n(Yjs / Automerge / Custom Op Log)"]
+    Engine --> RenderLoop["requestAnimationFrame\nCanvas2D / WebGL / Direct DOM Cursors"]
+  end
+
+  subgraph ReactChrome["React UI Layer (Low Frequency)"]
+    Toolbar["Toolbar & Properties Panel"]
+    Sidebar["Comments & Share Modal"]
+  end
+
+  subgraph SyncLayer["Local-First Sync"]
+    IDB["IndexedDB Persistence"]
+    WS["WebSocket Transport\n(Binary delta frames + awareness)"]
+  end
+
+  Engine -->|"Throttled selection/style snapshot"| Toolbar
+  Engine -->|"Atomic doc deltas"| IDB
+  Engine <-->|"CRDT update vectors"| WS
+```
+
+### D — Conflict Resolution: OT vs CRDTs
+
+| Dimension | Operational Transformation (OT) | CRDTs (Yjs / Loro / Figma-style Fractional Indexing) |
+| :--- | :--- | :--- |
+| **Authority** | Requires central authoritative server ordering every op | **Peer-agnostic mathematical convergence** (SEC: Strong Eventual Consistency) |
+| **Offline-first** | Hard (long offline queues blow up transform matrices) | **Native** (merge arbitrary offline branches on reconnect) |
+| **Memory overhead** | Lower (ops discarded after ACK) | Tombstones grow over time (mitigated with compaction / RLE encoding in Yjs!) |
+| **Rich text / Canvas** | Google Docs proved OT works with massive server investment | Best fit for modern startups, Notion-like editors, and Figma-style spatial trees |
+
+```ts
+// Figma-style Canvas Entity + Last-Write-Wins Register (LWW) per property!
+// Property-level LWW works for scalars (x, y, fill); rich text sequences require sequence CRDTs (RGA/Yjs).
+// Sort sibling z-order using the composite key (orderKey, clientId) for deterministic tie-breaking!
+export interface LamportValue<T> {
+  value: T;
+  timestamp: number; // Lamport logical clock (NOT wall-clock Date.now()!)
+  clientId: string;  // Deterministic tie-breaker when timestamps equal
+}
+
+export interface CanvasNode {
+  id: string;
+  parentId: string;
+  orderKey: string; // Fractional index (e.g., "a0" < "a0V" < "a1") for conflict-free z-order!
+  x: LamportValue<number>;
+  y: LamportValue<number>;
+  fill: LamportValue<string>;
+}
+```
+
+### I — Sync Protocol & Local-First Undo/Redo
+
+- **Two distinct channels over WebSocket**:
+  1. **Durable Document Channel**: Binary-encoded CRDT deltas (batched at `50ms`–`100ms` or immediate flush on `blur`/`pagehide` + `visibilitychange` — more reliable on mobile than `beforeunload`!), persisted to **IndexedDB** immediately so tab crash recovers 100% of unsent edits.
+  2. **Ephemeral Awareness Channel (Presence Cursors)**: Unreliable/lossy—**never** persisted to the CRDT log or IndexedDB! Throttled at `30Hz` with linear interpolation (`lerp`) in `requestAnimationFrame` for silky smooth 60fps cursor motion via direct CSS `transform: translate3d(x, y, 0)`.
+- **Undo/Redo Trap**: Global undo would accidentally undo *your teammate's* edit! Use **per-client `UndoManager`** (tracking only local `origin === localClientId` transactions) with **time-bucketed grouping** (`500ms` typing burst = 1 undo step).
+
+### O — Failure Modes & Optimizations
+
+- **Split-brain / clock skew**: Never use client `Date.now()` for LWW conflict ordering (a laptop with clock +10 min wins every conflict forever!). Use **Lamport logical clocks** (`max(local, remote) + 1`) + deterministic `clientId` tie-break.
+- **Reconnection storm**: Exponential backoff + jitter (`min(30s, 2^attempt * 500ms) + random`), syncing only missing state-vector diffs instead of re-downloading the entire 20 MB document.
+- **Spatial indexing**: QuadTree / R-Tree hit-testing for `O(log n)` click selection and viewport culling—never iterate 10,000 shapes per `mousemove`.
+- **Accessibility on Canvas**: Maintain a parallel hidden semantic accessibility tree (or keyboard-navigable outline list in React) so screen-reader users can inspect and manipulate nodes.
+- **Engine → React Toolbar Bridge:** Push a tiny throttled snapshot from the canvas engine into a vanilla store whenever selection settles (never every drag pixel!):
+  ```ts
+  let snap = { selectedCount: 0, fill: '#000' };
+  const subs = new Set<() => void>();
+  export const selectionStore = {
+    update: (next: typeof snap) => { snap = next; subs.forEach((cb) => cb()); },
+    subscribe: (cb: () => void) => { subs.add(cb); return () => subs.delete(cb); },
+    getSnapshot: () => snap, // consumed via useSyncExternalStore(subscribe, getSnapshot)
+  };
+  ```
+- **Production Edge Cases:** Periodically rebalance **fractional-index keys** when repeated midpoint splits grow strings past ~32 chars; guard **tree reparenting against cycles** (e.g., reject/break `A -> B` while `B -> A` using Lamport tie-breaking or root-walk checks); enforce **CRDT auth revocation** (server rejects deltas signed by removed collaborators & forks a fresh key epoch); and version **IndexedDB object stores** with explicit migration handlers (`onupgradeneeded`).
+
+---
+
+## Case C: Real-Time WebSocket Trading / Analytics Dashboard
+
+### R — Requirements & Budgets
+- **Scale**: 500–2,000 incoming JSON/binary market ticks per second across 200+ visible orderbook rows & live candlestick charts.
+- **Hard Constraint**: **Zero dropped frames (60fps)**, **bounded flat RAM** after running 8 hours straight (zero tab OOM!), visible latency under **`100ms`** from WS frame to pixel.
+- **Degradation**: Explicit stale-data indicator if feed lags `> 2s` or disconnects (showing stale prices silently in fintech costs millions!).
+
+### A — Architecture (Backpressure + Worker Aggregation + Coalesced RAF Flush)
+
+```mermaid
+flowchart LR
+  WS["WebSocket Stream\n(2,000 ticks/sec)"] --> Worker["Web Worker\n(Decode + Validate + OHLCV Aggregate\n+ Fixed-Size Ring Buffer)"]
+  Worker -->|"Latest coalesced snapshot\n(<= 60Hz via requestAnimationFrame!)"| Store["Vanilla Tick Store\n(Map<symbol, LatestTick>)"]
+  Store -->|"useSyncExternalStore\n(per-cell selector!)"| Grid["Virtualized Price Grid\n(200 visible cells)"]
+  Store -->|"Direct typed array"| Chart["WebGL / Canvas Chart\n(Bypasses React entirely!)"]
+```
+
+### D — Fixed-Size Ring Buffer + Coalesced External Store
+
+If you append every tick to a JS array (`setTicks(prev => [...prev, tick])`), after 1 hour you hold **7.2M objects → multi-GB GC pauses → crashed browser tab!**
+
+Use a **fixed-capacity Ring Buffer** and coalesce updates in a **per-symbol vanilla store** flushed at most once per animation frame (`16.6ms`):
+
+```ts
+// Bounded O(1) Ring Buffer — flat memory forever!
+export class RingBuffer<T> {
+  private buf: (T | undefined)[];
+  private head = 0;
+  private count = 0;
+
+  constructor(private readonly capacity: number) {
+    this.buf = new Array(capacity);
+  }
+
+  push(item: T): void {
+    this.buf[this.head] = item;
+    this.head = (this.head + 1) % this.capacity;
+    if (this.count < this.capacity) this.count++;
+  }
+
+  toArray(): T[] {
+    const out: T[] = [];
+    const start = (this.head - this.count + this.capacity) % this.capacity;
+    for (let i = 0; i < this.count; i++) {
+      out.push(this.buf[(start + i) % this.capacity] as T);
+    }
+    return out;
+  }
+}
+
+// Per-symbol subscription store with RAF coalescing + RingBuffer history + epoch check
+export interface Tick {
+  symbol: string;
+  price: number;
+  volume: number;
+  epoch: number; // Increments on backend restart so seq resetting to 1 isn't dropped!
+  seq: number;
+  ts: number;
+}
+
+class MarketStore {
+  private latest = new Map<string, Tick>();
+  private lastContiguousSeq = new Map<string, number>();
+  private history = new Map<string, RingBuffer<Tick>>();
+  private dirty = new Set<string>();
+  private listeners = new Map<string, Set<() => void>>();
+  private resyncInFlight = new Set<string>(); // Dedupes bursty gap-triggered REST resyncs!
+  private rafScheduled = false;
+
+  ingestBatch(ticks: Tick[]): void {
+    for (const t of ticks) {
+      const prev = this.latest.get(t.symbol);
+      // Accept ticks from a newer server epoch (clearing stale RingBuffer history!);
+      // otherwise drop stale ticks and trigger ONE deduped resync on seq gap (t.seq > prev.seq + 1)!
+      if (prev) {
+        if (t.epoch < prev.epoch || (t.epoch === prev.epoch && t.seq <= prev.seq)) continue;
+        if (t.epoch > prev.epoch) {
+          this.history.delete(t.symbol);
+          this.lastContiguousSeq.set(t.symbol, t.seq);
+        } else if (t.seq > prev.seq + 1 && !this.resyncInFlight.has(t.symbol)) {
+          this.resyncInFlight.add(t.symbol);
+          const done = () => this.resyncInFlight.delete(t.symbol);
+          Promise.resolve(this.onSequenceGap?.(t.symbol, done)).finally(done); // Always release in finally!
+        } else if (t.seq === (this.lastContiguousSeq.get(t.symbol) ?? prev.seq) + 1) {
+          this.lastContiguousSeq.set(t.symbol, t.seq);
+        }
+      } else {
+        this.lastContiguousSeq.set(t.symbol, t.seq);
+      }
+      this.latest.set(t.symbol, t);
+      let ring = this.history.get(t.symbol);
+      if (!ring) { ring = new RingBuffer<Tick>(200); this.history.set(t.symbol, ring); }
+      ring.push(t);
+      this.dirty.add(t.symbol);
+    }
+    // Pause React cell flushes while tab is hidden (main thread only; Workers receive visibility via postMessage!)
+    if (typeof document !== 'undefined' && document.hidden) return;
+    this.scheduleFlush();
+  }
+
+  onSequenceGap?: (symbol: string, done: () => void) => void | Promise<void>; // Wire to jittered REST snapshot resync!
+
+  scheduleFlush = (): void => {
+    if (!this.rafScheduled && this.dirty.size > 0) {
+      this.rafScheduled = true;
+      requestAnimationFrame(() => this.flush());
+    }
+  };
+
+  private flush(): void {
+    this.rafScheduled = false;
+    for (const symbol of this.dirty) {
+      this.listeners.get(symbol)?.forEach((cb) => cb());
+    }
+    this.dirty.clear();
+  }
+
+  subscribe = (symbol: string, cb: () => void) => {
+    let set = this.listeners.get(symbol);
+    if (!set) { set = new Set(); this.listeners.set(symbol, set); }
+    set.add(cb);
+    return () => {
+      set!.delete(cb);
+      if (set!.size === 0) {
+        this.listeners.delete(symbol);
+        this.latest.delete(symbol); // Prune unsubscribed symbol cache
+        this.lastContiguousSeq.delete(symbol);
+        this.history.delete(symbol); // Also drop stale RingBuffer so re-subscribe never sees old epoch data!
+      }
+    };
+  };
+
+  getPrice = (symbol: string): number | undefined => this.latest.get(symbol)?.price;
+  // Do NOT pass getHistory to useSyncExternalStore — toArray() allocates a fresh array every call (infinite loop)!
+  getHistory = (symbol: string): Tick[] => this.history.get(symbol)?.toArray() ?? [];
+
+  // Reconcile buffered WS deltas against a REST snapshot: allow healing snapshots across a seq gap (e.g., seq 14 when gap jumped latest to 15)!
+  applySnapshot = (snapshot: Tick, bufferedDeltas: Tick[]): void => {
+    if (!this.listeners.has(snapshot.symbol)) return; // Don't repopulate unsubscribed symbol!
+    const prev = this.latest.get(snapshot.symbol);
+    const contig = this.lastContiguousSeq.get(snapshot.symbol) ?? 0;
+    if (prev && (snapshot.epoch < prev.epoch || (snapshot.epoch === prev.epoch && snapshot.seq <= contig))) return;
+    if (prev && snapshot.epoch > prev.epoch) this.history.delete(snapshot.symbol);
+    this.latest.set(snapshot.symbol, snapshot);
+    this.lastContiguousSeq.set(snapshot.symbol, snapshot.seq);
+    let ring = this.history.get(snapshot.symbol);
+    if (!ring) { ring = new RingBuffer<Tick>(200); this.history.set(snapshot.symbol, ring); }
+    ring.push(snapshot);
+    this.dirty.add(snapshot.symbol);
+    this.ingestBatch(bufferedDeltas.filter((d) => d.epoch > snapshot.epoch || (d.epoch === snapshot.epoch && d.seq > snapshot.seq)));
+    if (typeof document === 'undefined' || !document.hidden) this.scheduleFlush();
+  };
+}
+
+export const marketStore = new MarketStore();
+
+// Flush queued ticks once when a hidden tab becomes visible again
+// (Workers lack `document.hidden` — mirror it via `worker.postMessage({ type: 'visibility', hidden: document.hidden })`!)
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) marketStore.scheduleFlush();
+  });
+}
+```
+
+### Connecting React Cells with `useSyncExternalStore`
+
+```tsx
+import { useCallback, useSyncExternalStore } from 'react';
+import { marketStore } from './marketStore';
+
+// Memoize subscribe/getSnapshot by symbol so React doesn't tear down & re-subscribe every render!
+export function PriceCell({ symbol }: { symbol: string }) {
+  const subscribe = useCallback((onChange: () => void) => marketStore.subscribe(symbol, onChange), [symbol]);
+  const getSnapshot = useCallback(() => marketStore.getPrice(symbol), [symbol]);
+  const price = useSyncExternalStore(subscribe, getSnapshot, () => undefined); // 3rd arg for SSR!
+
+  return <td style={{ fontVariantNumeric: 'tabular-nums' }}>{price?.toFixed(2) ?? '—'}</td>;
+}
+```
+
+### O — Backpressure, Visibility & Failure Modes
+
+1. **Tab Backgrounding**: When `document.hidden === true`, browsers throttle `requestAnimationFrame` to `1Hz` (or pause it). Keep aggregating inside the Web Worker ring buffer, pause React cell flushes, and snapshot-sync once on `visibilitychange`!
+2. **Sequence Gaps & Missed Messages**: Track monotonic `(epoch, seq)` per stream. If `incoming.seq > lastSeq + 1`, trigger a **jittered REST snapshot resync** (random `100–800ms` delay to prevent thundering-herd spikes against origin when an edge node restarts!), buffering incoming WS deltas while the snapshot fetches and replaying only deltas with `delta.seq > snapshot.seq`.
+3. **Heartbeat & Stale Banner**: If zero frames/pings arrive for `> 2,500ms`, mark the connection state `stale` (disabling one-click market orders with a clear amber status banner) and reconnect with exponential backoff + jitter.
+4. **Numeric Layout Jitter**: Apply `font-variant-numeric: tabular-nums` on every price column so digits have equal glyph width—stopping rapid horizontal table jitter at 60Hz!
+5. **Throttling Non-Critical Flash Highlights**: Trigger CSS GPU-composited flash animations (`opacity` / `background` keyframe on an overlay pseudo-element) via class toggle rather than React state timers.
+6. **Multi-Tab WS Multiplexing, Inactive Eviction & A11y**: Share a single WebSocket across browser tabs via `SharedWorker` + `BroadcastChannel` (cutting server connection counts); `unsubscribe` immediately frees `latest` and `history` once a symbol hits 0 listeners (or add a `5 min` TTL if users rapidly flip tabs); and throttle `aria-live` announcements (`<= 1/5s`) so screen readers aren't flooded at 2,000 ticks/sec.
+
+---
+
+## Staff-Level Capstone Checklist & Evaluation Rubric
+
+Use this rubric to self-grade your architecture specs or mock Staff interviews:
+
+| Signal Area | Senior Level | Staff Level (Google L6 / Meta E6) |
+| :--- | :--- | :--- |
+| **Scoping** | Lists features and draws components | Quantifies DAU, payload sizes, p75/p95 INP/LCP/memory budgets, and explicit non-goals upfront |
+| **Data Flow** | Fetches JSON into Context/Redux | Normalized graph/entity schema, cursor pagination, idempotency keys, race/sequence guards, optimistic rollback |
+| **Rendering Performance** | Mentions `useMemo` & `React.memo` | Separates hot paths outside React (RAF/Canvas/Worker), budgets Fiber Commit synchronously, virtualizes + caps memory |
+| **Reliability & Security** | Adds a loading spinner and try/catch | Blast-radius Error Boundaries, CSP/Trusted Types/HttpOnly auth, offline/stale degradation, chunk-404 recovery |
+| **Operability & Scale** | "We'll monitor it and write tests" | Exact RUM metrics (LoAF, Web Vitals attribution, OTel traces), canary flags, rollback triggers, monorepo/ownership boundaries |
+
+### Final Capstone Challenge
+
+Pick one real system—**(1)** Multi-tenant SaaS Observability Explorer, **(2)** Slack/Discord-scale Real-Time Chat with E2EE & threads, or **(3)** Netflix-scale Streaming Home + Video Player shell—and write a **2-page RFC** following **RADIO** that explicitly addresses every row of the Staff rubric above.
+
+<details>
+<summary>Worked 2-Page RADIO RFC Template (Copy & Fill)</summary>
+
+```markdown
+# RFC: [System Name] Frontend Architecture
+
+## 1. Requirements, SLOs & Error Budgets (R)
+- Target scale: [DAU / concurrent sessions / event rate / device floor]
+- SLOs (p75, 4G mobile): LCP <= 2.0s | INP <= 150ms | CLS <= 0.05 | Crash-free >= 99.95%
+- Error budget policy: halt non-critical feature launches if weekly error rate exceeds 0.05%
+- Non-goals: [explicitly list 2–3 things v1 will NOT solve]
+
+## 2. Architecture & Rendering Strategy (A)
+- Shell / data split: [RSC vs SSR vs CSR + Worker/Canvas hot paths]
+- State ownership: [URL | TanStack Query/Relay | Zustand/XState | RingBuffer]
+- Blast-radius isolation: [Root / Route / Widget ResilienceBoundaries + fallback UX]
+
+## 3. Data Model, APIs & Edge Cases (D / I)
+- Normalized entity map, cursor pagination, eviction ref-counting
+- Idempotent mutations (Idempotency-Key reused across retries + monotonic seq / epoch)
+- Security: HttpOnly/SameSite cookies, CSRF Origin check, CSP nonces, Trusted Types
+
+## 4. Optimizations & Trade-Off Matrix (O)
+| Decision | Option A | Option B | Chosen & Why |
+| --- | --- | --- | --- |
+| Live updates | Polling | WebSocket + CDN fallback | WS + circuit breaker (cost vs latency) |
+
+## 5. Incremental Multi-Team Rollout & Migration Plan
+- Phase 1 (Weeks 1–2): Shadow telemetry + RUM baselines + flag kill-switch
+- Phase 2 (Weeks 3–4): 1% internal → 5% canary (guardrails: INP p95, JS error rate)
+- Phase 3 (Weeks 5–8): 25% → 100% ramp; retire legacy path & stale flags
+```
+</details>
+
+---
+
+<Think id="mastery-10-think" prompt="In Case C (Trading Dashboard), suppose a trader opens the app in a background browser tab for 20 minutes while 2,000 ticks/sec arrive. Explain what breaks if you push every tick straight into a React setState array, and trace how the Worker + RingBuffer + RAF coalescing architecture handles those 20 minutes safely.">
+2,000 ticks/sec × 1,200 seconds = **2.4 million tick objects**. With immutable React array appends (`[...prev, tick]`), you also hit **O(n²) total array copies** plus background tab memory spikes, massive GC stop-the-world pauses, and likely tab OOM crash—and even returning to the tab freezes the browser for seconds flushing React renders.
+
+With **Web Worker + fixed `RingBuffer` + `Map<symbol, LatestTick>` + `RAF` coalescing**:
+- Memory stays **strictly flat** (fixed capacity ring buffer + 1 latest entry per symbol).
+- Out-of-order frames are dropped by `seq` check.
+- While hidden, React does **zero renders**; the moment the tab returns to the foreground, `requestAnimationFrame` fires **once**, pushing one coherent latest snapshot per visible cell with `tabular-nums` and zero jank.
+</Think>
+
+<Quiz
+  question="In a Facebook/Instagram-scale News Feed, why should incoming real-time posts NOT be prepended directly into the active scroll list above the user's viewport?"
+  options={[
+    "Because GraphQL cursors cannot return posts newer than the initial query",
+    "It abruptly shifts scrollTop/content under the user's eyes AND React's greedy lastPlacedIndex diffing tags every shifted sibling below with DOM Placement moves",
+    "Because <Activity> forbids adding items to arrays",
+    "Because CSS Flexbox reverses order automatically on prepend"
+  ]}
+  answer={1}
+>
+Prepending directly jumps the viewport (ruining reading UX/CLS) and triggers extra Fiber `Placement` mutations across all items below index 0. Buffering incoming IDs into a `"3 new posts"` pill preserves scroll stability and lets the user opt into jumping to the top.
+</Quiz>
+
+<Quiz
+  question="In a collaborative Figma-style canvas using property-level Last-Write-Wins (LWW) registers, why must timestamps use Lamport logical clocks instead of client Date.now()?"
+  options={[
+    "Date.now() cannot be serialized inside WebSocket binary frames",
+    "Client system clocks drift arbitrarily; a single device with a skewed future clock would silently overwrite every collaborator's edits forever",
+    "Lamport clocks eliminate the need for IndexedDB",
+    "Date.now() does not return UTC milliseconds"
+  ]}
+  answer={1}
+>
+Physical wall clocks on user laptops can be minutes or hours skewed. **Lamport logical clocks** (`max(local, remote) + 1`) paired with a deterministic `clientId` tie-breaker guarantee causal ordering and convergence regardless of skewed device clocks.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Size a RADIO Capacity & Performance Budget
+
+You're designing a **Multi-Region Live Sports Score & Play-by-Play App** for a World Cup final:
+- **Peak scale:** 2M concurrent web viewers, 50 live score/commentary events/sec across 16 matches.
+- **Devices:** Mid-tier Android phones on 4G (`4×` CPU slowdown).
+
+**Your task:** Write down crisp, quantitative **R (Requirements)** budgets and **A/O (Architecture & Optimization)** decisions covering:
+1. Initial JS budget + LCP / INP / CLS targets.
+2. Live event ingestion strategy (why 50 events/sec shouldn't trigger 50 full-page React renders, and how you handle reconnects / tab backgrounding).
+3. Maximum mounted DOM nodes & strategy for the infinite play-by-play timeline.
+4. Degraded fallback if the WebSocket edge cluster drops under traffic spike.
+
+<details>
+<summary>Hint</summary>
+
+Think in concrete numbers: KB gzipped, milliseconds, frame budget (`16.6ms`), CDN HTTP caching vs WebSockets, virtualization, and `tabular-nums`.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. **Performance budgets (p75, 4G mobile):**
+   - Initial JS: `<= 130 KB` gzipped (shell + match switcher; charts/highlights lazy-loaded).
+   - **LCP** `<= 2.0s`, **INP** `<= 150ms`, **CLS** `<= 0.02` (reserved aspect-ratio ad/video slots + `font-variant-numeric: tabular-nums` on clocks/scores).
+2. **Ingestion & hot path:**
+   - Coalesce incoming WebSocket deltas inside a tiny vanilla store flushed at `<= 1Hz` for standings/scores (or `RAF` for live match clock) via per-match `useSyncExternalStore` selectors so unrelated match cards never re-render.
+   - Track monotonic `seq` per match; on reconnect or missed `seq`, fetch a CDN-cached JSON snapshot with jittered exponential backoff (`min(15s, 2^n * 500ms) + random`). Pause React flushes when `document.hidden === true`.
+3. **DOM cap:**
+   - Virtualize the play-by-play feed (`@tanstack/react-virtual`) keeping `< 1,200` mounted DOM nodes even after a 2-hour match + extra time. Buffer new plays into a `"2 new events"` pill when the user is scrolled down reading history.
+4. **Degradation fallback:**
+   - Automatic circuit-breaker switches from WebSocket fan-out to **CDN-cached HTTP polling (`Cache-Control: s-maxage=3`)** if WS error rate exceeds 5%, plus an explicit *"Live updates delayed"* badge so viewers never misread stale scores.
+</details>
+
+### Drill 2: Fix an Optimistic Like Double-Click Race Condition
+
+In Case A (News Feed), a user rapidly taps **Like** three times (`true → false → true`) on flaky mobile Wi-Fi. Response #1 (slow, took `2s`) resolves *after* Response #2 and #3, resetting the heart icon back to an outdated server state—and a network retry on `POST /posts/7/toggleLike` accidentally flips the server **off**!
+
+**Your task:** Write the concise TypeScript client guard function `handleLikeClick(postId, desiredLiked)` that guarantees **idempotent** requests and **last-intent-wins** UI consistency.
+
+<details>
+<summary>Hint</summary>
+
+Two classic distributed-systems primitives solve this: (1) replace `toggleLike` with an explicit target value (`liked: boolean`) + `idempotencyKey`, and (2) tag every click with a monotonic `mutationSeq` and ignore stale responses whose `seq < latestSeq`.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```ts
+// Global monotonic counter prevents ABA collisions even across Map eviction/cleanup!
+let globalSeq = 0;
+const MAX_TRACKED_POSTS = 2_000;
+const seqByPost = new Map<string, number>();
+const lastConfirmedLiked = new Map<string, boolean>(); // Separate server truth from optimistic overlay!
+const inFlightCount = new Map<string, number>(); // Never evict a postId while a request for it is in flight!
+
+function setBounded<K, V>(map: Map<K, V>, key: K, val: V, cap = MAX_TRACKED_POSTS) {
+  map.delete(key); // Refresh insertion order for FIFO/LRU cap
+  map.set(key, val);
+  if (map.size > cap) {
+    for (const candidate of map.keys()) {
+      if ((inFlightCount.get(candidate as string) ?? 0) === 0) {
+        map.delete(candidate);
+        break;
+      }
+    }
+  }
+}
+
+export async function handleLikeClick(
+  postId: string,
+  desiredLiked: boolean,
+  currentLiked: boolean,
+  applyUi: (postId: string, liked: boolean) => void
+) {
+  // 0. Seed server truth BEFORE first optimistic flip so failing click #1 never rolls back to false!
+  if (!lastConfirmedLiked.has(postId)) {
+    setBounded(lastConfirmedLiked, postId, currentLiked);
+  }
+  // 1. Strictly monotonic sequence prevents stale out-of-order responses & ABA reuse!
+  const seq = ++globalSeq;
+  setBounded(seqByPost, postId, seq);
+
+  // 2. Optimistic immediate echo (<16ms!)
+  applyUi(postId, desiredLiked);
+
+  // 3. One idempotency key generated ONCE per click intent and reused on retries!
+  const idempotencyKey = crypto.randomUUID();
+  const sendPut = () =>
+    fetch(`/api/posts/${postId}/like`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify({ liked: desiredLiked, clientSeq: seq }), // Server ignores older clientSeq!
+    });
+
+  const retryableFetch = async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await sendPut();
+        if (res.ok || (res.status < 500 && res.status !== 429)) return res;
+        if (attempt === 1) return res;
+      } catch (err) {
+        if (attempt === 1) throw err; // Retry transient rejected network errors once!
+      }
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+    throw new Error('Retry exhausted');
+  };
+
+  inFlightCount.set(postId, (inFlightCount.get(postId) ?? 0) + 1);
+  try {
+    const res = await retryableFetch();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const server = (await res.json()) as { liked: boolean };
+    // Guard BOTH confirmed truth and UI update so a stale response can never corrupt rollback state!
+    if (seqByPost.get(postId) === seq) {
+      setBounded(lastConfirmedLiked, postId, server.liked);
+      applyUi(postId, server.liked);
+    }
+  } catch {
+    // Roll back ONLY if this failed request is still the latest user intent!
+    if (seqByPost.get(postId) === seq) {
+      applyUi(postId, lastConfirmedLiked.get(postId) ?? currentLiked);
+    }
+  } finally {
+    const next = (inFlightCount.get(postId) ?? 1) - 1;
+    if (next <= 0) inFlightCount.delete(postId);
+    else inFlightCount.set(postId, next);
+  }
+}
+```
+</details>
+
+---
+
+## Primary Sources & Further Reading
+
+- [Patterns.dev — Frontend Architecture & Performance Patterns](https://www.patterns.dev/)
+- [GreatFrontEnd — RADIO Framework Guide](https://www.greatfrontend.com/front-end-system-design-playbook/framework)
+- [Yjs CRDT Architecture & Docs](https://docs.yjs.dev/)
+- [Meta Engineering — Rebuilding the Tech Stack for the New Facebook.com](https://engineering.fb.com/2020/05/08/web/facebook-redesign/)
+- [Figma Engineering — Multiplayer Technology](https://www.figma.com/blog/how-figmas-multiplayer-technology-works/)
+- Continue to: [4 · Research & Open Source →](../../research/01-active-react-labs-research-frontiers/)

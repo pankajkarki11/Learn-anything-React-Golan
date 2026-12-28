@@ -1,0 +1,521 @@
+---
+title: Testing React Apps (Vitest, RTL, MSW & Playwright)
+description: Adopt the Testing Trophy for ShopStack — write fast pure-reducer unit tests, user-centric React Testing Library tests, network-level MSW interception, TanStack Query & Router test wrappers, and a Playwright end-to-end checkout test.
+sidebar:
+  label: '8 · Testing React Apps'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Good tests interact with your UI the exact same way real users (and screen readers) do. Review these Pure Basic foundations if needed:
+- [Handling user events](../../basic/05-state-and-events/#handling-user-events)
+- [Client-side validation and accessibility](../../basic/06-forms-and-user-input/#client-side-validation-and-accessibility)
+- [Cleanup functions and AbortController](../../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)
+- [Dev server vs production build](../../basic/02-project-setup-vite-npm-tailwind/#dev-server-vs-production-build)
+</Aside>
+
+When someone says "I refactored the cart coupon logic and hope checkout still works," they are guessing. Automated tests let you deploy Friday afternoon without crossing your fingers — **if** you test behavior instead of implementation details.
+
+## The Testing Trophy
+
+Traditional textbooks draw a Testing Pyramid packed with fragile unit tests mocking everything. Kent C. Dodds' **Testing Trophy** fits modern React apps much better:
+
+```text
+          /  E2E (Playwright)  \          ← Critical journeys (real browser: browse → cart → checkout)
+        /------------------------\
+       /   Integration (RTL+MSW)  \       ← MOST of your tests! Components + hooks + Router + Query
+      /----------------------------\
+     /   Unit Tests (Vitest)        \     ← Pure logic (cartReducer, money helpers, Zod schemas)
+    /--------------------------------\
+   |   Static (TypeScript + ESLint)   |   ← Catches typos, null bugs, bad props before tests run
+```
+
+**Core principle of React Testing Library (RTL):**
+> *"The more your tests resemble the way your software is used, the more confidence they can give you."*
+
+That means querying by **accessible roles and labels** (`getByRole('button', { name: /add to cart/i })`) instead of CSS class names or internal state — reinforcing [client-side validation and accessibility](../../basic/06-forms-and-user-input/#client-side-validation-and-accessibility) automatically!
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [React Testing Tutorial - 1 - Introduction](https://www.youtube.com/watch?v=T2sv8jXoP4s) (*Codevolution*) — Structured series intro covering React Testing Library philosophy and setup.
+- **Video:** [React Testing Library Tutorial #1 - Introduction](https://www.youtube.com/watch?v=7dTTFW7yACQ) (*Net Ninja*) — Clear beginner guide to writing user-centric component tests.
+- **Article:** [Common mistakes with React Testing Library](https://kentcdodds.com/blog/common-mistakes-with-react-testing-library) (*Kent C. Dodds*) — Fixes `screen`, query priority, unnecessary `act()`, and `jest-dom` pitfalls.
+</Aside>
+
+## Installing Vitest, RTL, MSW, and Playwright
+
+<Aside type="tip" title="Fastest Path: Your First Green Vitest Test in 60 Seconds">
+You don't need MSW or Playwright on minute 1! Run `npm install -D vitest`, create `sum.test.ts` with `import { describe, it, expect } from 'vitest';`, write one `expect(1 + 1).toBe(2)`, and run `npx vitest run`. Layer on jsdom, RTL, MSW, and Playwright below once that turns green.
+</Aside>
+
+```bash
+npm install -D vitest jsdom @testing-library/react @testing-library/user-event @testing-library/jest-dom msw @playwright/test
+npx playwright install chromium
+```
+
+Add convenient test scripts to `package.json`:
+
+```json
+{
+  "scripts": {
+    "test": "vitest",
+    "test:run": "vitest run",
+    "test:e2e": "playwright test"
+  }
+}
+```
+
+Run unit/integration tests with `npm run test:run` and end-to-end browser tests with `npm run test:e2e`. *(Handy Playwright debugging flags: `npx playwright test --ui` opens the interactive visual runner, `--headed` shows the browser window, and `npx playwright show-trace` replays failures step by step.)*
+
+*(Note: with `globals: true` in `vite.config.ts`, `describe`/`it`/`expect` work globally — we still import them explicitly in every test below for strict TypeScript autocomplete.)*
+
+Configure Vitest right inside `vite.config.ts` and add a minimal `playwright.config.ts` so Playwright automatically boots your preview server:
+
+```ts
+// playwright.config.ts
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './e2e',
+  use: {
+    baseURL: 'http://localhost:4173',
+  },
+  webServer: {
+    command: 'npm run build && npm run preview -- --port 4173',
+    url: 'http://localhost:4173',
+    reuseExistingServer: !process.env.CI,
+  },
+});
+```
+
+```ts
+// vite.config.ts (test section)
+import { defineConfig } from 'vitest/config';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  test: {
+    environment: 'jsdom',
+    globals: true,
+    setupFiles: ['./src/test/setup.ts'],
+    exclude: ['e2e/**', 'node_modules/**'], // Prevent Vitest from crashing on Playwright specs!
+    css: false,
+  },
+});
+```
+
+And create a shared `src/test/setup.ts` that registers `jest-dom` matchers and starts **MSW (Mock Service Worker)** before tests run:
+
+```ts
+// src/test/setup.ts
+import '@testing-library/jest-dom/vitest';
+import { afterAll, afterEach, beforeAll } from 'vitest';
+import { cleanup } from '@testing-library/react';
+import { server } from './mswServer';
+
+beforeAll(() => server.listen({ onUnhandledRequest: 'error' }));
+afterEach(() => {
+  cleanup();
+  server.resetHandlers();
+  window.localStorage.clear();
+});
+afterAll(() => server.close());
+```
+
+<Aside type="tip" title="Why onUnhandledRequest: 'error'?">
+If a component unexpectedly calls an unmocked API endpoint during a test, MSW fails loudly instead of silently hanging or hitting the live internet. *(Online guides may still show MSW v1's `rest.get(...)`; ShopStack uses **MSW v2's `http.get(...)`**! For `npm run test:e2e` to pass out of the box with no backend, run with **`VITE_USE_MOCK_API=true`** — or stub API endpoints with `await page.route('**/api/products*', (route) => route.fulfill({ json: { items: [], total: 0 } }))`!)*
+</Aside>
+
+## 1. Unit Testing Pure Logic (`cartReducer` & `selectCartTotals`)
+
+Because `cartReducer` (from Lesson 3) is a pure TypeScript function with zero DOM dependencies, it runs in **< 5 ms**:
+
+```ts
+// src/features/cart/cartReducer.test.ts
+import { describe, expect, it } from 'vitest';
+import { cartReducer, initialCartState, selectCartTotals } from './cartReducer';
+import type { Product } from '../catalog/types';
+
+const keyboard: Product = {
+  id: 'prod_kb_01',
+  slug: 'tactile-75-mechanical-keyboard',
+  name: 'Tactile 75 Mechanical Keyboard',
+  category: 'keyboards',
+  priceCents: 10000,
+  rating: 4.8,
+  reviewCount: 40,
+  stock: 2,
+  imageUrl: '/kb.jpg',
+  description: 'Gasket mount keyboard',
+  specs: {},
+  featured: true,
+};
+
+describe('cartReducer', () => {
+  it('adds an item, opens drawer, and caps quantity at available stock', () => {
+    const once = cartReducer(initialCartState, { type: 'ADD_ITEM', product: keyboard, quantity: 1 });
+    expect(once.isDrawerOpen).toBe(true);
+    expect(once.items[0]?.quantity).toBe(1);
+
+    const thrice = cartReducer(once, { type: 'ADD_ITEM', product: keyboard, quantity: 5 });
+    expect(thrice.items[0]?.quantity).toBe(2); // capped at stock=2
+  });
+
+  it('removes item and clears coupon when quantity drops to 0', () => {
+    let state = cartReducer(initialCartState, { type: 'ADD_ITEM', product: keyboard });
+    state = cartReducer(state, { type: 'APPLY_COUPON', code: 'save10' });
+    expect(state.coupon?.code).toBe('SAVE10');
+
+    state = cartReducer(state, { type: 'UPDATE_QTY', productId: keyboard.id, quantity: 0 });
+    expect(state.items).toHaveLength(0);
+    expect(state.coupon).toBeNull();
+  });
+
+  it('computes discount, shipping, and tax accurately in cents', () => {
+    let state = cartReducer(initialCartState, { type: 'ADD_ITEM', product: keyboard });
+    state = cartReducer(state, { type: 'APPLY_COUPON', code: 'SAVE10' });
+
+    const totals = selectCartTotals(state);
+    expect(totals.subtotalCents).toBe(10000);
+    expect(totals.discountCents).toBe(1000);
+    expect(totals.shippingCents).toBe(999); // $90 < $150 threshold
+    expect(totals.taxCents).toBe(720); // 8% of $90
+    expect(totals.totalCents).toBe(10719);
+  });
+});
+```
+
+## 2. Testing Custom Hooks with `renderHook`
+
+Test custom hooks like `useDebounce` using `renderHook` and Vitest fake timers. *(What does **`act(...)`** do? Whenever code triggers a React state update outside `render`/`userEvent` — such as advancing fake timers — wrapping it in `act()` flushes all state updates and effects before your `expect(...)` assertion runs!)*
+
+```ts
+// src/hooks/useDebounce.test.ts
+import { act, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useDebounce } from './useDebounce';
+
+describe('useDebounce', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('waits until typing pauses before emitting the latest value', () => {
+    const { result, rerender } = renderHook(({ value }) => useDebounce(value, 300), {
+      initialProps: { value: 'k' },
+    });
+
+    rerender({ value: 'key' });
+    act(() => vi.advanceTimersByTime(200));
+    expect(result.current).toBe('k'); // still waiting
+
+    act(() => vi.advanceTimersByTime(100));
+    expect(result.current).toBe('key');
+  });
+});
+```
+
+## 3. Intercepting Real `fetch` Calls with MSW
+
+Instead of mocking `global.fetch` or `catalogApi` manually (which skips URL serialization, headers, and error parsing), **MSW intercepts requests at the network layer**. Your component runs its real `apiFetch` and real TanStack Query hooks!
+
+```ts
+// src/test/mswServer.ts
+import { http, HttpResponse } from 'msw';
+import { setupServer } from 'msw/node';
+import { MOCK_PRODUCTS } from '../lib/mockData';
+
+export const handlers = [
+  http.get('*/products', ({ request }) => {
+    const url = new URL(request.url);
+    const search = url.searchParams.get('search')?.toLowerCase() ?? '';
+    const items = search
+      ? MOCK_PRODUCTS.filter((p) => p.name.toLowerCase().includes(search))
+      : MOCK_PRODUCTS;
+
+    return HttpResponse.json({
+      items,
+      total: items.length,
+      page: 1,
+      pageSize: 12,
+      totalPages: 1,
+    });
+  }),
+
+  http.post('*/orders', async () => {
+    return HttpResponse.json({ orderId: 'ORD-TEST-001' }, { status: 201 });
+  }),
+];
+
+export const server = setupServer(...handlers);
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Article:** [Introduction - Mock Service Worker](https://mswjs.io/docs/) — Network-level API mocking docs for realistic component and integration tests.
+</Aside>
+
+## 4. Integration Testing with Router + TanStack Query
+
+Create a reusable `renderWithProviders` helper so every test gets a **fresh** `QueryClient` (with `retry: false` so error-state tests don't wait 3 seconds retrying!), `CartProvider`, and a `MemoryRouter` initialized at any route *(add `<AuthProvider>` inside here too if testing components that call `useAuth()`)*. Stuck on why a query failed? Call `screen.debug()` inside any test to print the live DOM!
+
+```tsx
+// src/test/renderWithProviders.tsx
+import type { ReactNode } from 'react';
+import { render } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router';
+import { CartProvider } from '../features/cart';
+
+export function renderWithProviders(
+  ui: ReactNode,
+  { route = '/products' }: { route?: string } = {},
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      mutations: { retry: false },
+    },
+  });
+
+  return {
+    queryClient,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <CartProvider>
+          <MemoryRouter initialEntries={[route]}>{ui}</MemoryRouter>
+        </CartProvider>
+      </QueryClientProvider>,
+    ),
+  };
+}
+```
+
+Now test a real user flow with `@testing-library/user-event` (always prefer `userEvent` over `fireEvent` — it simulates real focus, keydown, input, and click sequences from [handling user events](../../basic/05-state-and-events/#handling-user-events)):
+
+| RTL Query Prefix | Throws if missing? | Async? | When to use |
+| --- | --- | --- | --- |
+| `getBy...` | Yes (fails immediately) | No | Element must already be on screen right now |
+| `queryBy...` | No (returns `null`) | No | Asserting an element is **NOT** in the DOM (`expect(...).not.toBeInTheDocument()`) |
+| `findBy...` | Yes (waits up to 1s) | Yes (`await`) | Element appears after an API call, state transition, or validation |
+
+```tsx
+// src/features/catalog/CatalogPage.test.tsx
+import { screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { HttpResponse, http } from 'msw';
+import { describe, expect, it } from 'vitest';
+import { server } from '../../test/mswServer';
+import { renderWithProviders } from '../../test/renderWithProviders';
+import CatalogPage from './CatalogPage';
+
+describe('CatalogPage', () => {
+  it('shows an error banner on 500 and recovers when the user clicks Retry', async () => {
+    // 1. Force the initial request to fail with HTTP 500
+    server.use(
+      http.get('*/products', () => HttpResponse.json({ message: 'Outage' }, { status: 500 })),
+    );
+
+    renderWithProviders(<CatalogPage />);
+    // MemoryRouter supplies URL search params; findBy* waits past any async/debounce settling
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+    // 2. Restore normal handlers, click Retry, and confirm recovery
+    server.resetHandlers();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /retry/i }));
+    expect(await screen.findByText('Tactile 75 Mechanical Keyboard')).toBeInTheDocument();
+  });
+});
+```
+
+### Bonus RTL Test: `CheckoutWizard` Zod Validation
+
+Test that clicking **Continue** with empty shipping fields blocks step 2 and announces accessible `role="alert"` validation errors:
+
+```tsx
+// src/features/checkout/CheckoutWizard.test.tsx
+import { screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { renderWithProviders } from '../../test/renderWithProviders';
+import { CheckoutWizard } from './CheckoutWizard';
+
+describe('CheckoutWizard', () => {
+  it('shows Zod validation errors and stays on Shipping when required fields are blank', async () => {
+    const user = userEvent.setup();
+    const onPlaceOrder = vi.fn().mockResolvedValue({ orderId: 'ORD-1' });
+
+    renderWithProviders(<CheckoutWizard onPlaceOrder={onPlaceOrder} />, { route: '/checkout' });
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+
+    expect(await screen.findByText(/enter your full name/i)).toBeInTheDocument();
+    expect(screen.getByText(/enter a valid email address/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/name on card/i)).not.toBeInTheDocument();
+    expect(onPlaceOrder).not.toHaveBeenCalled();
+  });
+});
+```
+
+## 5. End-to-End Checkout Test with Playwright
+
+Unit and integration tests run in jsdom (a fake DOM). **Playwright** drives a real Chromium browser against your built ShopStack app — catching CSS overlap bugs, broken Vite env paths, lazy-chunk load errors, and full checkout flows!
+
+```ts
+// e2e/checkout.spec.ts
+import { test, expect } from '@playwright/test';
+
+test('shopper can add a product, apply SAVE10, and complete checkout', async ({ page }) => {
+  await page.goto('/products');
+
+  await page.getByRole('link', { name: /tactile 75 mechanical keyboard/i }).click();
+  await page.getByRole('button', { name: /add to cart/i }).click();
+
+  // Slide-over cart drawer opens
+  const drawer = page.getByRole('dialog', { name: /shopping cart/i });
+  await expect(drawer).toBeVisible();
+
+  await drawer.getByLabel(/coupon code/i).fill('SAVE10');
+  await drawer.getByRole('button', { name: /apply/i }).click();
+  await expect(drawer.getByText(/10% off subtotal/i)).toBeVisible();
+
+  await drawer.getByRole('link', { name: /proceed to checkout/i }).click();
+
+  // RequireAuth deterministically redirects unauthenticated users to /login — assert it explicitly!
+  await expect(page).toHaveURL(/\/login/);
+  await page.getByLabel(/email/i).fill('ada@example.com');
+  await page.getByRole('button', { name: /sign in/i }).click();
+  await expect(page).toHaveURL(/\/checkout/);
+
+  // Step 1: Shipping
+  await page.getByLabel(/full name/i).fill('Ada Lovelace');
+  await page.getByLabel(/email/i).fill('ada@example.com');
+  await page.getByLabel(/street address/i).fill('12 Analytical Engine Way');
+  await page.getByLabel(/city/i).fill('London');
+  await page.getByLabel(/postal code/i).fill('SW1A 1AA');
+  await page.getByRole('button', { name: /continue/i }).click();
+
+  // Step 2: Payment (fill required last4 & expiry since CheckoutWizard defaults start empty!)
+  await page.getByLabel(/name on card/i).fill('Ada Lovelace');
+  await page.getByLabel(/last 4/i).fill('4242');
+  await page.getByLabel(/expiry/i).fill('12/29');
+  await page.getByRole('button', { name: /continue/i }).click();
+
+  // Step 3: Review & Place Order
+  await page.getByRole('button', { name: /place order/i }).click();
+
+  await expect(page).toHaveURL(/\/orders\?confirmed=/);
+  await expect(page.getByText(/order confirmed/i)).toBeVisible();
+});
+```
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Unit Test `APPLY_COUPON` Error & `CLEAR_CART`
+
+Add two Vitest unit tests to `cartReducer.test.ts`:
+1. Applying an unknown coupon (`'NOPE99'`) leaves `coupon` as `null` and sets a helpful `couponError` message.
+2. Dispatching `CLEAR_CART` resets items, coupon, error, and drawer state back to `initialCartState`.
+
+<details>
+<summary>Hint</summary>
+
+Start from a state that already has an item and a valid coupon (`SAVE10`). Then assert `expect(next.coupon).toBeNull()`, `expect(next.couponError).toMatch(/invalid|expired/i)`, and `expect(cleared).toEqual(initialCartState)`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+it('sets couponError for invalid codes and leaves coupon null', () => {
+  const state = cartReducer(initialCartState, { type: 'APPLY_COUPON', code: 'NOPE99' });
+  expect(state.coupon).toBeNull();
+  expect(state.couponError).toMatch(/invalid|expired/i);
+});
+
+it('resets the entire cart back to initialCartState on CLEAR_CART', () => {
+  let state = cartReducer(initialCartState, { type: 'ADD_ITEM', product: keyboard });
+  state = cartReducer(state, { type: 'APPLY_COUPON', code: 'SAVE10' });
+
+  const cleared = cartReducer(state, { type: 'CLEAR_CART' });
+  expect(cleared).toEqual(initialCartState);
+});
+```
+</details>
+
+### Stretch: Test Accessible Validation in `LoginForm` with RTL + `userEvent`
+
+Using `@testing-library/react` and `@testing-library/user-event`, write an integration test proving that submitting `LoginForm` with an invalid email displays a `role="alert"` message and does **not** call `onSignIn`, while submitting a valid email calls `onSignIn('ada@example.com')` once.
+
+<details>
+<summary>Hint</summary>
+
+Create `const onSignIn = vi.fn().mockResolvedValue(undefined);`. Use `screen.getByLabelText(/email/i)` and `screen.getByRole('button', { name: /sign in/i })`. Remember to `await user.type(...)` and `await user.click(...)`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { LoginForm } from './LoginForm';
+
+describe('LoginForm', () => {
+  it('shows an alert on invalid email and submits valid email once', async () => {
+    const user = userEvent.setup();
+    const onSignIn = vi.fn().mockResolvedValue(undefined);
+
+    render(<LoginForm onSignIn={onSignIn} />);
+
+    const emailInput = screen.getByLabelText(/email/i);
+    const submitBtn = screen.getByRole('button', { name: /sign in/i });
+
+    await user.type(emailInput, 'not-an-email');
+    await user.click(submitBtn);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/valid email/i);
+    expect(onSignIn).not.toHaveBeenCalled();
+
+    await user.clear(emailInput);
+    await user.type(emailInput, 'ada@example.com');
+    await user.click(submitBtn);
+    expect(onSignIn).toHaveBeenCalledWith('ada@example.com');
+    expect(onSignIn).toHaveBeenCalledTimes(1);
+  });
+});
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Why should your RTL test suite set `retry: false` on the test QueryClient?"
+  options={[
+    "Retries only work inside Playwright, not Vitest",
+    "Without `retry: false`, error-state tests wait through TanStack Query's default retry backoff delays and can time out",
+    "MSW crashes when a request is made twice",
+    "Setting `retry: false` automatically mocks all network endpoints"
+  ]}
+  answer={1}
+>
+  By default, TanStack Query retries failed queries 3 times with exponential backoff. In unit/integration tests that intentionally simulate HTTP 500 responses, disabling retries makes error UI assertions resolve instantaneously.
+</Quiz>
+
+<Think
+  id="int-08-query-priority"
+  prompt="You want to click the 'Place Order' button in a test. Rank these three RTL queries from best to worst and explain why: `container.querySelector('.btn-primary')`, `getByTestId('place-order-btn')`, and `getByRole('button', { name: /place order/i })`."
+>
+  1. **Best:** `getByRole('button', { name: /place order/i })` — verifies both accessibility (it's truly a `<button>` with a clear name) and user-facing behavior. 2. **Fallback:** `getByTestId('place-order-btn')` — stable across styling refactors, but doesn't verify accessibility. 3. **Worst:** `container.querySelector('.btn-primary')` — breaks on any Tailwind/CSS tweak and gives zero confidence the user can actually see or activate the button.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Vitest Documentation](https://vitest.dev/guide/)
+- [Testing Library: Guiding Principles & Queries](https://testing-library.com/docs/queries/about/)
+- [MSW (Mock Service Worker) Docs](https://mswjs.io/docs/)
+- [Playwright Documentation](https://playwright.dev/docs/intro)

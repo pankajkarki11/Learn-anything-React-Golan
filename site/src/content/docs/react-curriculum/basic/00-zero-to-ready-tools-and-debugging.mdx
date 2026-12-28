@@ -1,0 +1,294 @@
+---
+title: '0 · Before Day 1: Tools & Debugging'
+description: Start from complete zero with no intimidation — learn how websites work in 3 minutes, the 10 terminal commands you actually need, VS Code setup, how to read red error messages calmly, and two quick warm-up exercises.
+sidebar:
+  label: '0 · Before Day 1: Tools & Debugging'
+  order: 0
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Zero experience required">
+If a terminal window makes you nervous, or you have never built a website before, you are in the exact right place. You do **not** need to be a "math genius" or memorize hundreds of commands to learn React. This short prep page gets your tools, mindset, and debugging instincts ready before [Lesson 1](../01-from-college-code-to-react/).
+</Aside>
+
+## How a Website Works in 3 Minutes
+
+Every website you have ever opened — from YouTube to your college portal — is just **three kinds of files** that your web browser downloads and runs on your laptop or phone:
+
+- **HTML** is the **skeleton**: headings, paragraphs, buttons, images, and forms.
+- **CSS** is the **styling**: colors, spacing, fonts, dark mode, and mobile layout.
+- **JavaScript** is the **brain**: reacting to clicks, checking forms, saving bookmarks, and fetching data.
+- **The Browser** (Chrome, Edge, Firefox, Safari) is the **runner**: it reads those files, draws pixels on screen, and listens for your mouse and keyboard.
+
+Where does **React** fit in? React is a friendly JavaScript library that helps you organize the skeleton, styling, and brain into neat, reusable pieces called **components** so big apps stay easy to manage.
+
+```mermaid
+flowchart LR
+  files["Project Files (HTML, CSS, JS / React)"] --> browser["Web Browser (Chrome / Firefox / Safari)"]
+  browser --> screen["Live Page You See & Click"]
+  screen -->|"Click / Type / Scroll"| js["JavaScript / React Updates State"]
+  js --> browser
+```
+
+When you type a URL or open `http://localhost:5173`, you are simply asking your browser to fetch those files from a **server** (either a remote computer on the internet, or a tiny local server running on your own laptop while you code).
+
+<Aside type="note" title="What does localhost mean?">
+`localhost` is just a nickname for **"my own computer"**. When Vite says your app is running at `http://localhost:5173`, nobody else on the internet can see it yet — it is a private preview room where you can break things safely while learning!
+</Aside>
+
+### HTML & CSS in 5 Minutes (Just Enough to Start React)
+
+You do **not** need to memorize 100 HTML tags or master CSS animations before starting React. Knowing these **7 tags** and **2 layout rules** covers almost everything you will see in Part 1:
+
+| HTML tag | Plain-English job |
+|---|---|
+| `<div>` / `<span>` | Generic box: **`<div>`** is a **block** (starts on a new line, full width); **`<span>`** is **inline** (sits inside a sentence without breaking the line) |
+| `<header>`, `<main>`, `<section>`, `<footer>` | **Semantic** tags — same box behavior as `<div>`, but tell browsers and screen readers what each area *means* |
+| `<h1>`–`<h6>`, `<p>` | Headings and paragraphs |
+| `<a href="...">` | Clickable link that navigates to another URL or `#section` |
+| `<button>` | Clickable action trigger *(tip: inside a `<form>`, `<button>` defaults to `type="submit"` — write `type="button"` for non-submit buttons!)* |
+| `<form>`, `<label>`, `<input>` | User input wrapper, clickable caption, and text/checkbox field |
+| `<ul>` / `<li>` | Bullet list and each item inside it |
+
+**Three CSS ideas to carry with you:**
+- **The Box Model:** Every element is a rectangular box layered from the inside out: **Content** → **Padding** (inner breathing room) → **Border** (outline around the box) → **Margin** (outer gap pushing neighbors away).
+- **Flexbox intuition:** Turning on Flexbox lines child elements up cleanly in a single row (or stacked column) so you can center them or spread them apart. You will practice both Flexbox and CSS Grid visually in [Lesson 8](../08-styling-tailwind-and-responsive-ui/).
+- **Position & `z-index` (stacking layers):** Normal elements sit flat in order. Later modals or sticky navbars float *above* other content using higher `z-index` layers (like stacking sticky notes on a desk).
+
+<Aside type="tip" title="Haven't installed Node.js yet?">
+  Before running command #8 (`node -v`) below, download the **LTS** (Long-Term Support) installer from [nodejs.org](https://nodejs.org/) and click Next through the defaults, then **restart your terminal** *(close and reopen it — or once VS Code is installed, click the trash icon in its terminal pane and press `` Ctrl+` ``)*. Note: `my-portfolio` in command #3 is just an example folder name — you will actually create that project in [Lesson 2](../02-project-setup-vite-npm-tailwind/).
+</Aside>
+
+## The 10 Terminal Commands You Actually Need
+
+Developers use a text window called the **terminal** (PowerShell on Windows, Terminal on macOS/Linux) to create projects, install packages, and start React. You do **not** need to memorize 100 commands — these **10** cover 99% of your first few months:
+
+| # | Goal | Windows (PowerShell) | macOS / Linux (Bash/Zsh) | Plain-English Meaning |
+|---|---|---|---|---|
+| 1 | Show current folder | `pwd` *(e.g. `C:\Users\You\Desktop`)* | `pwd` | "Print working directory" — where am I right now? |
+| 2 | List files inside folder | `ls` or `dir` | `ls` | Show me what files and subfolders are here |
+| 3 | Move into a folder | `cd my-portfolio` | `cd my-portfolio` | "Change directory" — step inside `my-portfolio` |
+| 4 | Go up one folder | `cd ..` | `cd ..` | Step back out to the parent folder |
+| 5 | Create a new folder | `mkdir projects` | `mkdir projects` | "Make directory" — create a folder named `projects` |
+| 6 | Clean the screen | `clear` | `clear` | Scroll old text away so you can think clearly |
+| 7 | Stop a running program | `Ctrl+C` | `Ctrl+C` | Politely stop the dev server (not Copy in terminal!) |
+| 8 | Check Node.js version | `node -v` | `node -v` | Confirm Node.js is installed (should print `v20+` or `v22+`) |
+| 9 | Install project packages | `npm install` | `npm install` | Download all libraries listed in `package.json` |
+| 10 | Start React dev server | `npm run dev` | `npm run dev` | Turn on live preview at `http://localhost:5173` |
+
+<Aside type="tip" title="Two time-saving terminal tricks">
+- **Tab autocomplete:** Type `cd my-` and press **Tab** — the terminal finishes the folder name for you with zero typos.
+- **Spaces in folder names:** Wrap names containing spaces in quotes: `cd "My Projects"`.
+- **Up arrow:** Press **↑** to bring back the last command you ran instead of retyping it.
+- **Coming back on Day 2:** Open the folder in VS Code (**File → Open Folder…**), open the terminal (`` Ctrl+` ``), and run `npm run dev` to pick up right where you left off.
+</Aside>
+
+<Quiz
+  question="You started your React dev server with npm run dev and now want to run another command in that same terminal window. What should you press to stop the server safely?"
+  options={[
+    "Delete the project folder",
+    "Press Ctrl+C",
+    "Type exit 10 times",
+    "Unplug your Wi-Fi"
+  ]}
+  answer={1}
+>
+  `Ctrl+C` stops whatever process is currently occupying the terminal (like the Vite dev server) and gives you your command prompt back safely. (In VS Code, you can also click the `+` icon in the terminal pane to open a second terminal tab!)
+</Quiz>
+
+## VS Code Setup
+
+You can write React in any text editor, but **Visual Studio Code (VS Code)** is free, beginner-friendly, and used by millions of professional developers.
+
+<Steps>
+1. **Download and install VS Code**
+
+   Grab the free installer for Windows, macOS, or Linux from [code.visualstudio.com](https://code.visualstudio.com/).
+
+2. **Open the integrated terminal**
+
+   Inside VS Code, press `` Ctrl+` `` (the backtick key right below `Esc`, next to `1`). On macOS you can also use **View → Terminal** from the top menu. Now your code editor and terminal live side by side — no alt-tabbing needed!
+
+3. **Install 4 essential extensions**
+
+   Click the **Extensions** icon on the left sidebar (four little squares, or `Ctrl+Shift+X`) and install these four free helpers:
+
+   | Extension | What it does for you |
+   |---|---|
+   | **Prettier - Code formatter** | Auto-indents and cleans up messy quotes/spacing every time you save |
+   | **Tailwind CSS IntelliSense** | Autocompletes Tailwind classes and previews colors on hover |
+   | **ESLint** | Underlines sneaky bugs (like typos or forgotten imports) *before* you run the app |
+   | **Auto Rename Tag** | When you rename an opening tag like `<div>` to `<section>`, it updates the closing tag automatically |
+
+4. **Turn on Format On Save**
+
+   Open **Settings** (`Ctrl+,`), search for `format on save`, and check **Editor: Format On Save**. Also search for `default formatter` and pick **Prettier - Code formatter**. Every `Ctrl+S` now makes your code look neat and professional!
+</Steps>
+
+<Aside type="caution" title="Always open the PROJECT folder, not just one file">
+When working on a React app (starting in [Lesson 2](../02-project-setup-vite-npm-tailwind/), which creates `my-portfolio/`), use **File → Open Folder…** and select `my-portfolio/` (the folder containing `package.json`). Opening only `App.jsx` breaks ESLint, Tailwind autocomplete, and the integrated terminal path.
+</Aside>
+
+## How to Read Red Error Messages Without Panicking
+
+Seeing a bright red screen for the first time feels scary — like you broke your computer. **You did not break anything.** Red error messages are not punishments; they are clues left behind by your tools to tell you the *exact* line that needs a nudge.
+
+### 1. Anatomy of a Vite Red Error Overlay
+
+When you save a syntax mistake (for example, forgetting a closing `</div>` or misspelling an import), Vite covers the browser tab with a dark red overlay. Read **only these three lines** first — ignore the noisy stack trace below them:
+
+```text
+[plugin:vite:react-babel] /src/App.jsx: Expected corresponding JSX closing tag for <div>.
+  12 |   return (
+  13 |     <div className="p-6">
+> 14 |       <h1>Hello</h1>
+     |       ^
+  15 |   );
+```
+
+1. **The file path:** `/src/App.jsx` — *which* file has the issue.
+2. **The plain-English message:** `Expected corresponding JSX closing tag for <div>.` — *what* is missing.
+3. **The line number & arrow (`>`):** Line `13–14` — *where* to look (sometimes the real fix is 1 line above the arrow!).
+
+### 2. Chrome DevTools Console (`F12`)
+
+If the screen turns **completely blank white** with no red overlay, the error happened while JavaScript was *running* in the browser. Press **`F12`** (or right-click → **Inspect**) and click the **Console** tab:
+
+- **Red lines** are runtime errors (like `TypeError: Cannot read properties of undefined` or `ReferenceError: userName is not defined`).
+- **Yellow lines** are warnings (often friendly React hints like a missing `key` prop on a list — your app still runs, and fixing them prevents future bugs!).
+- Click the blue filename link on the right side of any error (e.g. `Projects.jsx:24`) to jump directly to the offending line.
+
+### 3. React Developer Tools (Optional Browser Extension)
+
+Once you reach Lesson 3, install the free **React Developer Tools** extension for Chrome, Edge, or Firefox. It adds a **Components** tab inside DevTools where you can click any element on your page and inspect its live **props** and **state** right in real time.
+
+### 4. Six Common Error Words Decoded
+
+You do not need to memorize error codes — these six plain-English translations solve the majority of first-month bugs:
+
+| Error Message Starts With… | Plain-English Meaning | First Thing to Check |
+|---|---|---|
+| `SyntaxError` | A typo in punctuation broke the grammar | Missing `}`, `)`, `>`, quote, or closing tag near the arrow line |
+| `ReferenceError: X is not defined` | You used a name JavaScript has never heard of | Spelling/capitalization of `X`, or a missing `import` statement |
+| `TypeError: Cannot read properties of undefined` | A **runtime error** (failed while running, not compiling): you wrote `a.b` while `a` was empty (`undefined`/`null`) | Log `a` with `console.log(a)` or check prop name / spelling |
+| `Module not found` / `Failed to resolve import` | Vite could not find the file you imported | Check `./` vs `../`, `.jsx` extension, and exact UPPER/lowercase filename |
+| `is not a function` | You wrote `foo()` on something that is not callable | Wrong import style — **named** `import { foo }` (multiple exports) vs **default** `import foo` (one main export) — or missing prop |
+| `Each child in a list should have a unique "key"` | Warning: a `.map()` list has no stable `key` prop | Add `key={item.id}` on the outermost element returned inside `.map()` |
+
+*(Quick gloss: **destructure** means unpacking values out of an object in one line, like `const { title } = project;` instead of writing `project.title` repeatedly — used in **Warm-up 2** below! And don't worry about memorizing **named/default imports**, **props**, or **`.map()`/`key`** yet — those are quick preview terms taught step by step in Lessons 1–4.)*
+
+<Aside type="tip" title="The 3-step calm debugging loop">
+1. **Read** the very first red error (ignore the 20 lines below it).
+2. **Look** at the exact filename and line number — change **one** thing at a time.
+3. **Refresh / check** whether the error changed (a *new* error is actually progress!).
+</Aside>
+
+<Think
+  id="basic-00-error-reading"
+  prompt="Your page suddenly turns completely blank white after saving a change, and there is no red Vite overlay. Where should you look first, and what three pieces of information will you copy out before guessing a fix?"
+>
+  Press `F12` (or right-click → Inspect) and open the **Console** tab. Read the first red error line and note: (1) the **error message** (e.g. `ReferenceError` or `TypeError`), (2) the **file name** (e.g. `Navbar.jsx`), and (3) the **line number** (e.g. `:17`). Fixing the *very first* red error often clears all the ones below it automatically.
+</Think>
+
+## How to Learn Effectively Even If You Feel Slow
+
+Feeling stuck, forgetting syntax, or needing to re-read a paragraph **does not mean you are bad at coding**. Every senior engineer Googles basic syntax every single day. The difference is *how* they practice:
+
+1. **Type code by hand instead of copy-pasting blindly.** Typing `useState` and `onClick` ten times builds muscle memory so your brain stops fighting punctuation.
+2. **Break it on purpose.** Change a color, delete a closing tag, or rename a variable — seeing how an error appears (and how fixing it restores the page) erases fear permanently.
+3. **Read the Hint before peeking at the Solution.** Spending 3–5 minutes struggling gently builds stronger recall than reading an answer in 5 seconds.
+4. **Keep the Glossary open in a second tab.** Whenever a word like *DOM*, *JSX*, *props*, *state*, *reconciliation*, or *bundle* sounds fuzzy, check the [Glossary & Cheat Sheet](../../glossary/) for a one-sentence plain-English definition.
+5. **Take breaks when stuck for 20 minutes.** Walking away for water or sleep resets your eyes — half of all bugs jump out in 10 seconds when you sit back down.
+
+<Quiz
+  question="You run into a bug while typing a short React exercise. Which learning habit builds the strongest skill?"
+  options={[
+    "Immediately copy-paste the full solution without reading the error",
+    "Read the error message's file/line, try changing one thing, check the Hint if stuck, then compare with the Solution",
+    "Restart the entire course from Lesson 0 every time you forget a semicolon",
+    "Skip all hands-on exercises until you have memorized the docs"
+  ]}
+  answer={1}
+>
+  Reading the error clue, testing a small hypothesis, and using a Hint before checking the Solution turns every bug into real debugging muscle memory.
+</Quiz>
+
+## Hands-On Practice (Try It Yourself)
+
+Before jumping into Lesson 1, complete these two zero-pressure warm-ups so your terminal and VS Code feel comfortable.
+
+### Warm-up 1: Navigate Your Computer Like a Developer
+
+Open the VS Code terminal (`` Ctrl+` ``) and complete these four steps. Your terminal prompt shows the folder you are currently inside — for example:
+
+```text
+PS C:\Users\You\Desktop>
+```
+*(**`PS`** just stands for Windows **PowerShell**!)*
+
+`mkdir react-practice` creates that new folder **right inside** whichever folder your prompt currently shows.
+
+1. Print your current folder path.
+2. Create a new folder called `react-practice`.
+3. Move inside `react-practice` and confirm it is empty.
+4. Step back up to the parent folder.
+
+<details>
+<summary>Hint</summary>
+
+Check the 10-command table above for rows 1 (`pwd`), 5 (`mkdir`), 3 (`cd`), 2 (`ls`/`dir`), and 4 (`cd ..`). Remember you can run them one at a time and press Enter after each!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Run these commands one by one (works on both Windows PowerShell and macOS/Linux):
+
+```bash
+pwd
+mkdir react-practice
+cd react-practice
+ls
+cd ..
+```
+
+On Windows PowerShell, `dir` works identically to `ls`. You just navigated, created a folder, inspected it, and stepped back out!
+</details>
+
+### Warm-up 2: Read a Real Error Clue (And Break One Harmlessly!)
+
+*(2-minute confidence builder: right now, press `F12` → **Console**, type `helloWorld` and press Enter! You'll see a harmless red `ReferenceError: helloWorld is not defined`. Now type `const helloWorld = "hi"; helloWorld` and press Enter — error gone! You just read, understood, and fixed a real JavaScript error.)*
+
+Now look at this imaginary browser Console error and answer three questions on paper (or in your head):
+
+```text
+Uncaught ReferenceError: projectTitle is not defined
+    at ProjectCard (src/components/ProjectCard.jsx:9:14)
+```
+
+1. Which file contains the mistake?
+2. Which line number should you inspect?
+3. What is the most likely fix?
+
+<details>
+<summary>Hint</summary>
+
+Look right after the word `at ProjectCard (` for the file and line number. Then think: what does `is not defined` usually mean about a variable name in JavaScript?
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. **File:** `src/components/ProjectCard.jsx`
+2. **Line:** Line `9`, column `14` (`:9:14` means line 9, 14 characters from the left)
+3. **Most likely fix:** You wrote `projectTitle` without declaring it, forgot to destructure it in `function ProjectCard({ projectTitle })` *(preview of object destructuring in [Lesson 1](../01-from-college-code-to-react/))*, or made a tiny spelling/capitalization typo (like `projecttitle` vs `projectTitle`).
+</details>
+
+## You Are Ready for Day 1!
+
+You now know what a website is, the only 10 terminal commands you need right now, how to set up VS Code cleanly, and how to read red error messages without panic.
+
+**Next:** [Lesson 1 · From College Code to React](../01-from-college-code-to-react/) — translate basic programming ideas into modern JavaScript and discover why React exists!

@@ -1,0 +1,575 @@
+---
+title: "Design Systems & Headless Architecture"
+description: "Staff-level UI platform engineering: 4-layer design systems, polymorphic `as` vs Radix `asChild` Slot merging, compound components, React Aria/Base UI contracts, WCAG 2.2 accessibility, Meta StyleX vs Tailwind v4, and semantic design tokens."
+sidebar:
+  label: "06 · Design Systems & Headless"
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Existing Component Deep Dives">
+For concrete implementations of Buttons, Modals, Comboboxes, Tabs, Toasts, and Data Tables, pair this architectural guide with the repository's [All About Components deep dive](../../../react/all-about-components/) and [dark mode & reusable UI primitives](../../basic/08-styling-tailwind-and-responsive-ui/#dark-mode-and-reusable-ui-primitives).
+</Aside>
+
+<Aside type="note" title="React Runtime Contract (5 Primitives Used Here)">
+- **`cloneElement(el, props)`:** Clones an existing React element with shallow-merged props (does *not* merge handlers/refs automatically).
+- **`createContext` / `useContext`:** Shares private widget state down a compound-component subtree without prop drilling (`<Ctx value={...}>` works without `.Provider` in React 19).
+- **`useId()`:** Generates stable, SSR-hydration-safe unique IDs for `aria-labelledby` / `aria-controls`.
+- **Ref as prop (React 19) & cleanup functions:** Plain `ref` props replace `forwardRef`, and callback refs may return a cleanup function invoked on detach/change.
+- **`useEffect` / `suppressHydrationWarning`:** Runs post-paint side effects; `suppressHydrationWarning` silences intentional single-node mismatches (like SSR theme attributes).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of a **Design System** like **building LEGO bricks with shared snapping rules**, rather than having every product team melt and repaint plastic toys differently. Shared **tokens** guarantee every brick speaks the same color and spacing language, while **headless primitives** handle the invisible interlocking engineering (keyboard navigation, screen-reader labels, focus traps) underneath. Because every brick snaps together cleanly using patterns like `asChild` (`<Slot>`) and compound components, a team can build a brand-new checkout drawer or command palette fast—without breaking accessibility or re-inventing focus math. Check **Headless Component** and **Polymorphic / `asChild`** in the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+A Design System at Google, Meta, Airbnb, or Vercel is **not** a Figma file plus a Storybook of styled buttons. It is a **versioned, multi-brand, accessible UI platform** that has to serve hundreds of engineers while preserving bundle size, zero-regression styling, keyboard/screen-reader correctness, and composable APIs for 5+ years.
+
+---
+
+## The 4-Layer Design System Architecture
+
+Never collapse styling, behavior, and layout into one monolithic `<Select options={...} isMulti isSearchable theme="dark" />` component with 60 boolean props. Separate concerns into **4 strict layers**:
+
+```mermaid
+flowchart TB
+  L1["Layer 1: Design Tokens\n(Primitive → Semantic → Component CSS vars / StyleX vars)"]
+  L2["Layer 2: Headless Behavior Primitives\n(Focus trap, ARIA state machine, keyboard nav — zero CSS!)"]
+  L3["Layer 3: Styled System Components\n(Buttons, Dialogs, Menus binding Tokens + Primitives)"]
+  L4["Layer 4: Product Composites & Patterns\n(BillingModal, CommandPalette — lives in app/feature layer)"]
+
+  L1 --> L3
+  L2 --> L3
+  L3 --> L4
+```
+
+**Why this separation pays off**:
+- When Brand Refresh v3 arrives, you swap **Layer 1 tokens**—zero changes to Layer 2 keyboard traps or ARIA semantics.
+- When a product team needs a radically custom visual layout, they drop straight down to **Layer 2 headless hooks/primitives** instead of fighting CSS `!important` overrides or forking your entire package.
+
+---
+
+## Polymorphic `as` vs Radix `asChild` (`<Slot>`)
+
+Design system buttons often need to render as `<button>`, `<a>`, or `<RouterLink>` while sharing exact styles, focus rings, and ref forwarding.
+
+<Tabs>
+  <TabItem label="Polymorphic as Prop (Generic TS)">
+    ```tsx
+    import type { ComponentPropsWithoutRef, ElementType, ReactNode } from 'react';
+
+    type PolymorphicProps<E extends ElementType, OwnProps = {}> = OwnProps &
+      Omit<ComponentPropsWithoutRef<E>, keyof OwnProps | 'as'> & {
+        as?: E;
+        children?: ReactNode;
+      };
+
+    // React 19 accepts `ref` as a regular prop (no forwardRef wrapper required!)
+    export function Text<E extends ElementType = 'p'>({
+      as,
+      weight = 'normal',
+      ...rest
+    }: PolymorphicProps<E, { weight?: 'normal' | 'bold' }>) {
+      const Component = as ?? 'p';
+      return <Component data-weight={weight} {...rest} />;
+    }
+
+    // Usage:
+    // <Text as="a" href="/docs">Docs</Text>  -> href is strongly typed!
+    ```
+    **Trade-offs**:
+    - Heavy TypeScript generic instantiations slow down `tsc` significantly across large monorepos (known IDE autocomplete lag with huge `as` unions).
+    - **Double-wrapping risk**: composing *two* polymorphic components (`<Tooltip as={Button} as="a">`) collides on the single `as` prop name!
+  </TabItem>
+  <TabItem label="Radix asChild / <Slot> Pattern">
+    ```tsx
+    import {
+      Fragment,
+      cloneElement,
+      isValidElement,
+      useCallback,
+      type ReactElement,
+      type ReactNode,
+      type Ref,
+    } from 'react';
+
+    function assignRef<T>(ref: Ref<T> | undefined, node: T | null): (() => void) | void {
+      if (typeof ref === 'function') return ref(node);
+      if (ref) (ref as { current: T | null }).current = node;
+    }
+
+    // Memoize the composed ref with useCallback so React 19 does not detach/reattach every render!
+    // In React 19, returning a cleanup suppresses React calling ref(null) on unmount — so if a ref
+    // returns no cleanup, our cleanup explicitly resets it with assignRef(r, null)!
+    function useComposedRefs<T>(refA: Ref<T> | undefined, refB: Ref<T> | undefined) {
+      return useCallback(
+        (node: T | null) => {
+          const refs = [refA, refB];
+          const cleanups = refs.map((r) => assignRef(r, node));
+          return () =>
+            cleanups.forEach((fn, i) => {
+              if (typeof fn === 'function') fn();
+              else assignRef(refs[i], null);
+            });
+        },
+        [refA, refB]
+      );
+    }
+
+    // Simplified <Slot> demonstrating exact prop + className + defaultPrevented + ref merging
+    function mergeHandlers(slotFn?: Function, childFn?: Function) {
+      return (...args: any[]) => {
+        childFn?.(...args);
+        // Respect child calling event.preventDefault()!
+        if (!args[0]?.defaultPrevented) {
+          slotFn?.(...args);
+        }
+      };
+    }
+
+    export function Slot({
+      children,
+      ref: slotRef,
+      ...slotProps
+    }: Record<string, any> & { children: ReactNode; ref?: Ref<any> }) {
+      // Reject React.Fragment — Fragments cannot accept DOM props or refs!
+      if (!isValidElement(children) || children.type === Fragment) {
+        throw new Error('Slot expects a single valid non-Fragment React element child.');
+      }
+      const child = children as ReactElement<Record<string, any>>;
+      const childRef = child.props.ref as Ref<any> | undefined;
+      const mergedRef = useComposedRefs(slotRef, childRef);
+      const merged: Record<string, any> = { ...slotProps, ...child.props };
+
+      for (const key of Object.keys(slotProps)) {
+        if (key === 'className') {
+          merged.className = [slotProps.className, child.props.className].filter(Boolean).join(' ');
+        } else if (key === 'style') {
+          merged.style = { ...slotProps.style, ...child.props.style };
+        } else if (/^on[A-Z]/.test(key) && typeof slotProps[key] === 'function') {
+          merged[key] = mergeHandlers(slotProps[key], child.props[key]);
+        }
+      }
+      // Note: production Slot also merges space-separated `aria-describedby` / preserves child `id`!
+      merged.ref = mergedRef;
+      return cloneElement(child, merged);
+    }
+
+    export function Button({ asChild, className, ...props }: { asChild?: boolean } & React.ComponentProps<'button'>) {
+      const Comp = asChild ? Slot : 'button';
+      return <Comp className={['ds-btn', className].filter(Boolean).join(' ')} {...props} />;
+    }
+
+    // Composes infinitely cleanly with zero TS generic explosion!
+    // <TooltipTrigger asChild>
+    //   <Button asChild><Link to="/billing">Upgrade</Link></Button>
+    // </TooltipTrigger>
+    ```
+  </TabItem>
+</Tabs>
+
+<Aside type="caution" title="Ref Merging & React 19">
+In a production `<Slot>`, you **must** compose `slotRef` and `child.props.ref` into a single callback ref (handling React 19's **cleanup function** returned from callback refs!). Dropping the child's ref silently breaks focus management inside tooltips and popovers. Note also: in React 19, `forwardRef` is deprecated in favor of plain `ref` props.
+</Aside>
+
+---
+
+## Compound Components with Private Context
+
+Compound components replace brittle configuration-object props with expressive JSX trees (`<Tabs.Root>`, `<Tabs.List>`, `<Tabs.Trigger>`, `<Tabs.Content>`), enforcing strict invariants through a **private Context**.
+
+```tsx
+import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+
+interface TabsCtx {
+  activeValue: string;
+  setActiveValue: (v: string) => void;
+  baseId: string;
+}
+
+const TabsContext = createContext<TabsCtx | null>(null);
+
+function useTabsContext(componentName: string): TabsCtx {
+  const ctx = useContext(TabsContext);
+  if (!ctx) {
+    throw new Error(`<${componentName}> must be rendered inside <Tabs.Root>.`);
+  }
+  return ctx;
+}
+
+function Root({
+  defaultValue,
+  value: controlledValue,
+  onValueChange,
+  children,
+}: {
+  defaultValue?: string;
+  value?: string;
+  onValueChange?: (v: string) => void;
+  children: ReactNode;
+}) {
+  const [uncontrolledValue, setUncontrolledValue] = useState(defaultValue ?? '');
+  // Controlled prop wins when defined; memoize context value in huge tab trees if needed
+  const activeValue = controlledValue ?? uncontrolledValue;
+  const setActiveValue = (next: string) => {
+    if (controlledValue === undefined) setUncontrolledValue(next);
+    onValueChange?.(next);
+  };
+  const baseId = useId();
+  return <TabsContext value={{ activeValue, setActiveValue, baseId }}>{children}</TabsContext>;
+}
+
+function List({ label, children }: { label: string; children: ReactNode }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  // If defaultValue was omitted or matches no tab, promote the first enabled tab to tabIndex=0!
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || el.querySelector('[role="tab"][tabindex="0"]')) return;
+    el.querySelector<HTMLButtonElement>('[role="tab"]:not([disabled])')?.setAttribute('tabindex', '0');
+  }, [children]);
+  function onKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    // DOM query avoids extra registration Context; excludes native disabled (use aria-disabled to keep focusable!)
+    // Use getRootNode().activeElement so focus detection works inside Shadow DOM too!
+    const root = e.currentTarget.getRootNode() as Document | ShadowRoot;
+    const tabs = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]:not([disabled])')
+    );
+    const idx = tabs.indexOf(root.activeElement as HTMLButtonElement);
+    if (idx === -1 || tabs.length === 0) return;
+
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabs.length - 1;
+
+    if (nextIdx !== -1) {
+      e.preventDefault();
+      tabs[nextIdx].focus();
+      tabs[nextIdx].click(); // Activates tab with roving tabIndex!
+    }
+  }
+  return (
+    <div ref={listRef} role="tablist" aria-label={label} onKeyDown={onKeyDown}>
+      {children}
+    </div>
+  );
+}
+
+function Trigger({ value, children }: { value: string; children: ReactNode }) {
+  const { activeValue, setActiveValue, baseId } = useTabsContext('Tabs.Trigger');
+  const isSelected = activeValue === value;
+  return (
+    <button
+      role="tab"
+      type="button"
+      id={`${baseId}-tab-${value}`}
+      aria-selected={isSelected}
+      aria-controls={`${baseId}-panel-${value}`}
+      // Note: pass a valid defaultValue (or fall back first enabled tab to tabIndex=0) so Tab always enters the list!
+      tabIndex={isSelected ? 0 : -1} // Roving tabindex!
+      onClick={() => setActiveValue(value)}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Content({ value, children }: { value: string; children: ReactNode }) {
+  const { activeValue, baseId } = useTabsContext('Tabs.Content');
+  // Tip: if screen-reader strictness matters, render with `hidden` instead of `return null`
+  // so every Trigger's aria-controls always resolves to an existing DOM element!
+  if (activeValue !== value) return null;
+  return (
+    <div
+      role="tabpanel"
+      id={`${baseId}-panel-${value}`}
+      aria-labelledby={`${baseId}-tab-${value}`}
+      tabIndex={0}
+    >
+      {children}
+    </div>
+  );
+}
+
+export const Tabs = { Root, List, Trigger, Content };
+```
+
+*(Note on `Tabs.List`:)* For async/expensive panels, prefer **manual activation** (arrow keys move focus only; `Enter`/`Space` activates the tab). In RTL layouts (`getComputedStyle(el).direction === 'rtl'`), invert `ArrowLeft`/`ArrowRight` so keyboard navigation matches visual reading order!
+
+Notice we used React 19's `<TabsContext value={...}>` shorthand (no `.Provider` needed!), `useId()` for **SSR-safe unique ARIA linkages**, and **roving `tabIndex`** so pressing `Tab` jumps straight from the active tab into the tabpanel rather than stepping through 10 inactive tabs.
+
+---
+
+## Headless Hook Contracts: React Aria vs Base UI / Radix
+
+Why do Staff teams almost never hand-roll Comboboxes, Date Pickers, or Modals from scratch? Because native browser edge cases destroy naïve implementations:
+- iOS VoiceOver focus bugs & double-tap activation.
+- **Press vs click** across touch, mouse, and keyboard (avoiding ghost clicks on mobile!).
+- **Scroll-lock** inside iOS Safari modal sheets without jumping scroll position.
+- **RTL (Right-to-Left)** arrow-key inversion (`ArrowRight` moves *previous* in Arabic/Hebrew!).
+- **Safe-triangle pointer geometry** for nested hover submenus.
+- **Typeahead buffering** inside Select/Listbox menus.
+
+| Library | Style | Strengths |
+| :--- | :--- | :--- |
+| **React Aria / React Aria Components** (Adobe) | Hook contracts (`useButton`, `useComboBox`) + unstyled components | Unmatched internationalization (RTL, locales, calendars), touch/pointer normalization, WCAG rigor |
+| **Radix UI Primitives** | `asChild` compound components | Ergonomic React DX, huge community ecosystem (shadcn/ui built on top) |
+| **Base UI** (MUI + Radix/Floating UI creators) | Render-prop (`render={<a />}`) unstyled primitives | Clean modern successor design, tight Floating UI positioning, zero Tailwind/CSS assumptions |
+
+### WCAG 2.2 AA/AAA Engineering Checklist (Non-Negotiables)
+
+- **Target Size (WCAG 2.5.8 AA)**: Interactive controls at least `24×24px` (mobile best practice: `44×44px`).
+- **Focus Not Obscured (WCAG 2.4.11 AA)**: Focused elements must never sit hidden behind sticky headers/footers (`scroll-margin-top`).
+- **Focus Appearance & `:focus-visible`**: Never write `outline: none` without a `>=3:1` contrast replacement ring.
+- **Modal Dialog Invariants**: `role="dialog"`, `aria-modal="true"`, `aria-labelledby`, **focus trap** inside, **`Escape` closes**, **focus restored** to the trigger button on close! (Prefer native `<dialog>` with `showModal()` or proven headless primitives, plus `inert` on background content).
+- **Live Regions**: `aria-live="polite"` for toasts/search result counts; `aria-live="assertive"` *only* for critical errors.
+- **Reduced Motion**: Honor `@media (prefers-reduced-motion: reduce)` globally.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Cross Platform React | Olga Zinoveva & Naman Goel](https://www.youtube.com/watch?v=sl-QUd3YiqA) (React Conf) — Meta's architecture talk featuring StyleX and scalable design-system primitives.
+- **Article:** [Introduction – Radix Primitives](https://www.radix-ui.com/primitives/docs/overview/introduction) — Reference architecture for accessible, unstyled composable UI primitives.
+- **Article:** [React Aria](https://react-aria.adobe.com/) — Adobe's hook-based accessibility and interaction primitive library.
+- **Article:** [Introduction | StyleX](https://stylexjs.com/docs/learn/) — Official guide to atomic, statically compiled styling for large design systems.
+</Aside>
+
+---
+
+## Zero-Runtime Atomic CSS: Meta StyleX vs Tailwind v4
+
+Runtime CSS-in-JS libraries (Emotion / styled-components v5) compute hashes, serialize rules, and inject `<style>` tags *during render*—causing severe INP regressions and incompatibility with **React Server Components**. Modern design systems converge on **compile-time atomic CSS**.
+
+| Dimension | Meta StyleX | Tailwind CSS v4 |
+| :--- | :--- | :--- |
+| **Runtime cost** | Near-zero (static class-name strings merged at compile time) | Zero JS runtime (pure CSS via `@tailwindcss/vite` / Oxide Rust engine) |
+| **RSC Compatible** | Yes | Yes |
+| **Type-safe style contracts** | First-class (`stylex.create`, `stylex.defineVars`, strict TS prop types) | Via `cva` / `tailwind-variants` + linter |
+| **Last-style-wins determinism** | **Mathematically guaranteed** via compiler merge order—no specificity wars! | Requires `tailwind-merge` runtime helper when composing arbitrary overrides |
+| **Style bundle scaling** | O(unique declarations), *not* O(components) — Facebook CSS shrank ~80%! | O(unique utilities) |
+| **Ecosystem / DX speed** | Steeper bundler setup, huge win for multi-team design systems | Fastest authoring speed, massive community ecosystem |
+
+```ts
+// Meta StyleX: compile-time type-safe tokens + atomic extraction
+import * as stylex from '@stylexjs/stylex';
+
+export const tokens = stylex.defineVars({
+  surfacePrimary: '#ffffff',
+  textPrimary: '#0f172a',
+  accent: '#2563eb',
+  radiusMd: '8px',
+});
+
+const styles = stylex.create({
+  button: {
+    backgroundColor: tokens.accent,
+    color: '#ffffff',
+    borderRadius: tokens.radiusMd,
+    paddingBlock: '8px',
+    paddingInline: '16px',
+    ':focus-visible': {
+      outline: '2px solid #1d4ed8',
+      outlineOffset: '2px',
+    },
+  },
+  compact: {
+    paddingBlock: '4px',
+    paddingInline: '10px',
+  },
+});
+// In JSX: <button {...stylex.props(styles.button, isCompact && styles.compact)} />
+```
+
+---
+
+## Three-Tier Semantic Design Token Architecture
+
+Never bind components directly to raw hex values (`#2563eb`) or `blue-600`—because Dark Mode, High Contrast Mode, and white-label enterprise theming break immediately.
+
+```css
+/* Tier 1: Primitive palette (never referenced directly by components!) */
+:root {
+  --raw-blue-600: #2563eb;
+  --raw-blue-400: #60a5fa;
+  --raw-slate-50: #f8fafc;
+  --raw-slate-950: #020617;
+
+  /* Tier 2: Semantic intent tokens (swapped per theme!) */
+  --color-bg-canvas: var(--raw-slate-50);
+  --color-text-primary: var(--raw-slate-950);
+  --color-action-primary: var(--raw-blue-600);
+}
+
+[data-theme='dark'] {
+  --color-bg-canvas: var(--raw-slate-950);
+  --color-text-primary: var(--raw-slate-50);
+  --color-action-primary: var(--raw-blue-400);
+}
+
+/* Tier 3: Component tokens (scoped overrides for rare exceptions) */
+.ds-button-primary {
+  background: var(--btn-bg, var(--color-action-primary));
+  color: var(--btn-fg, #ffffff);
+}
+```
+
+### Preventing Theme Flash (FOUC) in SSR
+
+Reading `localStorage.getItem('theme')` inside `useEffect` flashes a blinding white screen before React hydrates. Inject a tiny **blocking synchronous inline `<script>`** in `<head>` (with a CSP nonce—see [Lesson 08](../08-security-resilience-and-error-architecture/)) that reads the cookie/localStorage and sets `data-theme` on `<html>` **before first paint**—paired with `suppressHydrationWarning` on `<html>` so React won't warn when the client's `data-theme` differs from the SSR HTML:
+
+```tsx
+// In your root SSR layout (e.g., app/layout.tsx)
+const themeScript = `(function(){try{var t=localStorage.getItem('theme');if(t==='dark'||t==='light'){document.documentElement.dataset.theme=t;}}catch(e){}})();`;
+
+export function RootHtml({ nonce, children }: { nonce: string; children: React.ReactNode }) {
+  return (
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeScript }} /> {/* CSP/Trusted Types covered in Lesson 08 */}
+      </head>
+      <body>{children}</body>
+    </html>
+  );
+}
+```
+
+---
+
+<Think id="mastery-06-think" prompt="Your design system's <Button as='a'> works fine, until a consumer needs to wrap it inside <TooltipTrigger> and also pass a custom <RouterLink>. Explain why the `as` prop breaks down here and why `asChild` (<Slot>) solves both composition and TypeScript compiler performance.">
+With polymorphic `as`, only one `as` prop exists—nesting `<TooltipTrigger as={Button} as={RouterLink}>` collides on the prop name and loses props/handlers silently unless you invent awkward `innerAs` APIs. Worse, TypeScript has to instantiate massive conditional union generics across every `ElementType`, slowing down editor autocomplete in huge monorepos.
+
+`asChild` (`<Slot>`) avoids generic polymorphism completely: each primitive simply clones its single React element child while explicitly **composing** `onClick`/`onKeyDown` handlers, merging `className` and `style`, and chaining refs.
+</Think>
+
+<Quiz
+  question="In a custom <Slot> (asChild) implementation, what must happen when BOTH the Slot (e.g., TooltipTrigger) and the child element (e.g., Button) define an onClick handler?"
+  options={[
+    "The Slot's onClick overwrites the child's onClick",
+    "The child's onClick overwrites the Slot's onClick",
+    "They are composed into a single handler that invokes both (typically child handler first, then slot handler unless defaultPrevented matters)",
+    "React automatically calls both handlers during cloneElement"
+  ]}
+  answer={2}
+>
+`cloneElement` performs a **shallow prop merge**, so without explicit handler composition, one `onClick` silently clobbers the other—breaking either the trigger's open behavior or the button's action!
+</Quiz>
+
+<Quiz
+  question="Why do runtime CSS-in-JS libraries (like Emotion v11) conflict with React Server Components?"
+  options={[
+    "They cannot generate hex color codes in Node.js",
+    "They rely on React Context and runtime <style> insertion during render, which cannot run inside stateless Server Components without turning whole subtrees into Client Components",
+    "Browsers block <style> tags streamed via HTTP chunked encoding",
+    "CSS Grid does not work with SSR HTML"
+  ]}
+  answer={1}
+>
+Runtime CSS-in-JS libraries depend on client-side Context theming and dynamic style sheet injection hooks (`useInsertionEffect`). Zero-runtime compile-time systems like **StyleX**, **Tailwind CSS v4**, and **CSS Modules** emit plain static class strings that work natively in RSC.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Fix a Broken `<Slot>` (`asChild`) Component
+
+A team rolled its own `<Slot>` helper for `<TooltipTrigger asChild>`, and QA reports three bugs:
+1. `<Button onClick={trackClick}>Save</Button>` stops firing `trackClick` when wrapped in `<TooltipTrigger asChild>`.
+2. The tooltip loses its anchor position because `child`'s DOM `ref` or `slot`'s `ref` gets dropped.
+3. Passing a custom `className="mt-4"` on the child wipes out the trigger's `"ds-trigger"` class.
+
+```tsx
+export function BrokenSlot({ children, ...slotProps }: any) {
+  return cloneElement(children, { ...slotProps, ...children.props });
+}
+```
+
+**Your task:** Rewrite `Slot` to merge `className`, `style`, `on*` event handlers, and **both refs** (including React 19 callback ref cleanups!).
+
+<details>
+<summary>Hint</summary>
+
+Remember `cloneElement` does a **shallow** spread merge, so `{ ...slotProps, ...child.props }` lets the child overwrite `className`, `style`, `onClick`, and `ref`. Build a small `composeRefs` helper that invokes both refs and returns a cleanup function if either returns one.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Reuse the full `<Slot>` from the **Radix `asChild` / `<Slot>`** tab above — the key diff fixing all three bugs is composing `className`, `style`, `on*` (honoring `defaultPrevented`), rejecting `Fragment`, and **memoizing** the composed callback ref with `useComposedRefs` so React 19 does not detach/re-attach refs every render:
+
+```tsx
+// Focused diff replacing naive `{ ...slotProps, ...children.props }` in BrokenSlot
+function useComposedRefs<T>(refA: Ref<T> | undefined, refB: Ref<T> | undefined) {
+  return useCallback(
+    (node: T | null) => {
+      const refs = [refA, refB];
+      const cleanups = refs.map((r) => assignRef(r, node));
+      return () =>
+        cleanups.forEach((fn, i) => {
+          if (typeof fn === 'function') fn();
+          else assignRef(refs[i], null);
+        });
+    },
+    [refA, refB]
+  );
+}
+// Inside Slot: merged.ref = useComposedRefs(slotRef, child.props.ref);
+```
+</details>
+
+### Drill 2: Audit a Modal Dialog for WCAG 2.2 AA Violations
+
+Review this `<ConfirmDialog>` shipped by a product squad:
+
+```tsx
+export function ConfirmDialog({ open, onClose, title, onConfirm }: any) {
+  if (!open) return null;
+  return (
+    <div className="backdrop" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <h3>{title}</h3>
+        <button className="icon-x" style={{ width: 16, height: 16, outline: 'none' }} onClick={onClose}>
+          ×
+        </button>
+        <button onClick={onConfirm}>Delete</button>
+      </div>
+    </div>
+  );
+}
+```
+
+**Your task:** List at least **5 WCAG 2.2 / ARIA accessibility defects** in this component and specify the exact fix (including why using native `<dialog>` or React Aria / Radix is preferred).
+
+<details>
+<summary>Hint</summary>
+
+Check: semantic roles & labels, keyboard `Escape` + focus trap + focus restoration, close-button target size & accessible name, and `outline: 'none'`.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**6 WCAG 2.2 / ARIA defects:**
+1. **Missing dialog semantics:** Needs `role="dialog"`, `aria-modal="true"`, and `aria-labelledby` pointing to the `<h3>` (`useId()`).
+2. **No accessible name on close button:** `"×"` reads awkwardly; add `aria-label="Close dialog"`.
+3. **Target size failure (WCAG 2.5.8 AA):** `16×16px` is below the `24×24px` minimum (aim for `40–44px` on touch).
+4. **Removed focus indicator:** `outline: 'none'` without a `>=3:1` contrast `:focus-visible` ring fails keyboard usability.
+5. **No `Escape` close or focus trap:** Users can `Tab` straight into background content behind the modal! Set `inert` on background content (or use native `<dialog>.showModal()`).
+6. **No focus move on open / restore on close:** Focus must move inside on open and return to the triggering button when dismissed.
+
+**Staff recommendation:** Wrap a battle-tested headless primitive (`@radix-ui/react-dialog`, React Aria `Dialog`, or Base UI) or native `<dialog>` instead of hand-rolling focus-trap and iOS scroll-lock edge cases.
+</details>
+
+---
+
+## Primary Sources
+
+- [Radix UI: Composition & `asChild`](https://www.radix-ui.com/primitives/docs/guides/composition)
+- [Adobe React Aria Architecture](https://react-spectrum.adobe.com/react-aria/)
+- [Meta StyleX Documentation](https://stylexjs.com/)
+- [W3C WCAG 2.2 Specification](https://www.w3.org/TR/WCAG22/)
+- [WAI-ARIA Authoring Practices Guide (APG)](https://www.w3.org/WAI/ARIA/apg/)
+- [Repo Companion: All About Components Deep Dive](../../../react/all-about-components/)
+- Next: [07 · Advanced Performance & Memory Engineering →](../07-advanced-performance-and-memory-engineering/)

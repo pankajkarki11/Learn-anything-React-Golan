@@ -1,0 +1,502 @@
+---
+title: '3 · JSX and Components'
+description: Write clean PascalCase React component functions, master JSX syntax rules and JavaScript expressions, and compose flexible UI shells with the children prop.
+sidebar:
+  label: '3 · JSX & Components'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 3 · Building blocks">
+In C, Java, or Python, you break a big problem into small **functions** so each function does one clear job. In React, you break a big UI into small **components** — functions that return JSX markup.
+</Aside>
+
+Look at any polished portfolio website: a top navigation bar, a hero banner, a grid of project cards, a contact form, and a footer. Instead of writing 600 lines of HTML in one unreadable file, React lets you build each piece as a self-contained, reusable function and snap them together like LEGO bricks.
+
+## Writing Component Functions
+
+A React **component** is a regular JavaScript function with two rules:
+
+1. **Its name starts with an uppercase letter (PascalCase)** — `HeroBanner`, `ProjectCard`, `Navbar`.
+2. **It returns renderable output** — JSX markup, another component, an array, a string/number, or `null` (to render nothing).
+
+```jsx
+// src/components/StatusBadge.jsx — plain semantic JSX (styling arrives in Lesson 8!)
+export function StatusBadge() {
+  return <span className="badge">Open to internships</span>;
+}
+```
+
+Why does the capital letter matter so much? Because JSX compiles lowercase tags and capitalized tags differently:
+- `<button>` → built-in HTML element (string `'button'`)
+- `<StatusBadge />` → your JavaScript function (`StatusBadge`)
+
+```jsx
+// Wrong: lowercase name — React looks for an unknown HTML tag <statusbadge>
+function statusBadge() {
+  return <span>Open</span>;
+}
+
+// Right: PascalCase name — React calls your function!
+function StatusBadge() {
+  return <span>Open</span>;
+}
+```
+
+### Default vs Named Exports
+
+You can export a component either way. Pick one convention per project and stay consistent:
+
+```jsx
+// Option A: Default export (common for page/section components)
+export default function Hero() {
+  return <section>...</section>;
+}
+// Import: import Hero from './components/Hero.jsx';
+
+// Option B: Named export (great for files exporting multiple small primitives)
+export function Button() { return <button>...</button>; }
+export function Badge() { return <span>...</span>; }
+// Import: import { Button, Badge } from './components/ui.jsx';
+```
+
+### Clean Component Folder Layout
+
+As your app grows beyond two files, organize `src/` by responsibility rather than dumping everything at the top level:
+
+<FileTree>
+- src/
+  - assets/              (imported images and icons)
+  - components/          (reusable UI pieces: Navbar.jsx, Hero.jsx, Card.jsx)
+  - data/                (static JS arrays/objects: portfolio.js)
+  - App.jsx              (assembles the top-level layout)
+  - index.css            (Tailwind import + custom theme rules)
+  - main.jsx             (createRoot entry point)
+</FileTree>
+
+<Aside type="caution" title="Never nest component definitions inside another component">
+Do **not** define `function InnerCard() { ... }` *inside* `function App() { ... }`. Every time `App` re-renders, JavaScript creates a brand-new `InnerCard` function reference, forcing React to destroy and remount `InnerCard`'s DOM nodes and lose all state/focus inside it. Always declare components at module top level.
+</Aside>
+
+> 📖 **Primary source:** [React docs: Your First Component](https://react.dev/learn/your-first-component) and [Importing and Exporting Components](https://react.dev/learn/importing-and-exporting-components).
+
+## JSX Rules and Syntax
+
+**JSX** stands for JavaScript XML — a syntax extension that lets you write HTML-like markup right inside `.jsx` files. It is **not** a template string, and browsers cannot parse it natively. Vite's React plugin transforms every JSX tag into plain JavaScript calls to `jsx()` behind the scenes.
+
+<Tabs>
+  <TabItem label="What you write (JSX)">
+```jsx
+export function ProfileHeader() {
+  const name = 'Pankaj';
+  return (
+    <header className="p-6">
+      <h1>{name}'s Portfolio</h1>
+      <p>Computer Science Student</p>
+    </header>
+  );
+}
+```
+  </TabItem>
+  <TabItem label="What Vite compiles it to (JS)">
+```js
+import { jsx as _jsx, jsxs as _jsxs } from 'react/jsx-runtime';
+
+export function ProfileHeader() {
+  const name = 'Pankaj';
+  return _jsxs('header', {
+    className: 'p-6',
+    children: [
+      _jsxs('h1', { children: [name, "'s Portfolio"] }),
+      _jsx('p', { children: 'Computer Science Student' }),
+    ],
+  });
+}
+```
+  </TabItem>
+</Tabs>
+
+Seeing the compiled output makes **every single JSX rule** completely logical — there is nothing arbitrary to memorize!
+
+### The 5 Rules of JSX
+
+| Rule | Broken HTML-style | Valid JSX | Reason (from compiled JS) |
+|---|---|---|---|
+| **1. Return a single root** | `return <h1>Hi</h1><p>Bio</p>;` | `return <><h1>Hi</h1><p>Bio</p></>;` | A JS function can only `return` one value (one `_jsx()` call) |
+| **2. Close every tag** | `<img src="/a.png">`, `<br>`, `<hr>` | `<img src="/a.png" />`, `<br />`, `<hr />` | XML-style parser requires explicit closing |
+| **3. camelCase attributes** | `class="box"`, `for="email"`, `tabindex="0"` | `className="box"`, `htmlFor="email"`, `tabIndex={0}` | `class` and `for` are JS reserved keywords; props map to DOM properties |
+| **4. Double braces for inline style objects** | `style="color: red; font-size: 14px"` | `style={{ color: 'red', fontSize: '14px' }}` | Outer `{}` enters JS mode; inner `{}` is a plain JS object |
+| **5. Expressions only inside `{}`** | `{if (ok) { return 'Yes' }}` | `{ok ? 'Yes' : 'No'}` | `{}` sits inside a function argument slot — only an **expression** (produces a value) fits, not a **statement** (`if`/`for` command) |
+
+### Fragments (`<>...</>`)
+
+A **Fragment** groups sibling elements without adding an unnecessary wrapper `<div>` to the real DOM (which keeps semantic HTML like `<ul><li>...</li></ul>` and CSS Grid/Flexbox layouts clean).
+
+```jsx
+// src/components/NavLinks.jsx
+function NavLinks() {
+  return (
+    <>
+      <a href="#projects">Projects</a>
+      <a href="#skills">Skills</a>
+      <a href="#contact">Contact</a>
+    </>
+  );
+}
+```
+
+When you need to attach a `key` prop to a Fragment inside a loop (covered in [Lesson 4](../04-props-lists-and-conditionals/)), import the explicit form: `<Fragment key={item.id}>...</Fragment>` from `'react'`.
+
+### Curly Braces `{}`: Your Portal Back to JavaScript
+
+Anything that evaluates to a value — variables, math, function calls, template strings, ternaries — works inside `{}`:
+
+```jsx
+// src/components/DeveloperCard.jsx
+export function DeveloperCard() {
+  const firstName = 'Maya';
+  const graduationYear = 2027;
+  const projectsCount = 6;
+  const avatarUrl = 'https://avatars.githubusercontent.com/u/1?v=4';
+
+  return (
+    <article className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+      <img
+        src={avatarUrl}
+        alt={`${firstName}'s avatar`}
+        className="h-14 w-14 rounded-full object-cover"
+      />
+      <h2 className="mt-3 text-lg font-semibold">{firstName.toUpperCase()}</h2>
+      <p className="text-sm text-slate-400">
+        Class of {graduationYear} · {projectsCount * 2} GitHub repos
+      </p>
+      {/* Comments inside JSX live inside curly braces — plain // breaks JSX! */}
+    </article>
+  );
+}
+```
+
+<Aside type="caution" title="Plain // comments break inside JSX markup">
+  Outside `return (...)`, normal JavaScript `// comment` works. **Inside** JSX tags, `// comment` is printed literally as text on screen (or causes a syntax error) — always wrap JSX comments like `{/* comment */}`.
+</Aside>
+
+<Aside type="caution" title="Quotes vs curly braces for attributes">
+- `src={avatarUrl}` passes the **value of the variable** `avatarUrl`.
+- `src="{avatarUrl}"` passes the **literal text** `"{avatarUrl}"` — your image breaks!
+- `disabled={true}` passes a boolean; `disabled` alone is shorthand for `disabled={true}`.
+- Use quotes `"..."` only for plain string literals like `className="mt-3"`.
+</Aside>
+
+> 📖 **Primary source:** [React docs: Writing Markup with JSX](https://react.dev/learn/writing-markup-with-jsx) and [JavaScript in JSX with Curly Braces](https://react.dev/learn/javascript-in-jsx-with-curly-braces).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Full React Tutorial #3 - Components & Templates](https://www.youtube.com/watch?v=9D1x7-2FmTA) *(Net Ninja)* — Watch when you want a clear beginner walkthrough of how functional components return JSX templates.
+- 🎥 [Learn React With This One Project](https://www.youtube.com/watch?v=Rh3tobg7hEo) *(Web Dev Simplified)* — Watch to see JSX rules in action while refactoring a monolithic UI into composable components.
+- 📖 [Your First Component – React](https://react.dev/learn/your-first-component) — Read to double-check the exact rules for defining, exporting, and nesting React components.
+- 📖 [Writing Markup with JSX – React](https://react.dev/learn/writing-markup-with-jsx) — Read whenever `className`, camelCase attributes, single roots, or closing tags trip you up.
+</Aside>
+
+<Quiz
+  question="Why does JSX require returning a single root element (or a Fragment <>...</>) from a component?"
+  options={[
+    "HTML5 forbids having more than one heading on a page",
+    "CSS Grid only works inside a Fragment",
+    "JSX compiles into JavaScript function calls, and a function can only return a single value",
+    "Browsers automatically delete the second sibling element"
+  ]}
+  answer={2}
+>
+  Two adjacent JSX tags compile to two separate `_jsx()` calls. Just like in C, Java, or Python, a `return` statement can only return one value — wrapping them in a parent element or `<>...</>` produces one root React element.
+</Quiz>
+
+## Composing Components with children
+
+Think about HTML: you regularly nest tags inside other tags (`<button>Save</button>`, `<section><h2>...</h2><p>...</p></section>`). React components can work the exact same way using the special **`children`** prop.
+
+Whenever you put content *between* a component's opening and closing tags, React automatically passes that nested JSX as `props.children`.
+
+```jsx
+// src/components/SectionContainer.jsx — clean semantic JSX (add Tailwind in Lesson 8!)
+// Peek ahead to Lesson 4: { id, title, subtitle, children } are read-only "props" passed in by the parent!
+export function SectionContainer({ id, title, subtitle, children }) {
+  return (
+    <section id={id}>
+      <div>
+        <h2>{title}</h2>
+        {/* Peek ahead to Lesson 4: renders <p> only when subtitle is provided */}
+        {subtitle && <p>{subtitle}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
+```
+
+Now any section on your portfolio can plug completely different JSX *inside* `SectionContainer` without duplicating padding, max-width, or heading styles:
+
+```jsx
+import { SectionContainer } from './components/SectionContainer.jsx';
+
+export default function App() {
+  return (
+    <main className="min-h-screen bg-slate-950 text-slate-100">
+      <SectionContainer
+        id="about"
+        title="About Me"
+        subtitle="Building reliable web apps and learning systems programming."
+      >
+        <p className="max-w-2xl leading-relaxed text-slate-300">
+          I am a junior CS student focused on React, TypeScript, and backend APIs.
+        </p>
+      </SectionContainer>
+
+      <SectionContainer
+        id="education"
+        title="Education"
+        subtitle="Relevant coursework and labs."
+      >
+        <ul className="space-y-2 text-slate-300">
+          <li>B.S. Computer Science (2023–2027)</li>
+          <li>Data Structures, Operating Systems, Databases</li>
+        </ul>
+      </SectionContainer>
+    </main>
+  );
+}
+```
+
+```mermaid
+flowchart TD
+  app["App"] --> s1["SectionContainer (id='about')"]
+  app --> s2["SectionContainer (id='education')"]
+  s1 --> c1["children: paragraph element"]
+  s2 --> c2["children: list element"]
+```
+
+### Why Composition Beats Copy-Paste and Inheritance
+
+Coming from C, Python, or Java, think of **composition** like passing one small helper function into another (instead of building a rigid `class ProjectCard extends BaseCard` hierarchy or copy-pasting whole HTML files):
+- Create generic wrapper shells (`Card`, `Modal`, `SectionContainer`, `Layout`) that style the outer frame and render `{children}` inside.
+- Notice `SectionContainer` doesn't need to know or care whether `children` is a paragraph, a 12-card grid, or a contact form!
+
+<Think
+  id="basic-03-children-vs-prop"
+  prompt="Suppose you are building a reusable Card component for your portfolio. When is passing content via the children prop better than passing text strings like bodyText='...'?"
+>
+  Passing JSX via `children` is far more flexible whenever the inside of the card might contain mixed structure — headings, badges, icons, links, or interactive buttons — instead of just a plain sentence. Plain string props work best for simple, rigid metadata like `title` or `id`, while `children` lets callers compose arbitrary inner UI without adding a dozen special-case props.
+</Think>
+
+<Quiz
+  question="What happens if you accidentally write <div className='{cardStyle}'> instead of <div className={cardStyle}>?"
+  options={[
+    "React throws a syntax error at build time",
+    "The div receives the literal CSS class name '{cardStyle}' instead of the variable's value",
+    "React evaluates cardStyle normally because of the curly braces",
+    "Vite automatically removes the quotes during bundling"
+  ]}
+  answer={1}
+>
+  Inside quotes, JSX treats characters as a plain string literal. Remove the quotes around `{...}` whenever you want to evaluate a JavaScript variable or expression as an attribute value.
+</Quiz>
+
+## Common JSX Mistakes and How to Fix Them
+
+Every React beginner hits these exact six bugs during week one. Bookmark this table so you can recognize them in 2 seconds!
+
+### 1. Returning Two Sibling Elements Without a Root
+
+```jsx
+// Broken: Adjacent JSX elements must be wrapped in an enclosing tag
+function Bio() {
+  return (
+    <h2>Maya</h2>
+    <p>CS Student</p>
+  );
+}
+
+// Fixed: Wrap in a Fragment <>...</> (or a single parent tag like <section>)
+function Bio() {
+  return (
+    <>
+      <h2>Maya</h2>
+      <p>CS Student</p>
+    </>
+  );
+}
+```
+
+### 2. Lowercase Component Name
+
+```jsx
+// Broken: React treats <greeting /> as an unknown HTML tag, so nothing runs!
+function greeting() {
+  return <h1>Hello!</h1>;
+}
+// <greeting /> renders literally <greeting></greeting>
+
+// Fixed: Always start component names with an uppercase letter (PascalCase)
+function Greeting() {
+  return <h1>Hello!</h1>;
+}
+```
+
+### 3. Unclosed Void Tags (`<img>`, `<br>`, `<hr>`, `<input>`)
+
+```jsx
+// Broken: HTML lets you omit the slash, JSX does NOT
+<img src="/avatar.png" alt="Avatar">
+<br>
+
+// Fixed: Self-close every tag that has no closing pair
+<img src="/avatar.png" alt="Avatar" />
+<br />
+```
+
+### 4. Using HTML `class` Instead of `className`
+
+```jsx
+// Broken: Triggers a React DOM property warning
+<div class="rounded-lg p-4">Hello</div>
+
+// Fixed: Use camelCase JSX prop names (className, htmlFor, tabIndex)
+<div className="rounded-lg p-4">Hello</div>
+```
+
+### 5. Wrapping Curly Braces `{var}` in Quotes
+
+```jsx
+// Broken: Sends the literal string "{avatarUrl}" instead of the variable!
+const avatarUrl = 'https://example.com/me.png';
+<img src="{avatarUrl}" alt="Me" />
+
+// Fixed: Drop the quotes whenever passing a JavaScript expression
+<img src={avatarUrl} alt="Me" />
+```
+
+### 6. Defining a Component Inside Another Component
+
+```jsx
+// Broken: InnerBadge is recreated on EVERY render, resetting its state & focus!
+export default function App() {
+  function InnerBadge() {
+    return <span>Online</span>;
+  }
+  return <InnerBadge />;
+}
+
+// Fixed: Always declare components at the top level of the file
+function InnerBadge() {
+  return <span>Online</span>;
+}
+
+export default function App() {
+  return <InnerBadge />;
+}
+```
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Fix a Broken Profile Card
+
+This component has **4 classic JSX bugs**. Spot and fix all four so it renders cleanly:
+
+```jsx
+// src/components/ProfileCard.jsx (add `export default` so App.jsx can import it!)
+function profileCard() {
+  const name = 'Rohan';
+  const photo = 'https://avatars.githubusercontent.com/u/1?v=4';
+
+  return (
+    <img src="{photo}" alt="Profile">
+    <div class="p-4">
+      <h2>{name}</h2>
+    </div>
+  );
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+Check: (1) capitalization of `profileCard`, (2) single root element, (3) self-closing `<img />` and quotes around `{photo}`, and (4) `class` vs `className`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+export default function ProfileCard() {
+  const name = 'Rohan';
+  const photo = 'https://avatars.githubusercontent.com/u/1?v=4';
+
+  return (
+    <article className="p-4">
+      <img src={photo} alt="Profile" className="h-14 w-14 rounded-full" />
+      <h2 className="mt-2 font-semibold">{name}</h2>
+    </article>
+  );
+}
+```
+All four fixes: `ProfileCard` (PascalCase), single `<article>` root, self-closed `<img />` with unquoted `src={photo}`, and `className`. *(To preview it in `src/App.jsx`: `import ProfileCard from './components/ProfileCard.jsx';` and return `<ProfileCard />`.)*
+</details>
+
+### Stretch: Build a Reusable `CalloutBox` Wrapper with `children`
+
+First create the `src/components/` folder in VS Code Explorer (right-click `src` → **New Folder…** → `components`), then right-click `components` → **New File…** → `CalloutBox.jsx`. Have `CalloutBox` accept a `title` prop and `children`, render a styled slate box with a subtle sky left border, and use it twice in `App` — once wrapping a paragraph and once wrapping a short `<ul>` list.
+
+<details>
+<summary>Hint</summary>
+
+Destructure `({ title, children })` in `CalloutBox`. Remember to put `{children}` inside your JSX right under the `<h3>{title}</h3>` heading.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```jsx
+// src/components/CalloutBox.jsx
+export function CalloutBox({ title, children }) {
+  return (
+    <aside className="rounded-xl border border-slate-800 border-l-4 border-l-sky-500 bg-slate-900 p-5">
+      <h3 className="text-base font-semibold text-sky-300">{title}</h3>
+      <div className="mt-2 text-sm text-slate-300">{children}</div>
+    </aside>
+  );
+}
+
+// src/App.jsx
+import { CalloutBox } from './components/CalloutBox.jsx';
+
+export default function App() {
+  return (
+    <main className="mx-auto max-w-xl space-y-4 p-6">
+      <CalloutBox title="Quick Tip">
+        <p>Keep components small so each file is easy to read in 10 seconds.</p>
+      </CalloutBox>
+
+      <CalloutBox title="Checklist">
+        <ul className="list-disc space-y-1 pl-5">
+          <li>PascalCase component name</li>
+          <li>One single root element</li>
+          <li>Close every tag</li>
+        </ul>
+      </CalloutBox>
+    </main>
+  );
+}
+```
+
+Run `npm run dev` to view both `CalloutBox` instances live in your browser (if Vite's starter `src/App.jsx` was replaced cleanly, you'll see both stacked slate cards immediately!).
+</details>
+
+## Key Takeaways
+
+- Components are **PascalCase** JavaScript functions that return JSX, organized cleanly inside `src/components/`.
+- JSX compiles to `_jsx()` function calls — that explains single root / Fragments `<>...</>`, closed tags, `className`/`htmlFor`, inline style objects, and expression-only `{}`.
+- Never define a component function inside another component function.
+- Use the **`children`** prop to build flexible layout shells (`SectionContainer`, `Card`, `Modal`) through composition.
+
+**Next:** [Lesson 4 · Props, Lists, and Conditionals](../04-props-lists-and-conditionals/) — make components dynamic by feeding them data, callbacks, conditions, and arrays.

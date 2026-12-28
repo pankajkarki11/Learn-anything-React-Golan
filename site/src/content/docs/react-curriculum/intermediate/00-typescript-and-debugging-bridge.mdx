@@ -1,0 +1,545 @@
+---
+title: TypeScript & Debugging Bridge for ShopStack
+description: Cross the bridge from plain JSX to strict TypeScript, learn the 5 React typings you use every day, decode the 8 most common TS errors, and debug live apps with React DevTools and the Chrome Network tab.
+sidebar:
+  label: '0 · TypeScript & Debugging Bridge'
+  order: 0
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This bridge lesson turns your Pure Basic React skills into confident TypeScript and debugging habits before you build ShopStack. Review any of these if needed:
+- [JavaScript essentials for college programmers](../../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers)
+- [One-way data flow and props](../../basic/04-props-lists-and-conditionals/#one-way-data-flow-and-props)
+- [How useState works](../../basic/05-state-and-events/#how-usestate-works)
+- [Glossary & cheat sheet](../../glossary/)
+</Aside>
+
+If you jumped straight from `.jsx` files into a real TypeScript repo and thought *"why is my editor drowning in red squiggly lines?"*, take a breath. You do **not** need type-level gymnastics to build production React apps like ShopStack.
+
+TypeScript is simply **JavaScript with optional label stickers** — it checks your code in the editor to catch typos and missing fields, and then **erases every label** before the browser ever sees your code. (And if you also know C or Java, those labels will look familiar to `int` or `String`!)
+
+## TypeScript Essentials (Core + Reference)
+
+Think of TypeScript as an automated teaching assistant sitting next to your editor. It reads your `.ts` and `.tsx` files while you type and warns you *before* you hit Refresh when you misspell a property, pass a number where a string is expected, or forget to handle `undefined`.
+
+### Plain JavaScript → TypeScript (with Optional C / Java Analogy)
+
+| Concept | Plain JavaScript | TypeScript | What it means in plain English |
+| --- | --- | --- | --- |
+| Primitives | `const price = 14900` | `string`, `number`, `boolean` | Text, any number (int or float), or true/false |
+| Typed array | `const items = []` | `Product[]` or `Array<Product>` | A list where every element has shape `Product` (like `List<Product>` in Java) |
+| Object shape | `{ id, name, price }` | `interface` or `type` | A contract listing required & optional keys (like a `struct` / class fields) |
+| Optional field | `product.oldPrice` (may be missing) | `compareAtPrice?: number` | May be a `number` **or** `undefined` (like `@Nullable`) |
+| Union (exact choices) | `'idle'`, `'loading'`, `'error'` | `'idle' \| 'loading' \| 'error'` | Value must be **exactly one** of these strings (like an `enum`) |
+| Callback function | `(id) => console.log(id)` | `(id: string) => void` | A function taking a `string` and returning nothing (like `Consumer<String>`) |
+| Generics | `function box(x) { return { data: x } }` | `ApiResponse<T>` | A reusable wrapper box where `T` stands for whatever type goes inside |
+| Type-only import | *(not needed in JS)* | `import type { Product } from './types'` | Tells Vite this import is only a label and disappears at runtime |
+
+### The 4 Building Blocks You Will Read Everywhere
+
+```ts
+// 1. Object shape with interface + optional property (?)
+export interface Product {
+  id: string;
+  name: string;
+  priceCents: number;
+  inStock: boolean;
+  compareAtPriceCents?: number; // optional: number | undefined
+}
+
+// 2. Union types replace fragile magic strings
+export type LoadStatus = 'idle' | 'loading' | 'success' | 'error';
+
+// 3. Function & callback signatures
+export function formatLabel(product: Product, onSelect: (id: string) => void): string {
+  onSelect(product.id);
+  return `${product.name} (${product.priceCents} cents)`;
+}
+
+// 4. Generics = labeled boxes!
+// Instead of writing ProductResponse, OrderResponse, UserResponse separately:
+export interface ApiBox<T> {
+  data: T;
+  fetchedAt: string;
+}
+
+const productBox: ApiBox<Product[]> = {
+  data: [],
+  fetchedAt: '2026-01-10T12:00:00Z',
+};
+```
+
+<Aside type="tip" title="Inference beats over-annotating">
+You don't need to label every variable. In `const count = 0;`, TypeScript already knows `count` is a `number`. Add explicit types mainly at **boundaries**: function parameters, component props, empty arrays/objects (`useState<CartItem[]>([])`), and API response shapes.
+</Aside>
+
+### Why `import type` Matters
+
+With Vite and `"verbatimModuleSyntax": true`, write `import type` when importing interfaces or type aliases:
+
+```ts
+import type { Product } from './types';
+import { formatMoney } from './money';
+```
+
+That guarantees Vite strips the type import cleanly when compiling to JavaScript, keeping your bundle lean and preventing weird "module does not provide an export" errors at runtime.
+
+### 4 Patterns You'll See Immediately in Lesson 1
+
+| Pattern | Tiny Example | Plain-English Meaning |
+| --- | --- | --- |
+| `Record<K, V>` | `Record<'primary' \| 'ghost', string>` | Dictionary requiring every key in `K` with values of type `V`. |
+| `ComponentProps<'button'>` | `extends ComponentProps<'button'>` | Inherits native HTML `<button>` props (use `ComponentPropsWithoutRef` when excluding `ref`). |
+| `Partial<T>` | `Partial<{ q: string; page: string }>` | Makes every property optional (`?`). |
+| `unknown` + `instanceof Error` | `err instanceof Error ? err.message : 'Fail'` | Safely narrows a caught error before reading `.message`. |
+
+<details>
+<summary>Reference: 14 Advanced TS Patterns Used in Lessons 1–4 (open only when you encounter one)</summary>
+
+| Syntax | Tiny Example | Plain-English Meaning |
+| --- | --- | --- |
+| `Record<K, V>` | `const labels: Record<Status, string> = ...` | Dictionary object requiring every key in `K` with values of type `V`. |
+| `Partial<T>` | `function patch(p: Partial<Product>)` | Makes every field in `T` optional (`?`). |
+| `Extract<U, M>` | `Extract<Action, { type: 'ADD' }>['item']` | Pulls one branch out of a union type so you don't re-declare it. |
+| `ComponentProps<'button'>` | `interface BtnProps extends ComponentProps<'button'>` | Inherits all native HTML `<button>` props (including `ref` in React 19; use `ComponentPropsWithoutRef` when excluding `ref`). |
+| `as const` | `const keys = ['a', 'b'] as const` | Freezes values as read-only exact literals instead of generic `string[]`. |
+| `as SomeType` | `raw as ProductCategory` | Tells TS *"trust me, I just validated this value at runtime."* |
+| `never` exhaustiveness | `const _x: never = action;` | Compile-time alarm if you forget a `switch` case in a union. |
+| `Promise<T>` | `async function load(): Promise<Product>` | Marks an async function that eventually resolves to type `T`. |
+| `err: unknown` + `instanceof Error` | `err instanceof Error ? err.message : 'Fail'` | Safely narrows a caught error before reading `.message`. |
+| `Dispatch<SetStateAction<T>>` | `setCount: Dispatch<SetStateAction<number>>` | Exact type of React's `setState` setter (value or updater fn). |
+| `<T extends Element = HTMLDivElement>` | `useIntersectionObserver<T extends Element = HTMLDivElement>()` | Generic constrained to DOM elements, defaulting to `<div>`. |
+| `constructor(public readonly x: number)` | `class ApiError { constructor(public readonly status: number) {} }` | Shorthand that creates a read-only class field `this.status`. |
+| `MouseEvent` / `KeyboardEvent` | `(e: MouseEvent<HTMLButtonElement>)` | Typed click and keyboard event handlers. |
+| `useRef<ReturnType<typeof setTimeout> \| null>(null)` | `const timerRef = useRef<ReturnType<typeof setTimeout> \| null>(null)` | Mutable timer-ID ref box (safe even when `@types/node` / Vitest is installed; use `window.setTimeout` if typing as `number`). |
+
+</details>
+
+## Typing the 5 React Things You Use Every Day
+
+Across all of ShopStack, you will see the exact same five React TypeScript patterns over and over. Memorize these five and you can read any intermediate React codebase.
+
+### 1. Component Props
+
+Default to **`interface`** for component props and object shapes (use **`type`** for unions like `'idle' | 'loading'`). Give every component a `Props` interface matching the inputs you learned in [one-way data flow and props](../../basic/04-props-lists-and-conditionals/#one-way-data-flow-and-props):
+
+```tsx
+interface ProductBadgeProps {
+  label: string;
+  count?: number;
+  onRemove: (label: string) => void;
+}
+
+export function ProductBadge({ label, count = 0, onRemove }: ProductBadgeProps) {
+  return (
+    <button type="button" onClick={() => onRemove(label)}>
+      {label} ({count})
+    </button>
+  );
+}
+```
+
+### 2. `children: ReactNode`
+
+Any wrapper component (`Card`, `Modal`, `Layout`, `Provider`) accepts JSX, strings, numbers, arrays, `null`, or booleans via `ReactNode`:
+
+```tsx
+import type { ReactNode } from 'react';
+
+interface CardProps {
+  title: string;
+  children: ReactNode;
+}
+
+export function Card({ title, children }: CardProps) {
+  return (
+    <section className="rounded-xl border p-4">
+      <h2 className="font-semibold">{title}</h2>
+      {children}
+    </section>
+  );
+}
+```
+
+### 3. `useState` with Empty or Nullable Values
+
+TypeScript infers `useState(0)` as `number` and `useState('')` as `string`, **but** an empty array `[]` or `null` needs a generic type parameter (building on [how useState works](../../basic/05-state-and-events/#how-usestate-works)):
+
+```tsx
+import { useState } from 'react';
+
+interface CartItem {
+  id: string;
+  qty: number;
+}
+
+const [items, setItems] = useState<CartItem[]>([]);        // NOT never[]!
+const [selectedId, setSelectedId] = useState<string | null>(null);
+const [status, setStatus] = useState<'idle' | 'saving'>('idle');
+```
+
+### 4. `useRef` for DOM Elements
+
+When pointing a ref at a DOM element (for example, focusing a search input), pass the HTML element type and initialize with `null`:
+
+```tsx
+import { useRef } from 'react';
+
+export function SearchFocusDemo() {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  return (
+    <div>
+      <input ref={inputRef} placeholder="Search ShopStack…" />
+      <button type="button" onClick={() => inputRef.current?.focus()}>
+        Focus search
+      </button>
+    </div>
+  );
+}
+```
+
+Notice the `?.` optional chaining: before the component mounts, `inputRef.current` is `null`.
+
+### 5. Event Handlers (`ChangeEvent`, `FormEvent`)
+
+Inline callbacks like `onChange={(e) => setText(e.target.value)}` are inferred automatically. When you extract the handler into its own function, annotate `e` using React's event types *(prefer **`e.currentTarget.value`** over `e.target.value` — `currentTarget` is guaranteed to be the exact element the handler is attached to, whereas `target` could be a nested child!)*:
+
+```tsx
+import type { ChangeEvent, FormEvent } from 'react';
+
+function handleChange(e: ChangeEvent<HTMLInputElement>) {
+  console.log(e.currentTarget.value); // guaranteed to be string
+}
+
+function handleSubmit(e: FormEvent<HTMLFormElement>) {
+  e.preventDefault();
+}
+```
+
+<Aside type="note" title="Rule of thumb for event types">
+Forget the exact name? Hover over `onChange` or `onSubmit` on the JSX tag in VS Code — TypeScript shows you the exact type to copy! *(React 19.2+ note: `FormEvent` works everywhere today; TypeScript is gradually aligning form submission handlers with the standard `SubmitEvent` type.)*
+</Aside>
+
+### Bonus Bridge: Typing React 19 Form Actions (`useActionState`)
+
+In [Lesson 6 of the Basic track](../../basic/06-forms-and-user-input/), you saw React 19 Form Actions receiving `(prevState, formData)`. Typing that function takes just a small state type and the built-in browser `FormData` type:
+
+```tsx
+import { useActionState } from 'react';
+
+interface NewsletterState {
+  error: string | null;
+  subscribedEmail: string | null;
+}
+
+async function subscribeAction(
+  _prevState: NewsletterState,
+  formData: FormData,
+): Promise<NewsletterState> {
+  // formData.get() returns FormDataEntryValue | null — convert safely to string
+  const email = String(formData.get('email') ?? '').trim();
+  if (!email.includes('@')) {
+    return { error: 'Enter a valid email address.', subscribedEmail: null };
+  }
+  return { error: null, subscribedEmail: email };
+}
+
+export function NewsletterForm() {
+  const [state, formAction, isPending] = useActionState(
+    subscribeAction,
+    { error: null, subscribedEmail: null },
+  );
+
+  return (
+    <form action={formAction}>
+      <input name="email" type="email" placeholder="you@example.com" />
+      <button type="submit" disabled={isPending}>
+        {isPending ? 'Saving…' : 'Subscribe'}
+      </button>
+      {state.error && <p>{state.error}</p>}
+      {state.subscribedEmail && <p>Subscribed {state.subscribedEmail}!</p>}
+    </form>
+  );
+}
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [TypeScript in React - COMPLETE Tutorial (Crash Course)](https://www.youtube.com/watch?v=TPACABQTHvM) (*ByteGrad*) — Walks through typing props, events, hooks, generics, and utility types cleanly.
+- **Article:** [Using TypeScript – React](https://react.dev/learn/typescript) — Official reference for typing components, `useState`, `useReducer`, and DOM events.
+</Aside>
+
+## Decoding the 8 Most Common TypeScript Error Messages
+
+TypeScript errors look intimidating mostly because they are verbose. Read the **bottom line** first, then match it against this cheat sheet:
+
+| Scary TypeScript Error | Plain-English Translation | 1-Line Fix |
+| --- | --- | --- |
+| `Object is possibly 'undefined'` (TS2532) | This value might be missing right now (e.g. `items[0]` or `find()` result). | Guard with `if (!item) return null;` or use `item?.name`. |
+| `Type 'string' is not assignable to type 'number'` (TS2322) | You passed text (like `"42"`) where a number (`42`) is required. | Convert with `Number(value)` or fix the prop/type definition. |
+| `Property 'price' does not exist on type 'Product'` (TS2339) | Typo in a field name, or you forgot to add it to the interface. | Check exact spelling (`priceCents` vs `price`) or update `Product`. |
+| `Argument of type 'X' is not assignable to parameter of type 'never'` (TS2345) | You wrote `useState([])` without telling TS what goes inside the array. | Add a generic: `useState<CartItem[]>([])`. |
+| `Property 'children' does not exist on type '{}'` (TS2339) | Your component accepts JSX children, but its props type doesn't declare `children`. | Add `children: ReactNode` to your props interface. |
+| `Binding element 'e' implicitly has an 'any' type` (TS7031) | A standalone handler function is missing its parameter type annotation. | Add `(e: ChangeEvent<HTMLInputElement>)` or inline the arrow. |
+| `'Product' is a type and must be imported using a type-only import` (TS1484) | `verbatimModuleSyntax` is on and you imported an interface like a runtime value. | Change to `import type { Product } from './types';`. |
+| `Cannot find name 'div'` or `JSX element implicitly has type 'any'` | Your React file has a `.ts` extension instead of `.tsx`. | Rename the file from `.ts` to `.tsx`. |
+
+## Debugging Workflow: React DevTools + Chrome Network Tab
+
+When ShopStack misbehaves, **never guess and randomly edit lines**. Run this 4-step inspection loop first:
+
+<Stepper
+  caption="Your repeatable debugging loop for any React or API bug"
+  steps={[
+    {
+      title: '1. Reproduce & check the Console',
+      art: `Chrome DevTools → Console\nLook for the FIRST red error (ignore cascades below it).\nClick the filename:line link on the right to jump straight to source.`,
+      note: 'A single TypeError inside a component often triggers 3 follow-up warnings.',
+    },
+    {
+      title: '2. Inspect live props & state in React DevTools',
+      art: `DevTools → Components tab\nSelect <ProductCard /> or <CartDrawer />\nCheck: props, hooks values, and which parent rendered it.`,
+      note: 'You can even edit a state value live to confirm how the UI reacts!',
+    },
+    {
+      title: '3. Check the Chrome Network tab (filter: Fetch/XHR)',
+      art: `Click the failing request → check:\n  • Request URL & Query Params (is the path right?)\n  • Status Code (404 / 500 / CORS blocked?)\n  • Response tab (exact JSON body returned by server)`,
+      note: 'Half of all "React bugs" are actually unexpected API payloads or typos in URLs.',
+    },
+    {
+      title: '4. Read the status code and fix the right layer',
+      art: `404 Not Found      → Wrong URL path, missing slug, or base path\n500 Server Error   → Backend threw; show friendly UI error + Retry\nCORS Error         → Server missing Access-Control-Allow-Origin header\n200 OK (weird UI)  → Mismatch between API JSON keys and TS interface`,
+      note: 'Now you are fixing the root cause — not masking symptoms.',
+    },
+  ]}
+/>
+
+### Quick Guide to Network Failures
+
+- **404 Not Found:** Open the **Headers** tab and read the full `Request URL`. Common causes: double slash (`//products`), missing `/api/v1`, or wrong product slug.
+- **500 Internal Server Error:** Open **Response** to see the backend error message. On the frontend, make sure your UI renders an error banner instead of spinning forever.
+- **CORS Blocked:** The browser blocks cross-origin responses (e.g. `localhost:5173` calling `localhost:3000`) unless the server sends `Access-Control-Allow-Origin`. In development, configure a Vite dev proxy in `vite.config.ts` or enable CORS on the backend — disabling browser security flags is never the answer.
+- **TypeScript says OK, runtime crashes:** Remember TypeScript disappears at runtime! An API might return `price: null` even if your interface promised `number`. That is why ShopStack checks untrusted data at runtime (`localStorage`, checkout forms) with **Zod** — a tiny JavaScript/TypeScript library where you define a data shape once (e.g. "must be an object with a positive number `price`") and call `.safeParse(data)` to verify real data safely instead of crashing.
+
+## Hands-On TypeScript Conversion Exercises
+
+### Mini-Drill 1: Type a `useState` Array
+
+Fix the one missing type annotation below so `setTags(['react'])` stops failing with `never[]`:
+
+```tsx
+const [tags, setTags] = useState([]);
+```
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+const [tags, setTags] = useState<string[]>([]);
+```
+</details>
+
+### Mini-Drill 2: Type a DOM `useRef` & `onChange` Handler
+
+Add the exact React types to `inputRef` and `handleChange`:
+
+```tsx
+const inputRef = useRef(null);
+function handleChange(e) {
+  console.log(e.currentTarget.value);
+}
+```
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+import { useRef, type ChangeEvent } from 'react';
+
+const inputRef = useRef<HTMLInputElement>(null);
+function handleChange(e: ChangeEvent<HTMLInputElement>) {
+  console.log(e.currentTarget.value);
+}
+```
+</details>
+
+### Warm-up: Type a `ProductCard` Component
+
+Convert this plain JavaScript component into strict TypeScript with proper `Props` and `import type`:
+
+```jsx
+// ProductCard.jsx (convert to ProductCard.tsx)
+export function ProductCard({ product, onAdd, badgeText }) {
+  return (
+    <article>
+      {badgeText && <span>{badgeText}</span>}
+      <h3>{product.name}</h3>
+      <p>${(product.priceCents / 100).toFixed(2)}</p>
+      <button onClick={() => onAdd(product.id)}>Add</button>
+    </article>
+  );
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+Define a `Product` interface with `id: string`, `name: string`, and `priceCents: number`. Mark `badgeText?: string` as optional, and type `onAdd` as `(productId: string) => void`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+// ProductCard.tsx
+export interface Product {
+  id: string;
+  name: string;
+  priceCents: number;
+}
+
+interface ProductCardProps {
+  product: Product;
+  onAdd: (productId: string) => void;
+  badgeText?: string;
+}
+
+export function ProductCard({ product, onAdd, badgeText }: ProductCardProps) {
+  return (
+    <article>
+      {badgeText && <span>{badgeText}</span>}
+      <h3>{product.name}</h3>
+      <p>${(product.priceCents / 100).toFixed(2)}</p>
+      <button type="button" onClick={() => onAdd(product.id)}>
+        Add
+      </button>
+    </article>
+  );
+}
+```
+</details>
+
+### Stretch: Type a Search Bar with `useState`, `useRef`, and Events
+
+Convert this component to strict `.tsx` with zero `any`:
+
+```jsx
+import { useRef, useState } from 'react';
+
+export function QuickSearch({ onSearch }) {
+  const [query, setQuery] = useState('');
+  const [history, setHistory] = useState([]);
+  const inputRef = useRef(null);
+
+  function handleChange(e) {
+    setQuery(e.target.value);
+  }
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    setHistory((prev) => [trimmed, ...prev]);
+    onSearch(trimmed);
+    setQuery('');
+    inputRef.current.focus();
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input ref={inputRef} value={query} onChange={handleChange} />
+      <button type="submit">Search ({history.length})</button>
+    </form>
+  );
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+Import `type { ChangeEvent, FormEvent } from 'react'`. Type `history` as `useState<string[]>([])`, type `inputRef` as `useRef<HTMLInputElement>(null)`, and guard `inputRef.current?.focus()` with optional chaining.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+
+interface QuickSearchProps {
+  onSearch: (query: string) => void;
+}
+
+export function QuickSearch({ onSearch }: QuickSearchProps) {
+  const [query, setQuery] = useState('');
+  const [history, setHistory] = useState<string[]>([]);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  function handleChange(e: ChangeEvent<HTMLInputElement>) {
+    // e.currentTarget is guaranteed to be the <input> this handler is attached to (unlike e.target, which may be a child element!)
+    setQuery(e.currentTarget.value);
+  }
+
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    setHistory((prev) => [trimmed, ...prev]);
+    onSearch(trimmed);
+    setQuery('');
+    inputRef.current?.focus();
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input ref={inputRef} value={query} onChange={handleChange} />
+      <button type="submit">Search ({history.length})</button>
+    </form>
+  );
+}
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="You write `const [cart, setCart] = useState([])` and then try `setCart([{ id: '1', qty: 2 }])`. TypeScript complains about type `never[]`. What is the cleanest fix?"
+  options={[
+    "Use `useState<any>([])` so anything is allowed",
+    "Pass a generic type parameter: `useState<CartItem[]>([])`",
+    "Cast the empty array with `[] as unknown`",
+    "Move `cart` outside the component into a global variable"
+  ]}
+  answer={1}
+>
+  Without a type hint, TypeScript infers an empty literal array `[]` as `never[]` (an array that can never hold items). Writing `useState<CartItem[]>([])` gives full autocomplete and catches typos everywhere you read or update `cart`.
+</Quiz>
+
+<Quiz
+  question="Your React component renders an empty list after fetching `/api/products`, and there are zero red errors in the Console. Where should you look next?"
+  options={[
+    "Reinstall node_modules immediately",
+    "Open Chrome DevTools → Network (Fetch/XHR) and inspect the request URL, status code, and JSON response body",
+    "Wrap the entire component in `try/catch`",
+    "Convert all `interface` declarations to `type`"
+  ]}
+  answer={1}
+>
+  An empty list with no console errors usually means either the request hit a 404/CORS issue handled gracefully or the server returned 200 OK with a different JSON shape than your component expected. Inspecting the real HTTP response in the Network tab tells you the truth in seconds.
+</Quiz>
+
+<Think
+  id="int-00-ts-vs-runtime"
+  prompt="Your TypeScript interface says `export interface Product { priceCents: number }`, and `tsc --noEmit` passes with zero errors. Can `product.priceCents` still be `undefined` at runtime after fetching from a live server? Why?"
+>
+  **Yes!** TypeScript checks compile-time code and is completely erased when Vite builds your bundle. If a backend API changes `priceCents` to `price_cents` or returns `null`, TypeScript cannot see it at runtime — which is why real apps combine TypeScript with runtime checks (or Zod schemas at boundaries like `localStorage` and forms).
+</Think>
+
+## Next Step
+
+You now speak enough TypeScript and DevTools fluently to navigate every file in ShopStack with confidence. Head straight into [Lesson 1: E-Commerce Architecture & TypeScript Setup](../01-ecommerce-architecture-and-setup/).

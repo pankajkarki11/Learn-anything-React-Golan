@@ -1,0 +1,655 @@
+---
+title: Client-Side Routing with React Router v7
+description: Build ShopStack's multi-page navigation with React Router v7 library mode, nested layouts, dynamic product routes, URL-driven filters via useSearchParams, protected routes, lazy route splitting, and SPA 404 fallbacks.
+sidebar:
+  label: '2 · Client-Side Routing'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Client-side routing turns a single React app into shareable, bookmarkable views. Brush up on these Pure Basic sections if needed:
+- [The DOM and why React exists](../../basic/01-from-college-code-to-react/#the-dom-and-why-react-exists)
+- [Conditional rendering](../../basic/04-props-lists-and-conditionals/#conditional-rendering)
+- [Derived state vs redundant state](../../basic/05-state-and-events/#derived-state-vs-redundant-state)
+- [Configuring Vite base path for GitHub Pages](../../basic/10-deploy-to-github-pages/#configuring-vite-base-path-for-github-pages)
+</Aside>
+
+When a user clicks a product card on ShopStack, the URL should change to `/products/tactile-75-mechanical-keyboard`, the browser's Back button should return them to their filtered catalog, and copying that link into Slack should show your teammate the **exact same view**. Without a router, you lose all three.
+
+In this lesson, you will wire **React Router v7 (library mode)** into ShopStack with nested layout routes, dynamic params, URL query-param filters, protected checkout routes, and code-split lazy pages.
+
+## How Client-Side Routing Works
+
+Traditional multi-page websites ask the server for a brand-new HTML document on every link click, tearing down JavaScript state and flashing a white screen. A Single-Page Application (SPA) keeps the page alive and updates the URL using the browser's **History API** (`window.history.pushState`). React Router listens for URL changes and swaps only the matching route's component tree — building directly on [how React updates the DOM efficiently](../../basic/01-from-college-code-to-react/#the-dom-and-why-react-exists).
+
+```mermaid
+flowchart LR
+  Click["User clicks Link to '/products/studio-anc-headphones'"]
+  Prevent["Router prevents full HTTP reload"]
+  History["history.pushState updates address bar"]
+  Match["React Router matches /products/:slug"]
+  Render["Swaps only Outlet inside RootLayout"]
+
+  Click --> Prevent --> History --> Match --> Render
+```
+
+Install React Router v7 in library mode:
+
+```bash
+npm install react-router
+```
+
+<Aside type="note" title="Library mode vs Framework mode">
+In React Router v7, the single package `react-router` includes everything you used to import from `react-router-dom`. ShopStack uses **library mode** (`createBrowserRouter` + `RouterProvider`) inside a standard Vite SPA. Framework mode adds SSR, file-based routing, and its own Vite plugin — great when you want full-stack rendering, but library mode fits Vite SPAs cleanly.
+</Aside>
+
+### Tiny 2-Route Warm-up (Try This First!)
+
+Before building ShopStack's full route tree, here is the smallest possible React Router app in 18 lines — two pages, zero loaders, zero TypeScript generics:
+
+```tsx
+import { createBrowserRouter, Link, RouterProvider } from 'react-router';
+
+function Home() {
+  return (
+    <div>
+      <h1>Home</h1>
+      <Link to="/about">Go to About →</Link>
+    </div>
+  );
+}
+
+function About() {
+  return (
+    <div>
+      <h1>About</h1>
+      <Link to="/">← Back Home</Link>
+    </div>
+  );
+}
+
+const miniRouter = createBrowserRouter([
+  { path: '/', element: <Home /> },
+  { path: '/about', element: <About /> },
+]);
+
+// In main.tsx: <RouterProvider router={miniRouter} />
+```
+
+Everything below simply scales this exact pattern up with a shared layout shell, URL params, auth guards, and lazy loading.
+
+## Designing ShopStack's Route Tree
+
+### Step 0: Minimal 5-Line Placeholder Stubs (Eliminate Red Squigglies!)
+
+Create these tiny stubs **first** so `RootLayout`, `RequireAuth`, and `router.tsx` compile top-to-bottom right away (you'll replace them with full features in Lessons 3–9):
+
+```tsx
+// src/app/HomePage.tsx
+import { useNavigate } from 'react-router';
+export function HomePage() {
+  const navigate = useNavigate(); // imperative redirect after button clicks/submits
+  return <button onClick={() => navigate('/products')}>Browse Catalog</button>;
+}
+
+// src/features/catalog/CatalogPage.tsx
+export function CatalogPage() { return <h1>Catalog (built in Lesson 5)</h1>; }
+
+// src/features/auth/LoginPage.tsx
+export function LoginPage() { return <h1>Login (built in Lesson 9)</h1>; }
+
+// src/features/checkout/CheckoutPage.tsx
+export function CheckoutPage() { return <h1>Checkout (built in Lesson 6)</h1>; }
+
+// src/features/orders/OrdersPage.tsx
+export function OrdersPage() { return <h1>Orders (built in Lesson 9)</h1>; }
+
+// src/app/NotFoundPage.tsx
+export function NotFoundPage() { return <h1>404 — Page Not Found</h1>; }
+
+// src/features/cart/index.ts (temporary stub until Lesson 3 builds CartContext!)
+export function useCart() { return { itemCount: 0, openCart: () => {} }; }
+export function CartDrawer() { return null; } // built in Lesson 9
+```
+
+Every page in ShopStack shares the same header, navigation bar, cart drawer, and footer. Rather than repeating them in every page component, place them in a **nested layout route** (`RootLayout`) that renders child routes inside an `<Outlet />`.
+
+```mermaid
+flowchart TD
+  Root["/ (RootLayout: Navbar + Outlet + CartDrawer + Footer)"]
+  Home["index → HomePage"]
+  Catalog["products → CatalogPage"]
+  PDP["products/:slug → ProductDetailPage"]
+  Checkout["checkout → RequireAuth → CheckoutPage"]
+  Orders["orders → RequireAuth → OrdersPage"]
+  Login["login → LoginPage"]
+  NotFound["* → NotFoundPage"]
+
+  Root --> Home
+  Root --> Catalog
+  Root --> PDP
+  Root --> Checkout
+  Root --> Orders
+  Root --> Login
+  Root --> NotFound
+```
+
+### Nested Layout Route with `<Outlet />`
+
+Notice how `RootLayout` uses the same layout shell idea as [composing components with children](../../basic/03-jsx-and-components/#composing-components-with-children), except React Router injects the active child route through `<Outlet />`. *(Uses the `useCart`/`CartDrawer` stub you created in Step 0 above — Lesson 3 replaces it with the real reducer + Context!)*
+
+```tsx
+// src/app/RootLayout.tsx
+import { Link, NavLink, Outlet } from 'react-router';
+import { ShoppingBag } from 'lucide-react';
+import { useCart, CartDrawer } from '../features/cart';
+
+function navLinkClass({ isActive }: { isActive: boolean }) {
+  return isActive
+    ? 'text-indigo-600 font-semibold dark:text-indigo-400'
+    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white';
+}
+
+export function RootLayout() {
+  const { itemCount, openCart } = useCart();
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4">
+          <Link to="/" className="text-lg font-bold tracking-tight">
+            Shop<span className="text-indigo-600">Stack</span>
+          </Link>
+
+          <nav aria-label="Main navigation" className="flex items-center gap-6 text-sm">
+            <NavLink to="/" end className={navLinkClass}>
+              Home
+            </NavLink>
+            <NavLink to="/products" className={navLinkClass}>
+              Catalog
+            </NavLink>
+            <NavLink to="/orders" className={navLinkClass}>
+              Orders
+            </NavLink>
+          </nav>
+
+          <button
+            type="button"
+            onClick={openCart}
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+            aria-label={`Open cart with ${itemCount} items`}
+          >
+            <ShoppingBag className="h-4 w-4" />
+            <span>{itemCount}</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-4 py-8">
+        <Outlet />
+      </main>
+
+      <footer className="border-t border-slate-200 py-8 text-center text-sm text-slate-500 dark:border-slate-800">
+        ShopStack Storefront — Built with React 19 &amp; React Router v7
+      </footer>
+
+      <CartDrawer />
+    </div>
+  );
+}
+```
+
+### `<Link>` vs `<NavLink>` vs `<a>`
+
+| Element | Triggers full reload? | Knows active state? | When to use in ShopStack |
+| --- | --- | --- | --- |
+| `<a href="...">` | Yes | No | External websites (`https://...`), `mailto:`, file downloads |
+| `<Link to="...">` | No | No | Product cards, logo, "Continue shopping" buttons |
+| `<NavLink to="...">` | No | Yes (`isActive`, `isPending`) | Header nav, sidebar tabs, account sub-navigation |
+
+Notice the `end` prop on `<NavLink to="/" end>`. Without `end`, `/` is a prefix match for **every** URL, so "Home" would stay highlighted on `/products` and `/orders`!
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Learn React Router v6 In 45 Minutes](https://www.youtube.com/watch?v=Ul3y1LXxzdU) (*Web Dev Simplified*) — Fast walkthrough of dynamic, nested, and layout routes plus hooks (the same core patterns transfer directly to v7 library mode).
+- **Video:** [React Router in Depth #1 - Introduction](https://www.youtube.com/watch?v=OMQ2QARHPo0) (*Net Ninja*) — Structured series intro covering layouts, loaders, and navigation.
+- **Article:** [React Router Home | React Router](https://reactrouter.com/home) — Official v7 documentation comparing declarative, data, and framework routing modes.
+</Aside>
+
+## Dynamic Routes with `useParams`
+
+A product detail page (PDP) uses a dynamic segment `:slug`. Inside the component, `useParams<{ slug: string }>()` reads the segment from the current URL *(it is typed as `string | undefined` because React Router can't guarantee at compile time that `:slug` is present on every route — always guard `if (!slug)`)*. Also note `.catch((err: unknown) => ...)` checks `err instanceof Error` because JavaScript lets anything be thrown, not just `Error` objects.
+
+For now, we fetch using plain `useState` + `useEffect` (from [Basic Lesson 7](../../basic/07-effects-refs-and-lifecycle/)) and keep the "Add to Cart" button as a simple stub so this lesson runs standalone — in [Lesson 3](../03-complex-state-reducer-and-context/) you will connect `useCart()`, and in [Lesson 5](../05-server-state-and-data-fetching/) you will upgrade this fetch to TanStack Query's `useQuery`:
+
+```tsx
+// src/features/catalog/ProductDetailPage.tsx
+import { useEffect, useState } from 'react';
+import { useParams, Link } from 'react-router';
+import { fetchProductBySlug } from './api/catalogApi';
+import type { Product } from './types';
+import { formatMoney } from '../../lib/money';
+import { Button } from '../../components/ui/Button';
+
+export function ProductDetailPage() {
+  const { slug } = useParams<{ slug: string }>();
+  const [product, setProduct] = useState<Product | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!slug) {
+      setIsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setIsLoading(true);
+    setError(null);
+
+    fetchProductBySlug(slug, controller.signal)
+      .then((data) => {
+        setProduct(data);
+        setIsLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : 'Check the URL and try again.');
+        setIsLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [slug]);
+
+  if (isLoading) {
+    return <p className="py-12 text-slate-500">Loading product…</p>;
+  }
+
+  if (error || !product) {
+    return (
+      <div className="space-y-4 py-12 text-center">
+        <h1 className="text-2xl font-bold">Product not found</h1>
+        <p className="text-slate-500">{error ?? 'Check the URL and try again.'}</p>
+        <Link to="/products" className="text-indigo-600 hover:underline">
+          Back to catalog
+        </Link>
+      </div>
+    );
+  }
+
+  return (
+    <article className="grid gap-8 md:grid-cols-2">
+      <img
+        src={product.imageUrl}
+        alt={product.name}
+        className="aspect-square w-full rounded-2xl object-cover"
+      />
+      <div className="space-y-4">
+        <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">
+          {product.category}
+        </p>
+        <h1 className="text-3xl font-bold">{product.name}</h1>
+        <p className="text-2xl font-semibold">{formatMoney(product.priceCents)}</p>
+        <p className="text-slate-600 dark:text-slate-300">{product.description}</p>
+        {/* Replaced with useCart().addItem(product) in Lesson 3! */}
+        <Button onClick={() => console.log('Add to cart:', product.id)} disabled={product.stock === 0}>
+          {product.stock > 0 ? 'Add to Cart' : 'Out of Stock'}
+        </Button>
+      </div>
+    </article>
+  );
+}
+```
+
+## Storing Filter State in the URL with `useSearchParams`
+
+In the Basic capstone's [interactive project filter and modal](../../basic/09-capstone-portfolio-website/#interactive-project-filter-and-modal), filters lived in `useState`. That works until a user refreshes the page or shares a link — all filter choices vanish.
+
+For catalog search, category, max price, and sort order, the **URL query string is the single source of truth** (the ultimate form of [derived state vs redundant state](../../basic/05-state-and-events/#derived-state-vs-redundant-state)):
+
+```
+/products?q=keyboard&category=keyboards&sort=price-asc&maxPrice=200
+```
+
+Create a small typed hook so every filter control reads and writes the URL consistently without clobbering sibling query params:
+
+<Aside type="tip" title="Plain-English decoder for useCatalogParams">
+- **`new Set<string>([...])`**: Fast lookup list of allowed values so `.has(raw)` validates untrusted URL strings cleanly.
+- **`as ProductCategory | 'all'`**: Type assertion telling TypeScript we just verified `rawCategory` is valid with `VALID_CATEGORIES.has(...)`.
+- **`Number.isFinite(rawPage)`**: Rejects `NaN` or `Infinity` (e.g. if someone edits the URL to `?page=abc`).
+- **`Partial<{ ... }>`**: Makes every key optional so callers can pass just `{ q: 'desk' }` without re-sending all five filters.
+- **`Object.entries(patch)`**: Turns an object like `{ q: 'desk', page: '1' }` into `[['q', 'desk'], ['page', '1']]` so a `for` loop can update each URL param cleanly.
+- **`{ replace }`**: When `true`, swaps the current URL in browser history instead of pushing a new Back-button entry.
+</Aside>
+
+```ts
+// src/features/catalog/useCatalogParams.ts
+import { useSearchParams } from 'react-router';
+import type { CatalogQuery, ProductCategory, SortOption } from './types';
+
+const VALID_CATEGORIES = new Set<string>(['all', 'keyboards', 'audio', 'monitors', 'accessories']);
+const VALID_SORTS = new Set<string>(['featured', 'price-asc', 'price-desc', 'rating']);
+
+export function useCatalogParams() {
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const rawCategory = searchParams.get('category') ?? 'all';
+  const rawSort = searchParams.get('sort') ?? 'featured';
+  const rawMaxPrice = searchParams.get('maxPrice');
+  const rawPage = Number(searchParams.get('page') ?? '1');
+
+  const query: CatalogQuery = {
+    search: searchParams.get('q') ?? '',
+    category: VALID_CATEGORIES.has(rawCategory) ? (rawCategory as ProductCategory | 'all') : 'all',
+    sort: VALID_SORTS.has(rawSort) ? (rawSort as SortOption) : 'featured',
+    maxPriceCents: rawMaxPrice && Number(rawMaxPrice) > 0 ? Number(rawMaxPrice) * 100 : undefined,
+    page: Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1,
+    pageSize: 12,
+  };
+
+  function updateParams(patch: Partial<{ q: string; category: string; sort: string; maxPrice: string; page: string }>, replace = false) {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        for (const [key, value] of Object.entries(patch)) {
+          if (!value || value === 'all' || (key === 'sort' && value === 'featured') || (key === 'page' && value === '1')) {
+            next.delete(key);
+          } else {
+            next.set(key, value);
+          }
+        }
+        return next;
+      },
+      { replace },
+    );
+  }
+
+  return { query, updateParams };
+}
+```
+
+<Aside type="tip" title="Use replace: true for search typing">
+When a user changes a dropdown or clicks a category pill, push a new history entry so the Back button undoes that choice. When they type into a search input, pass `{ replace: true }` so pressing Back doesn't step backwards one letter at a time (`k` → `ke` → `key` → `keyb`).
+</Aside>
+
+## Protected Routes (`RequireAuth`)
+
+Checkout and order history require a signed-in user. Build a wrapper component using [conditional rendering](../../basic/04-props-lists-and-conditionals/#conditional-rendering) and React Router's `<Navigate>` component that remembers **where the user was trying to go**. *(Notice `src/features/auth/` is new here — add a tiny `useAuth` stub below returning `{ user: null, isInitializing: false }` to test the `/login` redirect, or temporarily flip `user` to a demo object to preview protected pages. The full `AuthProvider` is wired in [Lesson 9](../09-capstone-ecommerce-build-and-deploy/)!)*
+
+```tsx
+// src/features/auth/index.ts (minimal stub until Lesson 9 wires full AuthProvider)
+export function useAuth(): { user: { name: string; email: string } | null; isInitializing: boolean } {
+  // Flip `null` to `{ name: 'Demo Shopper', email: 'demo@shopstack.local' }` to preview /checkout & /orders
+  return { user: null, isInitializing: false };
+}
+```
+
+```tsx
+// src/app/RequireAuth.tsx
+import type { ReactNode } from 'react';
+import { Navigate, useLocation } from 'react-router';
+import { useAuth } from '../features/auth';
+
+export function RequireAuth({ children }: { children: ReactNode }) {
+  const { user, isInitializing } = useAuth();
+  const location = useLocation();
+
+  if (isInitializing) {
+    return <p className="py-12 text-center text-slate-500">Checking session…</p>;
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />;
+  }
+
+  return children;
+}
+```
+
+After login succeeds, redirect back with `navigate(from, { replace: true })`, where `from` is `(location.state as { from?: string } | null)?.from ?? '/orders'` (matching the pathname+search string shape used in the Stretch solution below!). Use `replace: true` so clicking Back from `/orders` doesn't send a signed-in user back to `/login`.
+
+<Aside type="caution" title="Client-side guards are UX, never security">
+Anyone can edit browser JS or localStorage to skip `<RequireAuth>`. Protected routes only improve user experience. Real authorization must always be enforced on the server when `/api/orders` or `/api/checkout` is called.
+</Aside>
+
+## Route-Level Code Splitting with `React.lazy` & `<Suspense>`
+
+First, here is the **plain non-lazy `router.tsx`** (12 lines — easiest to read first!):
+
+```tsx
+const plainRouter = createBrowserRouter([
+  {
+    path: '/',
+    element: <RootLayout />,
+    children: [
+      { index: true, element: <HomePage /> },
+      { path: 'products', element: <CatalogPage /> },
+      { path: 'products/:slug', element: <ProductDetailPage /> },
+    ],
+  },
+]);
+```
+
+Now scale it up with route-level code splitting: a visitor landing on ShopStack's home page shouldn't download the entire checkout wizard, Zod schemas, and order history table before seeing a single product card. Split heavy routes into separate JavaScript chunks with `React.lazy` and wrap them in `<Suspense>`:
+
+```tsx
+// src/app/router.tsx
+import { lazy, Suspense, type ReactNode } from 'react';
+import { createBrowserRouter } from 'react-router';
+import { RootLayout } from './RootLayout';
+import { RequireAuth } from './RequireAuth';
+import { HomePage } from './HomePage';
+import { NotFoundPage } from './NotFoundPage';
+
+// React.lazy requires a DEFAULT export — wrap named exports with .then(...)!
+const CatalogPage = lazy(() =>
+  import('../features/catalog/CatalogPage').then((m) => ({ default: m.CatalogPage })),
+);
+const ProductDetailPage = lazy(() =>
+  import('../features/catalog/ProductDetailPage').then((m) => ({ default: m.ProductDetailPage })),
+);
+const CheckoutPage = lazy(() =>
+  import('../features/checkout/CheckoutPage').then((m) => ({ default: m.CheckoutPage })),
+);
+const OrdersPage = lazy(() =>
+  import('../features/orders/OrdersPage').then((m) => ({ default: m.OrdersPage })),
+);
+const LoginPage = lazy(() =>
+  import('../features/auth/LoginPage').then((m) => ({ default: m.LoginPage })),
+);
+
+function withSuspense(node: ReactNode) {
+  return (
+    <Suspense fallback={<div className="py-16 text-center text-slate-500">Loading page…</div>}>
+      {node}
+    </Suspense>
+  );
+}
+
+export const router = createBrowserRouter(
+  [
+    {
+      path: '/',
+      element: <RootLayout />,
+      errorElement: <NotFoundPage />,
+      children: [
+        { index: true, element: <HomePage /> },
+        { path: 'products', element: withSuspense(<CatalogPage />) },
+        { path: 'products/:slug', element: withSuspense(<ProductDetailPage />) },
+        {
+          path: 'checkout',
+          element: <RequireAuth>{withSuspense(<CheckoutPage />)}</RequireAuth>,
+        },
+        {
+          path: 'orders',
+          element: <RequireAuth>{withSuspense(<OrdersPage />)}</RequireAuth>,
+        },
+        { path: 'login', element: withSuspense(<LoginPage />) },
+        { path: '*', element: <NotFoundPage /> },
+      ],
+    },
+  ],
+  {
+    // Critical when deploying to a subpath like GitHub Pages!
+    basename: import.meta.env.BASE_URL,
+  },
+);
+```
+
+Notice `basename: import.meta.env.BASE_URL` — it automatically matches the `base` setting you learned in [configuring Vite base path for GitHub Pages](../../basic/10-deploy-to-github-pages/#configuring-vite-base-path-for-github-pages). Now mount `router` inside `src/main.tsx`:
+
+```tsx
+// src/main.tsx
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { RouterProvider } from 'react-router';
+import { router } from './app/router';
+import './index.css';
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode><RouterProvider router={router} /></StrictMode>,
+);
+```
+
+<Aside type="caution" title="Named export trap with React.lazy()">
+`React.lazy()` only accepts a module with a **`default` export**. Because ShopStack uses named exports (`export function ProductDetailPage()`), writing `lazy(() => import('./ProductDetailPage'))` crashes at runtime with *"Cannot convert object to primitive value"* or *"Element type is invalid"*. Either add `.then((m) => ({ default: m.ProductDetailPage }))` as shown above, or add `export default ProductDetailPage;` in the page file.
+</Aside>
+
+## Solving the SPA Refresh 404 Trap
+
+In local Vite dev, refreshing `/products/studio-anc-headphones` works because Vite's dev server returns `index.html` for unknown paths. On static hosts, the server looks for an actual file at `dist/products/studio-anc-headphones/index.html`, finds nothing, and serves a **404**.
+
+<Tabs>
+  <TabItem label="Vercel (vercel.json)">
+```json
+{
+  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+}
+```
+  </TabItem>
+  <TabItem label="Netlify (public/_redirects)">
+```text
+/* /index.html 200
+```
+  </TabItem>
+  <TabItem label="GitHub Pages">
+```text
+Option A: Use createHashRouter (URLs look like /#/products/...) — zero 404s.
+Option B: Copy dist/index.html to dist/404.html (serves your SPA, though HTTP status is 404).
+```
+  </TabItem>
+</Tabs>
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Build a Typed `ClearFiltersButton` Component
+
+Using `useCatalogParams` from this lesson, build a button that clears `q`, `category`, `sort`, `maxPrice`, and `page` in a single click — and hides itself (or renders disabled) when no filters are active.
+
+<details>
+<summary>Hint</summary>
+
+Check whether `query.search`, `query.category !== 'all'`, `query.sort !== 'featured'`, or `query.maxPriceCents != null` is active, then call `updateParams({ q: '', category: 'all', sort: 'featured', maxPrice: '', page: '1' })`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+// src/features/catalog/components/ClearFiltersButton.tsx
+import { useCatalogParams } from '../useCatalogParams';
+
+export function ClearFiltersButton() {
+  const { query, updateParams } = useCatalogParams();
+  const hasFilters = Boolean(
+    query.search ||
+      (query.category && query.category !== 'all') ||
+      (query.sort && query.sort !== 'featured') ||
+      query.maxPriceCents != null,
+  );
+
+  if (!hasFilters) return null;
+
+  return (
+    <button
+      type="button"
+      onClick={() =>
+        updateParams({ q: '', category: 'all', sort: 'featured', maxPrice: '', page: '1' })
+      }
+      className="text-sm font-medium text-indigo-600 hover:underline"
+    >
+      Clear filters
+    </button>
+  );
+}
+```
+</details>
+
+### Stretch: Add a Breadcrumb & "Back to Catalog" Link Preserving Filters
+
+On `ProductDetailPage`, when a user clicks a product from `/products?category=keyboards&sort=price-asc`, clicking "Back to catalog" should return them to that exact filtered URL instead of wiping it to `/products`.
+
+<details>
+<summary>Hint</summary>
+
+Pass `state={{ from: location.pathname + location.search }}` on the `<Link>` in `ProductCard`, then read `useLocation().state` inside `ProductDetailPage` with a safe fallback to `'/products'`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```tsx
+// In ProductCard.tsx
+import { Link, useLocation } from 'react-router';
+
+const location = useLocation();
+<Link
+  to={`/products/${product.slug}`}
+  state={{ from: `${location.pathname}${location.search}` }}
+>
+  {product.name}
+</Link>
+
+// In ProductDetailPage.tsx
+import { Link, useLocation } from 'react-router';
+
+const location = useLocation();
+const state = location.state as { from?: string } | null;
+const backTo = state?.from?.startsWith('/products') ? state.from : '/products';
+
+<Link to={backTo} className="text-sm font-medium text-indigo-600 hover:underline">
+  ← Back to catalog
+</Link>
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Why should the Home <NavLink to='/'> in RootLayout include the `end` prop?"
+  options={[
+    "It disables client-side navigation for the home page",
+    "Without `end`, `/` prefix-matches every route, keeping Home marked active on `/products` and `/orders`",
+    "It forces React Router to prefetch the Home chunk on hover",
+    "It removes the trailing slash from the browser address bar"
+  ]}
+  answer={1}
+>
+  By default, `NavLink` treats its `to` path as a prefix match. Adding `end` tells React Router that the link is only active when the URL matches `/` completely.
+</Quiz>
+
+<Think
+  id="int-02-url-vs-state"
+  prompt="Which pieces of ShopStack state belong in the URL query string (`useSearchParams`), and which belong in React state (`useState` / `useReducer`)? Consider: search query, sort order, cart drawer open/closed, selected category, and typed draft coupon code."
+>
+  **URL query string:** search query, sort order, selected category, page number — users expect to bookmark, share, refresh, and Back-button through these. **React state:** cart drawer open/closed and a half-typed draft coupon input — ephemeral UI state nobody wants encoded in a shared link.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [React Router v7 Official Documentation](https://reactrouter.com/start/library/routing)
+- [React: `lazy` and `Suspense`](https://react.dev/reference/react/lazy)
+- [MDN: History API](https://developer.mozilla.org/en-US/docs/Web/API/History_API)

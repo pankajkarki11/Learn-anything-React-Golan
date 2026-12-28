@@ -92,7 +92,12 @@ Four real-world cracks appear immediately:
 
 ## Level 2 · Intermediate: Debounced Go API search, `AbortController`, and match highlighting
 
-First, let's look at the Go HTTP endpoint our React component talks to (`GET /api/users?q=...` using Go 1.24 `http.ServeMux`):
+First, let's look at the Go HTTP endpoint our React component talks to (`GET /api/users?q=...` using Go 1.24 `http.ServeMux` — note the `` `json:"id"` `` struct tags tell Go's JSON encoder which lowercase key names to emit, and `http.HandlerFunc` returns a function matching Go's HTTP handler interface; in `vite.config.js`, omit `rewrite` so `/api/users` passes straight through to Go):
+
+```js
+// vite.config.js (when Go mounts /api/users directly — no rewrite!)
+server: { proxy: { '/api': { target: 'http://localhost:8080', changeOrigin: true } } }
+```
 
 ```go
 package main
@@ -148,13 +153,14 @@ sequenceDiagram
 ```
 
 We combine three tools in Level 2:
-1. **Debounce (`setTimeout` + `clearTimeout`)** *or* **`useDeferredValue(query)`**: `setTimeout(..., 250)` stops us from hitting the Go API while the user is mid-word; `useDeferredValue(query)` keeps the `<input>` responsive at 60fps even when rendering/highlighting hundreds of rows.
+1. **Debounce (`setTimeout` + `clearTimeout`)** *and* **`useDeferredValue(query)`**: `setTimeout(..., 250)` stops **network spam** (hitting Go mid-word); `useDeferredValue(query)` prevents **local render lag** (keeps typing at 60fps while `<HighlightMatch />` highlights hundreds of rows).
 2. **`AbortController`:** Every `useEffect` run creates a fresh `const controller = new AbortController()`, passes `{ signal: controller.signal }` to `fetch`, and calls `controller.abort()` in cleanup—ignoring `err.name === 'AbortError'`.
-3. **Safe substring highlighting (`<HighlightMatch />`):** Split text using an escaped `RegExp` (never `dangerouslySetInnerHTML`, which opens an XSS hole!) and wrap matches in `<mark>`.
+3. **Safe substring highlighting (`<HighlightMatch />`):** Split text using an escaped `RegExp` (never `dangerouslySetInnerHTML`, which opens an XSS hole!) and wrap matches in `<mark>`. *(Why `i % 2 === 1`? Wrapping the pattern in parentheses `(...)` creates a regex **capture group** — `text.split(regex)` keeps the matched substring at every **odd** array index: `[before, MATCH, middle, MATCH, after]`.)*
 
 ```jsx
 import { useDeferredValue, useEffect, useState } from 'react';
 
+// Escapes special regex chars like . * + ? ( ) so typing "a+b" searches literally instead of throwing!
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -234,15 +240,17 @@ export function AsyncAutocomplete({ onSelect }) {
               {items.map((item) => (
                 <li
                   key={item.id}
+                  // preventDefault keeps focus on <input> so blur doesn't unmount the option before onClick fires!
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
+                    // Note: updating query to item.name triggers one follow-up fetch unless you track a skipNextFetch ref!
                     setQuery(item.name);
                     setOpen(false);
                     onSelect(item);
                   }}
                   style={{ padding: '8px 10px', cursor: 'pointer' }}
                 >
-                  <HighlightMatch text={item.name} query={query} />{' '}
+                  <HighlightMatch text={item.name} query={deferredQuery} />{' '}
                   <small>({item.handle})</small>
                 </li>
               ))}
@@ -260,6 +268,8 @@ export function AsyncAutocomplete({ onSelect }) {
 ---
 
 ## Level 3 · Production: Full WAI-ARIA Combobox + keyboard & `pointerdown` outside click
+
+> *Pacing gate:* **Stop here after Part 1 (`basic/`)** if you're new to React — **Levels 3–4 resume cleanly after Part 2 (`intermediate/`).**
 
 In a modal (Lesson 4), focus moves *into* the overlay. In a **Combobox**, DOM focus must **stay on the `<input>`** the entire time so the user can type `"si"`, press `ArrowDown` twice, type `"t"` to refine, and hit `Enter` seamlessly!
 
@@ -313,6 +323,7 @@ export function AccessibleCombobox({ items, query, onQueryChange, onSelect, load
   const [isOpen, setIsOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const containerRef = useRef(null);
+  // Array callback ref: stores each mounted <li> DOM node at optionRefs.current[index] for scrollIntoView
   const optionRefs = useRef([]);
 
   useEffect(() => {
@@ -427,6 +438,7 @@ export function AccessibleCombobox({ items, query, onQueryChange, onSelect, load
                   role="option"
                   aria-selected={selected}
                   onMouseEnter={() => setActiveIndex(index)}
+                  // preventDefault keeps focus on <input> so blur doesn't unmount the option before onClick fires!
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => commitOption(item)}
                   style={{
@@ -450,11 +462,13 @@ export function AccessibleCombobox({ items, query, onQueryChange, onSelect, load
 
 ---
 
-## Level 4 · Expert / Staff: Headless `useCombobox`, `Map` LRU cache, multi-select chips, and viewport flip
+## Level 4 · Expert / Staff: Headless `useCombobox`, `Map` LRU Cache, Viewport Flip & Multi-Select Chips
 
 Design-system teams separate **state + accessibility wiring** from **DOM markup** using a **headless hook** (like Downshift or React Aria). Instead of rendering fixed JSX, `useCombobox` returns **prop getters** (`getInputProps`, `getListboxProps`, `getOptionProps`) that compose your event handlers cleanly with ours.
 
-We pair that hook with three staff-level upgrades:
+*(Note: `callAll = (...fns) => (...args) => fns.forEach((fn) => fn?.(...args))` is a tiny helper that runs both the caller's event handler — like your own `onFocus` — and the hook's internal handler without either overwriting the other!)*
+
+We pair `useCombobox` with three staff-level upgrades:
 1. **`Map`-backed LRU query cache:** JavaScript `Map` preserves insertion order. On a cache hit, `delete` + `set` moves the query to the most-recent slot; when `cache.size >= maxEntries`, `cache.keys().next().value` evicts the oldest entry in `O(1)` time. Backspacing `"sita"` → `"sit"` serves instantaneously without hitting your Go server!
 2. **Multi-select tags/chips with `Backspace` removal:** When `query === ''` and the user presses `Backspace`, pop the last selected chip—plus give each chip a dedicated remove `<button>` with `aria-label`.
 3. **Viewport flip positioning:** Before opening, compare `inputRect.bottom` against `window.innerHeight`. If fewer than `220px` remain below and more room exists above, set `placement = 'top'` so the listbox flips upward instead of getting cut off by the bottom of the screen.
@@ -537,14 +551,16 @@ export function useCombobox({
   };
 
   const getInputProps = (userProps = {}) => ({
+    // Defaults FIRST so caller overrides like MultiTagCombobox's 'aria-expanded': showListbox win!
+    'aria-expanded': isOpen,
+    'aria-activedescendant': isOpen && activeIndex >= 0 ? optionId(activeIndex) : undefined,
     ...userProps,
+    // Internal ref overwrites userProps.ref — compose callback/object refs if callers pass their own ref!
     ref: inputRef,
     type: 'text',
     role: 'combobox',
     'aria-autocomplete': 'list',
-    'aria-expanded': isOpen,
     'aria-controls': listboxId,
-    'aria-activedescendant': isOpen && activeIndex >= 0 ? optionId(activeIndex) : undefined,
     value: query,
     onFocus: callAll(userProps.onFocus, openMenu),
     onChange: callAll(userProps.onChange, (e) => {
@@ -590,6 +606,7 @@ export function useCombobox({
       position: 'absolute',
       left: 0,
       right: 0,
+      margin: 0, // Set BEFORE marginTop/marginBottom so directional spacing is NOT overwritten!
       ...(placement === 'top'
         ? { bottom: '100%', marginBottom: 4 }
         : { top: '100%', marginTop: 4 }),
@@ -601,7 +618,6 @@ export function useCombobox({
       borderRadius: 8,
       listStyle: 'none',
       padding: 0,
-      margin: 0,
       zIndex: 50,
       ...userProps.style,
     },
@@ -612,6 +628,7 @@ export function useCombobox({
     id: optionId(index),
     role: 'option',
     'aria-selected': index === activeIndex,
+    // To keep the highlighted item visible in tall lists, attach an optionRefs map & scrollIntoView({ block: 'nearest' }) as in Level 3!
     onMouseEnter: callAll(userProps.onMouseEnter, () => setActiveIndex(index)),
     onMouseDown: callAll(userProps.onMouseDown, (e) => e.preventDefault()),
     onClick: callAll(userProps.onClick, () => {
@@ -642,15 +659,20 @@ import { QueryLRUCache, useCombobox } from './useCombobox';
 
 export function MultiTagCombobox() {
   const [query, setQuery] = useState('');
+  // Uses setTimeout(200ms) + LRU cache directly (omits useDeferredValue since results are already small & server-filtered)
   const [selected, setSelected] = useState([]);
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
-  const cacheRef = useRef(new QueryLRUCache(30));
+  const [error, setError] = useState(null);
+  // Lazy-init once via a ref check (note: React 19 `react-hooks/refs` flags render-time ref reads — use useState(() => new QueryLRUCache(30)) if you run that lint rule!)
+  const cacheRef = useRef(null);
+  if (!cacheRef.current) cacheRef.current = new QueryLRUCache(30);
 
   useEffect(() => {
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) {
       setResults([]);
+      setError(null);
       setLoading(false);
       return;
     }
@@ -658,24 +680,30 @@ export function MultiTagCombobox() {
     const cached = cacheRef.current.get(trimmed);
     if (cached) {
       setResults(cached);
+      setError(null);
       setLoading(false);
       return;
     }
 
     const controller = new AbortController();
     setLoading(true);
+    setError(null);
 
     const timer = setTimeout(async () => {
       try {
         const res = await fetch(`/api/users?q=${encodeURIComponent(trimmed)}`, {
           signal: controller.signal,
         });
+        if (!res.ok) throw new Error(`Search failed (HTTP ${res.status})`);
         const data = await res.json();
         cacheRef.current.set(trimmed, data);
         setResults(data);
         setLoading(false);
       } catch (err) {
-        if (err.name !== 'AbortError') setLoading(false);
+        if (err.name !== 'AbortError') {
+          setError(err.message);
+          setLoading(false);
+        }
       }
     }, 200);
 
@@ -692,6 +720,7 @@ export function MultiTagCombobox() {
   const {
     containerRef,
     isOpen,
+    setIsOpen,
     activeIndex,
     getInputProps,
     getListboxProps,
@@ -703,11 +732,15 @@ export function MultiTagCombobox() {
     onSelect: (item) => {
       setSelected((prev) => [...prev, item]);
       setQuery('');
+      setIsOpen(false);
     },
     onBackspaceEmpty: () => {
       setSelected((prev) => prev.slice(0, -1));
     },
   });
+
+  // Keep aria-expanded strictly in sync with whether <ul> actually renders
+  const showListbox = isOpen && query.trim() !== '';
 
   return (
     <div ref={containerRef} style={{ position: 'relative', width: 360 }}>
@@ -738,16 +771,17 @@ export function MultiTagCombobox() {
           </span>
         ))}
         <input
-          {...getInputProps({ placeholder: 'Add recipients...' })}
+          {...getInputProps({ placeholder: 'Add recipients...', 'aria-expanded': showListbox })}
           style={{ border: 'none', outline: 'none', flex: 1, minWidth: 120 }}
         />
       </div>
 
-      {isOpen && query.trim() !== '' && (
+      {showListbox && (
         <ul {...getListboxProps()}>
           {loading && <li style={{ padding: 8 }}>Searching…</li>}
-          {!loading && available.length === 0 && <li style={{ padding: 8 }}>No matches</li>}
-          {!loading &&
+          {!loading && error && <li role="alert" style={{ padding: 8, color: '#b91c1c' }}>{error}</li>}
+          {!loading && !error && available.length === 0 && <li style={{ padding: 8 }}>No matches</li>}
+          {!loading && !error &&
             available.map((item, index) => (
               <li
                 key={item.id}

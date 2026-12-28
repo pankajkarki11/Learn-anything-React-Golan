@@ -1,0 +1,377 @@
+---
+title: Contributing to React Core Step by Step
+description: A zero-guesswork guide to landing your first PR in facebook/react, reactjs/react.dev, and reactjs/rfcs — local setup, build and Jest flags, Flow/lint/prettier, repro cases, CLA, PR review etiquette, and common first-PR mistakes.
+sidebar:
+  label: '4 · Contributing to Core'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, Card, CardGrid } from '@astrojs/starlight/components';
+
+Most developers hesitate to contribute to React because they assume only compiler PhDs or Meta staff engineers touch `facebook/react`. In reality, a huge percentage of merged community PRs are **small, surgical fixes**: a missing DevTools warning check, a doc clarification on `react.dev`, a regression test proving a bug exists, or a targeted DOM edge-case fix.
+
+This lesson walks you through **exact commands, workflows, and unwritten norms** so your very first PR gets reviewed quickly and constructively.
+
+## Pull Request Lifecycle at a Glance
+
+```mermaid
+flowchart LR
+  FORK["1. Fork repo and add upstream"] --> BR["2. Create focused branch"]
+  BR --> TEST["3. Run build, yarn test, yarn flow, linc"]
+  TEST --> PR["4. Open PR with repro and Test Plan"]
+  PR --> CLA["5. Sign CLA or DCO check"]
+  CLA --> REV["6. Maintainer review and small fix commits"]
+  REV --> MERGE["7. Squash merge into main"]
+```
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of a first PR like submitting a small patch to a busy shared workshop: keep your workbench tidy (one branch, one tiny fix), bring proof it works (a failing-then-passing test), and sign the guestbook (CLA). Quick definitions for terms like RFC and Feature Flag are always in the [React Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+## 1. Choose the Right Repository First
+
+Before writing a line of code, make sure you are targeting the right repository:
+
+| Repo | What Belongs Here | Best First Contribution |
+| --- | --- | --- |
+| [`facebook/react`](https://github.com/facebook/react) | Runtime, reconciler, DOM, scheduler, DevTools, ESLint plugin, React Compiler | Reproducing a confirmed issue as a Jest test, fixing a `good first issue`, or improving a warning |
+| [`reactjs/react.dev`](https://github.com/reactjs/react.dev) | Official docs, API references, interactive sandboxes, blog posts | Fixing broken explanations, outdated 19.x snippets, accessibility issues, or adding clarifying examples (`yarn dev`) |
+| [`reactjs/rfcs`](https://github.com/reactjs/rfcs) | Substantial API changes, new directives, deprecations | Commenting thoughtfully with real-world edge cases on open RFC PRs (before authoring your own!) |
+| [`DefinitelyTyped/DefinitelyTyped`](https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react) | `@types/react` and `@types/react-dom` TypeScript definitions | Tightening a missing React 19.2/19.3 prop or generic inference edge case (`npm test react`) |
+
+<Aside type="tip" title="Start with react.dev or a failing test">
+A tiny PR to `reactjs/react.dev` or a clean minimal test PR in `facebook/react` teaches you the CLA, review cadence, and CI pipeline in **one evening** with almost zero setup friction.
+</Aside>
+
+---
+
+## 2. Setting Up `facebook/react` Locally
+
+<Steps>
+1. **Fork and clone your fork** (add `upstream` so rebasing stays effortless):
+   ```bash
+   git clone https://github.com/<your-username>/react.git
+   cd react
+   git remote add upstream https://github.com/facebook/react.git
+   git fetch upstream
+   git checkout -b fix/my-first-pr upstream/main
+   # Keep a stale branch synced later: git fetch upstream && git rebase upstream/main
+   ```
+
+2. **Match the exact Node.js version from `.nvmrc`:**
+   ```bash
+   nvm use
+   # Verify Yarn 1 is available (facebook/react uses Yarn 1 workspaces)
+   yarn --version
+   ```
+   Using the wrong Node major version is the #1 cause of mysterious install or Jest failures. *(Windows tip: install `nvm-windows` and run `nvm install <version>` + `nvm use <version>` matching `.nvmrc`, and set `git config core.autocrlf input` to avoid CRLF Prettier noise; for full Rollup/Closure builds or native scripts, WSL2 gives the smoothest experience.)*
+
+3. **Install dependencies:**
+   ```bash
+   yarn install
+   ```
+   If you plan to touch the **React Compiler**, it has its own workspace and Rust crate tests:
+   ```bash
+   # TypeScript compiler tests
+   cd compiler
+   yarn install
+   yarn test
+
+   # Rust compiler port tests (compiler/crates/, requires Rust toolchain via rustup)
+   cd compiler/crates
+   cargo test                # or single crate: cargo test -p react_compiler_hir <test_name>
+   ```
+
+4. **Check the JDK requirement *only* when building production bundles:**
+   React's Rollup build script uses the Java-based **Google Closure Compiler** to minify and optimize production bundles (`NODE_PROD`, `UMD_PROD`, etc.).
+   - If you only run `yarn test` against source files or build `NODE_DEV`, you usually **do not need Java**.
+   - If `yarn build` fails complaining about `java` or `ClosureCompiler`, install a current JDK (e.g., OpenJDK / Temurin) and make sure `java -version` works on your `PATH`.
+</Steps>
+
+---
+
+## 3. Essential Commands & Flags (Cheat Sheet)
+
+`facebook/react` wraps Jest, Rollup, Flow, ESLint, and Prettier behind Yarn scripts. Never run raw `jest` or `rollup` — always go through the repo wrappers.
+
+<Tabs>
+  <TabItem label="Testing (yarn test)">
+    `yarn test` delegates to `node ./scripts/jest/jest-cli.js`. Always pass a file path or pattern so you don't run thousands of tests on every save:
+
+    ```bash
+    # Run a single test file (fast source mode)
+    yarn test ReactHooks-test
+
+    # Watch mode while iterating
+    yarn test ReactHooks-test --watch
+
+    # Run against the experimental release channel
+    yarn test --release-channel=experimental Activity-test
+
+    # Run against the stable/latest release channel
+    yarn test --release-channel=stable ReactDOM-test
+
+    # Test both sides of __VARIANT__ feature flags (used in CI)
+    yarn test --variant=true ReactFiberWorkLoop-test
+    yarn test --variant=false ReactFiberWorkLoop-test
+
+    # Run against production semantics (strips __DEV__ warnings!)
+    yarn test --prod ReactDOM-test
+
+    # Run tests against BUILT Rollup bundles instead of source (match release channel between build & test!)
+    RELEASE_CHANNEL=experimental yarn build react/index,react-dom/index,react-dom/client,scheduler --type=NODE_DEV
+    yarn test --build --release-channel=experimental ReactDOM-test
+
+    # Attach Node debugger (open chrome://inspect in Chrome) or run serially for shared timers
+    yarn test --debug ReactHooks-test
+    yarn test --runInBand --inspect-brk ReactHooks-test
+    ```
+    *(Windows PowerShell 5.1 tip: chain commands with `;` rather than `&&`.)*
+  </TabItem>
+  <TabItem label="Building (yarn build)">
+    Building *all* bundles for every channel takes several minutes. Target **only** the packages and bundle type you need:
+
+    ```bash
+    # Fast targeted DEV build (no Closure Compiler needed)
+    yarn build react/index,react-dom/index,react-dom/client,scheduler --type=NODE_DEV
+
+    # Targeted PROD build (requires JDK for Closure Compiler)
+    yarn build react/index,react-dom/index,react-dom/client,scheduler --type=NODE_PROD
+
+    # Full multi-channel release build (usually only needed before big PRs)
+    yarn build
+    ```
+    Output lands in `build/node_modules/` — you can link or copy those builds into a local repro app, or run `fixtures/dom` (`cd fixtures/dom && yarn && yarn start`), which resolves React directly from `build/node_modules/` so run `yarn build` first! *(Note: changes inside `react-reconciler` are bundled directly **inside** `react-dom` during targeted `yarn build` — there is no separate `react-reconciler` bundle needed to test in DOM!)*
+  </TabItem>
+  <TabItem label="Types, Lint & Format">
+    Run these before pushing — CI checks every single one:
+
+    ```bash
+    # Flow static typecheck across packages/
+    yarn flow
+
+    # Fast lint: checks ONLY files changed on your current git branch
+    yarn linc
+
+    # Full ESLint check across the entire repo
+    yarn lint
+
+    # Auto-formats changed files in place with Prettier (writes edits; CI fails on drift!)
+    yarn prettier
+    # Check formatting globally without modifying files: yarn prettier-all --check
+    ```
+    If you modified `packages/shared/ReactFeatureFlags.js`, running `yarn flow` immediately catches any renderer-specific file in `packages/shared/forks/` that forgot to define your new flag!
+  </TabItem>
+</Tabs>
+
+---
+
+## 4. Finding a Realistic First Issue
+
+Filter issues on [`github.com/facebook/react/issues`](https://github.com/facebook/react/issues) using these high-signal labels:
+
+- **`good first issue`** — curated for newcomers with bounded scope.
+- **`Difficulty: starter`** — straightforward once you find the right file.
+- **`Status: Unconfirmed`** — great for *reproduction help*: build a minimal repro and verify whether the bug still reproduces on `@canary` or `@latest`. Often, the most helpful contribution is proving a bug is already fixed or writing a clean failing test!
+- **`Component: ESLint Rules`** or **`Component: Developer Tools`** — isolated, easy to test quickly, and lower risk of breaking concurrent Fiber invariants than `react-reconciler`.
+
+<Aside type="caution" title="Do not blindly ask 'Can I work on this?'">
+Read the issue thread first. If a maintainer hasn't confirmed the bug or someone already has an open PR, asking to be assigned creates noise. Instead, post useful signal: *"I reproduced this on React 19.3.0 with this minimal sandbox, and tracked the cause to `ReactDOMInput.js:L142`. Should I open a PR adding a test + fix?"*
+</Aside>
+
+---
+
+## 5. Building Minimal Reproducible Test Cases
+
+Nothing earns maintainer trust faster than a **tiny, deterministic reproduction**.
+
+### Step A: External Repro (for issues & PR context)
+- Use [CodeSandbox](https://codesandbox.io/), [StackBlitz](https://stackblitz.com/), or a minimal repo containing **only** `react`, `react-dom`, and the smallest component that triggers the bug.
+- Delete routers, Tailwind, Redux, animation libraries, and API calls unless they are strictly required to reproduce.
+- Test against **both** `@latest` and `@canary` (or `@experimental` for lab APIs).
+
+### Step B: Internal Jest Regression Test (for PRs)
+Follow the exact style of neighboring tests inside `packages/*/__tests__/*-test.js`:
+
+```js
+/**
+ * @jest-environment jsdom
+ */
+'use strict';
+
+let React;
+let ReactDOMClient;
+let act;
+
+describe('ExampleRegression', () => {
+  beforeEach(() => {
+    jest.resetModules();
+    React = require('react');
+    ReactDOMClient = require('react-dom/client');
+    act = require('internal-test-utils').act;
+  });
+
+  it('preserves expected behavior under StrictMode', async () => {
+    const container = document.createElement('div');
+    const root = ReactDOMClient.createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <React.StrictMode>
+          <div>hello</div>
+        </React.StrictMode>,
+      );
+    });
+
+    expect(container.textContent).toBe('hello');
+    // Real regression example asserting a dev warning:
+    // await expect(() => act(() => root.render(<Bad />))).toErrorDev('Expected warning...');
+  });
+});
+```
+
+Notice the `jest.resetModules()` + dynamic `require()` inside `beforeEach`: React tests reload fresh modules per test so module-level scheduler state, warnings deduplication maps, and feature-flag mocks never leak between tests. *(`act()` flushes React renders, state updates, and effects synchronously so assertions inspect settled DOM. This snippet is a minimal template — real regression tests assert the failing behavior, e.g. `expect(() => ...).toErrorDev(...)` or `assertConsoleErrorDev(...)`!)*
+
+---
+
+## 6. Submitting Your PR: CLA, Description & Review
+
+### Sign the Contributor License Agreement (CLA)
+When you open your first PR on `facebook/react`, `reactjs/react.dev`, or `reactjs/rfcs`, an automated bot will comment asking you to sign the **CLA** (online click-through, takes ~60 seconds). Your PR **cannot** be merged until the CLA check turns green. *(Linux Foundation repos using DCO instead require `git commit -s` to add a `Signed-off-by:` trailer — always follow the live bot instructions on the PR!)*
+
+### Write a Crisp PR Description
+
+Maintainers review dozens of PRs a week. Structure yours so they can verify correctness in 30 seconds:
+
+````markdown
+## Summary
+Fixes #12345 where `ReactDOMInput` overwrote `node.value` with `undefined` after switching from controlled *(value driven by React state)* to uncontrolled *(value managed by the DOM)*.
+
+## Root Cause
+`updateWrapper` in `packages/react-dom-bindings/src/client/ReactDOMInput.js` compared `node.value !== nextValue` without guarding `nextValue !== undefined`.
+
+## Changes
+```diff
+- if (node.value !== nextValue) {
++ if (node.value !== nextValue && nextValue !== undefined) {
+    node.value = nextValue;
+  }
+```
+- Add regression test in `packages/react-dom/src/__tests__/ReactDOMInput-test.js`:
+  ```js
+  expect(input.value).toBe('expected');
+  ```
+
+## Test Plan
+- `yarn test --release-channel=stable ReactDOMInput-test` (passed)
+- `yarn test --release-channel=experimental ReactDOMInput-test` (passed)
+- `yarn flow` (no errors)
+- `yarn linc` (clean)
+- `yarn prettier-all --check` (clean; `yarn prettier` auto-formats changed files in place)
+- Verified locally with `fixtures/dom` (before/after screenshots attached below)
+````
+
+### Responding to Maintainer Review
+- **Treat "why?" as technical curiosity, not rejection.** React has hidden invariants (SSR streaming, React Native Fabric, Meta's internal `www` sync).
+- **Avoid force-pushing during active back-and-forth.** Adding small follow-up commits makes it easy for reviewers to inspect *only what changed since their last comment*; maintainers squash on merge.
+- **Be patient with review cadence.** Core maintainers juggle critical production bugs, releases, and RFCs. If a clean PR sits untouched for 2–3 weeks, a polite single ping (*"Gentle ping — happy to adjust anything if needed"*) is totally fine.
+
+<Think id="first-pr-no-force-push" prompt="A maintainer leaves three review comments on your PR in facebook/react. Should you run git commit --amend and force-push, or push a normal new commit on top?">
+Push a <strong>normal new commit</strong> on top during active review. GitHub lets reviewers click a single commit to verify they addressed each comment without re-reading the entire diff — and maintainers squash-merge the PR into a single clean commit at the end anyway.
+</Think>
+
+---
+
+## 7. Top 7 First-PR Mistakes to Avoid
+
+<CardGrid>
+  <Card title="1. Touching unrelated files">
+    Auto-formatting the whole file or refactoring nearby code makes review diffs unreadable and increases merge conflicts with Meta's internal sync.
+  </Card>
+  <Card title="2. Skipping --release-channel checks">
+    A test might pass locally on experimental flags and fail in CI on `stable` (or vice versa). Always check both when touching flag-gated code.
+  </Card>
+  <Card title="3. Forgetting __DEV__ guards">
+    Warning code added outside `if (__DEV__)` ships to every production user and fails CI bundle-size / production test checks.
+  </Card>
+  <Card title="4. Fixing symptoms instead of root cause">
+    Adding an extra `if (node != null)` silences a crash while hiding a broken Fiber invariant. Trace *why* `node` was `null`.
+  </Card>
+  <Card title="5. Opening a PR without a test">
+    Even a 2-line bug fix needs a regression test that **fails before your fix** and **passes after**.
+  </Card>
+  <Card title="6. Submitting TypeScript fixes to react">
+    `@types/react` lives in `DefinitelyTyped/DefinitelyTyped`, not `facebook/react`.
+  </Card>
+  <Card title="7. Editing built/generated files">
+    Never commit changes under `build/` or lockfile churn unrelated to your task.
+  </Card>
+</CardGrid>
+
+<Quiz
+  question="Why do most React Jest tests call jest.resetModules() inside beforeEach()?"
+  options={[
+    "Because Jest disables caching automatically in Yarn 1 workspaces",
+    "To isolate module-level React state (warnings, scheduler, feature-flag mocks) between tests",
+    "To force Closure Compiler to re-minify production bundles",
+    "Because jsdom cannot render React twice in the same process"
+  ]}
+  answer={1}
+>
+  React stores internal state — such as deduplicated dev warning sets, dispatcher globals, and mocked feature flags — at module scope. Calling <code>jest.resetModules()</code> and dynamically requiring React gives every test a clean slate.
+</Quiz>
+
+<Quiz
+  question="Which lint command in facebook/react checks ONLY the files modified on your current git branch?"
+  options={[
+    "yarn lint --fast",
+    "yarn flow",
+    "yarn linc",
+    "yarn prettier --diff"
+  ]}
+  answer={2}
+>
+  <code>yarn linc</code> is React's targeted linter script that runs ESLint only against files changed relative to your branch base, saving significant time compared to linting the entire monorepo.
+</Quiz>
+
+## Hands-On OSS Exercise
+
+Practice a **zero-risk dry run** of the `facebook/react` PR workflow (you do not even need to open a real PR yet):
+
+1. Pick one `Status: Unconfirmed` or `good first issue` bug in [`facebook/react/issues`](https://github.com/facebook/react/issues) (or a typo/unclear snippet in [`reactjs/react.dev`](https://github.com/reactjs/react.dev)).
+2. Draft the **exact PR description** using the 4-section template from Step 6 (`Summary`, `Root Cause`, `Changes`, `Test Plan`).
+3. List the **exact Yarn commands** you would run before pushing if your edit touched a file in `packages/react-dom-bindings/` behind a feature flag.
+
+<details>
+<summary>Hint</summary>
+
+Check Section 3's cheat sheet! Whenever code touches a feature flag, you must test **both** release channels (or variants) — plus Flow, targeted linting (`yarn linc`), and Prettier.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+For a change in `packages/react-dom-bindings/` gated by a feature flag, run:
+
+```bash
+yarn test --release-channel=stable YourAffected-test
+yarn test --release-channel=experimental YourAffected-test
+yarn flow
+yarn linc
+yarn prettier
+```
+
+If the flag uses `__VARIANT__`, also run `yarn test --variant=true YourAffected-test` and `yarn test --variant=false YourAffected-test`. Include those exact pass/fail lines inside your PR's `## Test Plan` along with a concise `Root Cause` explaining *why* the invariant broke (not just adding a null check).
+
+</details>
+
+## Key Primary Sources
+
+- [facebook/react CONTRIBUTING.md](https://github.com/facebook/react/blob/main/CONTRIBUTING.md)
+- [facebook/react issues (`good first issue`)](https://github.com/facebook/react/labels/good%20first%20issue)
+- [reactjs/react.dev repository](https://github.com/reactjs/react.dev)
+- [reactjs/rfcs repository](https://github.com/reactjs/rfcs)
+
+Next up: [Lesson 5 — The React Open-Source Ecosystem Directory](../05-react-open-source-ecosystem-directory/).

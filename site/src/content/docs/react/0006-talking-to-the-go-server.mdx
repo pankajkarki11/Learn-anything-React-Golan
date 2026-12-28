@@ -101,9 +101,9 @@ export default defineConfig({
 });
 ```
 
-- `fetch('/api/duels')` arrives at Vite and reaches Go as `POST /duels`.
+- `fetch('/api/duels')` arrives at Vite and reaches Go as `POST /duels` (`changeOrigin: true` updates the HTTP `Host` header to match Go on `:8080`, and `rewrite` strips the leading `/api` prefix via the regex `/^\/api/`).
 - ``new WebSocket(`${proto}//${location.host}/ws/duels/${code}/live`)`` (`ws: true`) upgrades through Vite and reaches Go as `/duels/${code}/live`.
-- If your Go server itself mounts routes under `/api/...` and `/ws/...`, simply omit the `rewrite` line!
+- If your Go server itself mounts routes under `/api/...` and `/ws/...` (like `handleSearchUsers` in [Part 5 · 5 · Autocomplete & Combobox](../all-about-components/05-autocomplete-and-combobox/)), simply **omit** the `rewrite` line so Vite keeps `/api` intact!
 
 > 📖 **Primary source:** [Vite docs: `server.proxy`](https://vite.dev/config/server-options.html#server-proxy).
 
@@ -171,47 +171,138 @@ Notice two critical details:
 
 1. **Add `server.proxy` to `maths-web/vite.config.js`.** Update your `vite.config.js` with the `/api` and `/ws` proxy configuration shown above, then restart `npm run dev` so Vite picks up the new config.
 
-2. **Add an async `createDuel` handler and `AbortController` `GET` effect.** Practice writing the state + `fetch` wiring cleanly in a `src/api/duels.js` helper (or inside `App.jsx`):
+2. **Create `src/api/duels.js` first** with `createDuel` and `fetchDuel`:
 
    ```js
-   export async function createDuel(playerName) {
-     const res = await fetch('/api/duels', {
+   // src/api/duels.js (exports postJSON from Brick 1 above so App.jsx can import it cleanly!)
+   export async function postJSON(url, body, signal) {
+     const res = await fetch(url, {
        method: 'POST',
        headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ playerName }),
+       body: JSON.stringify(body),
+       signal,
      });
      if (!res.ok) {
-       const body = await res.json().catch(() => ({}));
-       throw new Error(body.message || `Server returned ${res.status}`);
+       const err = await res.json().catch(() => ({}));
+       throw new Error(err.message || `Server returned ${res.status}`);
      }
      return res.json();
    }
+
+   export const createDuel = (playerName) => postJSON('/api/duels', { playerName });
 
    export async function fetchDuel(code, signal) {
      const res = await fetch(`/api/duels/${code}`, { signal });
-     if (!res.ok) {
-       throw new Error(`Could not load duel (${res.status})`);
-     }
+     if (!res.ok) throw new Error(`Could not load duel (${res.status})`);
      return res.json();
    }
    ```
 
-3. **Trace what happens when Go is NOT running yet.** Call `createDuel('Hari')` while nothing listens on `:8080`. Vite's proxy logs `ECONNREFUSED`, returns `500`, `res.ok` is `false`, `createDuel` throws, and your `try / catch` sets `error` so the UI displays a readable message instead of crashing!
+3. **Add a reusable `useDuelSocket` custom hook and wire `App.jsx`.** A **custom hook** is simply a function starting with `use` that packages `useState`/`useEffect` logic so components stay clean. Here it wraps the WebSocket effect — complete with `useState`, `ws.onerror`, and cleanup *(quick glosses: `location.protocol` picks `wss:` on HTTPS or `ws:` on HTTP; `ws.readyState` checks whether the socket is still connecting vs open; `duel?.code` safely reads `code` only when `duel` isn't `null`)*:
 
    ```jsx
-   async function handleStart(name) {
-     setLoading(true);
-     setError(null);
-     try {
-       const created = await createDuel(name);
-       setDuel(created);
-     } catch (err) {
-       setError(err.message);
-     } finally {
-       setLoading(false);
-     }
+   // src/hooks/useDuelSocket.js
+   import { useEffect, useState } from 'react';
+
+   export function useDuelSocket(duelCode) {
+     const [duel, setDuel] = useState(null);
+     const [connected, setConnected] = useState(false);
+     const [socketError, setSocketError] = useState(null);
+
+     useEffect(() => {
+       if (!duelCode) return;
+
+       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+       const ws = new WebSocket(`${proto}//${location.host}/ws/duels/${duelCode}/live`);
+
+       ws.onopen = () => {
+         setConnected(true);
+         setSocketError(null);
+       };
+       ws.onclose = () => setConnected(false);
+       ws.onerror = () => setSocketError('Live connection error — check that the Go server is running on :8080.');
+       ws.onmessage = (event) => {
+         try {
+           const incoming = JSON.parse(event.data);
+           setDuel((prev) => (!prev || incoming.version > prev.version ? incoming : prev));
+         } catch {
+           setSocketError('Received malformed live update from server.');
+         }
+       };
+
+       return () => {
+         // Guard against closing a socket while still connecting (StrictMode mounts/unmounts twice in dev, which otherwise logs "WebSocket closed before connection established"!)
+         if (ws.readyState === WebSocket.OPEN) {
+           ws.close();
+         } else if (ws.readyState === WebSocket.CONNECTING) {
+           ws.onopen = () => ws.close();
+         }
+       };
+     }, [duelCode]);
+
+     return { duel, setDuel, connected, socketError };
    }
    ```
+
+   *(Tip: for real apps, add exponential backoff reconnect inside `ws.onclose` if the network drops mid-duel.)*
+
+   **Minimal `App.jsx` wiring `useDuelSocket` + `createDuel`:**
+
+   ```jsx
+   import { useState } from 'react';
+   import { useDuelSocket } from './hooks/useDuelSocket';
+   import { createDuel, postJSON } from './api/duels';
+
+   export default function App() {
+     const [code, setCode] = useState(null);
+     const [loading, setLoading] = useState(false);
+     const [error, setError] = useState(null);
+     const { duel, setDuel, connected, socketError } = useDuelSocket(code);
+
+     async function start() {
+       setLoading(true);
+       setError(null);
+       try {
+         const created = await createDuel('Hari');
+         setDuel(created);
+         setCode(created.code);
+       } catch (e) {
+         setError(e.message);
+       } finally {
+         setLoading(false);
+       }
+     }
+
+     // Tiny answer helper matching Go's POST /api/duels/{code}/answer endpoint:
+     async function submitAnswer(answer) {
+       if (!code) return;
+       await postJSON(`/api/duels/${code}/answer`, { answer });
+     }
+
+     const activeError = error || socketError;
+     const buttonLabel = loading
+       ? 'Creating…'
+       : connected
+         ? `Live: ${duel?.code}`
+         : 'Start Duel';
+
+     // `async`/`await` pauses inside start() until the Promise from createDuel() resolves or rejects!
+     return (
+       <div>
+         <button disabled={loading} onClick={start}>{buttonLabel}</button>
+         {activeError && <p role="alert">{activeError}</p>}
+       </div>
+     );
+   }
+   ```
+
+   *(Quick JS notes: `try { ... } catch (e) { ... } finally { ... }` runs `finally` whether the request succeeded or failed so `loading` always clears; `JSON.parse()` converts raw WebSocket text into a JS object. Submitting an answer follows the same `POST` shape: `fetch('/api/duels/' + code + '/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answer }) })`.)*
+
+   <Aside type="tip" title="Testing locally without the full Go game">
+   Want to see `/api/duels` return JSON before finishing the Go track? Run a tiny echo server on `:8080` in Go (`http.HandleFunc("/duels", ...)` with `http.ListenAndServe(":8080", nil)`), or check the full HTTP + WebSocket implementation inside [Maths: build a duel game](../../maths/).
+   </Aside>
+
+4. **Trace what happens when Go is NOT running yet.** Call `start()` in `App.jsx` above while nothing listens on `:8080`. Vite's proxy logs `ECONNREFUSED`, returns `500`, `res.ok` is `false`, `createDuel` throws, and `start()`'s `try / catch / finally` sets `error` and clears `loading` so the button displays a readable message instead of crashing!
 
 </Steps>
 
@@ -263,6 +354,6 @@ Every pushed message updates `duel`. If `duel` were in `[deps]`, React would tea
 
 Ready to build a full reusable component kit — from basic tags up to Google/Meta-grade primitives (`Button`, `TextField`, `Skeleton`, `Modal`, `Autocomplete`, `DropdownMenu`, `Tabs`, `Toast`, `Card`, `VirtualTable`)? Continue to:
 
-- **[All about components (10-part deep dive)](../all-about-components/)** — learn every UI component type from Level 1 (Basic) to Level 4 (Staff/Expert).
+- **[All about components (10-part deep dive)](../all-about-components/)** — learn every UI component type from Level 1 (Basic, plain `.jsx` right after Part 1/6) to Level 4 (Staff/Expert, building on [Part 2 · Intermediate](../../react-curriculum/intermediate/00-typescript-and-debugging-bridge/)).
 - **[Go (Golang): from scratch](../../golang/)** — learn the Go language fundamentals so you can build the backend half with equal confidence.
 - **[Maths: build a duel game](../../maths/)** — build the Go HTTP + WebSocket server from bytes up, design the API contract, and play a real two-browser Maths Duel!

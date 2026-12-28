@@ -1,0 +1,500 @@
+---
+title: "Advanced Performance & Memory Engineering"
+description: "Staff-level browser & React performance engineering: INP anatomy, main-thread budgets, scheduler.yield(), React 19.2 Chrome DevTools Performance Tracks & captureOwnerStack, variable-height virtualization math, Web Workers, heap snapshot leak hunting, and bundle optimization."
+sidebar:
+  label: "07 · Perf & Memory Engineering"
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+Review [performance fundamentals & DevTools](../../intermediate/07-performance-fundamentals-and-devtools/), [Fiber Render vs Commit phases](../01-react-fiber-architecture-and-reconciliation/), and [React Compiler automatic memoization](../04-react-compiler-and-automatic-memoization/).
+</Aside>
+
+<Aside type="note" title="React Runtime Contract (5 Primitives Used Here)">
+- **Fiber Commit (sync):** Once Render finishes, React mutates the DOM and runs `useLayoutEffect` synchronously—so large DOM counts still block paint.
+- **`startTransition`:** Time-slices React renders only (not your own loops or DOM mutations).
+- **`<Profiler>`:** Built-in callback reporting `actualDuration` vs `baseDuration` per committed update.
+- **`useRef` / `useEffect` cleanup:** Holds mutable DOM handles/timers; missing cleanups pin detached subtrees in memory.
+- **`captureOwnerStack()` (React 19.1+):** Dev-only API returning the element-creation ownership stack.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of frontend performance as three everyday physics problems. **Main-thread budgets (`<50ms`)** are like **highway tollbooths**: if one truck takes 200ms to pay, every car (click, scroll, keystroke) backs up behind it until you break the work into smaller lanes (`scheduler.yield()` / Web Workers). **Virtualization** is like keeping **only the bookshelf rows you're currently staring at lit up** instead of powering 100,000 spotlights in a dark warehouse. And **memory leak hunting** is like tracking down **unreturned rental cars**—forgotten listeners, detached DOM nodes, and unbounded caches that slowly drain your lot until the browser crashes. Check **Virtualization** and **INP / LCP / CLS** in the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+Senior engineers run Lighthouse once on a MacBook Pro and celebrate a `98`. Staff engineers debug **p95 Interaction to Next Paint (INP)** on a throttled Moto G Power over real-user telemetry—because every 100ms of latency costs measurable conversion, retention, and ad revenue at Netflix/Amazon/Meta scale.
+
+---
+
+## INP (Interaction to Next Paint) & Main-Thread Budgets
+
+Since March 2024, **INP** replaced FID as a Core Web Vital. It measures the latency of *all* clicks, taps, and key presses across the full page lifecycle (reporting roughly the worst interaction):
+
+```text
+|<────────────────────────── INP (Target: <= 200ms p75) ──────────────────────────>|
+| Input Delay      | Processing Duration (JS)        | Presentation Delay          |
+| (Waiting for busy| (Event handlers + React Render  | (Style recalc + Layout +    |
+|  main thread)    |  + Commit + useLayoutEffect)    |  Paint + Composite frame)   |
+|                  |                                 |                             |
+|  Target: < 50ms  |  Budget: < 50ms (no Long Task!) |  Target: < 50ms             |
+```
+
+### The Three Hard Browser Budgets
+
+- **`50ms` Long Task threshold**: Any synchronous JS task over `50ms` blocks user input and is flagged by the Long Tasks API / Long Animation Frames (LoAF) API.
+- **`16.6ms` frame budget (60Hz)** / **`8.3ms` (120Hz)**: Inside that window, JS + Style + Layout + Paint + GPU Composite must *all* finish to avoid dropping a frame.
+- **Remember Commit + Layout**: Even a `10ms` React render can cause a `180ms` INP if it triggers **forced synchronous layout (layout thrashing)**—reading `element.offsetHeight` immediately after mutating DOM styles inside a loop!
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Article:** [Interaction to Next Paint (INP) | web.dev](https://web.dev/articles/inp) — Defines input delay, processing time, and presentation delay thresholds.
+- **Article:** [Optimize Interaction to Next Paint | web.dev](https://web.dev/articles/optimize-inp) — Concrete techniques for breaking up long tasks and improving responsiveness.
+- **Article:** [Manually diagnose slow interactions in the lab | web.dev](https://web.dev/articles/manually-diagnose-slow-interactions-in-the-lab) — Step-by-step DevTools Interactions track profiling guide.
+</Aside>
+
+---
+
+## Breaking Up Work with `scheduler.yield()`
+
+React's `startTransition` slices **React rendering**, *not* your own synchronous loops (e.g., CSV parsing, indexing 50k search items, hydrating large caches).
+
+Use the modern **Prioritized Task Scheduling API** (`scheduler.yield()`) with a safe macrotask fallback so the browser can paint urgent input feedback *and* resume your work ahead of lower-priority tasks:
+
+```ts
+declare global {
+  interface Window {
+    scheduler?: {
+      yield?: () => Promise<void>;
+    };
+  }
+}
+
+// Hoisted MessageChannel fallback avoids allocating a new channel pair on every yield!
+// (Note: scheduler.yield() is Chromium-first; MessageChannel yields a macrotask without the 4ms clamp,
+//  though unlike scheduler.yield() it does not jump ahead of already-queued timers.)
+let yieldChannel: MessageChannel | null = null;
+const yieldQueue: (() => void)[] = [];
+
+export async function yieldToMain(): Promise<void> {
+  if (typeof window !== 'undefined' && typeof window.scheduler?.yield === 'function') {
+    return window.scheduler.yield();
+  }
+  if (!yieldChannel) {
+    yieldChannel = new MessageChannel();
+    yieldChannel.port1.onmessage = () => yieldQueue.shift()?.();
+  }
+  return new Promise((resolve) => {
+    yieldQueue.push(resolve);
+    yieldChannel!.port2.postMessage(null);
+  });
+}
+
+export async function indexDocumentsChunked<T>(
+  docs: T[],
+  processItem: (doc: T) => void,
+  signal?: AbortSignal,
+  budgetMs = 8
+): Promise<void> {
+  let sliceStart = performance.now();
+  for (let i = 0; i < docs.length; i++) {
+    signal?.throwIfAborted(); // Cancel cleanly if user navigates away!
+    processItem(docs[i]);
+    if (performance.now() - sliceStart >= budgetMs) {
+      await yieldToMain();
+      sliceStart = performance.now();
+    }
+  }
+}
+```
+
+**Browser Event-Loop Order (Why Yielding Works):** Each event-loop turn runs **one macrotask** (e.g., click handler, `MessageChannel`, `setTimeout`) → drains **all microtasks** (`Promise.then`, `queueMicrotask`—these *starve* paint if looped!) → runs **Style / Layout / Paint / Composite** when a frame is due. Because `await yieldToMain()` ends the current macrotask cleanly, pending input events and paints run before your next chunk resumes.
+
+<Aside type="tip" title="Why scheduler.yield() Beats setTimeout(0)">
+`setTimeout(0)` puts your continuation at the **back** of the macrotask queue (behind unrelated analytics beacons or timers), starving your own work. `scheduler.yield()` places your continuation at the **front**—behind only *urgent user input / rendering*—so responsiveness and throughput both improve.
+</Aside>
+
+---
+
+## React 19.2 Performance Tracks & `captureOwnerStack`
+
+React 19.2 ships native **Chrome DevTools Performance Tracks** powered by `performance.measure` / console timeStamp extensibility APIs—giving you framework-aware flamegraphs right inside the browser's main **Performance** panel alongside JS, Layout, and GPU tracks!
+
+### What the Two Tracks Show
+
+1. **Scheduler Track**: Four priority lanes (**Blocking**, **Transition**, **Suspense**, **Idle**). Instantly see whether an interaction got starved behind a blocking update, spent time waiting on paint, or yielded to higher-priority input.
+2. **Components Track**: Shows exact **Render**, **Blocked**, **Mount**, and **Unmount** durations per component—*plus* marks **cascading updates** (a `useEffect` calling `setState` that immediately triggers a second render before paint!).
+
+### Programmatic Telemetry with `<Profiler>`
+
+```tsx
+import { Profiler, type ProfilerOnRenderCallback } from 'react';
+
+const onRender: ProfilerOnRenderCallback = (
+  id,
+  phase,             // 'mount' | 'update' | 'nested-update'
+  actualDuration,    // Time spent rendering THIS committed update (ms)
+  baseDuration,      // Worst-case unmemoized render time of entire subtree (ms)
+  startTime,
+  commitTime
+) => {
+  // Sample in production telemetry (never log synchronously on every render!)
+  if (actualDuration > 16) {
+    reportPerfSpan({ id, phase, actualDuration, baseDuration, startTime, commitTime });
+  }
+};
+
+export function AnalyticsView() {
+  return (
+    <Profiler id="analytics-grid" onRender={onRender}>
+      <AnalyticsGrid />
+    </Profiler>
+  );
+}
+```
+
+### `React.captureOwnerStack()` (Dev Debugging Superpower)
+
+Introduced in React 19.1, **`captureOwnerStack()`** returns a formatted string of the *component ownership stack* (which parent component rendered this element—often completely different from the JS `Error.stack` when using `children`!). Custom error overlays, dev warnings, and design-system invariant checks can attach exact owner paths in development (returns `null` in production builds):
+
+```tsx
+import { captureOwnerStack } from 'react';
+
+export function warnMissingLabel(component: string) {
+  if (process.env.NODE_ENV !== 'production') {
+    console.warn(`[A11y] ${component} requires an aria-label.${captureOwnerStack() ?? ''}`);
+  }
+}
+```
+
+---
+
+## Virtualization Math for 100k+ Variable-Height Rows
+
+Mounting 100,000 `<tr>` rows creates >500,000 DOM nodes, eating hundreds of MB of RAM and freezing layout for seconds. **Windowed virtualization** mounts only the **viewport + overscan buffer** (~25–40 nodes), keeping Commit cost **O(viewportHeight)** forever!
+
+### The Variable-Height Architecture
+
+1. **Prefix-sum offset array**: `offsets[i]` stores the cumulative top `y` coordinate of row `i` using cached `measuredHeights[i]` (falling back to `estimateSize(i)` before first measurement).
+2. **Binary search (`O(log n)`)**: Given `scrollTop`, binary search `offsets[]` to find `startIndex`; walk forward until `offsets[endIndex] >= scrollTop + viewportHeight`.
+3. **Overscan**: Render `overscan` extra rows (e.g., `5`) above and below to prevent blank flashes during fast fling scrolling.
+4. **`ResizeObserver` dynamic re-measurement**: When an image loads or text wraps, update `measuredHeights[i]`, shift downstream offsets (or use a **Fenwick tree / Binary Indexed Tree** for `O(log n)` dynamic height updates at 100k+ rows!), and **adjust `scrollTop` delta** (consider `overflow-anchor: none` so the browser's native scroll anchoring doesn't double-adjust!) if the resized row is *above* the viewport so the screen never jumps:
+   ```ts
+   // If row resized above viewport top, compensate scrollTop immediately
+   if (rowOffset < scrollEl.scrollTop) scrollEl.scrollTop += newHeight - oldHeight;
+   ```
+5. **GPU-composited positioning**: Position rows with `transform: translateY(${row.start}px)` inside a spacer container of height `getTotalSize()`—avoiding expensive `top` layout recalculations.
+
+```tsx
+import { useRef } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+
+export function VirtualLogViewer({ logs }: { logs: { id: string; text: string }[] }) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const virtualizer = useVirtualizer({
+    count: logs.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 48, // Initial height estimate (px)
+    overscan: 6,
+    getItemKey: (index) => logs[index].id,
+  });
+
+  return (
+    <div ref={scrollRef} style={{ height: '600px', overflow: 'auto', contain: 'strict' }}>
+      <div style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}>
+        {virtualizer.getVirtualItems().map((row) => {
+          const item = logs[row.index];
+          return (
+            <div
+              key={row.key}
+              data-index={row.index}
+              ref={virtualizer.measureElement} // Auto-wires ResizeObserver!
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                width: '100%',
+                transform: `translateY(${row.start}px)`,
+              }}
+            >
+              {item.text}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+```
+
+<Aside type="note" title="Watch Browser Max Element Height!">
+Browsers cap CSS element heights around **16M–33M pixels** (Chrome ≈ `33,554,400px`). For 5,000,000 log lines (e.g., `240M px`), you must implement **scaled/virtual scrollbar math** (ratio mapping scrollTop to logical index) rather than raw pixel heights! Also note: `contain: strict` (CSS Containment) isolates style/layout invalidation to the scroll viewport so resizing a row never forces the whole page to re-layout.
+</Aside>
+
+### Minimal From-Scratch Prefix-Sum + Scaled-Scrollbar Virtualizer Math
+
+```ts
+const MAX_DOM_HEIGHT = 16_000_000; // Safe cross-browser cap (Firefox/Safari/Chrome)
+
+export function buildPrefixOffsets(heights: Float64Array): Float64Array {
+  const offsets = new Float64Array(heights.length + 1);
+  for (let i = 0; i < heights.length; i++) offsets[i + 1] = offsets[i] + heights[i];
+  return offsets;
+}
+
+export function findStartIndex(offsets: Float64Array, logicalScrollTop: number): number {
+  if (offsets.length <= 1) return 0; // Guard empty heights array!
+  let lo = 0, hi = offsets.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid + 1] <= logicalScrollTop) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Map capped DOM scrollTop -> logical pixel offset when totalHeight > 16M px
+export function toLogicalScroll(scrollTop: number, totalHeight: number, viewportH: number): number {
+  if (totalHeight <= MAX_DOM_HEIGHT) return scrollTop;
+  const maxScroll = MAX_DOM_HEIGHT - viewportH;
+  return (scrollTop / Math.max(1, maxScroll)) * (totalHeight - viewportH);
+}
+
+// Position each visible row relative to the capped DOM scrollTop so translateY stays inside viewport!
+export function rowTranslateY(rowOffset: number, logicalScrollTop: number, domScrollTop: number): number {
+  return domScrollTop + (rowOffset - logicalScrollTop);
+}
+```
+
+---
+
+## Offloading Compute to Web Workers
+
+Sorting 250k records, running fuzzy search (Fuse/MiniSearch), parsing PDFs/CSVs, or computing diff trees belongs **off the main thread**.
+
+- Use **Transferable Objects** (`ArrayBuffer`, `MessagePort`, `OffscreenCanvas`) instead of structured cloning—passing ownership in **O(1)** zero-copy time!
+- Keep payloads small or binary (`Float64Array`) so serialization never becomes slower than the work itself.
+- **Comlink** wraps `postMessage` into clean `async`/`await` typed RPC proxies.
+
+```ts
+// worker/search.worker.ts
+import { expose, transfer } from 'comlink';
+
+const api = {
+  filterAndSort(rows: Int32Array, minValue: number): Int32Array {
+    // Int32Array.prototype.sort() sorts NUMERICALLY (unlike JS Array.sort()'s lexicographic default!)
+    const out = rows.filter((v) => v >= minValue).sort();
+    // Explicitly transfer ownership of the underlying ArrayBuffer (zero-copy O(1)!)
+    return transfer(out, [out.buffer]);
+  },
+};
+export type SearchWorkerAPI = typeof api;
+expose(api);
+
+// Caller side: transfer input buffer too (note `rows` becomes detached/neutered on main thread —
+// never transfer the buffer of a shared subarray slice unless you own the whole ArrayBuffer!)
+// await workerApi.filterAndSort(transfer(rows, [rows.buffer]), 100);
+// Always terminate workers when a long-lived view unmounts (calls releaseProxy() from comlink first if reusing workers,
+// guard stale async responses with a requestId, and note terminate() rejects in-flight Comlink calls!):
+// proxy[releaseProxy](); worker.terminate();
+```
+
+---
+
+## Hunting Memory Leaks in React Apps
+
+In long-lived SPAs (dashboards, Slack/Discord, IDEs, maps), a 2 MB leak per route switch kills tabs with OOM crashes after an hour.
+
+### Top 4 React Memory Leak Sources
+
+1. **Unremoved global listeners & timers**: `window.addEventListener('resize', fn)` or `setInterval` missing a cleanup function inside `useEffect` pins the entire closure (and every component state/DOM node captured by it!) in memory forever.
+2. **Detached DOM nodes**: Caching a `ref` to a removed `HTMLElement` in a module-level `Map`, array, or third-party chart instance prevents GC of the entire detached DOM subtree.
+3. **Unbounded caches & subscriptions**: Module-level `Map` caches without LRU eviction, or RxJS/EventEmitter subscriptions never unsubscribed on unmount.
+4. **Shared closure retention (V8 Context bug!)**: Two closures created in the same function scope **share a single V8 `Context` object**. If Closure A (small, retained forever by a listener) sits next to variable `hugeArray` used only by Closure B, V8 keeps `hugeArray` alive as long as Closure A lives!
+
+### The 3-Snapshot Heap Profiling Technique
+
+Open Chrome DevTools → **Memory → Heap Snapshot**:
+1. Take **Snapshot 1** (baseline on Route A).
+2. Navigate **A → B → A** (repeat 3× to eliminate one-time lazy module caches).
+3. Click the **GC trash can**, take **Snapshot 2**.
+4. Switch view to **Objects allocated between Snapshot 1 and Snapshot 2** (or filter `Detached`).
+5. Inspect the **Retainers** tree bottom-up—follow the shortest solid edge path to `Window` / GC Root! The first unexpected owner in your app code is the leak.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [How To Detect Memory Leaks In Your Web App (2025)](https://www.youtube.com/watch?v=6IlTjqU_Tc0) (Decoded Frontend) — Practical Chrome DevTools Memory tab & heap-snapshot comparison walkthrough.
+- **Video:** [Finding memory leaks with Chrome Dev tools by Zubair Ahmed](https://www.youtube.com/watch?v=i531aPwlVdY) (React Bangalore) — React-specific memory leak debugging demo.
+- **Article:** [Fix memory problems | Chrome DevTools](https://developer.chrome.com/docs/devtools/memory-problems) — Official guide to detached DOM trees, heap snapshots, and allocation timelines.
+</Aside>
+
+---
+
+## Bundle Splitting, Tree-Shaking & `modulepreload`
+
+Every KB of JS parsed on the main thread delays hydration and worsens INP/LCP.
+
+- **Route-level + Heavy-widget code splitting**: Split PDF viewers, Monaco Editor, charting libs (`echarts`/`recharts`), and admin modals via `React.lazy()` + `<Suspense>`.
+- **Verify `sideEffects: false`** in internal packages (`package.json`) so Rollup/Webpack/Turbopack can tree-shake unused named exports cleanly.
+- **Avoid barrel file explosions**: `import { Button } from '@/components'` where `index.ts` re-exports 200 modules forces bundlers and dev servers to parse/evaluate all 200 modules on cold start (and disables tree-shaking if *any* sibling has a side effect!). Use direct paths or bundler optimizations (`optimizePackageImports` in Next.js).
+- **Preload critical chunks**: `<link rel="modulepreload" href="/assets/dashboard.js" />` breaks the HTML → entry.js → lazy-chunk.js waterfall by downloading chunks in parallel while JS parses.
+- **Enforce budgets in CI**: Run `size-limit` or `vite-bundle-visualizer` on every PR so a single `import moment from 'moment'` never silently adds 300 KB.
+
+---
+
+<Think id="mastery-07-think" prompt="An engineer notices a memory leak in a single-page analytics app: navigating from /overview to /reports and back leaves 45 MB retained each time. Snapshot Retainers show a 'Detached HTMLDivElement' referenced by a global window resize handler registered in a charting component. Walk through the exact root cause and how you prevent this class of bug across 80 engineers.">
+**Root cause**: The charting component called `window.addEventListener('resize', handleResize)` inside `useEffect` without returning `() => window.removeEventListener('resize', handleResize)` (or forgot `chartInstance.dispose()`). Because `window` is a GC root, the listener keeps `handleResize`'s closure alive, which retains the chart instance and the detached `<div>` subtree (45 MB of canvas/data buffers).
+
+**Org-wide prevention**:
+1. Wrap global listeners/observers in tested, shared custom hooks (or `AbortController` `{ signal }` passed to `addEventListener`) so cleanup is automatic by construction.
+2. Add a Playwright **automated leak smoke test** in CI: cycle through top routes 5×, trigger GC via CDP (`HeapProfiler.collectGarbage`), assert `JSHeapUsedSize` delta stays below a threshold.
+</Think>
+
+<Quiz
+  question="Why does scheduler.yield() outperform setTimeout(fn, 0) when breaking up a long synchronous JavaScript computation?"
+  options={[
+    "scheduler.yield() moves the rest of the loop onto a Web Worker thread automatically",
+    "scheduler.yield() places the continuation at the front of the task queue behind urgent input/rendering, rather than at the back behind unrelated timers",
+    "scheduler.yield() bypasses React's Commit phase",
+    "scheduler.yield() disables garbage collection during the loop"
+  ]}
+  answer={1}
+>
+`scheduler.yield()` yields cleanly to high-priority user input and frame painting, then resumes your chunked work **before** unrelated low-priority macrotasks (`setTimeout`), maximizing both INP responsiveness and total throughput.
+</Quiz>
+
+<Quiz
+  question="In Chrome DevTools Heap Snapshots, what causes V8's shared closure retention leak?"
+  options={[
+    "React storing props in WeakMap instead of Map",
+    "Two closures defined in the same outer scope sharing a single V8 Context, so keeping one tiny closure alive retains large variables referenced only by the sibling closure",
+    "Using arrow functions inside JSX className props",
+    "Enabling strict mode on Vite dev servers"
+  ]}
+  answer={1}
+>
+V8 shares one heap-allocated `Context` record across inner closures in the same scope. If a long-lived listener captures *any* closure from that scope, large sibling variables in that same context remain uncollectable until nullified or moved out of scope.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Eliminate Layout Thrashing & Fix a 240ms INP Spike
+
+After clicking **"Expand All"**, Chrome DevTools Performance panel flags a `240ms` INP with purple **Layout** bars repeated 200 times inside one JS frame:
+
+```ts
+function equalizeCardHeights(cards: HTMLElement[]) {
+  for (const card of cards) {
+    card.style.height = 'auto';
+    const measured = card.offsetHeight; // forces synchronous layout!
+    card.style.height = `${measured + 16}px`;
+  }
+}
+```
+
+**Your task:** Explain why this causes **O(n) forced synchronous layouts** and rewrite it using the **read-then-write batching** pattern (and explain when to also pair it with `scheduler.yield()`).
+
+<details>
+<summary>Hint</summary>
+
+The browser delays layout calculation until you *read* a geometric property (`offsetHeight`) after a style *write* (`card.style.height = ...`). Separate the two loops!
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Each iteration **invalidates** layout (`style.height = 'auto'`), then immediately **forces** the browser to recalculate geometry for the page (`card.offsetHeight`), then invalidates layout again (`style.height = ...`). With 200 cards, that triggers 200 full Layout passes inside a single frame!
+
+**Fix (batch all writes, batch all reads, batch final writes):**
+
+```ts
+function equalizeCardHeights(cards: HTMLElement[]) {
+  // 1. Write phase: clear old heights in one pass
+  for (const card of cards) {
+    card.style.height = 'auto';
+  }
+  // 2. Read phase: ONE single forced layout for all cards
+  const heights = cards.map((card) => card.offsetHeight);
+  // 3. Write phase: apply final heights without re-reading geometry
+  for (let i = 0; i < cards.length; i++) {
+    cards[i].style.height = `${heights[i] + 16}px`;
+  }
+}
+```
+
+If `cards.length` is in the thousands or involves heavy JS prep work, split non-visual chunks with `await yieldToMain()` (`scheduler.yield()`)—or even better, solve card heights declaratively with **CSS Grid (`align-items: stretch` / `subgrid`)** so JS never touches layout at all!
+</details>
+
+### Drill 2: Find the Hidden Memory Leak in a Global Listener Hook
+
+Users on a long-lived dashboard tab report RAM climbing from `140 MB` → `900 MB` after switching between `/metrics` and `/logs` for 30 minutes:
+
+```tsx
+export function LiveTicker({ dataBuffer }: { dataBuffer: Float64Array }) {
+  const [count, setCount] = useState(0);
+
+  useEffect(() => {
+    const onResize = () => setCount((c) => c + 1);
+    const heavyReport = () => computeSummary(dataBuffer); // unused by onResize!
+    window.addEventListener('resize', onResize);
+    window.__debugSummary = heavyReport;
+  }, [dataBuffer]);
+
+  return <span>{count}</span>;
+}
+```
+
+**Your task:** Identify **both** memory leak mechanisms here (including V8's shared closure `Context` trap!) and write the leak-free version.
+
+<details>
+<summary>Hint</summary>
+
+Check: (1) is `onResize` ever removed on unmount? (2) What else stays reachable through `window.__debugSummary` (and shared V8 closure scope)?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+**Two leaks:**
+1. **Missing cleanup:** `window.addEventListener('resize', onResize)` is never removed when `LiveTicker` unmounts (and re-runs whenever `dataBuffer` changes, stacking duplicate listeners!).
+2. **Global root + shared V8 closure retention:** `window.__debugSummary` pins `heavyReport` (and `dataBuffer`) to the global `Window` GC root forever. Worse, even if `heavyReport` were removed later, because `onResize` and `heavyReport` share the same outer V8 `Context` created inside `useEffect`, **keeping `onResize` alive on `window` also keeps `dataBuffer` uncollectable!**
+
+**Fix:** Remove the global debug reference, use `AbortController` `{ signal }` for automatic listener teardown, and **move the resize listener into a separate component or module-level helper** (two `useEffect` arrows inside the *same* `LiveTicker` function still share `LiveTicker`'s outer V8 `Context` and would retain `dataBuffer`!):
+
+```tsx
+// Separate component (own lexical scope — ZERO access to dataBuffer!)
+function ResizeCounter() {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    window.addEventListener('resize', () => setCount((c) => c + 1), {
+      signal: controller.signal,
+    });
+    return () => controller.abort();
+  }, []);
+  return <span>{count}</span>;
+}
+
+export function LiveTicker({ dataBuffer }: { dataBuffer: Float64Array }) {
+  useEffect(() => {
+    void computeSummary(dataBuffer);
+  }, [dataBuffer]);
+  return <ResizeCounter />;
+}
+```
+</details>
+
+---
+
+## Primary Sources
+
+- [web.dev: Interaction to Next Paint (INP)](https://web.dev/articles/inp)
+- [MDN: `Scheduler.yield()`](https://developer.mozilla.org/en-US/docs/Web/API/Scheduler/yield)
+- [React 19.2 Release Post: Performance Tracks](https://react.dev/blog/2025/10/01/react-19-2)
+- [React Reference: `captureOwnerStack`](https://react.dev/reference/react/captureOwnerStack)
+- [TanStack Virtual Docs](https://tanstack.com/virtual/latest)
+- Next: [08 · Security, Resilience & Error Architecture →](../08-security-resilience-and-error-architecture/)

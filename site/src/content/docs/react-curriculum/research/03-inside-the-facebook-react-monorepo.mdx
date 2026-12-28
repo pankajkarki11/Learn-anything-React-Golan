@@ -1,0 +1,392 @@
+---
+title: Inside the facebook/react Monorepo
+description: A guided architecture tour of github.com/facebook/react — packages/, compiler/ (TypeScript and Rust), feature flags, __VARIANT__ and __EXPERIMENTAL__ forks, Flow vs TypeScript, and how to read real Fiber source files.
+sidebar:
+  label: '3 · Inside facebook/react'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+
+The first time you clone [`github.com/facebook/react`](https://github.com/facebook/react), it can feel intimidating: dozens of packages, Flow annotations mixed with TypeScript, Rollup bundles alongside Closure Compiler, and a brand-new Rust compiler sitting right next to JavaScript runtime files.
+
+The secret is realizing React is **much smaller conceptually than its folder count suggests**. Once you know which five directories matter and how feature-flag forks work, you can trace any bug from public API to DOM mutation in under ten minutes.
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of `facebook/react` like a **car factory with interchangeable shells**: `react` is just the steering wheel and pedals the driver touches, `react-reconciler` is the engine that plans every move, `scheduler` is the traffic timer deciding when the engine pauses, and `react-dom` / `react-native` are the wheels touching either web browsers or phones. Feature flags are simply **build-time switches** so experimental parts never ship inside production cars. Need a refresher on Fiber, Double Buffering, or Feature Flags? Check the [React Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+## 1. Monorepo Map
+
+<FileTree>
+- react/
+  - .nvmrc (pins exact Node.js version)
+  - package.json (Yarn 1 workspace root scripts)
+  - packages/
+    - react/ (tiny isomorphic public API: useState, createElement, Activity, ViewTransition)
+    - react-reconciler/ (the heart: Fiber work loop, lanes, hooks, beginWork, commitWork)
+    - react-dom/ (public web entrypoints: react-dom/client, react-dom/server)
+    - react-dom-bindings/ (DOM events, property diffing, host config, ViewTransition DOM hooks)
+    - scheduler/ (priority queue & cooperative time-slicing scheduler)
+    - react-server/ (Flight serializer & streaming SSR core)
+    - react-client/ (Flight deserializer for RSC clients)
+    - react-server-dom-webpack/ (reference bundler bindings for RSC)
+    - react-devtools-core/ (backend/frontend inspection protocol)
+    - react-devtools-extensions/ (Chrome/Firefox/Edge extension packaging)
+    - react-devtools-shared/ (shared DevTools UI & bridge)
+    - eslint-plugin-react-hooks/ (Rules of React + compiler-powered lint rules)
+    - shared/ (ReactFeatureFlags.js, symbols, invariants, forks/)
+  - compiler/
+    - packages/
+      - babel-plugin-react-compiler/ (Babel integration wrapping compiler passes)
+      - react-compiler-runtime/ (userspace runtime helpers for React 17/18 targets)
+      - eslint-plugin-react-compiler/ (diagnostic rule helpers)
+    - crates/ (Rust port merged Jun 2026 via PR #36173 — HIR/SSA/codegen)
+  - fixtures/ (repro & manual test apps: dom, packaging, fiber-debugger, flight, view-transition)
+  - scripts/
+    - rollup/ (build.js, build-all-release-channels.js, forks.js)
+    - jest/ (jest-cli.js custom runner with --release-channel / --build flags)
+    - flow/ (multi-renderer Flow typechecking configs)
+    - release/ (publishing & changelog automation)
+</FileTree>
+
+<Aside type="note" title="Why react and react-dom are separate">
+The `react` package itself does **zero rendering**. It only exports element constructors, symbols (`REACT_ACTIVITY_TYPE`, `REACT_FRAGMENT_TYPE`), and Hook wrappers that delegate through `ReactSharedInternals` to whichever renderer is currently executing (`react-dom`, `react-native`, `react-three-fiber`, or `ink`).
+</Aside>
+
+---
+
+## 2. How Feature Flags & Build Forks Work
+
+React ships the **same source tree** to drastically different environments:
+- Meta's internal production (`__VARIANT__` / `www` builds)
+- Open-source **Latest** (stable SemVer)
+- Open-source **Canary**
+- Open-source **Experimental**
+- React Native (Fabric / old architecture)
+
+Instead of maintaining long-lived Git branches, React uses **compile-time constants** in `packages/shared/ReactFeatureFlags.js` plus environment-specific override files in `packages/shared/forks/`.
+
+```mermaid
+flowchart LR
+  SRC["packages/shared/ReactFeatureFlags.js"] --> FORK["scripts/rollup/forks.js"]
+  FORK --> OSS_S["forks/ReactFeatureFlags.native-fb.js (RN)"]
+  FORK --> OSS_E["forks/ReactFeatureFlags.www.js (Meta www)"]
+  FORK --> OSS_T["forks/ReactFeatureFlags.test-renderer.js"]
+  FORK --> BUILD["Rollup + Closure Compiler DCE"]
+  BUILD --> OUT1["Stable (@latest): dead flags stripped"]
+  BUILD --> OUT2["Experimental (@experimental): flags enabled"]
+```
+
+### The Four Magic Compile-Time Globals
+
+When reading React source, you will constantly see these flags:
+
+- **`__DEV__`:** Stripped completely in production builds. Holds warnings, Owner Stacks, Strict Mode checks, and dev-only validation.
+- **`__EXPERIMENTAL__`:** `true` only on the `@experimental` release channel; `false` on `@latest` and `@canary`. Rollup/Closure eliminate unreachable branches so experimental features add **zero bytes** to stable bundles.
+- **`__VARIANT__`:** Used to test **both sides** of an internal Meta A/B flag in Jest CI (`--variant`). When a flag is set to `enableSomeFeature = __VARIANT__`, maintainers run the test suite both with it `true` and `false` to prevent bit-rot before rollout.
+- **`__PROFILE__`:** `true` in dev and profiling builds (`react-dom/profiling`); enables Profiler timers and Performance Tracks metadata.
+
+```js
+// Simplified excerpt pattern from packages/shared/ReactFeatureFlags.js
+export const enableFragmentRefs = true; // Shipped in React 19.3
+export const enableViewTransition = true; // Shipped in React 19.3
+export const enableLegacyHidden = false;
+export const someExperimentalFlag = __EXPERIMENTAL__;
+export const someGatedRollout = __VARIANT__;
+```
+
+---
+
+## 3. Flow vs TypeScript in the Monorepo
+
+New contributors are often surprised to see **Flow** in `packages/` instead of TypeScript. *(Quick Flow primer: Flow looks like TS — `type Foo = { a: string }` — except nullable types use `?string`, exact objects use `{| a: string |}`, and files start with `// @flow`.)*
+
+| Area of Repo | Type System | Why? |
+| --- | --- | --- |
+| `packages/` (runtime, reconciler, DOM, scheduler, server) | **Flow** | React predates TypeScript's dominance; Meta's massive internal JS monorepo uses Flow natively, enabling zero-friction internal syncs. |
+| `compiler/` (original packages & tests) | **TypeScript** (+ **Rust** crates as of June 2026 PR `#36173`: `compiler/crates/react_compiler`, `react_compiler_hir`, `react_compiler_ssa`, `react_compiler_inference`) | Compiler was built greenfield as an OSS-first project, then ported to Rust for 3x–10x speed and native bundler integration. |
+| Public npm `@types/react` | **TypeScript** (external!) | Maintained separately in **`DefinitelyTyped/DefinitelyTyped`**, *not* in `facebook/react`. |
+
+<Aside type="tip" title="Don't send PRs to facebook/react for TypeScript d.ts bugs">
+If you spot a wrong type signature for `useState` or `<Fragment ref={...}>` in TypeScript, the fix belongs in [`DefinitelyTyped/DefinitelyTyped`](https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react) — not `facebook/react`!
+</Aside>
+
+---
+
+## 4. Reading Real Fiber Code: A 4-File Walkthrough
+
+You do *not* need to memorize all 100+ files in `packages/react-reconciler/src/`. Almost every rendering question traces cleanly through **four core files** (note: `.js` files contain Flow types and are named identically across releases):
+
+```js
+// Simplified Fiber struct shape (packages/react-reconciler/src/ReactInternalTypes.js)
+type Fiber = {
+  tag: WorkTag, key: null | string, type: any, stateNode: any,
+  return: Fiber | null, child: Fiber | null, sibling: Fiber | null,
+  pendingProps: any, memoizedProps: any, memoizedState: any, // Hook linked list head
+  flags: Flags, subtreeFlags: Flags, lanes: Lanes, childLanes: Lanes,
+  alternate: Fiber | null, // Double-buffered current <-> workInProgress pair
+};
+```
+```text
+Double-buffered pointers:
+  current:  App  <──alternate──>  wip:  App
+             │ child                     │ child
+            Nav ──sibling──> Main       Nav ──sibling──> Main
+             └──return──────> App        └──return──────> App
+```
+
+1. **`ReactFiberWorkLoop.js`** — The traffic controller.
+   - Entry points: `scheduleUpdateOnFiber`, `ensureRootIsScheduled`, `performConcurrentWorkOnRoot`, `performSyncWorkOnRoot`.
+   - Loops: `workLoopSync` (never yields) and `workLoopConcurrent` (checks `shouldYield()` between fibers).
+   - Commit entrypoint: `commitRoot` / `commitRootImpl`.
+   - Signature sketch:
+     ```js
+     function workLoopConcurrent() {
+       while (workInProgress !== null && !shouldYield()) {
+         performUnitOfWork(workInProgress);
+       }
+     }
+     function performUnitOfWork(unitOfWork: Fiber) {
+       const next = beginWork(unitOfWork.alternate, unitOfWork, renderLanes);
+       unitOfWork.memoizedProps = unitOfWork.pendingProps;
+       if (next === null) completeUnitOfWork(unitOfWork);
+       else workInProgress = next;
+     }
+     ```
+2. **`ReactFiberBeginWork.js`** — The "render down" phase.
+   - Big `switch (workInProgress.tag)` dispatching by Fiber kind (`FunctionComponent`, `HostComponent`, `SuspenseComponent`, `OffscreenComponent` which backs `<Activity>`, `ViewTransitionComponent`).
+   - Calls `bailoutOnAlreadyFinishedWork` when props/lanes match so unchanged subtrees are skipped.
+   - Signature sketch:
+     ```js
+     export function beginWork(current: Fiber | null, wip: Fiber, renderLanes: Lanes): Fiber | null {
+       if (current !== null && current.memoizedProps === wip.pendingProps && !includesSomeLane(wip.lanes, renderLanes)) {
+         // Still walks children only if (wip.childLanes & renderLanes) !== NoLanes!
+         return bailoutOnAlreadyFinishedWork(current, wip, renderLanes);
+       }
+       switch (wip.tag) {
+         case FunctionComponent: return updateFunctionComponent(current, wip, wip.type, wip.pendingProps, renderLanes);
+         case HostComponent: return updateHostComponent(current, wip, renderLanes);
+         case SuspenseComponent: return updateSuspenseComponent(current, wip, renderLanes);
+       }
+     }
+     ```
+3. **`ReactFiberHooks.js`** — The Hooks engine.
+   - Maintains **different dispatcher objects** depending on phase: `HooksDispatcherOnMount`, `HooksDispatcherOnUpdate`, `HooksDispatcherOnRerender`, and `ContextOnlyDispatcher` (which throws if you call a Hook outside render!).
+   - Implements the singly linked list of hook objects on `fiber.memoizedState` (`mountState`, `updateState`, `mountEffect`, `updateEffect`, `mountEffectEvent`):
+     ```js
+     // Conceptual Hook node shape stored on fiber.memoizedState
+     // type Hook = { memoizedState: any, baseState: any, queue: UpdateQueue | null, next: Hook | null };
+     ```
+   - Signature sketch:
+     ```js
+     export function renderWithHooks(current: Fiber | null, wip: Fiber, Component: Function, props: any) {
+       currentlyRenderingFiber = wip;
+       wip.memoizedState = null; // Rebuilt cleanly as hooks execute in order
+       // `currentHook = currentHook ? currentHook.next : current?.memoizedState` advances 1 node per hook call!
+       // `workInProgressHook` chains each new Hook node onto `wip.memoizedState` via `.next`!
+       ReactSharedInternals.H = current === null || current.memoizedState === null
+         ? HooksDispatcherOnMount
+         : HooksDispatcherOnUpdate;
+       const children = Component(props);
+       ReactSharedInternals.H = ContextOnlyDispatcher;
+       return children;
+     }
+     ```
+4. **`ReactFiberCommitWork.js`** — The DOM/host mutation & effect phase.
+   - Walks the `subtreeFlags` bitmask (faster than the old linked effect list!) in three passes:
+     1. **Before mutation:** snapshots (e.g., `getSnapshotBeforeUpdate`, ViewTransition old state).
+     2. **Mutation:** DOM insertions, updates, deletions, ref detach/reattach.
+     3. **Layout:** synchronous `useLayoutEffect` setup and ref attachment; schedules passive `useEffect` callbacks asynchronously via Scheduler.
+   - Signature sketch:
+     ```js
+     export function commitMutationEffects(root: FiberRoot, finishedWork: Fiber, committedLanes: Lanes) {
+       if ((finishedWork.subtreeFlags & MutationMask) !== NoFlags) {
+         commitMutationEffectsOnFiber(finishedWork, root, committedLanes);
+       }
+       // Right after Mutation and before Layout effects, commitRootImpl performs: root.current = finishedWork;
+     }
+     ```
+
+### Bonus: The 3 Companion Files You Will Meet Immediately
+
+When stepping through a debugger, you will naturally bounce into three supporting files:
+
+| File | Responsibility | Key Symbols to Bookmark |
+| --- | --- | --- |
+| `ReactFiberLane.js` | 31-bit priority bitmask math (merge `a \| b`, test `(a & b) !== 0`, mark `fiber.lanes \|= lane`) | `SyncLane`, `TransitionLanes`, `OffscreenLane`, `getNextLanes` |
+| `ReactChildFiber.js` | Diffing arrays/elements, handling `key` maps, tagging `Placement` / `ChildDeletion` | `reconcileChildrenArray`, `reconcileSingleElement` |
+| `ReactFiberCompleteWork.js` | "Bubble up" phase: creates host DOM nodes, diffs props, bubbles `subtreeFlags |= child.flags | child.subtreeFlags` upward | `completeWork`, `bubbleProperties` |
+
+*(Suspense note:)* When a component throws a Promise during `beginWork`, `throwException()` in `ReactFiberThrow.js` attaches a wakeable listener to the nearest `SuspenseComponent` boundary and unwinds safely without destroying the heap Fiber tree.
+
+### Trace a Real `setState` Call End-to-End
+
+Here is the exact call-path skeleton you can set breakpoints on in DevTools or VS Code when debugging `yarn test --debug`:
+
+```text
+User clicks button
+  -> dispatchSetState()            [ReactFiberHooks.js]
+     -> enqueueConcurrentHookUpdate()
+     -> scheduleUpdateOnFiber()    [ReactFiberWorkLoop.js]
+        -> markUpdateLaneFromFiberToRoot()
+        -> ensureRootIsScheduled()
+           -> scheduleCallback()   [Scheduler.js]
+              ... browser yields or runs microtask ...
+              -> performConcurrentWorkOnRoot()
+                 -> renderRootConcurrent()
+                    -> workLoopConcurrent()
+                       -> performUnitOfWork()
+                          -> beginWork()        [ReactFiberBeginWork.js]
+                             -> renderWithHooks() [ReactFiberHooks.js]
+                             -> reconcileChildren() [ReactChildFiber.js]
+                          -> completeWork()     [ReactFiberCompleteWork.js]
+                 -> commitRoot()                [ReactFiberWorkLoop.js]
+                    -> commitBeforeMutationEffects() [ReactFiberCommitWork.js]
+                    -> commitMutationEffects()       [ReactFiberCommitWork.js]
+                    -> commitLayoutEffects()         [ReactFiberCommitWork.js]
+                    -> scheduleCallback(NormalPriority, flushPassiveEffects)
+```
+
+```mermaid
+flowchart TD
+  U["setState() / startTransition()"] --> WL["ReactFiberWorkLoop.js<br/>scheduleUpdateOnFiber(root, fiber, lane)"]
+  WL --> SCH["scheduler/src/forks/Scheduler.js<br/>scheduleCallback(priority, performConcurrentWorkOnRoot)"]
+  SCH --> BW["ReactFiberBeginWork.js<br/>beginWork(current, workInProgress, lanes)"]
+  BW --> HK["ReactFiberHooks.js<br/>renderWithHooks() -> dispatcher"]
+  HK --> CW["ReactFiberCompleteWork.js<br/>completeWork() -> create DOM & bubble subtreeFlags"]
+  CW -->|"More fibers?"| BW
+  CW -->|"Tree finished"| CM["ReactFiberCommitWork.js<br/>beforeMutation -> mutation -> layout -> passive effects"]
+```
+
+<Tabs>
+  <TabItem label="How to grep React effectively">
+    ```bash
+    # Find every place a feature flag gates behavior
+    git grep "enableFragmentRefs" packages/
+
+    # Find where a specific Fiber tag is handled
+    git grep "case OffscreenComponent:" packages/react-reconciler/
+
+    # Find where a public hook is dispatched
+    git grep "useEffectEvent:" packages/react-reconciler/
+    ```
+  </TabItem>
+  <TabItem label="How to read compiler/ (HIR -> SSA -> Codegen)">
+    The React Compiler is cleanly layered into compiler passes:
+    1. **Lowering (`compiler/packages/babel-plugin-react-compiler/src/HIR/BuildHIR.ts`):** Converts JS/JSX AST into a Control-Flow Graph of basic blocks in High-level IR.
+    2. **SSA Conversion (`SSA/`):** Ensures every temporary variable is assigned exactly once.
+    3. **Type & Mutability Analysis (`Inference/`):** Infers which values are mutated, aliased, or frozen after JSX creation.
+    4. **Reactive Scope Grouping (`ReactiveScopes/`):** Groups dependent calculations into minimal memoization blocks.
+    5. **Codegen (`ReactiveScopes/CodegenReactiveFunction.ts`):** Emits the `useMemoCache` (`c(N)`) slot checks.
+    6. **Rust Port (`compiler/crates/`):** Mirrors this exact pipeline using arena allocations and index-based data structures for massive throughput gains.
+  </TabItem>
+</Tabs>
+
+<Think id="fork-benefit" prompt="Why does React use compile-time feature flags and scripts/rollup/forks.js instead of runtime if (config.enableFoo) checks?">
+Two reasons: <strong>bundle size and performance</strong>. With compile-time constants like <code>__EXPERIMENTAL__</code>, Rollup and Closure Compiler perform dead-code elimination so experimental code and unused internal Meta logic completely disappear from production npm packages. Runtime branches would bloat every React app on the web and add branch-checking overhead inside hot reconciler loops.
+</Think>
+
+## 5. Navigating `fixtures/` & Debugging React Internals
+
+Before editing code blindly, run an existing fixture under `fixtures/` to see changes live:
+
+- `fixtures/dom/` — interactive browser test harness for DOM quirks, events (`packages/react-dom-bindings/src/events/DOMPluginEventSystem.js`), controlled inputs, and browser-specific regressions.
+- `fixtures/flight/` — minimal React Server Components server + client sandbox for inspecting Flight payloads and streaming boundaries.
+- `fixtures/view-transition/` — visual experiments for `<ViewTransition>` and `addTransitionType` animations.
+- `fixtures/packaging/` — verifies ESM/CJS/UMD consumption across bundlers (Webpack, Rollup, Browserify, etc.).
+- `fixtures/fiber-debugger/` — visualizers and experiments for inspecting Fiber tree double buffering.
+
+### Reading `react-server` and `react-client` (RSC Internals)
+
+If your research focuses on Server Components rather than Fiber scheduling, start with two compact packages:
+
+1. **`packages/react-server/src/ReactFlightServer.js`** — Walks server component trees, awaits async components/promises, encodes elements, Client References, and errors into line-delimited Flight chunks (`$L1` references Client Module row `1` lazily):
+   ```text
+   1:I["./Btn.tsx",["chunks/btn.js"],"Btn"]
+   2:["$","div",null,{"children":[["$","h1",null,{"children":"Hi"}],["$","$L1",null,{}]]}]
+   ```
+2. **`packages/react-client/src/ReactFlightClient.js`** — Parses incoming Flight chunks incrementally on the client, resolves lazy Client Reference modules via the bundler adapter, and feeds resolved trees into Fiber + Suspense.
+3. **`packages/react-server-dom-webpack/`** — Shows the reference contract every bundler plugin (`@vitejs/plugin-rsc`, Parcel, Turbopack) adapts to resolve module maps and server actions.
+
+### How `HostConfig` Makes React Multi-Platform
+
+One of the cleanest architectural boundaries in all of frontend engineering lives in `packages/react-reconciler/src/ReactFiberConfig.js` (historically `ReactFiberHostConfig.js`), with the web DOM implementation living in `packages/react-dom-bindings/src/client/ReactFiberConfigDOM.js`. It defines the abstract operations the reconciler expects from *any* target platform:
+
+- `createInstance(type, props, rootContainer)` — create a DOM node, native view, Three.js mesh, or terminal box.
+- `appendChild(parent, child)` / `removeChild(parent, child)` — mutate the host tree during Commit.
+- `prepareUpdate` / `commitUpdate` — apply changed properties.
+- `supportsMutation` vs `supportsPersistence` — toggle mutable DOM mode vs immutable shadow-tree mode (used by React Native Fabric!).
+
+Seeing this interface explains why `react-reconciler` itself never imports `document` or `window`.
+
+### Key Files Inside `packages/shared/`
+
+Before opening a PR anywhere in `packages/`, skim these shared constants — duplicating a helper that already exists in `shared/` is a common review comment:
+
+| File | What Lives Inside |
+| --- | --- |
+| `ReactSymbols.js` | `Symbol.for('react.*')` tags (`REACT_ELEMENT_TYPE`, `REACT_ACTIVITY_TYPE`, `REACT_VIEW_TRANSITION_TYPE`, etc.) |
+| `ReactSharedInternals.js` | The single internal bridge connecting `react` hooks/transitions to the active renderer |
+| `ReactFeatureFlags.js` | Default OSS feature flags + environment override references in `forks/` |
+| `is.js` / `shallowEqual.js` | `Object.is` polyfill and shallow prop comparison helpers used across reconciler & hooks |
+| `assign.js` / `getComponentNameFromType.js` | Dev warning helpers for human-readable component names (handles `memo`, `forwardRef`, lazy wrappers) |
+
+<Quiz
+  question="Where does the actual implementation of useState and its linked-list hook queue live in facebook/react?"
+  options={[
+    "packages/react/src/ReactHooks.js",
+    "packages/react-reconciler/src/ReactFiberHooks.js",
+    "packages/react-dom/src/client/ReactDOMRoot.js",
+    "packages/scheduler/src/forks/Scheduler.js"
+  ]}
+  answer={1}
+>
+  <code>packages/react/src/ReactHooks.js</code> only forwards calls to <code>ReactSharedInternals.H</code> (the active dispatcher). The actual mount/update dispatchers and hook linked-list logic live inside <code>packages/react-reconciler/src/ReactFiberHooks.js</code> so every renderer (DOM, Native, Three Fiber, Ink) shares one implementation.
+</Quiz>
+
+<Quiz
+  question="You find a TypeScript typing bug where a React 19.3 prop is typed incorrectly in your .tsx project. Which repo should receive the PR?"
+  options={[
+    "facebook/react under packages/react/",
+    "facebook/react under compiler/packages/",
+    "DefinitelyTyped/DefinitelyTyped under types/react/",
+    "reactjs/rfcs under text/"
+  ]}
+  answer={2}
+>
+  The React runtime in <code>packages/</code> is typed with <strong>Flow</strong>, while public TypeScript definitions (<code>@types/react</code>) are maintained separately in <code>DefinitelyTyped/DefinitelyTyped</code>.
+</Quiz>
+
+## Hands-On Research / OSS Exercise
+
+Without running a build, trace **where a public API connects to the engine** inside `facebook/react` (either in a local clone or via GitHub search on `github.com/facebook/react`):
+
+1. Find the exact file in `packages/react/src/` that defines `useTransition` or `useEffectEvent`.
+2. Find the **matching dispatcher entry** inside `packages/react-reconciler/src/ReactFiberHooks.js`.
+3. Find **one feature flag** in `packages/shared/ReactFeatureFlags.js` that is set to `__EXPERIMENTAL__` or `__VARIANT__`, and check whether any file in `packages/shared/forks/` overrides it.
+
+<details>
+<summary>Hint</summary>
+
+Use `git grep "useEffectEvent"` across `packages/react/` and `packages/react-reconciler/`, and `git grep "__EXPERIMENTAL__" packages/shared/ReactFeatureFlags.js`. Remember: `packages/react` only forwards calls through `ReactSharedInternals` — the real work lives in `react-reconciler`!
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. **Public wrapper:** `packages/react/src/ReactHooks.js` exports the hook and delegates immediately to `resolveDispatcher().useEffectEvent(...)` (via `ReactSharedInternals.H`).
+2. **Engine implementation:** `packages/react-reconciler/src/ReactFiberHooks.js` registers the hook in `HooksDispatcherOnMount`, `HooksDispatcherOnUpdate`, and `ContextOnlyDispatcher` (which throws if called outside render).
+3. **Feature flag check:** Search `packages/shared/ReactFeatureFlags.js` for any flag equal to `__EXPERIMENTAL__` or `__VARIANT__`, then grep that flag name inside `packages/shared/forks/` to see how Meta's `www` build, React Native, or test renderer override the OSS default.
+</details>
+
+## Key Primary Sources
+
+- [facebook/react on GitHub](https://github.com/facebook/react)
+- [facebook/react `compiler/packages/`](https://github.com/facebook/react/tree/main/compiler/packages)
+- [React Reference Documentation (`react.dev`)](https://react.dev/reference/react) (replaces legacy React docs; verify exact paths on `main`)
+- [DefinitelyTyped `types/react`](https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react)
+
+Next up: [Lesson 4 — Contributing to React Core Step by Step](../04-contributing-to-react-core-step-by-step/).

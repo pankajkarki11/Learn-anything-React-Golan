@@ -13,6 +13,8 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 <Aside type="tip" title="Today: 4 bricks · ≈30 min">
 **component function** → **JSX** → **props** → **lists & conditionals**. Win: you'll trace how a `ScoreBoard` and `QuestionCard` turn plain JavaScript data into HTML, and catch the classic React `key` and `&&` bugs before you even open an editor.
+
+*Quick JS syntax bridge (30 seconds):* `export default function App()` exposes `App` as the file's main export; `{ prompt, round }` **destructures** keys straight off an object (`const prompt = props.prompt`); and `(p) => (...)` is a short **arrow function** callback returning a value.
 </Aside>
 
 ## The problem: strings of HTML don't scale
@@ -55,7 +57,7 @@ export default function App() {
 
 ## Brick 2 · JSX (HTML-like syntax inside JavaScript)
 
-`<h2>7 × 8 = ?</h2>` looks like HTML, but it isn't — it's **JSX**, a syntax extension for JavaScript. Before the browser runs your code, a build tool compiles `<h2 className="title">7 × 8</h2>` into a plain JavaScript function call that builds a lightweight description object (a *React element*).
+`<h2>7 × 8 = ?</h2>` looks like HTML, but it isn't — it's **JSX**, a syntax extension for JavaScript. Before the browser runs your code, a build tool compiles `<h2 className="title">7 × 8</h2>` into a plain JavaScript function call — roughly `_jsx('h2', { className: 'title', children: '7 × 8' })` — that builds a lightweight description object (a *React element*).
 
 Because JSX lives inside JavaScript, it follows three strict rules:
 
@@ -146,7 +148,7 @@ Inside JSX curly braces `{ ... }`, you can put **expressions** (things that prod
 
 ### Rendering a list with `.map()` and `key`
 
-Turn an array of data into an array of JSX elements using `Array.prototype.map`:
+Turn an array of data into an array of JSX elements using `Array.prototype.map` *(`.map()` transforms each item into a new value — like a `for` loop building a new array — and `(p) => (...)` uses parentheses for an **implicit return** of the JSX element)*:
 
 ```jsx
 function ScoreBoard({ players }) {
@@ -179,7 +181,7 @@ Every item returned inside `.map()` needs a **`key` prop** — a string or numbe
 ```
 
 <Aside type="caution" title="The && zero trap">
-Never put a number on the left side of `&&`! If `players.length` is `0`, JavaScript evaluates `0 && <ScoreBoard />` to `0`, and React renders the literal character **`0`** onto the page. Write `players.length > 0 && <ScoreBoard />` so the left side is a true boolean.
+Never put a number on the left side of `&&`! Unlike C/Java/Python (where `&&` yields a boolean), JavaScript's `&&` **returns the falsy operand value itself** — so `0 && <ScoreBoard />` evaluates to `0`, and React renders the literal character **`0`** onto the page. Write `players.length > 0 && <ScoreBoard />` so the left side is a true boolean. *(By contrast, `false`, `null`, and `undefined` render **nothing** in React — only the number `0` leaks onto the screen!)*
 </Aside>
 
 > 📖 **Primary source:** [React docs: Rendering Lists](https://react.dev/learn/rendering-lists) and [Conditional Rendering](https://react.dev/learn/conditional-rendering).
@@ -220,7 +222,7 @@ Never put a number on the left side of `&&`! If `players.length` is `0`, JavaScr
    `<header class="duel-head">Duel JHVE</header>`, then the stray text **`0`** (from `0 && <p>New alerts!</p>`!), then `<ul><li>Hari: 5</li><li>Sita: 4</li></ul>`. Fix: `unreadAlerts > 0 && <p>New alerts!</p>`.
    </Think>
 
-2. **Spot the three JSX errors.** Look at this broken component and list all three things that fail to compile or behave wrong:
+2. **Spot the four JSX/component errors.** Look at this broken component and list all four things that fail to compile or behave wrong:
 
    ```jsx
    function playerBadge(props) {

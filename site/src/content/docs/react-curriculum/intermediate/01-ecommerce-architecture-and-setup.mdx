@@ -1,0 +1,776 @@
+---
+title: E-Commerce Architecture & TypeScript Setup
+description: Design the feature-based ShopStack E-Commerce React architecture, configure strict TypeScript for React 19, manage environment variables with import.meta.env, and build a typed mock API layer.
+sidebar:
+  label: '1 · Architecture & TS Setup'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+New to TypeScript or React DevTools? **Start with [Lesson 0: TypeScript & Debugging Bridge](../00-typescript-and-debugging-bridge/) first!** It covers types, props, events, and common TS errors in 15 minutes. Also skim any of these Pure Basic sections if they feel rusty:
+- [Node, npm, and package.json](../../basic/02-project-setup-vite-npm-tailwind/#node-npm-and-packagejson) & [Scaffolding with Vite](../../basic/02-project-setup-vite-npm-tailwind/#scaffolding-with-vite)
+- [Writing component functions](../../basic/03-jsx-and-components/#writing-component-functions) & [Composing components with children](../../basic/03-jsx-and-components/#composing-components-with-children)
+- [One-way data flow and props](../../basic/04-props-lists-and-conditionals/#one-way-data-flow-and-props) & [Passing functions as callback props](../../basic/04-props-lists-and-conditionals/#passing-functions-as-callback-props)
+- [Portfolio architecture and data model](../../basic/09-capstone-portfolio-website/#portfolio-architecture-and-data-model)
+</Aside>
+
+In the Pure Basic track, you built a single-page portfolio where all data lived in a couple of local arrays. Real production apps grow differently: multiple teams touch different workflows, API payloads arrive asynchronously and can fail, URLs must be shareable, and a small bug in a cart price calculation costs real money.
+
+Across these 10 lessons (Lesson 0 + 9 build lessons), you will architect and build **ShopStack** — a production-style e-commerce storefront powered by React 19, TypeScript, React Router v7, `useReducer` + Context, TanStack Query v5, React Hook Form + Zod, Vite, Vitest, React Testing Library, MSW, and Playwright.
+
+## From Flat Folders to Feature-Based Architecture
+
+Small apps start with folders grouped by **file type** (`components/`, `hooks/`, `types/`, `utils/`). That works when you have 8 files. Once you have 80 files across catalog browsing, cart state, multi-step checkout, and order history, opening four separate folders just to change one "Apply Coupon" button becomes slow and error-prone.
+
+ShopStack uses a **feature-based architecture** (also called vertical slicing). Each business domain owns its own UI, hooks, state, types, and API calls, while genuinely shared primitives live in `src/components/ui/` and `src/lib/`.
+
+```mermaid
+flowchart TD
+  App["src/app/ (Router, Providers, Layout)"]
+  Features["src/features/"]
+  Shared["src/components/ui/ & src/lib/"]
+
+  App --> Features
+  Features --> Catalog["features/catalog/ (grid, filters, PDP)"]
+  Features --> Cart["features/cart/ (reducer, drawer, coupons)"]
+  Features --> Checkout["features/checkout/ (RHF + Zod wizard)"]
+  Features --> Orders["features/orders/ (history, confirmation)"]
+
+  Catalog --> Shared
+  Cart --> Shared
+  Checkout --> Cart
+  Checkout --> Orders
+  Checkout --> Shared
+  Orders --> Shared
+```
+
+Notice the **one-way dependency rule**:
+1. `src/app/` wires features together into routes and global providers.
+2. Features can import from `src/components/ui/` and `src/lib/`, or from another feature's public `index.ts` barrel.
+3. Shared modules (`src/components/ui/`, `src/lib/`) **never** import from `src/features/`.
+
+That builds directly on the [one-way data flow and props](../../basic/04-props-lists-and-conditionals/#one-way-data-flow-and-props) discipline you already know, lifted up from individual components to entire directories.
+
+### ShopStack Folder Layout
+
+<FileTree>
+- shopstack/
+  - .env.example
+  - .env.development
+  - tsconfig.json
+  - tsconfig.app.json
+  - vite.config.ts
+  - src/
+    - main.tsx
+    - vite-env.d.ts
+    - app/
+      - App.tsx
+      - providers.tsx
+      - router.tsx
+      - RootLayout.tsx
+    - features/
+      - catalog/
+        - api/
+          - catalogApi.ts
+        - components/
+          - ProductCard.tsx
+          - ProductFilters.tsx
+          - ProductGrid.tsx
+        - types.ts
+        - index.ts
+      - cart/
+        - cartReducer.ts
+        - CartContext.tsx
+        - CartDrawer.tsx
+        - types.ts
+        - index.ts
+      - checkout/
+        - schema.ts
+        - CheckoutWizard.tsx
+        - index.ts
+      - orders/
+        - api/
+          - ordersApi.ts
+        - OrdersPage.tsx
+        - types.ts
+        - index.ts
+    - components/
+      - ui/
+        - Button.tsx
+        - Badge.tsx
+        - Skeleton.tsx
+    - lib/
+      - apiClient.ts
+      - asyncState.ts
+      - money.ts
+      - mockData.ts
+      - mockServer.ts # optional MSW browser worker added in Lesson 8
+</FileTree>
+
+<Aside type="tip" title="Why barrel files need restraint">
+*(You do **not** create all files above in Lesson 1 — in Lesson 1 create only `tsconfig.app.json`, `src/main.tsx`, `src/index.css`, `src/vite-env.d.ts`, `src/lib/*`, `src/components/ui/Button.tsx`, `src/features/catalog/types.ts`, `src/features/catalog/api/catalogApi.ts`, and `src/app/App.tsx`; later lessons build the rest!)*
+
+A **feature barrel** (`index.ts`) re-exports only a feature's public API (`export { CartDrawer } from './CartDrawer'`) so other features don't reach into internal files. Avoid deeply nested `index.ts` files that re-export everything from everywhere — they can slow down Vite/TypeScript resolution and accidentally pull heavy code into the wrong lazy-loaded chunk (we cover code splitting in Lesson 7).
+</Aside>
+
+## Bootstrapping ShopStack with TypeScript
+
+If you need a refresher on npm scripts or Vite's project generator, revisit [scaffolding with Vite](../../basic/02-project-setup-vite-npm-tailwind/#scaffolding-with-vite) and [installing and configuring Tailwind CSS](../../basic/02-project-setup-vite-npm-tailwind/#installing-and-configuring-tailwind-css). For ShopStack, start from the `react-ts` template:
+
+```bash
+npm create vite@latest shopstack -- --template react-ts
+cd shopstack
+npm install
+npm install lucide-react zod
+npm install tailwindcss @tailwindcss/vite
+```
+
+| Package | Why ShopStack installs it |
+| --- | --- |
+| `lucide-react` | Crisp, tree-shakeable SVG icons (`<ShoppingBag />`, `<Heart />`, etc.) as React components. |
+| `zod` | Runtime schema validation library — verifies `localStorage` data and checkout forms because TypeScript disappears at runtime. |
+| `tailwindcss` + `@tailwindcss/vite` | Utility CSS classes used in `Button.tsx` and layout components (inline setup below; full walkthrough in [installing and configuring Tailwind CSS](../../basic/02-project-setup-vite-npm-tailwind/#installing-and-configuring-tailwind-css)). |
+
+```ts
+// vite.config.ts
+import tailwindcss from '@tailwindcss/vite';
+// Add tailwindcss() inside plugins: [react(), tailwindcss()]
+// src/index.css (top line):
+// @import "tailwindcss";
+```
+
+### Strict `tsconfig.app.json` Settings
+
+TypeScript pays off most when strictness catches bugs before you even open the browser. Open `tsconfig.app.json` and **merge** (or replace) these compiler flags inside `compilerOptions`:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+```
+
+Why these three extra flags matter in an e-commerce app:
+- **`noUncheckedIndexedAccess`**: Accessing `items[0]` has type `CartItem | undefined`, not `CartItem`. That forces you to handle empty carts and missing products safely.
+- **`noFallthroughCasesInSwitch`**: Guarantees you never forget a `break` or `return` inside a reducer `switch`.
+- **`verbatimModuleSyntax`**: Enforces `import type { Product } from './types'` (tying directly to Lesson 0's `import type` rule) so Vite/esbuild strips type-only imports cleanly.
+
+Note that `"noEmit": true` means TypeScript only type-checks; Vite handles bundling (see [dev server vs production build](../../basic/02-project-setup-vite-npm-tailwind/#dev-server-vs-production-build)). Always run `npx tsc -b --noEmit` in CI because `vite build` does **not** run full type checking!
+
+## TypeScript Patterns Every React Developer Uses Daily
+
+<Aside type="tip" title="Confused? Watch & Read in Detail (TypeScript Basics)">
+- **Video:** [TypeScript in React - COMPLETE Tutorial (Crash Course)](https://www.youtube.com/watch?v=TPACABQTHvM) (*ByteGrad*) — Clear walkthrough of props, events, hooks, generics, and utility types.
+- **Article:** [Using TypeScript – React](https://react.dev/learn/typescript) — Official reference for typing components, state, reducers, and DOM events.
+</Aside>
+
+If JavaScript destructuring, array methods, or modules still trip you up, keep [JavaScript essentials for college programmers](../../basic/01-from-college-code-to-react/#javascript-essentials-for-college-programmers) handy. Below are the four TypeScript patterns that power almost every file in ShopStack.
+
+### 1. Modeling Props and `ReactNode`
+
+When typing components, prefer `interface` or `type` aliases that extend native HTML attributes via `ComponentPropsWithoutRef<'button'>` (a built-in React type meaning *"every normal HTML `<button>` attribute like `onClick`, `disabled`, and `aria-label`, minus `ref`"*). A few quick TypeScript/JS helpers you'll spot right below:
+- **`Record<ButtonVariant, string>`**: An object dictionary whose keys must include every `ButtonVariant` string and whose values are all `string`.
+- **`...rest`**: JavaScript "rest props" — gathers every remaining prop (like `onClick` or `aria-label`) so you can forward them onto the real `<button>`.
+- **`children: ReactNode`**: Accepts JSX elements, strings, numbers, arrays, `null`, and booleans (see [composing components with children](../../basic/03-jsx-and-components/#composing-components-with-children)).
+
+```tsx
+// src/components/ui/Button.tsx
+import type { ComponentPropsWithoutRef, ReactNode } from 'react';
+
+type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
+type ButtonSize = 'sm' | 'md' | 'lg';
+
+interface ButtonProps extends ComponentPropsWithoutRef<'button'> {
+  variant?: ButtonVariant;
+  size?: ButtonSize;
+  isLoading?: boolean;
+  children: ReactNode;
+}
+
+const variantClasses: Record<ButtonVariant, string> = {
+  primary: 'bg-indigo-600 text-white hover:bg-indigo-700',
+  secondary: 'bg-slate-200 text-slate-900 hover:bg-slate-300 dark:bg-slate-800 dark:text-slate-100',
+  ghost: 'bg-transparent text-slate-700 hover:bg-slate-100 dark:text-slate-200',
+  danger: 'bg-rose-600 text-white hover:bg-rose-700',
+};
+
+const sizeClasses: Record<ButtonSize, string> = {
+  sm: 'px-3 py-1.5 text-sm',
+  md: 'px-4 py-2 text-sm',
+  lg: 'px-5 py-2.5 text-base',
+};
+
+export function Button({
+  variant = 'primary',
+  size = 'md',
+  isLoading = false,
+  disabled,
+  className = '',
+  type = 'button',
+  children,
+  ...rest
+}: ButtonProps) {
+  return (
+    <button
+      type={type}
+      disabled={disabled || isLoading}
+      className={`inline-flex items-center justify-center gap-2 rounded-lg font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${variantClasses[variant]} ${sizeClasses[size]} ${className}`}
+      {...rest}
+    >
+      {isLoading ? 'Loading…' : children}
+    </button>
+  );
+}
+```
+
+### 2. Discriminated Unions (No Impossible States!)
+
+Instead of juggling three separate booleans (`isLoading`, `isError`, `data`), model async state as a **discriminated union** keyed by a literal `status` field. TypeScript narrows the exact properties available in each branch:
+
+```ts
+// src/lib/asyncState.ts
+export type AsyncState<T> =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'success'; data: T }
+  | { status: 'error'; error: string };
+```
+
+With a discriminated union, `{ status: 'loading', error: 'Oops' }` is a **compile-time error**. Every branch in your UI matches the exact reality of the state machine — turning [UI as a pure function of state](../../basic/01-from-college-code-to-react/#ui-as-a-pure-function-of-state) into a type-checked contract.
+
+### 3. Typing DOM Events
+
+React wraps browser events in `SyntheticEvent`. Use React's generic event types with the target element type (see [handling user events](../../basic/05-state-and-events/#handling-user-events) for event basics):
+
+```tsx
+import type { ChangeEvent, FormEvent, KeyboardEvent } from 'react';
+
+function handleSearchChange(event: ChangeEvent<HTMLInputElement>) {
+  console.log(event.currentTarget.value);
+}
+
+function handleSearchSubmit(event: FormEvent<HTMLFormElement>) {
+  event.preventDefault();
+}
+
+function handleDrawerKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.key === 'Escape') {
+    console.log('Close cart drawer');
+  }
+}
+```
+
+Prefer `event.currentTarget` over `event.target` — `currentTarget` is guaranteed by TypeScript to match the element the handler is attached to (`HTMLInputElement`, `HTMLFormElement`, etc.).
+
+### 4. Money Helpers (Cents) — Never Use Floating-Point Dollars
+
+In JavaScript, `0.1 + 0.2 === 0.30000000000000004`. Store every price in **integer cents** (`priceCents: number`), and format only at the UI edge with the browser's built-in **`Intl.NumberFormat`** API (which formats currencies like `$149.00` automatically for any locale):
+
+```ts
+// src/lib/money.ts
+export type Cents = number;
+
+export function formatMoney(cents: Cents, currency = 'USD', locale = 'en-US'): string {
+  return new Intl.NumberFormat(locale, {
+    style: 'currency',
+    currency,
+  }).format(cents / 100);
+}
+```
+
+## Domain Types for ShopStack
+
+Define your core domain types in each feature directory so components, reducers, and API mocks all agree on the exact shape of the data:
+
+```ts
+// src/features/catalog/types.ts
+import type { Cents } from '../../lib/money';
+
+export type ProductCategory = 'keyboards' | 'audio' | 'monitors' | 'accessories';
+
+export interface ProductReview {
+  id: string;
+  author: string;
+  rating: 1 | 2 | 3 | 4 | 5;
+  comment: string;
+  createdAt: string;
+}
+
+export interface Product {
+  id: string;
+  slug: string;
+  name: string;
+  category: ProductCategory;
+  priceCents: Cents;
+  compareAtPriceCents?: Cents;
+  rating: number;
+  reviewCount: number;
+  stock: number;
+  imageUrl: string;
+  description: string;
+  specs: Record<string, string>;
+  featured: boolean;
+}
+
+export type SortOption = 'featured' | 'price-asc' | 'price-desc' | 'rating';
+
+export interface CatalogQuery {
+  search?: string;
+  category?: ProductCategory | 'all';
+  maxPriceCents?: Cents;
+  sort?: SortOption;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+```
+
+## Environment Variables with `import.meta.env`
+
+Vite exposes environment variables prefixed with `VITE_` on `import.meta.env`. **Never put secrets** (database passwords, Stripe secret keys, private API tokens) in any `VITE_` variable — Vite statically inlines them into the public JavaScript bundle shipped to every browser.
+
+<Tabs>
+  <TabItem label=".env.example">
+```bash
+# Public client-side configuration only (NO secrets!)
+VITE_API_BASE_URL=https://api.shopstack.example/v1
+VITE_USE_MOCK_API=true
+VITE_APP_NAME=ShopStack
+```
+  </TabItem>
+  <TabItem label=".env.development">
+```bash
+VITE_API_BASE_URL=/api/v1
+VITE_USE_MOCK_API=true
+VITE_APP_NAME=ShopStack (Dev)
+```
+  </TabItem>
+  <TabItem label="src/vite-env.d.ts">
+```ts
+/// <reference types="vite/client" />
+
+interface ImportMetaEnv {
+  readonly VITE_API_BASE_URL: string;
+  readonly VITE_USE_MOCK_API: 'true' | 'false';
+  readonly VITE_APP_NAME: string;
+}
+
+interface ImportMeta {
+  readonly env: ImportMetaEnv;
+}
+```
+  </TabItem>
+</Tabs>
+
+Then centralize parsing and defaults in one typed module (`src/lib/env.ts`) so the rest of your app never reads raw `import.meta.env` strings:
+
+```ts
+// src/lib/env.ts
+export const env = {
+  apiBaseUrl: import.meta.env.VITE_API_BASE_URL ?? '/api/v1',
+  useMockApi: import.meta.env.VITE_USE_MOCK_API !== 'false',
+  appName: import.meta.env.VITE_APP_NAME ?? 'ShopStack',
+} as const;
+```
+
+*(Quick gloss: `as const` freezes every property as `readonly` with its exact literal type instead of generic `string` or `boolean`.)*
+
+## Building a Typed Mock API Layer
+
+First, remember how simple a plain `fetch` looks (10 lines) before we wrap it in `ApiError`, retries, and mock adapters:
+
+```ts
+// Plain fetch warm-up (before adding ApiError + mock mode below!)
+async function fetchProductsSimple() {
+  const res = await fetch('/api/v1/products');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as { items: Product[] };
+}
+```
+
+Now scale that into a thin `apiClient.ts` that mimics real network behavior:
+- Artificial latency (200–500 ms) so loading skeletons and race conditions actually show up during development.
+- `AbortSignal` support so canceled requests stop cleanly (remember [cleanup functions and AbortController](../../basic/07-effects-refs-and-lifecycle/#cleanup-functions-and-abortcontroller)?).
+- Structured `ApiError` objects with HTTP status codes.
+
+<Aside type="tip" title="Quick syntax decoder for the mock API files below">
+- **`constructor(public readonly status: number)`**: TypeScript shorthand that declares a read-only class property `this.status` and assigns the parameter automatically.
+- **`new DOMException('Aborted', 'AbortError')`**: Standard browser error shape produced when `AbortController.abort()` cancels a `fetch()`.
+- **`new URLSearchParams()`**: Built-in browser helper that safely encodes query strings like `?search=key&page=1` without manual string gluing.
+- **`new Promise<void>(...)` & `RequestInit`**: A typed async wrapper resolving with no value, and the built-in browser options object type accepted by `fetch(url, init)`.
+- **`{ once: true }` & `!= null`**: `{ once: true }` auto-removes the abort event listener after firing once; `x != null` checks for *both* `null` and `undefined` cleanly (unlike `!== null`).
+- **`.catch(() => null)` & `as { message?: string; code?: string } | null`**: Safely falls back to `null` if an error response isn't valid JSON, then narrows the parsed shape so TypeScript lets you read `body?.message`.
+</Aside>
+
+```ts
+// src/lib/apiClient.ts
+import { env } from './env';
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly code?: string,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(resolve, ms);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        window.clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      },
+      { once: true },
+    );
+  });
+}
+
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${env.apiBaseUrl}${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...init?.headers,
+    },
+  });
+
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { message?: string; code?: string } | null;
+    throw new ApiError(response.status, body?.message ?? `Request failed (${response.status})`, body?.code);
+  }
+
+  return (await response.json()) as T;
+}
+```
+
+And a seed dataset + mock catalog endpoint that respects filtering, sorting, pagination, and cancellation:
+
+```ts
+// src/lib/mockData.ts
+import type { Product } from '../features/catalog/types';
+
+export const MOCK_PRODUCTS: Product[] = [
+  {
+    id: 'prod_kb_01',
+    slug: 'tactile-75-mechanical-keyboard',
+    name: 'Tactile 75 Mechanical Keyboard',
+    category: 'keyboards',
+    priceCents: 14900,
+    compareAtPriceCents: 17900,
+    rating: 4.8,
+    reviewCount: 142,
+    stock: 18,
+    imageUrl: 'https://images.unsplash.com/photo-1595225476474-87563907a212?auto=format&fit=crop&w=800&q=80',
+    description: 'Hot-swappable 75% aluminum board with gasket mount, PBT keycaps, and tri-mode wireless.',
+    specs: { Layout: '75%', Switches: 'Tactile Brown', Connectivity: 'USB-C / 2.4GHz / BT' },
+    featured: true,
+  },
+  {
+    id: 'prod_au_01',
+    slug: 'studio-anc-headphones',
+    name: 'Studio ANC Headphones',
+    category: 'audio',
+    priceCents: 22900,
+    rating: 4.7,
+    reviewCount: 98,
+    stock: 9,
+    imageUrl: 'https://images.unsplash.com/photo-1505740420928-5e560c06d30e?auto=format&fit=crop&w=800&q=80',
+    description: 'Low-latency wireless over-ear headphones tuned for deep focus and crystal-clear calls.',
+    specs: { Battery: '42 hours', Driver: '40mm Neodymium', Weight: '248g' },
+    featured: true,
+  },
+  {
+    id: 'prod_mn_01',
+    slug: 'ultrawide-34-ips-monitor',
+    name: 'UltraWide 34" IPS Monitor',
+    category: 'monitors',
+    priceCents: 49900,
+    compareAtPriceCents: 56900,
+    rating: 4.9,
+    reviewCount: 64,
+    stock: 4,
+    imageUrl: 'https://images.unsplash.com/photo-1527443224154-c4a3942d3acf?auto=format&fit=crop&w=800&q=80',
+    description: '3440×1440 IPS display with 90W USB-C power delivery and 120Hz refresh rate.',
+    specs: { Panel: 'IPS 120Hz', Resolution: '3440×1440', PowerDelivery: '90W USB-C' },
+    featured: true,
+  },
+  {
+    id: 'prod_ac_01',
+    slug: 'braided-usb-c-hub-dock',
+    name: 'Braided USB-C 8-in-1 Hub',
+    category: 'accessories',
+    priceCents: 5900,
+    rating: 4.5,
+    reviewCount: 211,
+    stock: 35,
+    imageUrl: 'https://images.unsplash.com/photo-1625842268584-8f3296236761?auto=format&fit=crop&w=800&q=80',
+    description: 'Compact aluminum dock with 4K HDMI, Gigabit Ethernet, SD reader, and 100W pass-through.',
+    specs: { Ports: '8', HDMI: '4K @ 60Hz', PassThrough: '100W PD' },
+    featured: false,
+  },
+];
+```
+
+```ts
+// src/features/catalog/api/catalogApi.ts
+import { ApiError, apiFetch, sleep } from '../../../lib/apiClient';
+import { env } from '../../../lib/env';
+import { MOCK_PRODUCTS } from '../../../lib/mockData';
+import type { CatalogQuery, PaginatedResponse, Product } from '../types';
+
+export async function fetchProducts(
+  query: CatalogQuery,
+  signal?: AbortSignal,
+): Promise<PaginatedResponse<Product>> {
+  if (!env.useMockApi) {
+    const params = new URLSearchParams();
+    if (query.search) params.set('search', query.search);
+    if (query.category && query.category !== 'all') params.set('category', query.category);
+    if (query.maxPriceCents != null) params.set('maxPriceCents', String(query.maxPriceCents));
+    if (query.sort) params.set('sort', query.sort);
+    params.set('page', String(query.page ?? 1));
+    params.set('pageSize', String(query.pageSize ?? 12));
+    return apiFetch<PaginatedResponse<Product>>(`/products?${params.toString()}`, { signal });
+  }
+
+  await sleep(250, signal);
+
+  let filtered = [...MOCK_PRODUCTS]; // copy first so .sort() never mutates MOCK_PRODUCTS (or use .toSorted() in ES2023+!)
+  if (query.search?.trim()) {
+    const term = query.search.trim().toLowerCase();
+    filtered = filtered.filter(
+      (p) => p.name.toLowerCase().includes(term) || p.description.toLowerCase().includes(term),
+    );
+  }
+  if (query.category && query.category !== 'all') {
+    filtered = filtered.filter((p) => p.category === query.category);
+  }
+  if (query.maxPriceCents != null) {
+    const maxPrice = query.maxPriceCents;
+    filtered = filtered.filter((p) => p.priceCents <= maxPrice);
+  }
+
+  switch (query.sort) {
+    case 'price-asc':
+      filtered.sort((a, b) => a.priceCents - b.priceCents);
+      break;
+    case 'price-desc':
+      filtered.sort((a, b) => b.priceCents - a.priceCents);
+      break;
+    case 'rating':
+      filtered.sort((a, b) => b.rating - a.rating);
+      break;
+    default:
+      filtered.sort((a, b) => Number(b.featured) - Number(a.featured));
+  }
+
+  const page = query.page ?? 1;
+  const pageSize = query.pageSize ?? 12;
+  const start = (page - 1) * pageSize;
+
+  return {
+    items: filtered.slice(start, start + pageSize),
+    total: filtered.length,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(filtered.length / pageSize)),
+  };
+}
+
+export async function fetchProductBySlug(slug: string, signal?: AbortSignal): Promise<Product> {
+  if (!env.useMockApi) {
+    return apiFetch<Product>(`/products/${encodeURIComponent(slug)}`, { signal });
+  }
+
+  await sleep(200, signal);
+  const product = MOCK_PRODUCTS.find((p) => p.slug === slug);
+  if (!product) {
+    throw new ApiError(404, `Product "${slug}" not found`, 'PRODUCT_NOT_FOUND');
+  }
+  return product;
+}
+```
+
+<Stepper
+  caption="Step through how a request flows across ShopStack's typed architecture"
+  steps={[
+    {
+      title: 'UI triggers a typed query',
+      art: `ProductGrid  ──(CatalogQuery)──▶  fetchProducts(query, signal)`,
+      note: 'Components never build raw URL strings or parse untyped JSON.',
+    },
+    {
+      title: 'Adapter switches mock vs real HTTP',
+      art: `fetchProducts()\n  ├── env.useMockApi === true  → sleep(250, signal) + filter MOCK_PRODUCTS\n  └── env.useMockApi === false → apiFetch('/products?...', { signal })`,
+      note: 'Flipping one env flag swaps the entire storefront onto a real backend.',
+    },
+    {
+      title: 'Typed response or ApiError returns',
+      art: `200 OK  → PaginatedResponse<Product>\n404     → ApiError { status: 404, code: 'PRODUCT_NOT_FOUND' }\nAbort   → DOMException { name: 'AbortError' }`,
+      note: 'UI branches cleanly using discriminated states — no silent undefined crashes.',
+    },
+  ]}
+/>
+
+## Hands-On ShopStack Practice
+
+### 10-Second Smoke Test Checkpoint (`npm run dev`)
+
+Before jumping to Lesson 2, render one `<Button>` inside `src/app/App.tsx` and mount it from `src/main.tsx` to verify Tailwind, TypeScript, and Vite all work together cleanly:
+
+```tsx
+// src/main.tsx (minimal Lesson 1 entry point)
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './app/App';
+import './index.css';
+createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);
+
+// src/app/App.tsx
+import { Button } from '../components/ui/Button';
+import { formatMoney } from '../lib/money';
+
+export default function App() {
+  return <main className="p-8"><Button>ShopStack Ready · {formatMoney(14900)}</Button></main>;
+}
+```
+
+Run `npx tsc -b --noEmit` (zero errors!) and `npm run dev` — you should see a styled indigo button reading **`ShopStack Ready · $149.00`** with zero red console errors! *(Optional check: call `fetchProducts({}).then((r) => console.log(r.items))` inside a `useEffect(..., [])` once to confirm your mock API returns 4 products — StrictMode logs it twice in dev, which is normal!)*
+
+### Warm-up: Add a Typed `WishlistItem` & `formatDiscountPercent` Helper
+
+Add a `WishlistItem` interface (`productId: string; addedAt: string`) in `src/features/catalog/types.ts`, and create a `formatDiscountPercent(priceCents: Cents, compareAtPriceCents?: Cents): string | null` helper in `src/lib/money.ts`. If `compareAtPriceCents` is missing or not higher than `priceCents`, return `null`; otherwise return a string like `"17% OFF"`.
+
+<details>
+<summary>Hint</summary>
+
+Define `export interface WishlistItem { productId: string; addedAt: string; }`. For the helper, check `if (!compareAtPriceCents || compareAtPriceCents <= priceCents) return null;`, then compute `Math.round(((compareAtPriceCents - priceCents) / compareAtPriceCents) * 100)`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// src/features/catalog/types.ts
+export interface WishlistItem {
+  productId: string;
+  addedAt: string;
+}
+
+// src/lib/money.ts
+export type Cents = number;
+
+export function formatDiscountPercent(
+  priceCents: Cents,
+  compareAtPriceCents?: Cents,
+): string | null {
+  if (!compareAtPriceCents || compareAtPriceCents <= priceCents) {
+    return null;
+  }
+  const pct = Math.round(((compareAtPriceCents - priceCents) / compareAtPriceCents) * 100);
+  return pct > 0 ? `${pct}% OFF` : null;
+}
+```
+</details>
+
+### Stretch: Add an `inStockOnly` Filter to `CatalogQuery`
+
+Extend `CatalogQuery` in `src/features/catalog/types.ts` with `inStockOnly?: boolean`, update `fetchProducts` to filter out products where `stock === 0` in mock mode, and append `inStockOnly=true` to `URLSearchParams` in real API mode.
+
+<details>
+<summary>Hint</summary>
+
+In mock mode add `if (query.inStockOnly) { filtered = filtered.filter((p) => p.stock > 0); }`. In real API mode check `if (query.inStockOnly) params.set('inStockOnly', 'true');`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```ts
+// 1. src/features/catalog/types.ts
+export interface CatalogQuery {
+  search?: string;
+  category?: ProductCategory | 'all';
+  maxPriceCents?: Cents;
+  inStockOnly?: boolean;
+  sort?: SortOption;
+  page?: number;
+  pageSize?: number;
+}
+
+// 2. Inside fetchProducts() — real API branch:
+if (query.inStockOnly) params.set('inStockOnly', 'true');
+
+// 3. Inside fetchProducts() — mock API branch:
+if (query.inStockOnly) {
+  filtered = filtered.filter((p) => p.stock > 0);
+}
+```
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Why should you store VITE_STRIPE_PUBLISHABLE_KEY in .env, but NEVER VITE_STRIPE_SECRET_KEY?"
+  options={[
+    "Vite strips variables containing the word SECRET at build time",
+    "Every VITE_ variable is statically embedded into the public client bundle visible to any user",
+    "TypeScript refuses to type variables that contain secret keys",
+    "Environment variables are only available inside React Server Components"
+  ]}
+  answer={1}
+>
+  Vite replaces `import.meta.env.VITE_*` references with literal strings during bundling. Anyone can open DevTools → Sources and read them. Secret keys belong strictly on a backend server.
+</Quiz>
+
+<Think
+  id="int-01-feature-boundary"
+  prompt="Suppose your Checkout feature needs the cart total and a Button component. Which imports are allowed under ShopStack's feature-based dependency rule, and which import direction should be forbidden?"
+>
+  **Allowed:** `features/checkout/` importing `Button` from `components/ui/Button` and importing cart hooks/selectors from `features/cart`'s public `index.ts`. **Forbidden:** `components/ui/Button` importing anything from `features/cart/` or `features/checkout/`, and `features/cart/` importing back from `features/checkout/` (which creates circular dependencies).
+</Think>
+
+## Primary Sources & Further Reading
+
+- [React TypeScript Reference (react.dev)](https://react.dev/learn/typescript)
+- [Vite Env Variables and Modes](https://vite.dev/guide/env-and-mode)
+- [TypeScript TSConfig Reference](https://www.typescriptlang.org/tsconfig/)
+- [MDN: `Intl.NumberFormat`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/NumberFormat)
