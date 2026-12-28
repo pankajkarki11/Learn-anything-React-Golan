@@ -1,0 +1,431 @@
+---
+title: "09 · Capstone: ShopStack API, Docker Compose & CI"
+description: "Assemble the complete ShopStack E-Commerce REST API with multi-stage Dockerfile, compose.yaml (Go + Postgres + Redis), Makefile, GitHub Actions CI, OpenAPI 3.1 contract, and launch checklist."
+sidebar:
+  label: "09 · Capstone: API, Compose & CI"
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This capstone pulls together everything from Lessons 00–08 plus deployment basics from Pure Basic:
+- [Multi-stage Docker build](../../basic/10-deploy-binary-docker-and-ci/#multi-stage-docker-build)
+- [GitHub Actions CI/CD](../../basic/10-deploy-binary-docker-and-ci/#github-actions-cicd)
+- [Deploying to cloud and VPS](../../basic/10-deploy-binary-docker-and-ci/#deploying-to-cloud-and-vps)
+- [Lesson 1: ShopStack Architecture & Layout](../01-shopstack-architecture-and-layout/)
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - [Docker Compose - Deploy Golang Application in Docker — Grow Your Skill](https://www.youtube.com/watch?v=iZawhZ5Q13A) — End-to-end walkthrough of deploying a Go API stack with Docker Compose.
+  - [Docker and Go: Complete Containerization Tutorial 2025 — CodeLucky](https://www.youtube.com/watch?v=nWXvzINx10I) — Multi-stage Docker builds and small production Go images.
+  - Official docs: [Docker Compose in production](https://docs.docker.com/compose/how-tos/production/) · [Docker Multi-stage builds](https://docs.docker.com/build/building/multi-stage/) · [GitHub Actions: Build & Test Go](https://docs.github.com/en/actions/tutorials/build-and-test-code/go)
+</Aside>
+
+Look how far you've come! Every piece of **ShopStack** is now built and understood:
+- `cmd/api/main.go` composition root, typed config, graceful shutdown (Lesson 1)
+- `chi/v5` / `ServeMux` routing, middleware chain, strict JSON, RFC 9457 Problem Details (Lesson 2)
+- PostgreSQL 17, `pgxpool`, `goose` migrations, `sqlc`, cursor pagination (Lesson 3)
+- ACID checkout, `SELECT ... FOR UPDATE`, `Idempotency-Key`, HMAC webhook dedup (Lesson 4)
+- Argon2id, short-lived JWTs, rotating hashed refresh sessions, RBAC (Lesson 5)
+- Bounded worker pool, `errgroup`, graceful drain, leak prevention (Lesson 6)
+- Redis cache-aside, `singleflight`, resilient `http.Client`, safe image uploads (Lesson 7)
+- `httptest`, `testcontainers-go` real Postgres tests, fuzzing, `-race` (Lesson 8)
+
+Now let's ship it like a real engineering team: **one-command local stack (`compose.yaml`)**, **tiny non-root Docker image**, **`Makefile`**, **GitHub Actions CI pipeline**, **OpenAPI 3.1 contract**, and a **pre-launch checklist**.
+
+## Final ShopStack Topology
+
+```mermaid
+flowchart LR
+  Client["Client / Storefront / curl"]
+  API["ShopStack Go API (:8080, non-root scratch/distroless)"]
+  Worker["In-process Bounded Worker Pool"]
+  PG[("PostgreSQL 17 (:5432)")]
+  Redis[("Redis 7 (:6379)")]
+  Stripe["Payment Provider (Webhooks)"]
+
+  Client --> API
+  API --> PG
+  API --> Redis
+  API --> Worker
+  Stripe -- "HMAC POST /v1/webhooks/payments" --> API
+```
+
+## Complete Route Table (OpenAPI Contract)
+
+Create `api/openapi.yaml` documenting your public contract (tools like Scalar, Swagger UI, or `oapi-codegen` consume this directly so frontend teams always stay in sync!):
+
+| Method & Path | Auth | Purpose | Key Status Codes |
+|---|---|---|---|
+| `GET /healthz` | Public | Liveness probe (process alive) | `200` |
+| `GET /readyz` | Public | Readiness probe (PG + Redis ping) | `200`, `503` |
+| `POST /v1/auth/register` | Public | Create customer account (Argon2id) | `201`, `409`, `422` |
+| `POST /v1/auth/login` | Public | Verify password, issue JWT + refresh token | `200`, `401` |
+| `POST /v1/auth/refresh` | Refresh token | Rotate refresh token (reuse kills family!) | `200`, `401` |
+| `POST /v1/auth/logout` | Auth | Revoke current session | `204`, `401` |
+| `GET /v1/me` | Auth | Return authenticated profile | `200`, `401` |
+| `GET /v1/products` | Public | Cursor-paginated active catalog | `200`, `400` |
+| `GET /v1/products/{slug}` | Public | Product detail (Redis + `singleflight`) | `200`, `404` |
+| `POST /v1/admin/products` | Admin | Create SKU/product | `201`, `403`, `409`, `422` |
+| `PATCH /v1/admin/products/{id}` | Admin | Update product (optimistic version check + cache `DEL`) | `200`, `403`, `409` |
+| `POST /v1/admin/products/{id}/image` | Admin | Validate & upload product image (≤5 MiB) | `200`, `403`, `422` |
+| `POST /v1/orders` | Auth + `Idempotency-Key` | Atomic locked checkout | `201`, `409`, `422` |
+| `GET /v1/orders` | Auth | List authenticated user's orders | `200`, `401` |
+| `GET /v1/orders/{id}` | Auth (owner only) | Order summary (`errgroup` fan-out) | `200`, `404` |
+| `POST /v1/webhooks/payments` | HMAC-SHA256 | Idempotent payment webhook handler | `200`, `401` |
+
+## Step 1: Multi-Stage Production `Dockerfile`
+
+Building on [Multi-stage Docker build](../../basic/10-deploy-binary-docker-and-ci/#multi-stage-docker-build), we compile a static Linux binary (`CGO_ENABLED=0`), strip debug symbols for size (`-trimpath -ldflags="-s -w"`), and run as a **non-root user** on `gcr.io/distroless/static-debian12:nonroot` (~15 MB total image with CA certificates included!):
+
+```dockerfile
+# Dockerfile
+FROM golang:1.25-alpine AS builder
+WORKDIR /src
+
+# Cache module downloads separately from source edits
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/shopstack-api ./cmd/api
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /out/shopstack-api /shopstack-api
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/shopstack-api"]
+```
+
+Why `distroless` instead of bare `scratch`? Because `distroless` already ships root **CA certificates** (needed for outbound HTTPS calls to Stripe/S3!) and `/etc/passwd` with `nonroot:nonroot`—with zero shell or package manager inside the attack surface!
+
+## Step 2: One-Command Stack with `compose.yaml`
+
+Notice Docker Compose v2 uses `compose.yaml` (no obsolete `version:` field!). Healthchecks ensure ShopStack waits until Postgres and Redis are actually ready to accept queries before starting:
+
+```yaml
+# compose.yaml
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: shopstack
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shopstack}
+      POSTGRES_DB: shopstack
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shopstack -d shopstack"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    image: kukymbr/goose-docker:3.24.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      GOOSE_DRIVER: postgres
+      GOOSE_DBSTRING: postgres://shopstack:${POSTGRES_PASSWORD:-shopstack}@postgres:5432/shopstack?sslmode=disable
+      GOOSE_MIGRATION_DIR: /migrations
+    volumes:
+      - ./db/migrations:/migrations:ro
+    command: ["up"]
+
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: development
+      PORT: "8080"
+      DATABASE_URL: postgres://shopstack:${POSTGRES_PASSWORD:-shopstack}@postgres:5432/shopstack?sslmode=disable
+      REDIS_ADDR: redis:6379
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-in-production-32b}
+      SHUTDOWN_TIMEOUT: 10s
+    ports:
+      - "8080:8080"
+    stop_grace_period: 15s
+
+volumes:
+  pgdata:
+```
+
+Look at **`stop_grace_period: 15s`**: it exceeds `SHUTDOWN_TIMEOUT: 10s` so Docker doesn't send `SIGKILL` while ShopStack is still draining in-flight checkouts and worker jobs!
+
+## Step 3: Team-Friendly `Makefile`
+
+```makefile
+.PHONY: up down run test test-int lint sqlc migrate-up build
+
+up:
+	docker compose up --build -d
+
+down:
+	docker compose down
+
+run:
+	go run ./cmd/api
+
+test:
+	go test -race -count=1 ./...
+
+test-int:
+	go test -race -count=1 -tags=integration ./...
+
+lint:
+	go vet ./...
+	golangci-lint run ./...
+
+sqlc:
+	sqlc generate
+
+migrate-up:
+	goose -dir db/migrations postgres "$(DATABASE_URL)" up
+
+build:
+	go build -trimpath -o bin/shopstack-api ./cmd/api
+```
+
+## Step 4: GitHub Actions CI Pipeline
+
+Extending [GitHub Actions CI/CD](../../basic/10-deploy-binary-docker-and-ci/#github-actions-cicd), this workflow runs formatting checks, `go vet`, `sqlc` drift detection, unit tests with `-race`, real Postgres `testcontainers-go` integration tests, security scanning (`govulncheck`), and builds the final Docker image on every PR:
+
+```yaml
+# .github/workflows/ci.yml
+name: ShopStack CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Vet & build
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: Unit tests (-race)
+        run: go test -race -count=1 ./...
+
+      - name: Integration tests (testcontainers-go)
+        run: go test -race -count=1 -tags=integration ./...
+
+      - name: Vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Build Docker image
+        run: docker build -t shopstack-api:ci .
+```
+
+<Aside type="tip" title="Bonus CI gate: sqlc diff check">
+Add a step running `sqlc generate && git diff --exit-code internal/platform/db/sqlcdb` so nobody merges a migration/query change without regenerating the Go code!
+</Aside>
+
+## Step 5: Graceful Wiring Order in `cmd/api/main.go`
+
+Double-check your shutdown sequence matches this exact reverse-dependency order:
+1. `srv.Shutdown(shutdownCtx)` — stop accepting new HTTP requests; wait for active checkouts to finish.
+2. `workerCancel()` + `workerPool.Wait()` — drain queued background jobs (emails/outbox).
+3. `rdb.Close()` — close Redis pool.
+4. `pool.Close()` — close PostgreSQL pool last (workers may have written `processed_at` during drain!).
+
+## Production Launch Checklist
+
+Before exposing ShopStack to real customer traffic (see also [Deploying to cloud and VPS](../../basic/10-deploy-binary-docker-and-ci/#deploying-to-cloud-and-vps)):
+
+- [ ] `APP_ENV=production` with a real 32+ byte random `JWT_SECRET` from a secret manager (never committed to Git).
+- [ ] TLS terminated at load balancer / Caddy / Fly.io / Cloud Run; `Secure` cookie flag enabled.
+- [ ] Postgres automated daily backups **and a tested restore drill** (an untested backup isn't a backup!).
+- [ ] Rate limiting enabled on `/v1/auth/login`, `/v1/auth/register`, and public search endpoints.
+- [ ] Structured JSON logs flowing to aggregator with `request_id` correlation; zero passwords, tokens, or `Authorization` headers logged.
+- [ ] `GET /healthz` and `GET /readyz` configured separately in orchestrator probes.
+- [ ] `go test -race -tags=integration ./...` and `govulncheck ./...` green in CI.
+- [ ] OpenAPI spec (`api/openapi.yaml`) published and matching actual handlers.
+- [ ] `stop_grace_period` > `SHUTDOWN_TIMEOUT` in Docker/Kubernetes manifest.
+
+## Troubleshooting / Production Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---|---|---|
+| Using `FROM scratch` without CA certs | Local tests pass; prod fails with `x509: certificate signed by unknown authority` on Stripe/S3 | Use `gcr.io/distroless/static-debian12:nonroot` (or copy `/etc/ssl/certs/ca-certificates.crt`) |
+| `docker compose` `api` crashes before Postgres finishes init | `connection refused` on first boot | Use `condition: service_healthy` + `migrate: service_completed_successfully` |
+| `stop_grace_period` shorter than `SHUTDOWN_TIMEOUT` | Docker sends `SIGKILL` mid-drain | Set `stop_grace_period` at least 5s longer than `SHUTDOWN_TIMEOUT` |
+| Closing `pgxpool` before `workerPool.Wait()` | Workers log `closed pool` errors during every deploy | Register `defer pool.Close()` *before* starting workers so LIFO defer closes pool *last* |
+| Missing `govulncheck` in CI | Vulnerable dependency sits unnoticed for months | Run `govulncheck ./...` on every PR and weekly schedule |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Boot the Entire Stack
+Run `make up`, wait for `docker compose ps` to show `healthy` on Postgres and Redis and `exited (0)` on `migrate`, then verify `curl -s http://localhost:8080/readyz`.
+
+<details>
+<summary>Hint</summary>
+
+Check container logs with `docker compose logs -f api` if `/readyz` does not return `200`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+docker compose up --build -d
+docker compose ps
+curl -i http://localhost:8080/readyz
+# Expected: HTTP/1.1 200 OK {"status":"ready"}
+```
+
+</details>
+
+### 2. Core: End-to-End Smoke Test Script
+Write a shell script (or Go test) exercising the full ShopStack user journey against `http://localhost:8080`:
+1. Register a customer (`POST /v1/auth/register`)
+2. Login (`POST /v1/auth/login`) and capture `access_token`
+3. List products (`GET /v1/products`)
+4. Place an order with `Idempotency-Key: smoke-001` (`POST /v1/orders`)
+5. Replay the exact same request with `Idempotency-Key: smoke-001` and verify the exact same `order.id` returns!
+
+<details>
+<summary>Hint</summary>
+
+Use `jq -r .access_token` and `jq -r .id` to pull fields out cleanly in bash, and `set -euo pipefail` so any failed step stops immediately.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+BASE="http://localhost:8080"
+
+curl -sf "$BASE/readyz" | jq .
+curl -sf -X POST "$BASE/v1/auth/register" \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"buyer@example.com","password":"correct-horse-battery-staple"}' | jq .
+
+TOKEN=$(curl -sf -X POST "$BASE/v1/auth/login" \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"buyer@example.com","password":"correct-horse-battery-staple"}' | jq -r .access_token)
+
+PRODUCT_ID=$(curl -sf "$BASE/v1/products" | jq -r '.items[0].id')
+
+ORDER1=$(curl -sf -X POST "$BASE/v1/orders" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: smoke-001" \
+  -H 'Content-Type: application/json' \
+  -d "{\"items\":[{\"product_id\":\"$PRODUCT_ID\",\"quantity\":1}]}" | jq -r .id)
+
+ORDER2=$(curl -sf -X POST "$BASE/v1/orders" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Idempotency-Key: smoke-001" \
+  -H 'Content-Type: application/json' \
+  -d "{\"items\":[{\"product_id\":\"$PRODUCT_ID\",\"quantity\":1}]}" | jq -r .id)
+
+test "$ORDER1" = "$ORDER2"
+echo "Smoke test passed! Idempotent order ID: $ORDER1"
+```
+
+</details>
+
+### 3. Stretch: Add Prometheus Metrics & Next Track Preview
+Add a `/metrics` endpoint (on an internal port `:9090` — never public!) using `prometheus/client_golang` exposing HTTP request count and duration histograms by route template and status code—then jump into the **Mastery track** to master OpenTelemetry tracing, pprof, GC tuning, and distributed Go systems!
+
+<details>
+<summary>Hint</summary>
+
+Label metrics by **route pattern** (`/v1/products/{slug}`), **never** by raw URL path (`/v1/products/shoe-123`)—high-cardinality labels blow up Prometheus RAM!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Use `chi.RouteContext(r.Context()).RoutePattern()` (or `r.Pattern` in Go 1.23+ `http.ServeMux`) as the metric label so all product slugs aggregate into one time series.
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="Why does ShopStack's Dockerfile use gcr.io/distroless/static-debian12:nonroot instead of FROM scratch?"
+  options={[
+    "FROM scratch cannot run Go binaries.",
+    "Distroless includes root CA certificates (for outbound HTTPS/TLS calls) and a nonroot user with no shell or package manager.",
+    "Distroless automatically installs PostgreSQL.",
+    "Distroless makes Go compile faster."
+  ]}
+  answer={1}
+>
+  A bare <code>scratch</code> image lacks CA certificates (causing TLS failures against Stripe/S3) and timezone data. Distroless stays tiny (~15 MB) while giving you CA certs and a hardened non-root user.
+</Quiz>
+
+<Quiz
+  question="In ShopStack's graceful shutdown order, which resource MUST be closed LAST?"
+  options={[
+    "The HTTP server listener.",
+    "The background worker pool.",
+    "The PostgreSQL connection pool (pgxpool).",
+    "The signal.NotifyContext cancel function."
+  ]}
+  answer={2}
+>
+  Stop accepting new HTTP traffic first, let in-flight handlers finish submitting jobs, drain the worker pool next, and close <code>pgxpool</code> last so workers can finish any pending DB updates cleanly.
+</Quiz>
+
+<Think
+  id="go-inter-09-next-steps"
+  prompt="You just shipped ShopStack v1 to production. A month later, traffic grows 20x and P99 latency spikes from 40ms to 900ms during peak sales. Which THREE observability/engineering steps would you take first before rewriting anything?"
+>
+  1. **Check structured logs + distributed traces (OpenTelemetry)** to pinpoint whether the 900ms is spent in Postgres, Redis, an external HTTP API, or Go CPU. 2. **Run `pprof` CPU/heap/goroutine profiles** and check `pgxpool.Stat()` (are handlers waiting on `AcquireCount` because `MaxConns` is saturated?). 3. **Inspect slow SQL with `EXPLAIN ANALYZE` and `pg_stat_statements`** before caching or adding hardware—90% of latency spikes are one missing index, lock contention on a hot SKU, or a slow unindexed query!
+</Think>
+
+## What's Next?
+
+Ready to go from strong production Go engineer to Google/Meta Staff-level depth? Head into the **[Go Mastery Track](../../mastery/01-runtime-gmp-scheduler-internals/)** (runtime internals, scheduler, GC tuning, OpenTelemetry, gRPC/Protobuf, distributed sagas & outbox, and high-scale system design).
+
+## Official References
+
+- [Docker Multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
+- [Go Doc: `govulncheck`](https://go.dev/doc/security/vuln/)
+- [OpenAPI 3.1 Specification](https://spec.openapis.org/oas/v3.1.0)
+- [GoogleContainerTools/distroless](https://github.com/GoogleContainerTools/distroless)

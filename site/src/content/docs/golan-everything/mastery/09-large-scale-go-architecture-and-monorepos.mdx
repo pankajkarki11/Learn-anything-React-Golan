@@ -1,0 +1,250 @@
+---
+title: "09 · Large-Scale Go Architecture, Monorepos & Bazel"
+description: "How Google, Uber, and Cloudflare organize massive Go codebases: monorepo layout, internal/ boundaries, go.work workspaces, Go 1.24 tool directives in go.mod, Bazel + Gazelle builds, and SemVer v2+ API evolution."
+sidebar:
+  label: "09 · Monorepos, Tooling & Bazel"
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Scaling Go from 1 microservice to 500 services is like growing from a **single workshop to a whole industrial campus**. You need clear **fences (`internal/`)** so service A can't secretly grab service B's private tools; a **master blueprint binder (`go.work` workspace)** so you can edit a shared library and a service side-by-side without pushing temporary tags; a **standardized tool chest (Go 1.24 `tool` directives in `go.mod`)** so every laptop runs the *exact* same linter and codegen version; and—at Google/Uber scale—**Bazel + Gazelle**, which caches every compiled package across the entire company so your laptop only rebuilds the tiny slice you actually changed! For starter project layout first, see [Modules, Packages & Go Tooling](../../basic/02-modules-packages-and-tooling/) and [ShopStack Architecture](../../intermediate/01-shopstack-architecture-and-layout/).
+</Aside>
+
+Go was literally invented at Google to fix slow builds and messy dependencies across millions of lines of code. Yet teams routinely recreate dependency hell via premature microservices, circular imports, unversioned breaking changes, and `tools.go` hacks. This lesson lays out how large Go organizations stay fast and maintainable at hundreds of engineers.
+
+---
+
+## Repo Organization: Google / Uber / Cloudflare Patterns
+
+Most successful Go companies converge on a **monorepo** (single git repo containing many services + shared libraries) with **one root `go.mod`**—or a small handful of domain modules—rather than 200 separate polyrepos.
+
+<FileTree>
+- platform-monorepo/
+  - go.mod                     # single module (or go.work linking sub-modules)
+  - go.sum
+  - BUILD.bazel                # root Bazel config (optional at >100k LOC)
+  - WORKSPACE / MODULE.bazel
+  - cmd/                       # thin entrypoints (wire deps, parse flags, serve)
+    - orders-api/
+      - main.go
+    - billing-worker/
+      - main.go
+  - services/                  # domain services with enforced internal/ walls!
+    - orders/
+      - api/                   # public contracts (protobuf / OpenAPI / DTOs)
+      - internal/              # compiler-enforced private implementation
+        - handler/
+        - service/
+        - repo/
+    - billing/
+      - api/
+      - internal/
+  - pkg/                       # genuinely reusable infra libs (telemetry, pgxutil)
+    - obs/
+    - resilience/
+  - proto/                     # shared Buf / Protobuf schemas
+  - tools/                     # repo-specific linters / codegen
+</FileTree>
+
+### The Compiler-Enforced `internal/` Rule
+
+Any package under `.../internal/...` can **only** be imported by packages rooted in the **parent directory** of `internal/`. That means `services/billing` can import `services/orders/api`, but the **Go compiler itself rejects** any attempt to import `services/orders/internal/repo`!
+
+<Aside type="tip" title="Avoid Dumping Everything Into pkg/">
+The classic anti-pattern is a bloated `pkg/models` or `pkg/common` package imported by every service—creating tight coupling and destroying build caching. Keep types **local to the service that owns them**; extract to `pkg/` only after **3+ unrelated services** share truly stable, domain-agnostic code (e.g., logging, tracing, rate limiting).
+</Aside>
+
+---
+
+## Multi-Module Development with `go.work`
+
+When a repo *does* contain multiple modules (e.g., `./sdk` and `./services/orders`), editing both used to require awkward temporary `replace` directives inside `go.mod` that got committed by accident.
+
+Use **`go.work`** (committed only for monorepo dev, or `.gitignore`d for local cross-repo hacking):
+
+```bash
+go work init ./sdk ./services/orders
+go work use ./services/billing
+```
+
+```go
+// go.work
+go 1.26
+
+use (
+	./sdk
+	./services/billing
+	./services/orders
+)
+```
+
+Remember: in CI, **also test individual modules with `GOWORK=off go test ./...`** so you don't accidentally depend on unpublished workspace changes that break external consumers of `./sdk`!
+
+---
+
+## Go 1.24 `tool` Directives (Farewell `tools.go`!)
+
+Before Go 1.24, pinning executable dependencies (`stringer`, `sqlc`, `golangci-lint`, `buf`) required an awkward `tools.go` file full of `//go:build tools` and blank imports (`_ "github.com/..."`).
+
+**Go 1.24 added native `tool` directives directly in `go.mod`**:
+
+```bash
+# Add and pin sqlc and stringer in go.mod
+go get -tool golang.org/x/tools/cmd/stringer@latest
+go get -tool github.com/sqlc-dev/sqlc/cmd/sqlc@latest
+
+# Run the exact pinned version (cached inside Go's build cache!)
+go tool stringer -type=OrderStatus
+go tool sqlc generate
+```
+
+Your `go.mod` records them cleanly:
+
+```go
+// go.mod
+module github.com/acme/platform
+
+go 1.26
+
+tool (
+	github.com/sqlc-dev/sqlc/cmd/sqlc
+	golang.org/x/tools/cmd/stringer
+)
+```
+
+<Aside type="note" title="Separate Tool Dependencies From Prod Graph">
+If a heavy CLI tool brings in dozens of transitive dependencies that conflict with your production service, put it in a dedicated sub-module (`tools/go.mod`) and invoke it via `go tool -modfile=tools/go.mod <tool>` (Go 1.24 also supports `-modfile` cleanly!).
+</Aside>
+
+---
+
+## Scaling Builds with Bazel & Gazelle
+
+Go's native `go build` cache is already remarkably fast up to ~100k–250k LOC. Beyond that (multi-language monorepos with Go + Protobuf + Rust + TypeScript, CI farms building 1,000 services per PR), organizations adopt **Bazel + Gazelle**:
+
+```mermaid
+flowchart LR
+    GO["Go source + go.mod"] --> GAZ["Gazelle (auto-generates BUILD.bazel)"]
+    GAZ --> BAZ["Bazel Build Graph (hermetic, content-addressed)"]
+    BAZ --> REM["Remote Cache & Execution (RBE)"]
+    REM --> OUT["Only affected targets rebuilt/tested (bazel test //...)"]
+```
+
+- **Gazelle** automatically reads your Go imports and generates/updates `BUILD.bazel` files—so engineers don't hand-maintain build graphs.
+- **Hermetic remote caching**: If Engineer A (or CI) already compiled and passed tests for `//services/orders/internal/pricing:pricing_test` with identical inputs, Engineer B gets a **0.1 s remote cache hit**.
+- **Polyglot Protobuf/gRPC**: One single `bazel build //...` compiles `.proto` → Go + TypeScript + Python stubs and checks consistency atomically.
+- **When NOT to use Bazel**: Under ~50 engineers / Go-only repos, `go build` + `go test` + `go.work` + GitHub Actions cache beats Bazel by miles on operational simplicity!
+
+---
+
+## API Evolution, Minimal Version Selection (MVS) & `v2+` Modules
+
+Go enforces the **Import Compatibility Rule**: *"If an old package and a new package have the same import path, the new package must be backwards compatible with the old package."*
+
+### How Go Solves Dependency Diamonds (MVS)
+
+Unlike npm/pip (which eagerly pick the *latest* matching version), Go uses **Minimal Version Selection (MVS)**: it builds with the **oldest** version satisfying *every* `require` constraint in the graph. That makes builds **100% deterministic** without a separate lockfile solver—your `go.mod` is always reproducible!
+
+### Shipping Breaking Changes Cleanly (`v2+` Major Version Suffix)
+
+When you truly must ship a breaking public API change in a shared library:
+1. Bump the module path in `go.mod` to include `/v2` (`module github.com/acme/sdk/v2`).
+2. Update internal imports inside the module to `github.com/acme/sdk/v2/...`.
+3. Tag `v2.0.0`.
+4. **Best practice**: Provide a **Go 1.23+ / clean migration bridge** (e.g., keep `v1` as a thin wrapper calling `v2`, or use `//go:fix inline` directives in Go 1.26's upgraded `go fix`!) so consumers upgrade incrementally instead of on a big-bang flag day.
+
+### Official References
+
+- [Organizing a Go Module](https://go.dev/doc/modules/layout)
+- [Go Modules Reference & MVS](https://go.dev/ref/mod)
+- [Go 1.24 Release Notes: Tool Dependencies](https://go.dev/doc/go1.24)
+- [Bazel Rules for Go (`rules_go`) & Gazelle](https://github.com/bazel-contrib/rules_go)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [Optimizing Gazelle for Scale and Performance in Uber's Monorepo - Tyler French, Uber — The Linux Foundation](https://www.youtube.com/watch?v=6NDnxHFbr6Q)
+- **Watch:** [Building and Managing a Golang Monorepo with Bazel #golang #bazel #bazelisk #gazelle #monorepo — Wissensalt](https://www.youtube.com/watch?v=o98xguY3nIA)
+- **Read:** [Multi-module workspaces tutorial](https://go.dev/doc/tutorial/workspaces) · [`bazel-contrib/rules_go`](https://github.com/bazel-contrib/rules_go) · [`bazel-contrib/bazel-gazelle`](https://github.com/bazel-contrib/bazel-gazelle)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Break a Monorepo Coupling Mess
+
+Three services (`orders`, `billing`, `shipping`) all import a shared `pkg/database` package that defines **all 40 SQL table structs** for the entire company. Every schema change in `shipping` forces all 3 services to recompile, retest, and redeploy. Design the refactor.
+
+<details>
+<summary>Hint</summary>
+
+Distinguish **shared transport/infra** (e.g., opening a `pgxpool.Pool`) from **service-owned domain models**.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. Shrink `pkg/pgxutil` strictly to **generic infra** (pool factory, OTel tracer, retry helpers)—zero domain structs!
+2. Move each service's SQL queries and generated `sqlc` models inside its own **`services/<name>/internal/repo/`**.
+3. Expose only narrow, versioned **API contracts** (`services/<name>/api/` or Protobuf) when another service needs data—enforcing ownership with `internal/` so the compiler blocks direct cross-service table coupling.
+
+</details>
+
+### Drill 2 · Pin Linters Without Polluting Production Imports
+
+Your repo still uses a `tools.go` file with `//go:build tools` imports for `sqlc` and `stringer`. Migrate it cleanly to Go 1.24+ best practices while protecting your main service's `go.mod` from unrelated CLI transitive dependencies.
+
+<details>
+<summary>Hint</summary>
+
+Combine Go 1.24's `tool` directive with `-modfile` if CLI dependency isolation is desired.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. Delete `tools.go`.
+2. For small, clean tools: run `go get -tool <pkg>@<ver>` and execute via `go tool <name>`.
+3. For heavy tools whose transitive deps conflict with prod: keep a dedicated `tools/go.mod`, run `go get -modfile=tools/go.mod -tool <pkg>@<ver>`, and invoke via `go tool -modfile=tools/go.mod <name>` in your `Makefile` and CI workflow.
+
+</details>
+
+---
+
+<Quiz
+  question="What does Go's Minimal Version Selection (MVS) pick when Service A requires lib@v1.2.0 and Service B requires lib@v1.4.0 (with v1.9.0 also published on GitHub)?"
+  options={[
+    "v1.9.0 (latest compatible minor release)",
+    "v1.4.0 (the minimum version that satisfies all stated require constraints)",
+    "v1.2.0 (lowest listed version)",
+    "Both v1.2.0 and v1.4.0 side by side"
+  ]}
+  answer={1}
+>
+  MVS always selects the **lowest** version >= every requirement in the build list (`max(v1.2.0, v1.4.0) = v1.4.0`), giving reproducible, surprise-free builds without eagerly jumping to untested `v1.9.0` releases.
+</Quiz>
+
+<Quiz
+  question="When migrating a Go 1.23 project to Go 1.24+ to manage CLI tools like sqlc and stringer, what replaces the legacy tools.go blank-import file?"
+  options={[
+    "Putting tool binaries inside vendor/bin/",
+    "Native tool directives in go.mod added with 'go get -tool' and invoked via 'go tool <name>'",
+    "Committing compiled binaries to git",
+    "Hardcoding curl commands in every developer's ~/.bashrc"
+  ]}
+  answer={1}
+>
+  Go 1.24 introduced first-class `tool` directives in `go.mod`, letting teams pin, cache, and run tool executables reproducibly with `go tool`—with `-modfile` available when you want to isolate tool dependency graphs.
+</Quiz>
+
+<Think
+  id="go-mastery-09-architecture"
+  prompt="Your 30-engineer startup has 2 Go services and 1 shared SDK in 3 separate git repos, and developers waste hours every week coordinating cross-repo PRs and tagging RC versions. A Staff candidate recommends adopting Bazel + 30 microservices immediately. Critique that proposal and recommend the right architecture for this stage."
+>
+  Bazel + 30 microservices at 30 engineers creates massive **accidental complexity** (build-infra maintenance, distributed debugging, network hops, schema churn) without solving the actual bottleneck (friction coordinating changes across 3 repos). The right move is a **single Go monorepo** (either 1 root `go.mod` or `go.work` with `cmd/` + `services/<name>/internal/` + `pkg/`) using standard `go build`, `go test -race`, and Go 1.24 `tool` directives in CI. Wait until the repo grows past ~100k–250k LOC or becomes genuinely polyglot before justifying Bazel + Gazelle.
+</Think>

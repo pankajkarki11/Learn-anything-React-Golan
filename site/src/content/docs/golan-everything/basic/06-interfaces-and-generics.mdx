@@ -1,0 +1,423 @@
+---
+title: '06 · Interfaces, Composition & Generics'
+description: Learn Go's implicit interfaces, type assertions and type switches, essential standard-library interfaces (io.Reader, io.Writer, fmt.Stringer), and practical generics.
+sidebar:
+  label: '06 · Interfaces & Generics'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 06 · Keep interfaces tiny and implicit">
+In Java, a class must declare `implements Storage`. In Go, **if a type has the required methods, it automatically satisfies the interface** — no keyword needed! Combined with generics, Go gives you clean polymorphism and reusable helpers without class bloat.
+</Aside>
+
+Official reading: [Effective Go — Interfaces](https://go.dev/doc/effective_go#interfaces) and [Tutorial: Getting started with generics](https://go.dev/doc/tutorial/generics).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [Go Tutorial (Golang) 28 - Interfaces in Golang](https://www.youtube.com/watch?v=VBWdxvauGWU) *(ProgrammingKnowledge)* — Step-by-step intro to implicit interface satisfaction.
+  - 🎥 [Learn Go Generics - everything you need to know](https://www.youtube.com/watch?v=Eor1w37tVNw) *(Leetware)* — Practical tour of type parameters and constraints.
+  - 📖 [Effective Go](https://go.dev/doc/effective_go) — Why Go favors small, consumer-defined interfaces.
+</Aside>
+
+## Implicit Interfaces
+
+An interface defines a **behavior contract** (a list of method signatures). Any concrete type that implements all of those methods satisfies it automatically.
+
+<Tabs>
+  <TabItem label="Go (implicit)">
+```go
+package main
+
+import "fmt"
+
+// Small, focused interface (1 method!)
+type Greeter interface {
+	Greet() string
+}
+
+type Student struct{ Name string }
+
+func (s Student) Greet() string { return "Hi, I'm " + s.Name }
+
+type Robot struct{ Model string }
+
+func (r Robot) Greet() string { return "BEEP. UNIT " + r.Model }
+
+// Accepts anything with a Greet() string method!
+func introduce(g Greeter) {
+	fmt.Println(g.Greet())
+}
+
+func main() {
+	introduce(Student{Name: "Aarav"})
+	introduce(Robot{Model: "G-26"})
+}
+```
+  </TabItem>
+  <TabItem label="Java (explicit)">
+```java
+interface Greeter {
+    String greet();
+}
+
+class Student implements Greeter { // must declare "implements"
+    String name;
+    public String greet() { return "Hi, I'm " + name; }
+}
+```
+  </TabItem>
+  <TabItem label="Python (duck typing)">
+```python
+class Student:
+    def greet(self) -> str:
+        return f"Hi, I'm {self.name}"
+
+# Checked only at runtime — Go checks statically at compile time!
+def introduce(g):
+    print(g.greet())
+```
+  </TabItem>
+</Tabs>
+
+### Golden rule: accept interfaces, return structs
+
+In Go, **define interfaces at the consumer (where you need them)**, not next to the producer:
+- Your `store.go` returns `*SQLiteStore` (a concrete struct).
+- Your `handlers.go` accepts a tiny `PostReader` interface with just the 1–2 methods the handler actually calls.
+- In unit tests, you can pass a 5-line fake in-memory struct — zero mocking frameworks needed!
+
+<Aside type="note" title="The classic nil-interface trap">
+An interface value holds two things internally: `(type, value)`. An interface is `== nil` **only if both type and value are nil**. Returning a typed nil pointer like `var p *MyError = nil; return p` produces a **non-nil** `error` interface! Always explicitly `return nil` when there is no error.
+</Aside>
+
+**Confused?** Watch [Interfaces in Golang (ProgrammingKnowledge)](https://www.youtube.com/watch?v=VBWdxvauGWU), and for the typed-nil `(type, value)` pair under the hood see [GopherCon 2024: Interface Internals (Keith Randall)](https://www.youtube.com/watch?v=7_h9iT672HQ) and [Effective Go](https://go.dev/doc/effective_go).
+
+## Empty Interface and Type Assertions
+
+The built-in alias **`any`** is shorthand for `interface{}` — an interface with zero methods, so every value satisfies it (like `Object` in Java or `object` in Python). Use `any` sparingly (for JSON maps, logging fields, or `fmt.Println`) because it turns off compile-time type checks.
+
+To recover a concrete type safely, use a **comma-ok type assertion** or a **type switch**:
+
+```go
+package main
+
+import "fmt"
+
+func describe(v any) {
+	// 1. Safe single-type assertion (comma-ok avoids panic!)
+	if s, ok := v.(string); ok {
+		fmt.Printf("string of length %d: %q\n", len(s), s)
+		return
+	}
+
+	// 2. Type switch for multiple types
+	switch val := v.(type) {
+	case int:
+		fmt.Printf("int doubled: %d\n", val*2)
+	case bool:
+		fmt.Printf("bool: %t\n", val)
+	case nil:
+		fmt.Println("it is nil")
+	default:
+		fmt.Printf("unknown type %T: %v\n", val, val)
+	}
+}
+
+func main() {
+	describe("go")
+	describe(21)
+	describe(true)
+	describe(3.14)
+}
+```
+
+## Standard Library Interfaces
+
+Go's standard library feels remarkably unified because hundreds of packages share a handful of **one-method interfaces**:
+
+| Interface | Method | Used by |
+|---|---|---|
+| `error` | `Error() string` | Every failing function |
+| `fmt.Stringer` | `String() string` | `fmt.Println` / `%s` / `%v` pretty printing |
+| `io.Reader` | `Read(p []byte) (int, error)` | Files, HTTP bodies, strings, gzip, JSON decoder |
+| `io.Writer` | `Write(p []byte) (int, error)` | Files, HTTP responses, buffers, stdout, JSON encoder |
+| `http.Handler` | `ServeHTTP(ResponseWriter, *Request)` | Every web server, router, and middleware |
+
+Because `strings.NewReader` implements `io.Reader` and `bytes.Buffer` implements `io.Writer`, `io.Copy` connects **any** reader to **any** writer:
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"strings"
+)
+
+type Status int
+
+const (
+	StatusDraft Status = iota
+	StatusPublished
+)
+
+// Implements fmt.Stringer — now fmt.Println prints human-readable labels!
+func (s Status) String() string {
+	switch s {
+	case StatusDraft:
+		return "draft"
+	case StatusPublished:
+		return "published"
+	default:
+		return "unknown"
+	}
+}
+
+func main() {
+	fmt.Println("post status:", StatusPublished) // "post status: published"
+
+	src := strings.NewReader("streamed via io.Reader -> io.Writer")
+	var dst bytes.Buffer
+	if _, err := io.Copy(&dst, src); err != nil {
+		fmt.Println("copy error:", err)
+		return
+	}
+	fmt.Println(dst.String())
+}
+```
+
+## Generics and Type Constraints
+
+Before Go 1.18, writing a helper like `Contains` or `Map` meant duplicating code for `[]int`, `[]string`, etc. **Generics** let you write type-safe functions and data structures once using type parameters `[T Constraint]`.
+
+```go
+package main
+
+import (
+	"cmp"
+	"fmt"
+)
+
+// comparable constraint allows == and !=
+func IndexOf[T comparable](items []T, target T) int {
+	for i, item := range items {
+		if item == target {
+			return i
+		}
+	}
+	return -1
+}
+
+// cmp.Ordered constraint allows <, <=, >, >= (ints, floats, strings)
+func Clamp[T cmp.Ordered](val, minVal, maxVal T) T {
+	if val < minVal {
+		return minVal
+	}
+	if val > maxVal {
+		return maxVal
+	}
+	return val
+}
+
+// Generic struct (e.g., a tiny stack)
+type Stack[T any] struct {
+	items []T
+}
+
+func (s *Stack[T]) Push(v T) { s.items = append(s.items, v) }
+func (s *Stack[T]) Pop() (T, bool) {
+	if len(s.items) == 0 {
+		var zero T
+		return zero, false
+	}
+	last := s.items[len(s.items)-1]
+	s.items = s.items[:len(s.items)-1]
+	return last, true
+}
+
+func main() {
+	fmt.Println(IndexOf([]string{"go", "py", "java"}, "py")) // 1
+	fmt.Println(Clamp(15, 0, 10))                            // 10
+	fmt.Println(Clamp(3.14, 0.0, 2.5))                       // 2.5
+
+	var st Stack[string]
+	st.Push("first")
+	st.Push("second")
+	top, ok := st.Pop()
+	fmt.Println(top, ok) // second true
+}
+```
+
+### When to use interfaces vs generics
+
+- Use **interfaces** when different types share **behavior** (e.g., `io.Writer`, `PostStore`).
+- Use **generics** when the **algorithm or container** is identical across types (e.g., `Filter[T]`, `Stack[T]`, `slices.Sort`).
+- Don't force generics when a simple concrete function works fine — clarity beats cleverness in Go!
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `panic: interface conversion: interface {} is int, not string` | Used unchecked `s := v.(string)` assertion | Use comma-ok: `s, ok := v.(string)` |
+| `if err != nil` triggers even though no error happened | Returned a typed nil pointer (`var e *MyErr = nil; return e`) | Explicitly write `return nil` on success paths |
+| `T does not satisfy comparable` | Tried `==` on an unconstrained `[T any]` | Change constraint to `[T comparable]` |
+| `cannot use x (value of type T) as *T` | Method has pointer receiver `(t *T)`, passed value `t` instead of `&t` | Pass `&t` to satisfy the interface |
+| Over-engineered 12-method interface | Copied Java repository habits | Split into small 1–3 method interfaces defined by the caller |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Implement `fmt.Stringer`
+Create a `Course` struct with `Code string` and `Credits int`. Implement `String() string` so `fmt.Println(Course{Code: "CS101", Credits: 4})` prints `"CS101 (4 credits)"`.
+
+<details>
+<summary>Hint</summary>
+
+Give `Course` a value receiver `func (c Course) String() string` so both `Course` and `*Course` satisfy `fmt.Stringer`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import "fmt"
+
+type Course struct {
+	Code    string
+	Credits int
+}
+
+func (c Course) String() string {
+	return fmt.Sprintf("%s (%d credits)", c.Code, c.Credits)
+}
+
+func main() {
+	c := Course{Code: "CS101", Credits: 4}
+	fmt.Println(c) // CS101 (4 credits)
+}
+```
+
+</details>
+
+#### Core: Generic `Filter` helper
+Write `Filter[T any](items []T, keep func(T) bool) []T` and use it to keep only even numbers from `[]int{1, 2, 3, 4, 5, 6}` and strings longer than 3 letters from `[]string{"go", "rust", "c", "python"}`.
+
+<details>
+<summary>Hint</summary>
+
+Build a `var out []T` slice and append each `item` where `keep(item)` is `true`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import "fmt"
+
+func Filter[T any](items []T, keep func(T) bool) []T {
+	var out []T
+	for _, item := range items {
+		if keep(item) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func main() {
+	evens := Filter([]int{1, 2, 3, 4, 5, 6}, func(n int) bool { return n%2 == 0 })
+	long := Filter([]string{"go", "rust", "c", "python"}, func(s string) bool { return len(s) > 3 })
+	fmt.Println(evens) // [2 4 6]
+	fmt.Println(long)  // [rust python]
+}
+```
+
+</details>
+
+#### Stretch: Swap a fake store behind an interface
+Define a `GreeterStore` interface with `GreetingFor(name string) (string, bool)`. Write one map-backed implementation and one function `FormatGreeting(store GreeterStore, name string) string` that falls back to `"Hello, " + name`. Notice neither type mentions `implements`.
+
+<details>
+<summary>Hint</summary>
+
+Check `if msg, ok := store.GreetingFor(name); ok { return msg }`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import "fmt"
+
+type GreeterStore interface {
+	GreetingFor(name string) (string, bool)
+}
+
+type MapStore map[string]string
+
+func (m MapStore) GreetingFor(name string) (string, bool) {
+	msg, ok := m[name]
+	return msg, ok
+}
+
+func FormatGreeting(store GreeterStore, name string) string {
+	if msg, ok := store.GreetingFor(name); ok {
+		return msg
+	}
+	return "Hello, " + name
+}
+
+func main() {
+	s := MapStore{"Ada": "Welcome back, Ada!"}
+	fmt.Println(FormatGreeting(s, "Ada"))
+	fmt.Println(FormatGreeting(s, "Sam"))
+}
+```
+
+</details>
+
+<Quiz
+  question="What keyword does a Go struct use to implement an interface?"
+  options={[
+    "implements",
+    "extends",
+    "satisfies",
+    "No keyword — interface satisfaction is implicit."
+  ]}
+  answer={3}
+/>
+
+<Quiz
+  question="Which built-in constraint must a generic function `Equal[T ...](a, b T) bool` use so `a == b` compiles?"
+  options={[
+    "any",
+    "comparable",
+    "cmp.Ordered",
+    "interface{}"
+  ]}
+  answer={1}
+/>
+
+<Think
+  id="go-basic-06-typed-nil"
+  prompt="Why can a function returning `error` trigger `if err != nil` even when the returned pointer variable inside was `nil`?"
+  revealLabel="Compare your reasoning"
+>
+  An interface stores a `(concreteType, value)` pair. Assigning a typed nil pointer like `var e *MyError = nil` fills the `concreteType` slot with `*MyError`, so the interface is `(*MyError, nil)` — NOT `(nil, nil)`. Returning `nil` directly clears both slots.
+</Think>
+
+## Where to go next
+
+Now let's put structs, errors, and interfaces to work with real tests, files, and JSON in [Lesson 07: Testing, Files & JSON](../07-testing-files-and-json/).

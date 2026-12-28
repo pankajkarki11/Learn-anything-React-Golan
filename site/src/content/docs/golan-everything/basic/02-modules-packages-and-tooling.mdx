@@ -1,0 +1,391 @@
+---
+title: '02 · Modules, Packages & Go Tooling'
+description: Understand go.mod and go.sum, package visibility rules (capitalization), official formatting and linting with gofmt and go vet, and clean Go project layout.
+sidebar:
+  label: '02 · Modules & Tooling'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 02 · Organize code the Go way">
+Once your program grows past one `main.go` file, Go replaces Java's `public`/`private` keywords and Python's `requirements.txt` + `venv` dance with three tiny conventions: **modules**, **packages**, and **capitalization**.
+</Aside>
+
+Official documentation to keep handy: [go.dev/doc/modules/layout](https://go.dev/doc/modules/layout) and [pkg.go.dev](https://pkg.go.dev/).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - [Go Packages & Modules: go.mod, go get, internal & go work — Cyrus](https://www.youtube.com/watch?v=Vx5BhCxDx6U) — Walks through `go.mod`, `go get`, `internal/`, and multi-module workspaces.
+  - [Go Tutorial for Beginners #13 — Packages & Modules — SanJwanTech](https://www.youtube.com/watch?v=kWE9jp5ZLoE) — Step-by-step walkthrough of package imports and exported capitalization.
+  - Official docs: [Organizing a Go module](https://go.dev/doc/modules/layout) · [Managing dependencies](https://go.dev/doc/modules/managing-dependencies) · [Using Go Modules](https://go.dev/blog/using-go-modules) · [Go Modules Reference](https://go.dev/doc/modules/)
+</Aside>
+
+## Go Modules and go.mod
+
+A **module** is a folder tree with a `go.mod` file at its root. It defines your project's import prefix, the Go language version it targets, and exact versions of any external dependencies.
+
+| Concept | Python | Node.js / JS | Java (Maven) | Go |
+|---|---|---|---|---|
+| Project manifest | `pyproject.toml` | `package.json` | `pom.xml` | `go.mod` |
+| Lock / checksum file | `uv.lock` / `poetry.lock` | `package-lock.json` | (via BOM/plugins) | `go.sum` |
+| Dependency cache | `.venv/` per project | `node_modules/` per project | `~/.m2/` | Shared `GOMODCACHE` |
+| Add a dependency | `pip install pkg` | `npm install pkg` | Edit `pom.xml` | `go get module@ver` |
+| Clean unused deps | Manual | Manual | Manual | `go mod tidy` |
+
+### What a real `go.mod` looks like
+
+```go
+module github.com/priya/notes-app
+
+go 1.26
+
+require golang.org/x/text v0.24.0
+```
+
+Notice there is no `node_modules/` or `.venv/` cluttering your project folder. Go stores downloaded dependencies once in your shared module cache and verifies every download against cryptographic hashes in `go.sum`. **Commit both `go.mod` and `go.sum` to Git.**
+
+### The 3 module commands you need
+
+```bash
+# 1. Start a new module in the current folder
+go mod init github.com/yourname/yourapp
+
+# 2. Download a third-party dependency (when the standard library isn't enough)
+go get golang.org/x/text@latest
+
+# 3. Add missing deps and prune unused ones after editing imports
+go mod tidy
+```
+
+<Aside type="note" title="Local learning projects">
+You don't need to push a project to GitHub to name it `example.com/notes-app`. Using `example.com/...` is standard for local experiments and capstone apps.
+</Aside>
+
+## Packages and Visibility
+
+Every `.go` file starts with a `package` declaration, and **all `.go` files in the same directory must belong to the same package** (the only exception is a `_test.go` file using `package foo_test` for black-box testing).
+
+### No `public` or `private` keywords
+
+Go controls visibility using **only the first letter of an identifier**:
+
+- **Starts with an UPPERCASE letter** → **Exported** (public, accessible from other packages).
+- **Starts with a lowercase letter** → **Unexported** (package-private, accessible only within the same package).
+
+```go
+// File: mathutil/stats.go
+package mathutil
+
+// Exported: other packages can call mathutil.Average(...)
+func Average(nums []float64) float64 {
+	if len(nums) == 0 {
+		return 0
+	}
+	return sum(nums) / float64(len(nums))
+}
+
+// Unexported: only code inside package mathutil can call sum(...)
+func sum(nums []float64) float64 {
+	total := 0.0
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+
+// Exported struct with one exported field and one unexported field
+type Counter struct {
+	Label string // accessible everywhere
+	count int    // only accessible inside package mathutil
+}
+```
+
+### Importing your own package
+
+Inside the same module (`example.com/campus`), `main.go` imports `mathutil` using the **module path + folder path**:
+
+```go
+// File: main.go
+package main
+
+import (
+	"fmt"
+
+	"example.com/campus/mathutil"
+)
+
+func main() {
+	scores := []float64{88, 92, 95}
+	fmt.Printf("Average: %.1f\n", mathutil.Average(scores))
+	// mathutil.sum(scores) -> compile error: cannot refer to unexported name mathutil.sum
+}
+```
+
+<Aside type="caution" title="Import cycles are forbidden">
+Package `a` cannot import package `b` if package `b` also imports package `a`. The Go compiler rejects circular dependencies outright. If two packages need a shared type, move that type into a third small package that both import.
+</Aside>
+
+### Package naming habits
+
+- Use **short, lowercase, single-word** names (`http`, `json`, `posts`, `mathutil`) — never `camelCase` or `snake_case`.
+- Avoid vague catch-all names like `utils`, `common`, or `helpers`. Name packages for *what they provide* (`slug`, `config`, `render`).
+- Don't stutter: `user.Profile` reads much better than `user.UserProfile`.
+
+## Formatting and Linting
+
+Go famously eliminated team debates over tabs vs. spaces and brace placement by shipping an **official formatter**.
+
+| Tool | Command | What it catches / does |
+|---|---|---|
+| `gofmt` / `go fmt` | `go fmt ./...` | Reformats indentation (tabs), alignment, and imports identically everywhere |
+| `go vet` | `go vet ./...` | Built-in static analyzer: bad `Printf` verbs, unreachable code, copied mutexes, lost `context` cancel funcs |
+| `go test` | `go test ./...` | Compiles and runs all unit tests (we cover this deeply in [Lesson 07](../07-testing-files-and-json/)) |
+| `golangci-lint` | `golangci-lint run` | Optional community meta-linter for larger team repos (introduced in Intermediate) |
+
+Run this simple quality loop before every commit:
+
+```bash
+go fmt ./... && go vet ./... && go test ./...
+```
+
+*(In Windows PowerShell 5.1, chain with `;` or run each command separately: `go fmt ./...; go vet ./...; go test ./...`.)*
+
+### Example: `go vet` catching a real bug
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	name := "Ada"
+	fmt.Printf("Hello, %d\n", name) // compiles! prints nonsense at runtime!
+}
+```
+
+Running `go vet ./...` immediately flags it:
+
+```text
+./main.go:7:2: fmt.Printf format %d has arg name of wrong type string
+```
+
+## Organizing a Project
+
+Beginners coming from Java Spring or Django often over-engineer a tiny Go app with 12 nested folders. In Go, **start flat and split only when a package earns its keep**.
+
+<Tabs>
+  <TabItem label="Small CLI / Web App (Start here)">
+<FileTree>
+- my-portfolio/
+  - go.mod
+  - go.sum
+  - main.go          (entry point, starts server or CLI)
+  - posts.go         (data model & loading)
+  - handlers.go      (HTTP handlers)
+  - main_test.go     (tests next to the code they test)
+  - templates/
+  - static/
+</FileTree>
+  </TabItem>
+  <TabItem label="Growing Multi-Package App">
+<FileTree>
+- campus-api/
+  - go.mod
+  - go.sum
+  - cmd/
+    - server/
+      - main.go      (wires dependencies & starts HTTP server)
+  - internal/        (special Go folder: unimportable by external modules!)
+    - config/
+      - config.go
+    - posts/
+      - store.go
+      - store_test.go
+    - web/
+      - handlers.go
+</FileTree>
+  </TabItem>
+</Tabs>
+
+The `internal/` folder is enforced by the Go compiler itself: **no external module can import anything inside your `internal/` tree**. That keeps your public API tiny while letting you split code cleanly across packages.
+
+```mermaid
+flowchart LR
+  cmd["cmd/server/main.go"] --> web["internal/web"]
+  cmd --> config["internal/config"]
+  cmd --> posts["internal/posts"]
+  web --> posts
+```
+
+Notice all arrows flow **downward** — no cycles!
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `cannot refer to unexported name foo.bar` | Function, type, or struct field starts with a lowercase letter | Capitalize the first letter (`Bar`) if it should be part of the package's public API |
+| `found packages main and helper in ...` | Two `.go` files in the same directory declare different `package` names | Put each package in its own subdirectory |
+| `import cycle not allowed` | Package `A` imports `B` and `B` imports `A` | Move shared types/interfaces into a third package `C` that both import |
+| `package foo is not in std` | Forgot the module prefix on a local import | Import `"example.com/myapp/foo"`, not `"foo"` |
+| `missing go.sum entry` | Added or switched dependencies without tidying | Run `go mod tidy` |
+| `main` file doesn't run | Forgot `package main` or `func main()` | Keep executable entry points in `package main` |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Fix exported visibility
+A module `example.com/greet` has a package `greetmsg` with `func welcome(name string) string`. When `main.go` calls `greetmsg.welcome("Sam")`, the compiler rejects it. Fix the package and `main.go`.
+
+<details>
+<summary>Hint</summary>
+
+Cross-package identifiers must start with a capital letter.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+// greetmsg/greetmsg.go
+package greetmsg
+
+func Welcome(name string) string {
+	return "Welcome, " + name + "!"
+}
+```
+
+```go
+// main.go
+package main
+
+import (
+	"fmt"
+
+	"example.com/greet/greetmsg"
+)
+
+func main() {
+	fmt.Println(greetmsg.Welcome("Sam"))
+}
+```
+
+</details>
+
+#### Core: Split a single file into a clean module
+Create a module `example.com/grades` with:
+- `grader/grader.go` exporting `Letter(score int) string` (A/B/C/D/F) and keeping an unexported helper `clamp(score int) int` that clamps values to `0..100`.
+- `main.go` importing `example.com/grades/grader` and printing grades for `105`, `82`, and `-4`.
+Run `go fmt ./...`, `go vet ./...`, and `go run .`.
+
+<details>
+<summary>Hint</summary>
+
+Use a tagless `switch` inside `Letter` after calling `score = clamp(score)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+// grader/grader.go
+package grader
+
+func clamp(score int) int {
+	if score < 0 {
+		return 0
+	}
+	if score > 100 {
+		return 100
+	}
+	return score
+}
+
+func Letter(score int) string {
+	score = clamp(score)
+	switch {
+	case score >= 90:
+		return "A"
+	case score >= 80:
+		return "B"
+	case score >= 70:
+		return "C"
+	case score >= 60:
+		return "D"
+	default:
+		return "F"
+	}
+}
+```
+
+```go
+// main.go
+package main
+
+import (
+	"fmt"
+
+	"example.com/grades/grader"
+)
+
+func main() {
+	for _, s := range []int{105, 82, -4} {
+		fmt.Printf("%d -> %s\n", s, grader.Letter(s))
+	}
+}
+```
+
+</details>
+
+#### Stretch: Notice `go vet` in action
+Temporarily add `fmt.Printf("Score: %s\n", 95)` in `main.go` and run `go vet ./...`. Read the warning, fix the verb to `%d`, and confirm `go vet ./...` exits cleanly with no output.
+
+<details>
+<summary>Hint</summary>
+
+`go vet` prints nothing and exits with code `0` when all checks pass.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+`go vet ./...` prints `fmt.Printf format %s has arg 95 of wrong type int`. Replacing `%s` with `%d` resolves it.
+
+</details>
+
+<Quiz
+  question="In Go, how do you make a struct field or function accessible from another package?"
+  options={[
+    "Add the 'public' keyword before it.",
+    "Add the 'export' keyword before it.",
+    "Start its name with an uppercase letter.",
+    "List it inside go.mod under 'exports'."
+  ]}
+  answer={2}
+/>
+
+<Quiz
+  question="Which folder name is enforced by the Go compiler so external modules cannot import packages inside it?"
+  options={[
+    "private/",
+    "internal/",
+    "src/",
+    "hidden/"
+  ]}
+  answer={1}
+/>
+
+<Think
+  id="go-basic-02-no-import-cycles"
+  prompt="Why does Go forbid import cycles between packages, even though Java and Python allow them?"
+  revealLabel="Compare your reasoning"
+>
+  A strict acyclic dependency graph makes compilation much faster (packages can be compiled independently in topological order) and keeps codebases easier to understand because you can trace dependencies in one direction without hidden initialization-order surprises.
+</Think>
+
+## Where to go next
+
+With clean project layout and tooling under your belt, continue to [Lesson 03: Functions, Multiple Returns, Errors & Defer](../03-functions-errors-and-defer/) — one of the most distinctive and important ideas in Go.

@@ -161,6 +161,30 @@ export default defineConfig({
           ],
         },
         {
+          label: 'golan:everything',
+          items: [
+            { label: 'Overview & learning path', slug: 'golan-everything' },
+            { label: '0 · Preface: Why Go & the 20/80 Rule', slug: 'golan-everything/preface' },
+            { label: 'Glossary & cheat sheet', slug: 'golan-everything/glossary' },
+            {
+              label: '1 · Pure Basic (Zero → Portfolio)',
+              items: [{ autogenerate: { directory: 'golan-everything/basic' } }],
+            },
+            {
+              label: '2 · Intermediate (ShopStack E-Commerce API)',
+              items: [{ autogenerate: { directory: 'golan-everything/intermediate' } }],
+            },
+            {
+              label: '3 · Mastery (Google & Staff Go)',
+              items: [{ autogenerate: { directory: 'golan-everything/mastery' } }],
+            },
+            {
+              label: '4 · Research & Open Source',
+              items: [{ autogenerate: { directory: 'golan-everything/research' } }],
+            },
+          ],
+        },
+        {
           label: 'Go (Golang): from scratch',
           items: [
             { label: 'Start here', slug: 'golang' },

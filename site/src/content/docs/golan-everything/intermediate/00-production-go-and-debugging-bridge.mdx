@@ -1,0 +1,472 @@
+---
+title: "00 · Production Go & Debugging Bridge"
+description: "Bridge from Basic Go to production backend engineering: master Delve (dlv), the race detector (-race), context.Context, structured logging with log/slog, and the 10 scariest Go compiler and runtime errors."
+sidebar:
+  label: "00 · Bridge & Debugging"
+  order: 0
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Welcome to the **Intermediate Go** track! Before jumping into ShopStack's production API, make sure these Pure Basic foundations feel comfortable:
+- [Installing Go](../../basic/00-day-zero-setup-and-tools/#installing-go) & [VS Code and gopls](../../basic/00-day-zero-setup-and-tools/#vs-code-and-gopls)
+- [Functions and multiple returns](../../basic/03-functions-errors-and-defer/#functions-and-multiple-returns) & [Wrapping and inspecting errors](../../basic/03-functions-errors-and-defer/#wrapping-and-inspecting-errors)
+- [Slice internals and gotchas](../../basic/04-slices-maps-and-strings/#slice-internals-and-gotchas) & [Maps and zero values](../../basic/04-slices-maps-and-strings/#maps-and-zero-values)
+- [Pointers without fear](../../basic/05-structs-methods-and-pointers/#pointers-without-fear) & [Value vs pointer receivers](../../basic/05-structs-methods-and-pointers/#value-vs-pointer-receivers)
+</Aside>
+
+In the Pure Basic track, `fmt.Println` debugging and single-file `go run .` carried you all the way to a working portfolio server. In production backend systems like **ShopStack** (our e-commerce REST API), bugs hide behind concurrent HTTP requests, database timeouts, nil interface traps, and silent data races that only trigger under load.
+
+This bridge lesson gives you the four everyday production habits every Go engineer reaches for **before** writing feature code:
+1. Interactive debugging with **Delve (`dlv`)** and VS Code breakpoints.
+2. Catching invisible concurrency bugs with **`go test -race`**.
+3. Controlling request lifetimes, cancellation, and deadlines with **`context.Context`**.
+4. Replacing `fmt.Println` with **`log/slog`**, plus a field guide to the **10 scariest Go errors**.
+
+## The Production Debugging Loop
+
+```mermaid
+flowchart LR
+  Repro["1. Reproduce (failing test or curl)"]
+  Check["2. Static + Race (go vet & -race)"]
+  Inspect["3. Inspect (dlv breakpoint / slog trace)"]
+  Fix["4. Fix & Lock (regression test)"]
+  Repro --> Check --> Inspect --> Fix
+```
+
+Instead of scattering `fmt.Println("HERE 1")`, `fmt.Println("HERE 2")` across five files and forgetting to delete them, lean on Go's built-in tooling plus Delve.
+
+## Interactive Debugging with Delve (`dlv`)
+
+**Delve (`dlv`)** is the standard debugger for Go. It understands goroutines, slices, maps, interfaces, and channels directly—unlike generic C debuggers that show mangled runtime internals.
+
+<Steps>
+1. Install Delve using `go install` (check your Go installation first if needed via [Troubleshooting setup](../../basic/00-day-zero-setup-and-tools/#troubleshooting-setup)):
+
+   ```bash
+   go install github.com/go-delve/delve/cmd/dlv@latest
+   dlv version
+   ```
+
+2. Run your server or test under Delve from your module root:
+
+   ```bash
+   # Debug a single test function
+   dlv test ./internal/order -- -test.run TestCalculateTotal
+
+   # Debug an HTTP API entrypoint
+   dlv debug ./cmd/api -- --port 8080
+   ```
+
+3. Use five core commands inside the `(dlv)` prompt:
+
+   ```text
+   break internal/order/service.go:42   # set a breakpoint (alias: b)
+   continue                             # run until hit (alias: c)
+   next                                 # step over line (alias: n)
+   step                                 # step into function (alias: s)
+   print order.TotalCents               # inspect variable (alias: p)
+   goroutines                           # list all live goroutines
+   stack                                # show current call stack
+   quit                                 # exit debugger (alias: q)
+   ```
+</Steps>
+
+<Aside type="tip" title="Debugging in VS Code">
+With the official Go extension and [VS Code and gopls](../../basic/00-day-zero-setup-and-tools/#vs-code-and-gopls) installed, click **debug test** right above any `func TestXxx(t *testing.T)` or add a `.vscode/launch.json` pointing `"program": "${workspaceFolder}/cmd/api"`. Under the hood, VS Code invokes `dlv` for you.
+</Aside>
+
+## Catching Silent Bugs with `-race` and `go vet`
+
+A **data race** happens when two goroutines access the same memory concurrently and at least one of them writes, with no synchronization (like a mutex or channel). On your laptop, a racy map or counter can pass 1,000 times—and then crash your production server at 2 AM with `fatal error: concurrent map writes`.
+
+Remember from [Maps and zero values](../../basic/04-slices-maps-and-strings/#maps-and-zero-values) that Go maps are **not safe for concurrent reads and writes**. Look at this incremental progression for a request counter:
+
+<Tabs>
+  <TabItem label="v1 · Broken (data race)">
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var hits int
+	var wg sync.WaitGroup
+	for range 1000 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hits++ // RACE: read-modify-write without sync
+		}()
+	}
+	wg.Wait()
+	fmt.Println("hits:", hits) // often < 1000!
+}
+```
+  </TabItem>
+  <TabItem label="v2 · Fixed (sync.Mutex)">
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var (
+		mu   sync.Mutex
+		hits int
+		wg   sync.WaitGroup
+	)
+	for range 1000 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mu.Lock()
+			hits++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	fmt.Println("hits:", hits) // always 1000
+}
+```
+  </TabItem>
+  <TabItem label="v3 · Lock-free (atomic.Int64)">
+```go
+package main
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
+
+func main() {
+	var hits atomic.Int64
+	var wg sync.WaitGroup
+	for range 1000 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hits.Add(1) // hardware-atomic increment
+		}()
+	}
+	wg.Wait()
+	fmt.Println("hits:", hits.Load()) // always 1000
+}
+```
+  </TabItem>
+</Tabs>
+
+Run both `v1` and `v3` with the race detector enabled:
+
+```bash
+go vet ./...
+go run -race .
+go test -race -count=1 ./...
+```
+
+The `-race` flag instruments memory accesses and adds overhead (roughly 2–10x slower, higher RAM), so use it in **development, tests, and CI**—never leave it on for normal production traffic.
+
+## Mastering `context.Context`
+
+In a web API, every incoming HTTP request carries a **`context.Context`** (`r.Context()`). If a browser tab closes or a load balancer times out after 5 seconds, your SQL query and outbound Stripe call should **stop immediately** instead of wasting database connections on a dead request.
+
+### The Three Rules of `context.Context`
+
+1. **Always pass `ctx` as the first parameter**, named `ctx` (`func (s *Service) GetOrder(ctx context.Context, id string)`). Never store a `context.Context` inside a struct field.
+2. **Always `defer cancel()`** when you derive a context with `context.WithTimeout`, `context.WithDeadline`, or `context.WithCancel`—that builds directly on [defer, panic, and recover](../../basic/03-functions-errors-and-defer/#defer-panic-and-recover) so internal timer resources never leak.
+3. **Use unexported custom struct types as keys** for `context.WithValue` (never raw strings like `"userID"`), so two packages can never overwrite each other's values.
+
+```go
+// v1 -> v3 idiomatic helper showing timeout, cancellation, and typed values
+package httpx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+type requestIDKey struct{}
+
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+func FetchWithBudget(parent context.Context, timeout time.Duration, fn func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel() // critical: releases timer even if fn returns early
+
+	if err := fn(ctx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("operation exceeded %s budget: %w", timeout, err)
+		}
+		return err
+	}
+	return nil
+}
+```
+
+Notice how `errors.Is(err, context.DeadlineExceeded)` reuses the `%w` wrapping pattern from [Wrapping and inspecting errors](../../basic/03-functions-errors-and-defer/#wrapping-and-inspecting-errors). Also never pass `context.Background()` deep inside a request handler—only create `context.Background()` at program entrypoints (`main`), top-level tests (or `t.Context()` in Go 1.24+!), and truly detached background jobs.
+
+<Aside type="note" title="Go 1.24+ quality-of-life: t.Context()">
+Starting in Go 1.24, `*testing.T` provides `t.Context()`, which is automatically canceled right before the test's `Cleanup` functions run. Prefer `t.Context()` over `context.Background()` in new tests!
+</Aside>
+
+## Structured Logging with `log/slog`
+
+In production, humans do not scroll through raw `fmt.Println` lines—log aggregators (Datadog, Loki, CloudWatch) query **JSON fields** like `request_id`, `user_id`, and `duration_ms`. Go's standard library **`log/slog`** handles this with zero external dependencies.
+
+```go
+package main
+
+import (
+	"log/slog"
+	"os"
+	"time"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	slog.Info("order created",
+		"order_id", "ord_01J9XYZ",
+		"total_cents", 4999,
+		"duration_ms", (42 * time.Millisecond).Milliseconds(),
+	)
+}
+```
+
+Output:
+
+```json
+{"time":"2026-01-15T10:20:30.123Z","level":"INFO","msg":"order created","order_id":"ord_01J9XYZ","total_cents":4999,"duration_ms":42}
+```
+
+## The 10 Scariest Go Errors Decoded
+
+Bookmark this table! Nearly every confusing Go error during your first backend project is one of these ten.
+
+| # | Error Message | Root Cause | Fix |
+|---|---|---|---|
+| 1 | `panic: assignment to entry in nil map` | Declared `var m map[string]int` without initializing it | Use `m := make(map[string]int)` or a map literal before writing |
+| 2 | `panic: runtime error: invalid memory address or nil pointer dereference` | Called a method or read a field on a `nil` pointer (e.g., forgot to check `err != nil` before using returned `*Order`) | Guard `if err != nil` and `if ptr == nil`; check [Pointers without fear](../../basic/05-structs-methods-and-pointers/#pointers-without-fear) |
+| 3 | `fatal error: concurrent map read and map write` | Two goroutines touched the same `map` without locking | Protect with `sync.RWMutex` or use `sync.Map` / channel ownership; verify with `-race` |
+| 4 | `fatal error: all goroutines are asleep - deadlock!` | Every goroutine is blocked waiting on a channel, `WaitGroup`, or mutex that nothing will release | Check missing `wg.Done()`, unclosed channel in `for v := range ch`, or unbuffered send with no receiver |
+| 5 | `import cycle not allowed` | Package `a` imports `b`, and `b` imports `a` | Extract shared interfaces/types into a small third package or invert the dependency with an interface in the consumer |
+| 6 | `cannot use T (type T) as type I in argument: T does not implement I (M method has pointer receiver)` | Interface method is defined on `*T`, but you passed a value `T` | Pass `&val` or switch the receiver to a value receiver; review [Value vs pointer receivers](../../basic/05-structs-methods-and-pointers/#value-vs-pointer-receivers) |
+| 7 | `declared and not used` / `imported and not used` | Go treats unused locals/imports as compile errors | Delete dead code (or temporarily assign `_ = x` while prototyping; run `goimports` on save) |
+| 8 | `typed nil` interface bug (`err != nil` is `true` even though you returned `nil`!) | A function returned `var e *MyError = nil` wrapped inside return type `error` | Always return literal `nil` for the `error` interface, never a typed nil pointer |
+| 9 | `http: multiple response.WriteHeader calls` | Wrote headers/JSON after already calling `WriteHeader` (often forgot `return` after `http.Error(...)`) | Always put `return` immediately after writing an error response |
+| 10 | `slice mutation leaks across callers` (silent bug, no panic!) | Two slices share the same backing array from [Slice internals and gotchas](../../basic/04-slices-maps-and-strings/#slice-internals-and-gotchas) | Use `slices.Clone(s)` or full slice expression `s[:n:n]` before returning/appending |
+
+### Spotlight: The Typed-Nil `error` Trap
+
+This single Go gotcha trips up even senior developers migrating from Java, Python, or TypeScript:
+
+```go
+type AppError struct{ Msg string }
+
+func (e *AppError) Error() string { return e.Msg }
+
+// v1 · BUG: returns (*AppError)(nil) boxed into interface error -> err != nil is TRUE!
+func validateV1(ok bool) error {
+	var err *AppError // nil pointer of concrete type *AppError
+	if !ok {
+		err = &AppError{Msg: "invalid"}
+	}
+	return err
+}
+
+// v2 · FIXED: return untyped nil explicitly
+func validateV2(ok bool) error {
+	if !ok {
+		return &AppError{Msg: "invalid"}
+	}
+	return nil
+}
+```
+
+Internally, a Go interface is a two-word pair `(type, value)`. Returning `err` in `validateV1` produces `(*AppError, nil)`, which is **not** equal to `(nil, nil)`! Always return `nil` directly from functions returning `error`.
+
+## Debugging Checklist: Troubleshooting / Production Pitfalls
+
+| Symptom | Likely Cause | First Command / Check |
+|---|---|---|
+| Test passes alone, fails with `go test -count=10` | Shared global state or data race | `go test -race -count=10 ./...` |
+| HTTP handler hangs after client disconnects | Ignored `r.Context()` and passed `context.Background()` to DB/HTTP | Audit all `context.Background()` calls with grep |
+| `dlv` says `could not launch process: debugserver` or missing symbols | Binary built with `-s -w` stripping DWARF info | Debug via `dlv debug` / `go test` without `-ldflags="-s -w"` |
+| Memory slowly climbs on a busy service | Missing `defer cancel()` on derived contexts or leaked goroutines | Check `pprof` goroutine profile (covered in Lesson 6 & Mastery) |
+| Confusing `err != nil` printing `<nil>` | Typed-nil pointer returned as `error` interface | Inspect concrete type with `fmt.Printf("%T %#v\n", err, err)` |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Fix the Context Leak
+Rewrite a helper `queryPrice(sku string) (int, error)` so it accepts `ctx context.Context`, derives a 250ms timeout with `defer cancel()`, and wraps `context.DeadlineExceeded` with the SKU.
+
+<details>
+<summary>Hint</summary>
+
+Make `ctx context.Context` the first parameter, call `ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)`, and immediately write `defer cancel()`. Check `ctx.Err()` or `errors.Is(err, context.DeadlineExceeded)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func queryPrice(ctx context.Context, sku string) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+
+	// Simulated DB call that respects ctx
+	select {
+	case <-time.After(50 * time.Millisecond):
+		return 1999, nil
+	case <-ctx.Done():
+		return 0, fmt.Errorf("lookup price for %s: %w", sku, ctx.Err())
+	}
+}
+```
+
+</details>
+
+### 2. Core: Catch and Fix a Concurrent Cache Race
+Create a tiny `Counter` struct with `Inc(key string)` and `Get(key string) int` backed by a `map[string]int`. Write a test launching 50 goroutines calling `Inc("sku-1")` 100 times each. Run `go test -race .` to watch it fail, then fix it with `sync.RWMutex` and re-run with `-race`.
+
+<details>
+<summary>Hint</summary>
+
+Initialize the map in `NewCounter()` so you avoid `assignment to entry in nil map`. Use `c.mu.Lock()` in `Inc` and `c.mu.RLock()` in `Get`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package counter
+
+import "sync"
+
+type Counter struct {
+	mu     sync.RWMutex
+	counts map[string]int
+}
+
+func NewCounter() *Counter {
+	return &Counter{counts: make(map[string]int)}
+}
+
+func (c *Counter) Inc(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counts[key]++
+}
+
+func (c *Counter) Get(key string) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.counts[key]
+}
+```
+
+Test it with `sync.WaitGroup` and assert `c.Get("sku-1") == 5000`, then run `go test -race -count=1 ./...`.
+
+</details>
+
+### 3. Stretch: Hunt the Typed-Nil Bug in Delve
+Write a `parseCoupon(code string) error` function with the typed-nil bug (`var e *CouponError`), write a test asserting `parseCoupon("SAVE10") == nil`, set a breakpoint on the `return` line in `dlv test`, inspect `p err`, and then fix it.
+
+<details>
+<summary>Hint</summary>
+
+Inside `dlv`, run `print err` before returning—you will see `error(*main.CouponError) nil`, revealing the non-nil concrete type slot.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Change the return value from `var e *CouponError` to an explicit `return nil` on the success path:
+
+```go
+type CouponError struct{ Code string }
+
+func (e *CouponError) Error() string { return "invalid coupon: " + e.Code }
+
+func parseCoupon(code string) error {
+	if len(code) < 4 {
+		return &CouponError{Code: code}
+	}
+	return nil
+}
+```
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="A handler runs validateV1(true) which returns var err *AppError = nil as type error. What does if err != nil evaluate to?"
+  options={[
+    "false, because the underlying pointer is nil.",
+    "true, because the error interface holds a non-nil type descriptor (*AppError) paired with a nil value.",
+    "It panics with invalid memory address.",
+    "It fails to compile with a type mismatch."
+  ]}
+  answer={1}
+>
+  An interface value in Go is only equal to <code>nil</code> when <strong>both</strong> its dynamic type and dynamic value are <code>nil</code>. Always return untyped <code>nil</code> directly from functions returning <code>error</code>.
+</Quiz>
+
+<Quiz
+  question="Which flag should you run in CI on every pull request to detect unsynchronized concurrent memory access?"
+  options={[
+    "go test -cover ./...",
+    "go test -race ./...",
+    "go build -ldflags='-s -w' ./...",
+    "go mod tidy"
+  ]}
+  answer={1}
+>
+  <code>go test -race ./...</code> enables Go's race detector, catching concurrent reads/writes (like unsafe map access or racy counters) that silently corrupt data in production.
+</Quiz>
+
+<Think
+  id="go-inter-00-context"
+  prompt="Suppose an HTTP handler receives a POST /v1/orders request, charges the customer's card, and then starts sending a confirmation email. Which of those two operations should use r.Context(), and which should use a detached context (or background queue)? Why?"
+>
+  Charging the card during the synchronous request should respect `r.Context()` (with a strict timeout) so we fail fast if the request is canceled before starting work—though once the payment call is in flight, you also need an idempotency key (Lesson 4) in case the client disconnects mid-charge. Sending a confirmation email should **not** be tied to `r.Context()`; if the user closes their browser tab 10ms after paying, you still want the receipt email delivered! Enqueue it via an outbox table or bounded background worker pool (Lessons 4 & 6).
+</Think>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- [Golang context.Context in 5 Minutes — Cloud Explainers](https://www.youtube.com/watch?v=omLFM3VDPPg)
+- [Go Tutorial #46 | Go race detector and memory model: find hidden data races — SyntaxPilot](https://www.youtube.com/watch?v=tYmev21Pom8)
+- [Data Race Detector (Official Go Docs)](https://go.dev/doc/articles/race_detector)
+</Aside>
+
+## Official References
+
+- [Go Blog: Go Concurrency Patterns: Context](https://go.dev/blog/context)
+- [Go Doc: Data Race Detector](https://go.dev/doc/articles/race_detector)
+- [Go Doc: Structured Logging with `log/slog`](https://go.dev/blog/slog)
+- [Delve Debugger Documentation](https://github.com/go-delve/delve/tree/master/Documentation)

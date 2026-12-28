@@ -1,0 +1,280 @@
+---
+title: "04 · gRPC, Protobuf, HTTP/2-3 & High-Throughput Networking"
+description: "Staff-level networking in Go: Protobuf wire encoding, unary and streaming gRPC, interceptors, deadlines and keepalives, HTTP/2 multiplexing, HTTP/3 QUIC, net.Dialer tuning, and zero-copy io.Copy / splice / sendfile."
+sidebar:
+  label: "04 · gRPC, HTTP/2-3 & Networking"
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of **JSON over HTTP/1.1** like mailing handwritten letters where every envelope repeats the full field labels (`"customer_email": ...`) and each delivery truck waits at a tollbooth until the previous letter arrives. **Protobuf + gRPC over HTTP/2** is like switching to a **freight train carrying compact numbered shipping containers** (`field 1 = string`, `field 2 = varint`): dozens of streams share one TCP connection simultaneously without blocking each other at the application layer. **HTTP/3 (QUIC)** goes one step further and replaces the steel train tracks (TCP, where one lost packet stalls *every* car) with independent lanes over UDP. And **zero-copy (`sendfile` / `splice`)** hands a package directly from the warehouse dock to the truck without carrying it through your living room (Go user-space RAM). For HTTP server basics first, see [Your First `net/http` Server](../../basic/08-first-http-server-and-templates/) and [Redis Caching & Resilient HTTP](../../intermediate/07-caching-redis-singleflight-and-resilience/).
+</Aside>
+
+At internal microservice scale (Google Stubby/gRPC, Uber, Cloudflare edge proxies), network serialization, connection-pool exhaustion, missing deadlines, and extra memory copies routinely dwarf business logic cost. This lesson covers the wire format, transport protocols, Go client/server tuning, and zero-copy I/O mechanics.
+
+---
+
+## Protobuf Wire Format Basics
+
+Unlike JSON (text + repeated field names), Protocol Buffers serialize each field as a **tag (`field_number << 3 | wire_type`)** followed by its compact binary payload:
+
+| Wire Type | Value | Used For |
+|---|---|---|
+| **Varint** | `0` | `int32`, `int64`, `uint64`, `bool`, `enum` (small numbers take **1 byte**; negative `int32` without `sint32` takes **10 bytes**—use `sint32`/`sint64` ZigZag encoding for negative numbers!) |
+| **I64** | `1` | `fixed64`, `sfixed64`, `double` (always 8 bytes) |
+| **LEN** | `2` | `string`, `bytes`, embedded messages, packed repeated fields (varint length + bytes) |
+| **I32** | `5` | `fixed32`, `sfixed32`, `float` (always 4 bytes) |
+
+### Schema Evolution Rules (Never Break Production)
+
+- **Never reuse or renumber a field tag**—mark deleted tags with `reserved 4, 9 to 11;` and `reserved "legacy_token";`.
+- **Keep field numbers 1–15 for hot fields**: their tag encodes in **1 byte** (field numbers 16–2047 take 2 bytes).
+- **Avoid `optional` churn or changing wire types** (e.g., `int32` → `string` silently corrupts decoding).
+- **Pre-allocate repeated/map fields** and reuse `proto.MarshalOptions{}.MarshalAppend(buf[:0], msg)` on ultra-hot paths to eliminate allocations.
+
+---
+
+## Unary & Streaming gRPC in Go
+
+gRPC layers strongly typed RPCs, bidirectional streaming, deadline propagation, and structured status codes (`google.golang.org/grpc/codes`) on top of **HTTP/2**.
+
+```mermaid
+flowchart LR
+    C["Client Stub"] --> CI["Client Interceptors (trace, retry, deadline)"]
+    CI --> H2["Single HTTP/2 Conn (multiplexed streams)"]
+    H2 --> SI["Server Interceptors (auth, slog, metrics, recovery)"]
+    SI --> S["Service Handler (unary / server / client / bidi stream)"]
+```
+
+### Production Server Setup: Interceptors, Keepalives & Graceful Drain
+
+```go
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+)
+
+func unaryLoggingInterceptor(log *slog.Logger) grpc.UnaryServerInterceptor {
+	return func(
+		ctx context.Context,
+		req any,
+		info *grpc.UnaryServerInfo,
+		handler grpc.UnaryHandler,
+	) (resp any, err error) {
+		start := time.Now()
+		resp, err = handler(ctx, req)
+		code := status.Code(err)
+		log.Info("grpc call",
+			"method", info.FullMethod,
+			"code", code.String(),
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+		return resp, err
+	}
+}
+
+func newGRPCServer(log *slog.Logger) *grpc.Server {
+	return grpc.NewServer(
+		grpc.MaxRecvMsgSize(4<<20), // defend against oversized message OOMs
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionAge:      5 * time.Minute, // force K8s L4 LB rebalance!
+			MaxConnectionAgeGrace: 15 * time.Second,
+			Time:                  30 * time.Second,
+			Timeout:               10 * time.Second,
+		}),
+		grpc.ChainUnaryInterceptor(
+			unaryLoggingInterceptor(log),
+		),
+	)
+}
+
+func serve(ln net.Listener, srv *grpc.Server) error {
+	return srv.Serve(ln)
+}
+```
+
+<Aside type="caution" title="The Kubernetes L4 Load-Balancer Trap">
+Because HTTP/2/gRPC multiplexes thousands of RPCs over **one long-lived TCP connection**, a Kubernetes `ClusterIP` Service (L4 round-robin) pins a client pod to *one* backend pod forever—even after HPA scales from 2 to 20 replicas! Fix it with **either** (a) server-side `MaxConnectionAge` (forces graceful `GOAWAY` reconnects), (b) client-side DNS round-robin / xDS / headless service, or (c) an L7 proxy (Envoy/Linkerd/Istio).
+</Aside>
+
+### Deadlines, Cancellation & Status Codes
+
+- **Always set a deadline on the caller side** (`context.WithTimeout`). gRPC automatically encodes the remaining time into the `grpc-timeout` HTTP/2 header and propagates cancellation downstream across every microservice hop.
+- **Check `ctx.Err()`** inside long loops or streaming handlers, and map cancellation cleanly (`codes.DeadlineExceeded`, `codes.Canceled`, `codes.Unavailable` for retryable failures, `codes.InvalidArgument` for non-retryable).
+- **Avoid `ENHANCE_YOUR_CALM` (`TOO_MANY_PINGS`)**: Match client `keepalive.ClientParameters.Time` to be `>=` the server's `EnforcementPolicy.MinTime`.
+
+### Streaming Flow Control & Goroutine Safety
+
+- **`stream.Send` and `stream.Recv` are NOT safe for concurrent calls on the same direction** (you may call `Send` from one goroutine and `Recv` from another, never two `Send`s concurrently without a mutex).
+- Remember **backpressure**: HTTP/2 uses per-stream and per-connection flow-control windows (64 KB default, auto-tuned via BDP estimator). A slow consumer stalls `Send` rather than growing unbounded RAM—watch out for blocked writer goroutines leaking when clients vanish without deadlines!
+
+---
+
+## HTTP/2 Multiplexing vs HTTP/3 (QUIC)
+
+| Dimension | HTTP/1.1 | HTTP/2 | HTTP/3 (QUIC) |
+|---|---|---|---|
+| **Transport** | TCP | TCP | **UDP** (with TLS 1.3 built in) |
+| **Multiplexing** | 1 active req per conn | Many streams per conn | Many independent streams per conn |
+| **Head-of-Line (HoL) Blocking** | App + TCP | **TCP HoL blocking** (1 dropped packet pauses all streams!) | **Eliminated** across streams |
+| **Handshake** | TCP 1-RTT + TLS 1–2 RTT | TCP + TLS 1.3 (2 RTT) | **1-RTT** (0-RTT resumption) |
+| **Connection Migration** | Breaks on Wi-Fi → 5G | Breaks on Wi-Fi → 5G | **Survives IP changes** (Connection ID) |
+| **Go Support** | `net/http` stdlib | `net/http` (`x/net/http2`, Go 1.24 `http.Protocols` API) | `quic-go/http3` (production standard in Go) |
+
+<Aside type="note" title="Go 1.24+ http.Protocols (Native Unencrypted HTTP/2 / h2c)">
+Go 1.24 added `http.Server.Protocols` and `http.Transport.Protocols`, letting you declaratively enable HTTP/1, HTTP/2, and **unencrypted HTTP/2 (`h2c`)** cleanly without manual `x/net/http2/h2c` wrapping:
+`var p http.Protocols; p.SetHTTP1(true); p.SetUnencryptedHTTP2(true); srv.Protocols = &p`.
+</Aside>
+
+---
+
+## High-Throughput `net` & `http.Transport` Tuning
+
+The default `http.DefaultTransport` in Go has a silent throughput killer: **`MaxIdleConnsPerHost: 2`**! Under 500 concurrent requests to one upstream API, 498 connections are opened, TLS-handshaked, and torn down into `TIME_WAIT` on every single call.
+
+```go
+func newTunedHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   128, // critical! default is 2
+		MaxConnsPerHost:       256, // cap upstream blast radius
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   15 * time.Second, // end-to-end ceiling including body read
+	}
+}
+```
+
+### Always Drain & Close `resp.Body`
+
+To return an HTTP/1.1 connection to the idle pool, you **must** both read `resp.Body` to EOF (e.g., `io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))`) AND call `resp.Body.Close()`. Skipping the drain silently forces connection teardown.
+
+---
+
+## Zero-Copy I/O: `io.Copy`, `sendfile`, and `splice`
+
+Normally, copying a file to a TCP socket reads bytes from **kernel page cache → Go user-space buffer → kernel socket buffer → NIC** (4 context switches, 2 extra CPU copies).
+
+Go's standard library automatically unlocks **zero-copy kernel paths** via the `io.ReaderFrom` and `io.WriterTo` interfaces when you call `io.Copy(dst, src)`:
+
+- **`*net.TCPConn.ReadFrom(*os.File)`**: Calls Linux **`sendfile(2)`**—bytes move straight from page cache to socket buffer inside the kernel with **zero Go user-space copy**.
+- **`*net.TCPConn.ReadFrom(*net.TCPConn)`** (proxy TCP-to-TCP): Uses Linux **`splice(2)`** via a kernel pipe—no copying bytes into Go RAM at all!
+
+<Aside type="caution" title="Wrapping Breaks Zero-Copy!">
+If you wrap a `*net.TCPConn` or `*os.File` in a custom logging struct that only implements `Read([]byte)` / `Write([]byte)`, you **hide** `ReadFrom` / `WriterTo` and silently fall back to a 32 KB user-space copy loop! If you need byte counting, read `n, err := io.Copy(dst, src)` directly—or use `net.Buffers` (`writev` scatter-gather I/O) when assembling headers + payload slices.
+</Aside>
+
+### Official References
+
+- [gRPC Go Documentation & Best Practices](https://grpc.io/docs/languages/go/)
+- [Protobuf Encoding Guide](https://protobuf.dev/programming-guides/encoding/)
+- [`net/http` `Transport` & `Protocols` Docs](https://pkg.go.dev/net/http)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [Concurrency is not Parallelism by Rob Pike — gnbitcom](https://www.youtube.com/watch?v=oV9rvDllKEg)
+- **Watch:** [Google I/O 2012 - Go Concurrency Patterns — Google for Developers](https://www.youtube.com/watch?v=f6kdp27TYZs)
+- **Read:** [Go 1.24 Release Blog](https://go.dev/blog/go1.24) · [Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Fix a `TIME_WAIT` Port-Exhaustion Outage
+
+Your Go API gateway calls a single downstream auth service at 2,000 req/s using `http.Get(url)`. Pods suddenly fail with `cannot assign requested address` and auth p99 triples. Diagnose and provide the minimal production fix.
+
+<details>
+<summary>Hint</summary>
+
+Check `http.DefaultTransport`'s `MaxIdleConnsPerHost` value and whether responses are drained and given timeouts.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+`http.Get` uses `http.DefaultClient` (which has **no timeout** and **`MaxIdleConnsPerHost: 2`**). Under 2,000 req/s, Go opens and closes thousands of short-lived TCP connections per second, exhausting the container's ephemeral port range with `TIME_WAIT` sockets and redoing TLS handshakes constantly. Fix by creating a dedicated `*http.Client` with a tuned `*http.Transport` (`MaxIdleConnsPerHost: 128`, `MaxIdleConns: 512`, explicit `Timeout`), reusing it across all requests, and draining + closing every `resp.Body`.
+
+</details>
+
+### Drill 2 · Design a Safe gRPC Retry Policy
+
+A payment client sees occasional `codes.Unavailable` and `codes.DeadlineExceeded` errors when calling `ChargeCard`. Which errors are safe to retry automatically, and what prerequisite must the server enforce?
+
+<details>
+<summary>Hint</summary>
+
+Ask yourself what happens if the server actually committed the charge right before the network packet dropped.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Only retry **with an idempotency key** generated by the caller (see [04 · Transactions & Idempotency](../../intermediate/04-transactions-inventory-and-idempotency/)). Retrying `codes.DeadlineExceeded` without idempotency risks double-charging customers because the server may have completed the charge just as the client timed out! Use exponential backoff + full jitter, cap retries (e.g., max 2 retries), attach a retry budget so retries cannot cause a retry storm, and never retry `codes.InvalidArgument`, `codes.PermissionDenied`, or `codes.FailedPrecondition`.
+
+</details>
+
+---
+
+<Quiz
+  question="You scale a gRPC backend service in Kubernetes from 2 pods to 12 pods behind a standard ClusterIP Service, yet the 2 original pods still take 98% of the traffic. What is the root cause?"
+  options={[
+    "Go's gRPC server drops connections from new pods automatically.",
+    "HTTP/2 multiplexes all RPCs over a single long-lived TCP connection, so an L4 load balancer keeps pinning existing clients to the original 2 pods.",
+    "Protobuf field tags encode the pod IP address.",
+    "gRPC only supports 2 servers per namespace unless HTTP/3 is enabled."
+  ]}
+  answer={1}
+>
+  L4 TCP load balancers only balance when a new TCP connection is opened. Configure `keepalive.ServerParameters{MaxConnectionAge: ...}` to force periodic graceful reconnects, or adopt client-side load balancing (headless DNS / xDS) or an L7 proxy (Envoy/Linkerd).
+</Quiz>
+
+<Quiz
+  question="Why does calling io.Copy(tcpConn, osFile) in Go achieve dramatically lower CPU and memory copy overhead than wrapping osFile in a custom logging struct?"
+  options={[
+    "io.Copy runs inside a special garbage-collector thread.",
+    "Unwrapped *net.TCPConn and *os.File satisfy io.ReaderFrom, allowing Go to invoke the Linux sendfile(2) zero-copy syscall directly inside the kernel.",
+    "Custom structs disable TCP Nagle's algorithm.",
+    "Wrapping forces JSON serialization."
+  ]}
+  answer={1}
+>
+  `io.Copy` checks for `io.WriterTo` and `io.ReaderFrom` fast paths. Wrapping `*os.File` or `*net.TCPConn` in a struct that only exposes `Read`/`Write` hides `ReadFrom` and silently drops back to copying through a 32 KB user-space buffer.
+</Quiz>
+
+<Think
+  id="go-mastery-04-networking"
+  prompt="Your mobile edge gateway serves users riding subways (frequent Wi-Fi ↔ 5G switches and 2% packet loss). Comparing HTTP/2 over TCP vs HTTP/3 over QUIC, list the two specific protocol wins HTTP/3 gives these riders—and one operational trade-off your SRE team must watch."
+>
+  **Wins:** (1) **No TCP head-of-line blocking**: a single lost packet on one API stream no longer stalls all other multiplexed image/data streams. (2) **Connection migration**: QUIC identifies sessions via a Connection ID instead of the 4-tuple `(src IP, src port, dst IP, dst port)`, so switching from Wi-Fi to 5G preserves active requests seamlessly (plus faster 1-RTT/0-RTT reconnects). **Trade-off:** Higher user-space CPU cost per byte (Go's UDP + TLS packet processing lacks as much mature kernel/NIC offload as TCP), plus occasional corporate firewalls that block UDP/443—requiring clean HTTP/2 fallback (`Alt-Svc`).
+</Think>

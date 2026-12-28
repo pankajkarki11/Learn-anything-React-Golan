@@ -1,0 +1,415 @@
+---
+title: "08 · Testing: httptest, Testcontainers & Fuzzing"
+description: "Build a rock-solid ShopStack test pyramid: unit tests with fakes, HTTP tests with httptest, real PostgreSQL integration tests with testcontainers-go, native Go fuzzing, -race, and benchmarks."
+sidebar:
+  label: "08 · Testing & Fuzzing"
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This lesson levels up the testing basics from Pure Basic into production integration testing and fuzzing:
+- [Table-driven tests](../../basic/07-testing-files-and-json/#table-driven-tests)
+- [Subtests and benchmarks](../../basic/07-testing-files-and-json/#subtests-and-benchmarks)
+- [Testing and running locally](../../basic/09-capstone-portfolio-server/#testing-and-running-locally)
+- [Lesson 4: Transactions & Inventory Locking](../04-transactions-inventory-and-idempotency/)
+</Aside>
+
+Mocking SQL rows with a fake DB driver **lies to you**: mocks never catch a broken PostgreSQL `CHECK` constraint, a wrong `sqlc` index, a deadlock in `SELECT ... FOR UPDATE`, or a typo in `00002_orders_and_idempotency.sql`.
+
+ShopStack uses a fast, trustworthy **testing pyramid**:
+
+```mermaid
+flowchart TD
+  Unit["Unit Tests (~70%): pure domain logic + small interface fakes (<100ms)"]
+  HTTP["HTTP Handler Tests (~15%): httptest.NewRecorder / NewServer"]
+  Int["Integration Tests (~15%): real Postgres 17 + Redis via testcontainers-go"]
+  Fuzz["Fuzz & Race Checks: go test -fuzz & go test -race"]
+
+  Unit --> HTTP --> Int --> Fuzz
+```
+
+## Layer 1: Fast HTTP Testing with `net/http/httptest`
+
+You don't need to bind a real port to test routing, middleware, JSON decoding, and RFC 9457 Problem Details! Use **`httptest.NewRecorder()`** with **`httptest.NewRequestWithContext`** (note `t.Context()` in Go 1.24+!):
+
+```go
+// internal/catalog/handler_test.go
+package catalog_test
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/yourname/shopstack/internal/catalog"
+	"github.com/yourname/shopstack/internal/platform/httpx"
+)
+
+func TestGetBySlug_TableDriven(t *testing.T) {
+	repo := catalog.NewMemoryRepo([]catalog.Product{
+		{ID: "p1", SKU: "SS-MUG-01", Slug: "ceramic-mug", Name: "Ceramic Mug", PriceCents: 1800, Currency: "USD", StockQty: 10, Active: true},
+	})
+	h := catalog.NewHandler(catalog.NewService(repo), slog.New(slog.DiscardHandler))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/products/{slug}", h.GetBySlug)
+
+	tests := []struct {
+		name       string
+		path       string
+		wantStatus int
+		wantType   string
+	}{
+		{"existing product", "/v1/products/ceramic-mug", http.StatusOK, "application/json"},
+		{"missing product", "/v1/products/does-not-exist", http.StatusNotFound, "application/problem+json"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			res := rec.Result()
+			defer res.Body.Close()
+
+			if res.StatusCode != tc.wantStatus {
+				body, _ := io.ReadAll(res.Body)
+				t.Fatalf("status = %d, want %d (body: %s)", res.StatusCode, tc.wantStatus, body)
+			}
+			if got := res.Header.Get("Content-Type"); !strings.HasPrefix(got, tc.wantType) {
+				t.Fatalf("Content-Type = %q, want prefix %q", got, tc.wantType)
+			}
+		})
+	}
+}
+
+func TestDecodeJSON_RejectsUnknownFields(t *testing.T) {
+	req := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"/v1/admin/products",
+		strings.NewReader(`{"sku":"ABC","pric_cents":100}`),
+	)
+	rec := httptest.NewRecorder()
+	var dst catalog.CreateProductRequest
+	err := httpx.DecodeJSON(rec, req, &dst, 1<<20)
+	if err == nil {
+		t.Fatal("expected error for unknown field pric_cents, got nil")
+	}
+	var raw map[string]any
+	_ = json.Unmarshal([]byte(`{}`), &raw)
+}
+```
+
+Building directly on [Table-driven tests](../../basic/07-testing-files-and-json/#table-driven-tests), every new case is just one line in `tests`.
+
+## Layer 2: Real PostgreSQL Tests with `testcontainers-go`
+
+**`testcontainers-go`** spins up a real, throwaway `postgres:17-alpine` Docker container inside your test suite, runs your real `goose` migrations, executes your real `sqlc` queries, and tears the container down automatically with `t.Cleanup`.
+
+```bash
+go get github.com/testcontainers/testcontainers-go \
+  github.com/testcontainers/testcontainers-go/modules/postgres \
+  github.com/pressly/goose/v3
+```
+
+Guard integration tests with a `//go:build integration` build tag so fast unit tests (`go test ./...`) run in milliseconds even without Docker, while CI runs `go test -race -tags=integration ./...`!
+
+```go
+//go:build integration
+
+// internal/testutil/postgres.go
+package testutil
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+	"github.com/testcontainers/testcontainers-go"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+func StartPostgres(t *testing.T, migrationsDir string) *pgxpool.Pool {
+	t.Helper()
+	ctx := t.Context()
+
+	ctr, err := tcpostgres.Run(ctx,
+		"postgres:17-alpine",
+		tcpostgres.WithDatabase("shopstack_test"),
+		tcpostgres.WithUsername("shopstack"),
+		tcpostgres.WithPassword("shopstack"),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).
+				WithStartupTimeout(30*time.Second),
+		),
+	)
+	if err != nil {
+		t.Fatalf("start postgres container: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := ctr.Terminate(context.Background()); err != nil {
+			t.Logf("terminate postgres container: %v", err)
+		}
+	})
+
+	connStr, err := ctr.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatalf("postgres conn string: %v", err)
+	}
+
+	// Run real goose migrations against the fresh container
+	sqlDB, err := sql.Open("pgx", connStr)
+	if err != nil {
+		t.Fatalf("open sql db for goose: %v", err)
+	}
+	defer sqlDB.Close()
+
+	if err := goose.SetDialect("postgres"); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.Up(sqlDB, migrationsDir); err != nil {
+		t.Fatalf("goose up: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		t.Fatalf("create pgx pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+```
+
+Now your Lesson 4 concurrency test (**20 goroutines racing for 1 item in stock**) runs against a **real PostgreSQL 17 engine** with real row locks and real `CHECK` constraints!
+
+## Layer 3: Native Go Fuzzing (`go test -fuzz`)
+
+Unit tests only check the weird inputs *you thought of*. Go's built-in **fuzzer** mutates thousands of random byte sequences per second looking for panics, out-of-bounds slices, infinite loops, and round-trip bugs!
+
+Great ShopStack fuzz targets:
+- `DecodeCursor` (never panic on malformed base64, missing `|`, huge timestamps!)
+- `DecodeJSON` (never panic on deeply nested/truncated JSON!)
+- Coupon code parser & HMAC webhook header parser
+
+```go
+// internal/catalog/cursor_fuzz_test.go
+package catalog_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yourname/shopstack/internal/catalog"
+)
+
+func FuzzCursorCodec(f *testing.F) {
+	// Seed corpus with valid and tricky examples
+	f.Add(catalog.EncodeCursor(time.Now().UTC(), uuid.New()))
+	f.Add("")
+	f.Add("not-base64!!!")
+	f.Add("fA") // base64 of "|"
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		ts, id, err := catalog.DecodeCursor(raw)
+		if err != nil {
+			return // errors are fine; panics fail the fuzz run automatically!
+		}
+		// Round-trip invariant: re-encoding and decoding must match!
+		encoded := catalog.EncodeCursor(ts, id)
+		ts2, id2, err2 := catalog.DecodeCursor(encoded)
+		if err2 != nil {
+			t.Fatalf("round-trip decode failed for %q -> %q: %v", raw, encoded, err2)
+		}
+		if !ts.Equal(ts2) || id != id2 {
+			t.Fatalf("round-trip mismatch: (%v,%v) vs (%v,%v)", ts, id, ts2, id2)
+		}
+	})
+}
+```
+
+Run it for 15 seconds:
+
+```bash
+go test -fuzz=FuzzCursorCodec -fuzztime=15s ./internal/catalog
+```
+
+When a fuzzer finds a crashing input, Go automatically saves it inside `testdata/fuzz/FuzzCursorCodec/` so every future `go test ./...` (just like [Testing and running locally](../../basic/09-capstone-portfolio-server/#testing-and-running-locally)) replays that exact regression test forever!
+
+## Layer 4: Benchmarks (`b.Loop()` in Go 1.24+)
+
+Remember [Subtests and benchmarks](../../basic/07-testing-files-and-json/#subtests-and-benchmarks)? Go 1.24 introduced **`for b.Loop()`**, which prevents common benchmark bugs (like the compiler optimizing away the function call or timing setup code by mistake!):
+
+```go
+func BenchmarkEncodeCursor(b *testing.B) {
+	ts := time.Date(2026, 1, 15, 10, 0, 0, 0, time.UTC)
+	id := uuid.MustParse("01946890-0000-7000-8000-000000000001")
+	for b.Loop() {
+		_ = catalog.EncodeCursor(ts, id)
+	}
+}
+```
+
+Run with allocation stats:
+
+```bash
+go test -bench=BenchmarkEncodeCursor -benchmem ./internal/catalog
+```
+
+## Troubleshooting / Production Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---|---|---|
+| `TestMain` or `t.Cleanup` calling `ctr.Terminate(t.Context())` | Container fails to stop because `t.Context()` is already canceled when `Cleanup` runs! | Use `context.Background()` (with a short timeout) inside `t.Cleanup`! |
+| Waiting for 1st `"database system is ready"` log in Postgres | Flaky `connection refused` (Postgres logs that line twice during init!) | Use `wait.ForLog(...).WithOccurrence(2)` |
+| Tests sharing one database without truncation/isolation | Test B fails depending on whether Test A ran first | Either use a separate schema/DB per test or run `TRUNCATE ... CASCADE` in setup |
+| Not running `-count=1` when chasing flaky tests | Go serves cached `(cached)` pass result | Run `go test -race -count=10 ./...` to catch flakiness |
+| Missing `//go:build integration` tag | `go test ./...` fails on laptops without Docker running | Keep slow container tests behind `-tags=integration` |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Benchmark `DecodeJSON`
+Write a Go 1.24+ `for b.Loop()` benchmark for `httpx.DecodeJSON` and inspect bytes/op and allocs/op using `go test -bench=. -benchmem ./internal/platform/httpx`.
+
+<details>
+<summary>Hint</summary>
+
+Reuse `httptest.NewRecorder()` and construct a fresh `strings.NewReader` inside the loop (or benchmark `json.Unmarshal` too to compare allocations).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func BenchmarkDecodeJSON(b *testing.B) {
+	payload := `{"sku":"SS-MUG-01","slug":"mug","name":"Mug","price_cents":1800,"currency":"USD","stock_qty":5}`
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+		rec := httptest.NewRecorder()
+		var dst catalog.CreateProductRequest
+		if err := httpx.DecodeJSON(rec, req, &dst, 1<<20); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+```
+
+</details>
+
+### 2. Core: Full Checkout Integration Test
+Using `testutil.StartPostgres(t, "../../db/migrations")`, write `TestPlaceOrder_IdempotentAndNoOversell` proving: (a) repeating the same `Idempotency-Key` returns the exact same order ID and decrements stock only once, and (b) 10 concurrent unique keys fighting over `stock_qty = 1` result in exactly 1 order.
+
+<details>
+<summary>Hint</summary>
+
+Remember the `//go:build integration` directive at line 1 (followed by a blank line!) and run with `go test -v -race -tags=integration ./internal/order`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+//go:build integration
+
+package order_test
+
+// 1. Call testutil.StartPostgres(t, "../../db/migrations")
+// 2. Insert a product with stock_qty = 1 using sqlcdb.New(pool).CreateProduct
+// 3. Fire two calls with key "same-key" -> assert resp1.ID == resp2.ID && stock == 0
+// 4. Insert a second product with stock_qty = 1, launch 10 goroutines behind close(start)
+// 5. Assert created == 1, ErrInsufficientStock == 9, final stock == 0
+```
+
+</details>
+
+### 3. Stretch: Fuzz Webhook Signature Parser
+Write `FuzzVerifyHMAC` calling your Lesson 4 webhook verifier with arbitrary `(rawBody []byte, headerSig string)` inputs to guarantee it never panics and never returns `true` for a mismatched signature.
+
+<details>
+<summary>Hint</summary>
+
+Include a valid signed seed pair in `f.Add(...)` and verify mutating `rawBody` breaks verification.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func FuzzVerifyHMAC(f *testing.F) {
+	f.Add([]byte(`{"id":"evt_1"}`), "deadbeef")
+	f.Add([]byte{}, "")
+	f.Fuzz(func(t *testing.T, body []byte, sig string) {
+		_ = webhook.VerifyHMAC(body, sig, []byte("test-secret"))
+	})
+}
+```
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="Why does testutil.StartPostgres call ctr.Terminate(context.Background()) inside t.Cleanup instead of t.Context()?"
+  options={[
+    "t.Context() is only allowed in benchmarks.",
+    "Go cancels t.Context() BEFORE running t.Cleanup callbacks, so Terminate would immediately fail with context canceled.",
+    "testcontainers-go rejects contexts from testing.T.",
+    "context.Background() keeps the container running forever."
+  ]}
+  answer={1}
+>
+  In Go 1.24+, <code>t.Context()</code> is canceled right before cleanup functions execute. Using a fresh <code>context.Background()</code> (ideally with a timeout) ensures Docker actually receives the terminate call!
+</Quiz>
+
+<Quiz
+  question="What happens automatically when go test -fuzz finds an input that panics your code?"
+  options={[
+    "It deletes the fuzz test.",
+    "It prints the seed once and throws it away.",
+    "It saves the failing input under testdata/fuzz/<TestName>/ so normal go test ./... always replays it as a regression test.",
+    "It opens an issue on GitHub."
+  ]}
+  answer={2}
+>
+  Saved corpus files in <code>testdata/fuzz/</code> become permanent regression tests executed on every normal <code>go test ./...</code> run—no extra config required.
+</Quiz>
+
+<Think
+  id="go-inter-08-mocks-vs-real-db"
+  prompt="Your CI pipeline takes 2 minutes because integration tests start PostgreSQL via testcontainers-go. A coworker asks to replace all Postgres integration tests with SQL mocks to save 90 seconds. How do you respond?"
+>
+  Keep fast unit tests with small interface fakes for pure business rules (price calculation, validation, state transitions) so developers get under 1s feedback, **and keep real Postgres integration tests** for SQL queries, migrations, `FOR UPDATE` locking, unique constraints, and idempotency keys. Saving 90 seconds in CI isn't worth shipping an oversell bug or broken migration because a fake SQL mock said "OK". You can even reuse one shared Postgres container per test package (via `TestMain`) to cut startup time to ~3 seconds!
+</Think>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- [Delightful integration tests in Go applications | Manuel de la Pena | Conf42 Golang 2025 — Conf42](https://www.youtube.com/watch?v=VsiaUdMes3k)
+- [Go Fuzzing Tutorial: Complete Guide to Automated Testing & Bug Discovery — CodeLucky](https://www.youtube.com/watch?v=5SORCfs-Mk0)
+- [How To Test HTTP Handlers In Golang?! — Anthony GG](https://www.youtube.com/watch?v=Ztk9d78HgC0)
+- [Go Fuzzing (Official Go Docs)](https://go.dev/doc/security/fuzz/)
+</Aside>
+
+## Official References
+
+- [Go Doc: Native Go Fuzzing](https://go.dev/doc/security/fuzz/)
+- [testcontainers-go Documentation](https://golang.testcontainers.org/)
+- [Go 1.24 Release Notes (`b.Loop` & `t.Context`)](https://go.dev/doc/go1.24)
+- [Go Stdlib: `net/http/httptest`](https://pkg.go.dev/net/http/httptest)

@@ -1,0 +1,443 @@
+---
+title: '07 · Testing, Files & JSON'
+description: Write idiomatic table-driven Go tests with subtests and benchmarks, read and write files with os and io, and encode/decode JSON safely with encoding/json.
+sidebar:
+  label: '07 · Testing, Files & JSON'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 07 · Built-in batteries for real apps">
+Go ships with a first-class test runner (`go test`), clean file/stream I/O (`os`, `io`, `bufio`), and fast JSON serialization (`encoding/json`) — zero third-party packages required. Every file you build from here through the capstone uses these exact patterns.
+</Aside>
+
+Official references: [pkg.go.dev/testing](https://pkg.go.dev/testing), [pkg.go.dev/encoding/json](https://pkg.go.dev/encoding/json), and [pkg.go.dev/os](https://pkg.go.dev/os).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [How To Test HTTP Handlers In Golang?!](https://www.youtube.com/watch?v=Ztk9d78HgC0) *(Anthony GG)* — Practical demo of Go tests and `httptest` (bridges straight into Lesson 08–09).
+  - 📖 [Data Race Detector](https://go.dev/doc/articles/race_detector) — How and when to run `go test -race ./...`.
+  - 📖 [Go by Example](https://gobyexample.com/) — Concise references for file I/O, JSON encoding, and testing.
+</Aside>
+
+## Table-Driven Tests
+
+Go test files end in **`_test.go`** and live right next to the code they test. Test functions start with `Test` and take `*testing.T`.
+
+Instead of writing five copy-pasted test functions, Go programmers group inputs and expected outputs into a **table** (a slice of structs) and loop over them with `t.Run`:
+
+```go
+// File: slug.go
+package slug
+
+import "strings"
+
+func Make(title string) string {
+	s := strings.ToLower(strings.TrimSpace(title))
+	return strings.ReplaceAll(s, " ", "-")
+}
+```
+
+```go
+// File: slug_test.go
+package slug
+
+import "testing"
+
+func TestMake(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "basic phrase", input: "Hello Go", want: "hello-go"},
+		{name: "trims spaces", input: "  Go Web  ", want: "go-web"},
+		{name: "empty string", input: "", want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Make(tc.input)
+			if got != tc.want {
+				t.Errorf("Make(%q) = %q; want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+```
+
+Run tests from your terminal:
+
+```bash
+go test -v ./...        # verbose: shows every subtest name
+go test -cover ./...    # shows % of statements covered
+go test -race ./...     # enables the race detector (essential once using goroutines)
+```
+
+<Aside type="note" title="t.Errorf vs t.Fatalf">
+Use `t.Errorf` to record a failure and **keep running** remaining assertions in that test. Use `t.Fatalf` when continuing makes no sense (e.g., opening a file or decoding JSON failed, so the result variable is `nil`).
+</Aside>
+
+## Working with Files and io
+
+For small files (configs, blog posts, JSON fixtures), `os.ReadFile` and `os.WriteFile` are one-liners:
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	dir := os.TempDir()
+	path := filepath.Join(dir, "hello.txt") // OS-safe slashes (/ on Linux, \ on Windows)
+
+	if err := os.WriteFile(path, []byte("hello from go\n"), 0o644); err != nil {
+		fmt.Println("write err:", err)
+		return
+	}
+	defer os.Remove(path)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Println("read err:", err)
+		return
+	}
+	fmt.Printf("read %d bytes: %s", len(data), string(data))
+}
+```
+
+### Streaming large files line by line
+
+Never load a 2 GB log file into RAM with `os.ReadFile`. Open it with `os.Open`, `defer f.Close()`, and stream with `bufio.Scanner`:
+
+```go
+func countLines(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	lines := 0
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		lines++
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return lines, nil
+}
+```
+
+*(In tests, use `t.TempDir()` instead of `os.TempDir()` — Go automatically deletes the folder when the test finishes!)*
+
+## Encoding and Decoding JSON
+
+Go's `encoding/json` gives you two pairs of tools:
+- **In-memory bytes:** `json.Marshal` / `json.Unmarshal`
+- **Streams (`io.Reader` / `io.Writer`, e.g., files & HTTP):** `json.NewEncoder(w)` / `json.NewDecoder(r)`
+
+<Tabs>
+  <TabItem label="Marshal & Unmarshal">
+```go
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+type Post struct {
+	ID    int      `json:"id"`
+	Title string   `json:"title"`
+	Tags  []string `json:"tags,omitempty"`
+}
+
+func main() {
+	p := Post{ID: 1, Title: "Go JSON", Tags: []string{"go", "stdlib"}}
+
+	// Pretty-printed JSON bytes
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		fmt.Println("marshal err:", err)
+		return
+	}
+	fmt.Println(string(raw))
+
+	// Decode back into a struct (MUST pass a pointer &decoded!)
+	var decoded Post
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		fmt.Println("unmarshal err:", err)
+		return
+	}
+	fmt.Printf("decoded: %+v\n", decoded)
+}
+```
+  </TabItem>
+  <TabItem label="Strict Decoding">
+```go
+func decodeStrict(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields() // reject typos like "titl" instead of "title"!
+	return dec.Decode(dst)
+}
+```
+  </TabItem>
+</Tabs>
+
+### Common JSON comparison
+
+| Concept | Python (`json`) | JavaScript | Go (`encoding/json`) |
+|---|---|---|---|
+| To JSON text | `json.dumps(obj)` | `JSON.stringify(obj)` | `json.Marshal(obj)` |
+| From JSON text | `json.loads(s)` | `JSON.parse(s)` | `json.Unmarshal([]byte(s), &dst)` |
+| Rename key | manual dict | manual object | `` `json:"snake_case"` `` tag |
+| Skip field | omit key | delete / replacer | `` `json:"-"` `` tag |
+
+## Subtests and Benchmarks
+
+### Running a single subtest
+
+With `t.Run("trims spaces", ...)`, you can run just one case while debugging:
+
+```bash
+go test -v -run TestMake/trims_spaces ./...
+```
+
+Go 1.24 also adds **`t.Context()`** — a context tied to the test's lifetime that cancels automatically when the test finishes — super handy when testing HTTP calls or background workers.
+
+### Built-in micro-benchmarks (`testing.B`)
+
+Benchmark functions start with `Benchmark` and measure speed and allocations per operation. In Go 1.24+, **`b.Loop()`** replaces the older `for i := 0; i < b.N; i++` boilerplate and prevents accidental setup distortion:
+
+```go
+func BenchmarkMake(b *testing.B) {
+	for b.Loop() {
+		_ = Make("  Hello Modern Go Web Apps  ")
+	}
+}
+```
+
+Run it with memory stats:
+
+```bash
+go test -bench=. -benchmem ./...
+```
+
+*(Note: on Go 1.23 and earlier, use `for i := 0; i < b.N; i++` instead of `for b.Loop()`.)*
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `go test` prints `[no test files]` | File not named `*_test.go` or function not named `TestXxx(t *testing.T)` | Match exact `*_test.go` filename and `Test` prefix with capital letter |
+| `json.Unmarshal` returns `non-pointer` error | Passed `decoded` instead of `&decoded` | Always pass a pointer `&decoded` so `Unmarshal` can fill it |
+| JSON field silently missing after decode | Typo in tag or lowercase struct field | Export the field (capital letter) and verify `` `json:"exact_name"` `` |
+| Hard-coded `/tmp/foo` fails on Windows | Assumed Unix path separator | Use `filepath.Join` and `t.TempDir()` in tests |
+| `bufio.Scanner` silently stops at long lines | Default token limit is 64 KB | Call `sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)` for huge lines |
+| Forgotten `sc.Err()` check | Read error happened mid-file | Always check `if err := sc.Err(); err != nil` after the `for sc.Scan()` loop |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Table-driven test for `IsPalindrome`
+Write `IsPalindrome(s string) bool` (ignore case and spaces) and a table-driven `TestIsPalindrome` testing `"RaceCar"`, `"never odd or even"`, `"hello"`, and `""`.
+
+<details>
+<summary>Hint</summary>
+
+Lowercase, strip spaces with `strings.ReplaceAll`, convert to `[]rune`, and compare indices from both ends.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+// palindrome.go
+package textutil
+
+import "strings"
+
+func IsPalindrome(s string) bool {
+	clean := strings.ReplaceAll(strings.ToLower(s), " ", "")
+	r := []rune(clean)
+	for i, j := 0, len(r)-1; i < j; i, j = i+1, j-1 {
+		if r[i] != r[j] {
+			return false
+		}
+	}
+	return true
+}
+```
+
+```go
+// palindrome_test.go
+package textutil
+
+import "testing"
+
+func TestIsPalindrome(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{"mixed case", "RaceCar", true},
+		{"phrase", "never odd or even", true},
+		{"not palindrome", "hello", false},
+		{"empty", "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsPalindrome(tc.input); got != tc.want {
+				t.Errorf("IsPalindrome(%q) = %t; want %t", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+```
+
+</details>
+
+#### Core: Save and load JSON with `t.TempDir()`
+Write `SavePosts(path string, posts []Post) error` and `LoadPosts(path string) ([]Post, error)` using `json.MarshalIndent` / `json.Unmarshal`. Write a test using `filepath.Join(t.TempDir(), "posts.json")` that verifies a round-trip saves and reloads identical data.
+
+<details>
+<summary>Hint</summary>
+
+Use `slices.Equal(got, want)` (or `reflect.DeepEqual` if `Post` contains slice fields) to compare the reloaded slice.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package store
+
+import (
+	"encoding/json"
+	"os"
+)
+
+type Post struct {
+	ID    int    `json:"id"`
+	Title string `json:"title"`
+}
+
+func SavePosts(path string, posts []Post) error {
+	data, err := json.MarshalIndent(posts, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+func LoadPosts(path string) ([]Post, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var posts []Post
+	if err := json.Unmarshal(data, &posts); err != nil {
+		return nil, err
+	}
+	return posts, nil
+}
+```
+
+```go
+// store_test.go
+package store
+
+import (
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestRoundTripPosts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "posts.json")
+	want := []Post{{ID: 1, Title: "First"}, {ID: 2, Title: "Second"}}
+
+	if err := SavePosts(path, want); err != nil {
+		t.Fatalf("SavePosts: %v", err)
+	}
+	got, err := LoadPosts(path)
+	if err != nil {
+		t.Fatalf("LoadPosts: %v", err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %+v; want %+v", got, want)
+	}
+}
+```
+
+</details>
+
+#### Stretch: Catch unknown JSON fields
+Write a test confirming `json.NewDecoder` with `DisallowUnknownFields()` returns an error when given `{"id":1,"titel":"typo"}`.
+
+<details>
+<summary>Hint</summary>
+
+Wrap the JSON string with `strings.NewReader(...)` and verify `err != nil`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func TestRejectUnknownField(t *testing.T) {
+	dec := json.NewDecoder(strings.NewReader(`{"id":1,"titel":"typo"}`))
+	dec.DisallowUnknownFields()
+	var p Post
+	if err := dec.Decode(&p); err == nil {
+		t.Fatal("expected error for unknown field 'titel', got nil")
+	}
+}
+```
+
+</details>
+
+<Quiz
+  question="Why should you use t.TempDir() instead of hardcoding '/tmp/mytest' in Go tests?"
+  options={[
+    "t.TempDir() makes JSON decoding faster.",
+    "It works on every OS (including Windows) and Go automatically removes the directory after the test finishes.",
+    "os.WriteFile refuses to write to /tmp.",
+    "go test only allows reading from t.TempDir()."
+  ]}
+  answer={1}
+/>
+
+<Quiz
+  question="What happens if you pass `decoded` instead of `&decoded` to `json.Unmarshal(data, decoded)`?"
+  options={[
+    "Go automatically takes its address.",
+    "It returns a runtime error because Unmarshal needs a pointer to mutate the destination value.",
+    "It succeeds silently and prints a warning.",
+    "It replaces the original slice capacity."
+  ]}
+  answer={1}
+/>
+
+<Think
+  id="go-basic-07-table-driven"
+  prompt="Why does the Go community strongly prefer table-driven tests with `t.Run` over dozens of separate `TestFooCase1`, `TestFooCase2` functions?"
+  revealLabel="Compare your reasoning"
+>
+  Table-driven tests remove repetitive assertion boilerplate so adding a new edge case is literally one struct line. Using `t.Run(tc.name, ...)` keeps each case isolated, gives readable failure messages, and lets you re-run a single failing case with `go test -run TestFoo/case_name`.
+</Think>
+
+## Where to go next
+
+Time to build real web servers! Continue to [Lesson 08: Your First net/http Server & HTML Templates](../08-first-http-server-and-templates/).

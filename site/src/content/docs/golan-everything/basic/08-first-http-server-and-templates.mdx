@@ -1,0 +1,357 @@
+---
+title: '08 · Your First net/http Server & HTML Templates'
+description: Build fast web servers using only Go's standard library — modern net/http routing with method and path parameters, middleware, html/template with embed.FS, and JSON APIs.
+sidebar:
+  label: '08 · First net/http Server'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 08 · Zero frameworks required">
+In Python you reach for Flask or FastAPI; in Java you reach for Spring Boot. In Go, the built-in **`net/http`** package is production-grade right out of the box — with HTTP method matching, `{id}` path parameters, automatic HTML escaping, and `embed.FS` asset bundling.
+</Aside>
+
+Official docs: [pkg.go.dev/net/http](https://pkg.go.dev/net/http), [pkg.go.dev/html/template](https://pkg.go.dev/html/template), and [pkg.go.dev/embed](https://pkg.go.dev/embed).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [The standard library now has all you need for advanced routing in Go.](https://www.youtube.com/watch?v=H7tbjKFSg58) *(Dreams of Code)* — Hands-on walkthrough of modern `net/http` `ServeMux` routing and path values.
+  - 📖 [Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements) — Official guide to method matching, `{id}` wildcards, and `{$}`.
+  - 📖 [Effective Go](https://go.dev/doc/effective_go) — Idiomatic standard-library patterns for clean servers.
+</Aside>
+
+## Modern net/http Routing
+
+Since Go 1.22 (and throughout Go 1.24–1.26), `http.NewServeMux()` supports **HTTP methods**, **wildcards**, and **exact root matching (`{$}`)** natively:
+
+| Pattern | Matches | Does NOT match |
+|---|---|---|
+| `GET /{$}` | `GET /` only | `GET /about`, `POST /` |
+| `GET /posts` | `GET /posts` | `POST /posts` |
+| `GET /posts/{id}` | `GET /posts/42` (`r.PathValue("id") == "42"`) | `GET /posts/42/comments` |
+| `GET /static/` | `GET /static/style.css`, `/static/app.js` | `POST /static/style.css` |
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+)
+
+func main() {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "Welcome home!")
+	})
+
+	mux.HandleFunc("GET /posts/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		fmt.Fprintf(w, "Showing post %s\n", id)
+	})
+
+	// Always configure timeouts on real servers!
+	srv := &http.Server{
+		Addr:         ":8080",
+		Handler:      mux,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	log.Println("listening on http://localhost:8080")
+	log.Fatal(srv.ListenAndServe())
+}
+```
+
+<Aside type="caution" title="Why GET /{$} instead of GET /?">
+In `net/http`, `/` is a **subtree catch-all** that matches *every* unmatched URL (like `/typo`). Adding `{$}` locks it strictly to the exact home path `/`.
+</Aside>
+
+## Handlers and Middleware Basics
+
+An `http.Handler` is any type implementing `ServeHTTP(http.ResponseWriter, *http.Request)`. A **middleware** is simply a function that takes an `http.Handler`, adds cross-cutting behavior (logging, panic recovery, auth, CORS), and returns a new `http.Handler`:
+
+```go
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r) // call the inner handler
+		log.Printf("%s %s (%s)", r.Method, r.URL.Path, time.Since(start))
+	})
+}
+```
+
+```mermaid
+flowchart LR
+  req["HTTP Request"] --> rec["recoverMiddleware"]
+  rec --> log["loggingMiddleware"]
+  log --> mux["ServeMux"]
+  mux --> handler["Route Handler"]
+```
+
+You wrap the router in one line:
+
+```go
+srv := &http.Server{
+	Addr:    ":8080",
+	Handler: loggingMiddleware(mux),
+}
+```
+
+## html/template and embed.FS
+
+Go's **`html/template`** automatically escapes dynamic values against **XSS (cross-site scripting)**. If a user supplies `<script>alert(1)</script>`, Go renders harmless text `&lt;script&gt;alert(1)&lt;/script&gt;` automatically.
+
+Pair it with **`embed.FS`** (`//go:embed`) to bake your HTML templates and CSS files directly into your compiled binary — so you never hit "template file not found" in production!
+
+<Tabs>
+  <TabItem label="main.go">
+```go
+package main
+
+import (
+	"embed"
+	"html/template"
+	"log"
+	"net/http"
+)
+
+//go:embed templates static
+var assets embed.FS
+
+type PageData struct {
+	Title string
+	Items []string
+}
+
+func main() {
+	tmpl := template.Must(template.ParseFS(assets, "templates/index.html"))
+
+	mux := http.NewServeMux()
+	mux.Handle("GET /static/", http.FileServerFS(assets))
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		data := PageData{
+			Title: "My Go Site",
+			Items: []string{"Fast", "Single binary", "Zero frameworks"},
+		}
+		if err := tmpl.Execute(w, data); err != nil {
+			http.Error(w, "render error", http.StatusInternalServerError)
+		}
+	})
+
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+  </TabItem>
+  <TabItem label="templates/index.html">
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{.Title}}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <h1>{{.Title}}</h1>
+  <ul>
+    {{range .Items}}<li>{{.}}</li>{{end}}
+  </ul>
+</body>
+</html>
+```
+  </TabItem>
+</Tabs>
+
+## JSON APIs and Status Codes
+
+Returning JSON from a handler takes a clean 5-line helper. **Always set `Content-Type` BEFORE calling `w.WriteHeader(status)`!**
+
+```go
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		log.Println("json encode error:", err)
+	}
+}
+```
+
+### Reading a JSON request body safely
+
+Limit request body size with `http.MaxBytesReader` so a malicious client can't exhaust your RAM, and decode strictly with `DisallowUnknownFields()`:
+
+```go
+func handleCreateNote(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MB max
+	var input struct {
+		Title string `json:"title"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if strings.TrimSpace(input.Title) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "title is required"})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"title": input.Title})
+}
+```
+
+### Essential HTTP status codes
+
+| Constant | Code | When to return it |
+|---|---|---|
+| `http.StatusOK` | `200` | Successful GET / update |
+| `http.StatusCreated` | `201` | Successful POST that created a resource |
+| `http.StatusBadRequest` | `400` | Malformed JSON or failed validation |
+| `http.StatusNotFound` | `404` | Missing post/item/route |
+| `http.StatusMethodNotAllowed` | `405` | `ServeMux` sends this automatically for wrong HTTP method! |
+| `http.StatusInternalServerError` | `500` | Unexpected server bug (log details, don't leak stack traces) |
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `GET /unknown` renders the home page | Registered `GET /` instead of `GET /{$}` | Use `GET /{$}` for exact root matching |
+| `Content-Type` header ignored on JSON response | Called `w.WriteHeader(status)` *before* `w.Header().Set(...)` | Always set headers **before** `WriteHeader` or `Write` |
+| Template renders empty text for a struct field | Field name is lowercase (unexported) | Capitalize the struct field (`Title`, not `title`) |
+| `pattern templates: no matching files found` | `//go:embed` typo, missing folder, or wrong relative path | Put `//go:embed` in the package root next to `templates/` |
+| `POST /posts` returns `405` | Route registered as `GET /posts` and no `POST /posts` handler exists | Register `POST /posts` separately on the mux |
+| Port already in use (`bind: address already in use`) | Previous `go run .` still running | Stop the old server with `Ctrl+C` or run on `PORT=8081` |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: `/healthz` JSON endpoint
+Write a small server with `GET /healthz` returning `200 OK` and `{"status":"ok"}` using `writeJSON`. Test it with `curl -i http://localhost:8080/healthz`.
+
+<details>
+<summary>Hint</summary>
+
+Check that `Content-Type: application/json; charset=utf-8` appears in the `curl -i` headers.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+</details>
+
+#### Core: Dynamic greeting route with query param
+Add `GET /greet/{name}` returning `{"greeting":"Hello, <name>!"}`. If the query parameter `?shout=true` is passed, uppercase the greeting!
+
+<details>
+<summary>Hint</summary>
+
+Read `{name}` with `r.PathValue("name")` and `?shout` with `r.URL.Query().Get("shout")`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+mux.HandleFunc("GET /greet/{name}", func(w http.ResponseWriter, r *http.Request) {
+	msg := "Hello, " + r.PathValue("name") + "!"
+	if r.URL.Query().Get("shout") == "true" {
+		msg = strings.ToUpper(msg)
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"greeting": msg})
+})
+```
+
+</details>
+
+#### Stretch: Test a handler without starting a real port
+Use `httptest.NewRequest` and `httptest.NewRecorder` to test `GET /greet/ada?shout=true` and assert status `200` and body contains `"HELLO, ADA!"`.
+
+<details>
+<summary>Hint</summary>
+
+Call `mux.ServeHTTP(rec, req)` directly — no TCP socket needed!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func TestGreetHandler(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/greet/ada?shout=true", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "HELLO, ADA!") {
+		t.Errorf("unexpected body: %s", rec.Body.String())
+	}
+}
+```
+
+</details>
+
+<Quiz
+  question="In Go's modern net/http.ServeMux, what does `GET /{$}` match?"
+  options={[
+    "Every GET request starting with /.",
+    "Only the exact root path GET /.",
+    "Only WebSocket upgrade requests.",
+    "Any GET request ending with a dollar sign."
+  ]}
+  answer={1}
+/>
+
+<Quiz
+  question={"Why must w.Header().Set(\"Content-Type\", \"application/json\") be called BEFORE w.WriteHeader(http.StatusOK)?"}
+  options={[
+    "WriteHeader sends the HTTP status line and headers immediately, so later header edits are ignored.",
+    "Go panics if headers are edited after WriteHeader.",
+    "json.NewEncoder overwrites Content-Type otherwise.",
+    "It is only a style preference."
+  ]}
+  answer={0}
+/>
+
+<Think
+  id="go-basic-08-embed-fs"
+  prompt="What problem does `//go:embed templates static` solve when you deploy a Go web server to a cloud container or VPS?"
+  revealLabel="Compare your reasoning"
+>
+  Without `embed.FS`, you have to remember to copy `templates/` and `static/` next to your binary and run the server from the exact right working directory. With `embed.FS`, all HTML and CSS files are compiled straight into the single executable — so moving or running the binary anywhere works identically every time.
+</Think>
+
+## Where to go next
+
+You now know every building block needed to assemble a real app! Head to [Lesson 09: Capstone: Pure Go Portfolio & Blog Web App](../09-capstone-portfolio-server/).

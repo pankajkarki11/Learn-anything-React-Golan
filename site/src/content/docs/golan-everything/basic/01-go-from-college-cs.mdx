@@ -1,0 +1,458 @@
+---
+title: '01 · From C/Java/Python to Go'
+description: Translate your C, Java, and Python instincts into Go — variables, zero values, control flow, modern range-over-int loops, and type safety without boilerplate.
+sidebar:
+  label: '01 · From C/Java/Python'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 01 · Translate what you already know">
+You don't need to relearn programming. Variables, `if`, loops, and types all exist in Go — just stripped of noise. This lesson bridges C, Java, and Python directly into clean, idiomatic Go 1.24–1.26.
+</Aside>
+
+Go was designed at Google in 2007–2009 to solve a practical frustration: C++ compiled slowly and made memory bugs easy; Java felt verbose for networked services; Python scaled down well for prototypes but lacked compile-time type safety and raw performance. Go keeps the **simplicity of reading Python**, the **safety of Java's static types and garbage collector**, and the **native binary speed of C**.
+
+For extra quick examples side by side, check [Go by Example](https://gobyexample.com/) and the official [A Tour of Go](https://go.dev/tour/).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [Go in 100 Seconds](https://www.youtube.com/watch?v=446E-r0rXHI) *(Fireship)* — Punchy two-minute overview of why engineers pick Go.
+  - 🎥 [Learn GO Fast: Full Tutorial](https://www.youtube.com/watch?v=8uiZC0l4Ajw) *(Alex Mux)* — Great companion recap as you bridge from C, Java, or Python.
+  - 📖 [Go by Example](https://gobyexample.com/) — Bite-sized annotated programs for every syntax concept.
+</Aside>
+
+## Why Go Feels Different
+
+Here is the one-glance mental translation from languages taught in college CS:
+
+| Concept | C | Java | Python | Go |
+|---|---|---|---|---|
+| Static types | Yes | Yes | Optional hints | Yes (with `:=` inference) |
+| Garbage collected | No (`malloc`/`free`) | Yes | Yes | Yes |
+| Loops | `for`, `while`, `do-while` | `for`, `while`, `do-while` | `for`, `while` | **Only `for`** |
+| Unused variables | Warning | Allowed | Allowed | **Compile error** |
+| Unused imports | N/A | Warning | Allowed | **Compile error** |
+| Semicolons | Required | Required | Optional | Automatic (omit them) |
+| Classes / Inheritance | No | Yes | Yes | **No** (structs + composition) |
+| Exceptions (`try/catch`) | No | Yes | Yes | **No** (explicit `error` values) |
+| Default uninitialized value | Garbage memory | Default field / local error | `NameError` | **Predictable zero value** |
+
+<Aside type="note" title="Why unused variables are compile errors">
+Go treats dead code as a bug waiting to happen. If you declare `count := 5` and never read it, the compiler stops you immediately. During quick experiments, use the blank identifier `_` to intentionally discard a value: `_ = count`.
+</Aside>
+
+## Variables and Zero Values
+
+Go gives you three ways to declare a variable, and each has a clear job:
+
+<Tabs>
+  <TabItem label="Go">
+```go
+package main
+
+import "fmt"
+
+// Package-level declarations must use var (cannot use := outside a function)
+var appName = "CampusNotes"
+
+func main() {
+	// 1. Short declaration (most common inside functions; type is inferred)
+	name := "Priya"
+	age := 20
+
+	// 2. Explicit type with var (useful when you want the zero value)
+	var score int
+	var gpa float64
+	var enrolled bool
+	var note string
+
+	// 3. Constants (computed at compile time)
+	const maxCredits = 24
+
+	fmt.Println(appName, name, age, maxCredits)
+	fmt.Printf("zeros -> int:%d float:%g bool:%t string:%q\n", score, gpa, enrolled, note)
+}
+```
+  </TabItem>
+  <TabItem label="Python">
+```python
+app_name = "CampusNotes"
+
+name = "Priya"
+age = 20
+score = 0
+gpa = 0.0
+enrolled = False
+note = ""
+MAX_CREDITS = 24  # convention only — Python won't stop reassignment
+```
+  </TabItem>
+  <TabItem label="Java">
+```java
+String appName = "CampusNotes";
+
+String name = "Priya";
+int age = 20;
+int score = 0;      // local vars must be initialized before use
+double gpa = 0.0;
+boolean enrolled = false;
+String note = "";
+final int maxCredits = 24;
+```
+  </TabItem>
+  <TabItem label="C">
+```c
+const char *app_name = "CampusNotes";
+
+const char *name = "Priya";
+int age = 20;
+int score = 0;      // without "= 0", reading it is undefined behavior!
+double gpa = 0.0;
+bool enrolled = false;
+const int max_credits = 24;
+```
+  </TabItem>
+</Tabs>
+
+### Zero values are a superpower
+
+In Go, **no variable ever contains uninitialized garbage memory**. Every type has a well-defined zero value:
+
+| Type | Zero Value |
+|---|---|
+| `int`, `int64`, `uint`, `byte`, `rune` | `0` |
+| `float32`, `float64` | `0.0` |
+| `bool` | `false` |
+| `string` | `""` (empty string) |
+| Pointer, slice, map, func, interface, channel | `nil` |
+| Struct | All its fields set to their own zero values |
+
+### `:=` vs `=` (and shadowing)
+
+Use `:=` to **declare and assign** at least one brand-new variable in the current block. Use `=` to **reassign** an existing variable.
+
+```go
+count := 1 // declares count
+count = 2  // reassigns count
+
+// WATCH OUT for shadowing inside inner blocks:
+if count > 0 {
+	count := 99 // creates a brand-new inner count! Outer count stays 2.
+	fmt.Println("inside:", count)
+}
+fmt.Println("outside:", count) // prints 2, NOT 99
+```
+
+## Control Flow and Loops
+
+Go skips parentheses around `if`, `for`, and `switch` conditions, and **always requires curly braces `{}`**.
+
+### `if` with a short init statement
+
+You will see this pattern constantly in Go code — especially for error checks and map lookups:
+
+```go
+package main
+
+import (
+	"fmt"
+	"strconv"
+)
+
+func main() {
+	raw := "42"
+
+	// n and err are scoped only to the if/else block
+	if n, err := strconv.Atoi(raw); err != nil {
+		fmt.Println("not a number:", err)
+	} else {
+		fmt.Println("doubled:", n*2)
+	}
+}
+```
+
+### One loop keyword: `for`
+
+Go replaced `for`, `while`, and `do-while` with four clean forms of `for`:
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	// 1. Classic C-style loop
+	for i := 0; i < 3; i++ {
+		fmt.Println("classic:", i)
+	}
+
+	// 2. Modern Go (1.22+) range over integer!
+	for i := range 3 {
+		fmt.Println("range int:", i) // 0, 1, 2
+	}
+
+	// 3. While-style loop (condition only)
+	n := 1
+	for n < 8 {
+		n *= 2
+	}
+	fmt.Println("power of two:", n)
+
+	// 4. Infinite loop (break when done)
+	steps := 0
+	for {
+		steps++
+		if steps == 3 {
+			break
+		}
+	}
+	fmt.Println("steps:", steps)
+}
+```
+
+<Aside type="tip" title="range over int (Go 1.22–1.26)">
+Writing `for i := range 5` loops `0, 1, 2, 3, 4` cleanly — just like Python's `for i in range(5):`. If you don't need the index, write `for range 5 { ... }`.
+</Aside>
+
+### `switch` without `break` traps
+
+In C and Java, forgetting `break` causes silent fallthrough bugs. In Go, **cases stop automatically** — no `break` needed. You can also match multiple values or omit the expression to write clean `if / else if` chains:
+
+```go
+package main
+
+import "fmt"
+
+func classifyGrade(score int) string {
+	switch {
+	case score >= 90:
+		return "A"
+	case score >= 80:
+		return "B"
+	case score >= 70:
+		return "C"
+	default:
+		return "Review"
+	}
+}
+
+func isWeekend(day string) bool {
+	switch day {
+	case "Sat", "Sun":
+		return true
+	default:
+		return false
+	}
+}
+
+func main() {
+	fmt.Println(classifyGrade(84), isWeekend("Sun"))
+}
+```
+
+## Type Safety Without Boilerplate
+
+Go is strictly typed: it **never performs implicit numeric conversions**. That catches subtle bugs (like accidentally losing decimal precision or mixing signed and unsigned integers).
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	var total int = 7
+	var count int = 2
+
+	// Integer division (like C and Java)
+	fmt.Println(total / count) // 3
+
+	// Explicit conversion required — no silent promotion!
+	average := float64(total) / float64(count)
+	fmt.Printf("%.1f\n", average) // 3.5
+
+	// Integer + string is a compile error (no JS-style "7" + 2 == "72")
+	label := fmt.Sprintf("Total: %d", total)
+	fmt.Println(label)
+}
+```
+
+### Untyped constants
+
+Go has one clever exception that removes boilerplate: numeric literals like `42` or `3.14` are **untyped constants** until used. That means `var f float64 = 1` works cleanly without forcing `1.0`.
+
+```go
+const secondsPerHour = 3600
+var intSec int = secondsPerHour
+var floatSec float64 = secondsPerHour // works because the constant is untyped!
+```
+
+### Common Go types at a glance
+
+| Category | Types | Everyday choice |
+|---|---|---|
+| Signed integers | `int`, `int8`, `int16`, `int32`, `int64` | `int` (64-bit on modern machines) |
+| Unsigned integers | `uint`, `uint8` (`byte`), `uint16`, `uint32`, `uint64` | `byte` for raw data |
+| Unicode code point | `rune` (alias for `int32`) | `rune` for characters |
+| Floating point | `float32`, `float64` | `float64` |
+| Text & truth | `string`, `bool` | `string`, `bool` |
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `syntax error: unexpected {` or `missing condition` | Opening `{` placed on the next line (Allman style) | Keep `{` on the same line as `func`, `if`, `for`, `switch` (Go inserts semicolons automatically at line ends) |
+| `declared and not used` | Variable created with `:=` or `var` but never read | Use it, remove it, or discard intentionally with `_` |
+| `no new variables on left side of :=` | Used `:=` when the variable already exists in this scope | Switch `:=` to `=` |
+| `mismatched types int and float64` | Tried to add/divide `int` and `float64` directly | Convert explicitly: `float64(x) + y` |
+| `syntax error: non-declaration statement outside function body` | Used `:=` at package level | Use `var x = ...` or `const x = ...` outside functions |
+| Outer variable unexpectedly unchanged after `if` | Accidental shadowing with `:=` inside the `if` block | Use `=` inside the block; run `go vet` or check editor warnings |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: FizzBuzz with `switch` and `range` over int
+Print numbers `1` through `20`, replacing multiples of 3 with `"Fizz"`, multiples of 5 with `"Buzz"`, and multiples of both with `"FizzBuzz"`. Use `for i := range 20` and a tagless `switch`.
+
+<details>
+<summary>Hint</summary>
+
+`i` runs from `0` to `19`, so set `n := i + 1` at the top of the loop. Check `n%15 == 0` first inside `switch`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	for i := range 20 {
+		n := i + 1
+		switch {
+		case n%15 == 0:
+			fmt.Println("FizzBuzz")
+		case n%3 == 0:
+			fmt.Println("Fizz")
+		case n%5 == 0:
+			fmt.Println("Buzz")
+		default:
+			fmt.Println(n)
+		}
+	}
+}
+```
+
+</details>
+
+#### Core: Safe average calculator
+Given `sum := 19` and `count := 4`, compute the exact floating-point average formatted to 2 decimal places (`4.75`). If `count == 0`, print `"cannot divide by zero"` instead of producing `NaN` or `+Inf`.
+
+<details>
+<summary>Hint</summary>
+
+Guard `if count == 0` before dividing, and cast both operands with `float64(...)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	sum := 19
+	count := 4
+
+	if count == 0 {
+		fmt.Println("cannot divide by zero")
+		return
+	}
+	avg := float64(sum) / float64(count)
+	fmt.Printf("Average: %.2f\n", avg)
+}
+```
+
+</details>
+
+#### Stretch: Fix the shadowing bug
+Trace this program first on paper, predict its output, and then fix the single character causing the bug:
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	discount := 0
+	isStudent := true
+	if isStudent {
+		discount := 20
+		fmt.Println("Applied:", discount)
+	}
+	fmt.Println("Final:", discount)
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+Inside the `if` block, `:=` declares a *new* local `discount` that disappears at the closing `}`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+The buggy code prints `Applied: 20` followed by `Final: 0`. Change `discount := 20` to `discount = 20`:
+
+```go
+if isStudent {
+	discount = 20
+	fmt.Println("Applied:", discount)
+}
+fmt.Println("Final:", discount) // Final: 20
+```
+
+</details>
+
+<Quiz
+  question="What happens if you place the opening brace '{' of an 'if' statement on the next line in Go?"
+  options={[
+    "It compiles identically to C and Java.",
+    "It causes a syntax error because Go's lexer inserts semicolons at line ends.",
+    "gofmt warns you, but go run still succeeds.",
+    "It turns the block into an anonymous function."
+  ]}
+  answer={1}
+/>
+
+<Quiz
+  question="Which expression computes 3.5 from 'a := 7' and 'b := 2' in Go?"
+  options={[
+    "a / b",
+    "float64(a / b)",
+    "float64(a) / float64(b)",
+    "a / 2.0"
+  ]}
+  answer={2}
+/>
+
+<Think
+  id="go-basic-01-explicit-types"
+  prompt="Python happily executes `7 / 2 == 3.5` and C happily executes `int x = 3.9;`. Why did Go choose to reject implicit numeric conversions entirely?"
+  revealLabel="Compare your reasoning"
+>
+  Implicit conversions hide bugs like silent truncation (`3.9` becoming `3`), integer division mistakes (`7 / 2` becoming `3` before casting to `float64`), and signed/unsigned wraparound. Requiring explicit `float64(a)` adds only a few characters and makes precision changes immediately visible during code review.
+</Think>
+
+## Where to go next
+
+Now that Go's core syntax feels natural, move to [Lesson 02: Modules, Packages & Go Tooling](../02-modules-packages-and-tooling/) to split your code across clean files and packages.

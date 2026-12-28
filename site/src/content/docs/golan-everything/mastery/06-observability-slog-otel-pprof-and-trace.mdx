@@ -1,0 +1,289 @@
+---
+title: "06 · Observability: slog, OpenTelemetry, pprof & FlightRecorder"
+description: "Production observability in Go: structured log/slog JSON and custom handlers, OpenTelemetry traces and metrics, continuous pprof (CPU/heap/goroutine/mutex/block), go tool trace, and Go 1.25's runtime/trace.FlightRecorder ring buffer."
+sidebar:
+  label: "06 · Observability & FlightRecorder"
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of observability like **monitoring a commercial airliner**. **Structured logs (`log/slog`)** are the cockpit event log (machine-readable JSON entries searchable by flight ID). **Metrics** are the dashboard gauges (altitude, fuel burn, error rate). **Distributed traces (OpenTelemetry)** are the baggage tracker showing every airport hop a single request visited. **`pprof`** is an onboard thermal camera showing which component runs hot (CPU, heap, lock contention). And **Go 1.25's `FlightRecorder`** is the literal **black-box ring buffer**: instead of recording terabytes of video forever, it quietly overwrites the last few seconds of ultra-detailed execution history in RAM—and saves it to disk **only** when turbulence or a crash hits! For debugging basics first, see [Production Go & Debugging Bridge](../../intermediate/00-production-go-and-debugging-bridge/).
+</Aside>
+
+When a production incident happens at 3:00 AM, `fmt.Println("something failed")` is useless—and turning on full execution tracing permanently wastes CPU and floods disks. Staff Go engineers instrument services with **correlated structured logging**, **OpenTelemetry signals**, **continuous low-overhead `pprof` profiling**, and Go 1.25's **`runtime/trace.FlightRecorder`**.
+
+---
+
+## `log/slog`: Structured JSON & Custom Handlers
+
+Introduced in Go 1.21, `log/slog` separates the **logging frontend** (`slog.Logger`) from the **backend sink** (`slog.Handler`)—with zero external dependencies and careful attention to allocation efficiency.
+
+### Wrapping `slog.Handler` to Auto-Inject Trace IDs & Redact Secrets
+
+```go
+package obs
+
+import (
+	"context"
+	"log/slog"
+	"os"
+
+	"go.opentelemetry.io/otel/trace"
+)
+
+type traceHandler struct {
+	slog.Handler
+}
+
+func (h *traceHandler) Handle(ctx context.Context, r slog.Record) error {
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		r.AddAttrs(
+			slog.String("trace_id", sc.TraceID().String()),
+			slog.String("span_id", sc.SpanID().String()),
+		)
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func NewLogger(level slog.Level) *slog.Logger {
+	base := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: level,
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			// Defense in depth: redact sensitive keys automatically.
+			switch a.Key {
+			case "password", "authorization", "api_key":
+				return slog.String(a.Key, "[REDACTED]")
+			}
+			return a
+		},
+	})
+	return slog.New(&traceHandler{Handler: base})
+}
+```
+
+### Hot-Path Rule: `LogAttrs` + `LogValuer`
+
+- Calling `logger.Info("msg", "k", v)` boxes values into `any`. On ultra-hot paths, use **`logger.LogAttrs(ctx, slog.LevelInfo, "msg", slog.String("k", v))`** for zero-interface-boxing performance.
+- Implement **`slog.LogValuer`** (`LogValue() slog.Value`) on domain structs like `User` so secrets are never accidentally leaked even if someone logs the whole struct!
+- Watch `WithAttrs` / `WithGroup` on custom handlers: remember to wrap the returned child handler in `&traceHandler{Handler: h.Handler.WithAttrs(attrs)}` so trace injection isn't lost on derived loggers!
+
+---
+
+## OpenTelemetry: Traces, Metrics & Context Propagation
+
+OpenTelemetry (OTel) gives vendor-neutral correlation across Go, Python, Rust, Envoy, and Postgres.
+
+```mermaid
+flowchart LR
+    GW["Edge Gateway (creates traceparent)"] -->|"W3C Trace Context HTTP/gRPC header"| API["Order API (Go OTel span)"]
+    API -->|"child span"| DB["Postgres (pgx tracer)"]
+    API -->|"child span"| REDIS["Redis (otelredis)"]
+    API -. "OTLP gRPC batch export" .-> COL["OTel Collector -> Tempo / Jaeger / Prometheus"]
+```
+
+### Key Staff Rules for OTel in Go
+
+1. **Always bound metric cardinality!** Never put `user_id`, `order_id`, `request_id`, or raw URL paths (`/users/982341`) in metric labels—use route templates (`/users/{id}`). High-cardinality labels crash Prometheus/Mimir memory. (Put unique IDs on **traces/logs**, never metric labels.)
+2. **Use `AlwaysSample` only in dev**: In production, use `ParentBased(TraceIDRatioBased(0.05))` (5% head sampling) or collector-side **tail sampling** (keep 100% of error spans and p99 slow spans, drop routine 200 OKs).
+3. **Never drop `Shutdown(ctx)`**: Call `tracerProvider.Shutdown(ctx)` and `meterProvider.Shutdown(ctx)` during graceful shutdown so buffered spans flush cleanly before exit.
+4. **Propagate `ctx` everywhere**: Calling `context.Background()` inside a request handler **severs the trace tree** and breaks cancellation propagation.
+
+---
+
+## Mastering `pprof` (The 5 Essential Profiles)
+
+**Confused?** Watch [Profiling your Go Service with pprof — Miriah Peterson](https://www.youtube.com/watch?v=QRc21-RKQMI) or [Three Different Profiling Techniques — Dave Cheney](https://www.youtube.com/watch?v=nok0aYiGiYA).
+
+Bind `net/http/pprof` to an **internal admin port only** (never expose `/debug/pprof` to the public internet—it reveals internal paths, symbols, and can trigger DoS!).
+
+| Profile | Endpoint | What It Reveals | Key Gotcha |
+|---|---|---|---|
+| **CPU** | `/debug/pprof/profile?seconds=30` | On-CPU sampling (~100 Hz) | Blind to time spent **blocked** waiting on I/O or mutexes! |
+| **Heap** | `/debug/pprof/heap` | `-inuse_space` (live leaks) vs `-alloc_space` (GC churn) | Always check **both**: high `alloc_space` spikes GC CPU even with flat RAM! |
+| **Goroutine** | `/debug/pprof/goroutine?debug=1` | Stack counts — spots **leaked goroutines** | Rising goroutine count over hours = classic unclosed channel/missing timeout leak |
+| **Mutex** | `/debug/pprof/mutex` | Time goroutines spent waiting on `sync.Mutex` | **Off by default** — enable via `runtime.SetMutexProfileFraction(10)` (sample 1 in 10 events) |
+| **Block** | `/debug/pprof/block` | Time waiting on channels, `select`, mutexes, condvars | **Off by default** — enable via `runtime.SetBlockProfileRate(10000)` (ns threshold; **never set `1`** in high-QPS prod!) |
+
+```bash
+# Diff two heap snapshots 10 minutes apart to pinpoint a slow memory leak
+go tool pprof -http=:8081 -base=heap_t0.pb.gz heap_t1.pb.gz
+
+# Inspect top allocating functions (GC pressure, not just leaks)
+go tool pprof -top -sample_index=alloc_space heap_t1.pb.gz
+```
+
+---
+
+## `go tool trace` & Go 1.25 `runtime/trace.FlightRecorder`
+
+**Confused?** Read [Flight Recorder in Go 1.25](https://go.dev/blog/flight-recorder) for real-world ring-buffer capture examples.
+
+When `pprof` tells you *where* CPU or memory went, **`go tool trace`** tells you **when**—a microsecond-accurate timeline of every goroutine, `P`, OS thread, network poll, syscall, STW GC pause, and mark assist!
+
+### The Problem `FlightRecorder` Solves
+
+Continuous full tracing produces gigabytes per minute—too expensive to store when waiting for a rare p99 spike that happens twice a day.
+
+**Go 1.25 introduced `runtime/trace.FlightRecorder`**: a lightweight **in-memory ring buffer** that continuously keeps the most recent few seconds (or `MaxBytes`) of trace events in RAM with minimal overhead, ready to snapshot **on demand** when an anomaly triggers!
+
+```go
+package main
+
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"runtime/trace"
+	"sync"
+	"time"
+)
+
+func main() {
+	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{
+		MinAge:   5 * time.Second, // retain at least the last 5s
+		MaxBytes: 16 << 20,        // soft cap at 16 MiB ring buffer
+	})
+	if err := fr.Start(); err != nil {
+		panic(err)
+	}
+	defer fr.Stop()
+
+	var snapshotMu sync.Mutex
+	var lastDump time.Time
+
+	http.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		// ... handle order ...
+		time.Sleep(10 * time.Millisecond)
+
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			snapshotMu.Lock()
+			if time.Since(lastDump) > time.Minute { // rate-limit dumps!
+				lastDump = time.Now()
+				if f, err := os.Create("/tmp/slow-request.trace"); err == nil {
+					_, _ = fr.WriteTo(f)
+					_ = f.Close()
+					slog.Warn("captured flight recorder trace", "elapsed", elapsed)
+				}
+			}
+			snapshotMu.Unlock()
+		}
+		fmt.Fprintln(w, "ok")
+	})
+
+	_ = http.ListenAndServe(":8080", nil)
+}
+```
+
+Inspect the captured snapshot immediately with:
+
+```bash
+go tool trace /tmp/slow-request.trace
+```
+
+<Aside type="tip" title="Add trace.WithRegion & trace.Log">
+Annotate critical RPC handlers with `ctx, task := trace.NewTask(ctx, "checkout")` and `trace.WithRegion(ctx, "charge_card", fn)`. Inside `go tool trace`, you can jump straight to every slow `"checkout"` task and see whether it stalled on a lock, a GC mark assist, or a blocked syscall!
+</Aside>
+
+### Official References
+
+- [`log/slog` Package Docs](https://pkg.go.dev/log/slog)
+- [OpenTelemetry Go Docs](https://opentelemetry.io/docs/languages/go/)
+- [`runtime/trace` & `FlightRecorder` Docs](https://pkg.go.dev/runtime/trace)
+- [Go Blog: Flight Recorder in Go 1.25](https://go.dev/blog/flight-recorder)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2019: Two Go Programs, Three Different Profiling Techniques - Dave Cheney — Gopher Academy](https://www.youtube.com/watch?v=nok0aYiGiYA)
+- **Watch:** [P99 CONF 2024 | Profiling your Go Service with pprof by Miriah Peterson — ScyllaDB](https://www.youtube.com/watch?v=QRc21-RKQMI)
+- **Read:** [Flight Recorder in Go 1.25](https://go.dev/blog/flight-recorder)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Spot the `slog` Handler Bug
+
+In the `traceHandler` snippet above, suppose someone calls `reqLog := logger.With("component", "billing")` and then calls `reqLog.InfoContext(ctx, "charged")`. What happens to `trace_id`? How do you fix `traceHandler`?
+
+<details>
+<summary>Hint</summary>
+
+Check what `WithAttrs` and `WithGroup` return when `traceHandler` embeds `slog.Handler` directly!
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Because `traceHandler` embeds `slog.Handler` without overriding `WithAttrs` and `WithGroup`, calling `logger.With(...)` invokes the **embedded `slog.JSONHandler.WithAttrs`**, which returns a bare `*slog.JSONHandler`—silently stripping off `traceHandler` so `trace_id` and `span_id` disappear! Fix by overriding both:
+
+```go
+func (h *traceHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &traceHandler{Handler: h.Handler.WithAttrs(attrs)}
+}
+
+func (h *traceHandler) WithGroup(name string) slog.Handler {
+	return &traceHandler{Handler: h.Handler.WithGroup(name)}
+}
+```
+
+</details>
+
+### Drill 2 · Pick the Right Profile for a Silent Latency Spike
+
+A Go API shows **low CPU (18%)**, flat heap memory, and steady goroutine counts—yet p99 latency jumped from 15 ms to 450 ms after a release. Which two profiles/tools should you grab first, and what runtime setting might you have to enable?
+
+<details>
+<summary>Hint</summary>
+
+CPU profiling only samples goroutines *on* a CPU—what captures time spent *waiting*?
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Grab a **mutex profile** (`runtime.SetMutexProfileFraction(10)`), a **block profile** (`runtime.SetBlockProfileRate(10000)`), and/or a **`go tool trace` / `FlightRecorder`** snapshot. Low CPU + high p99 is classic **off-CPU waiting**—lock contention on a shared mutex, channel stall, slow downstream HTTP call, or cgroup throttling—which the CPU profile completely misses.
+
+</details>
+
+---
+
+<Quiz
+  question="A Go service has stable memory usage (~400 MB) but spends 35% of its CPU time in the garbage collector. Which pprof heap sample index reveals the true culprit?"
+  options={[
+    "inuse_space — shows only currently live objects.",
+    "alloc_space (or alloc_objects) — shows cumulative allocations since startup, exposing short-lived garbage driving GC churn.",
+    "goroutine — counts active GC mark workers.",
+    "threadcreate — tracks OS thread allocations."
+  ]}
+  answer={1}
+>
+  A service can stay flat at 400 MB live heap while allocating 10 GB/sec of temporary garbage that dies immediately. `alloc_space` / `alloc_objects` highlights the hot functions generating that churn (e.g., `json.Marshal`, `fmt.Sprintf`, unpooled buffers).
+</Quiz>
+
+<Quiz
+  question="What makes Go 1.25's runtime/trace.FlightRecorder practical to leave enabled continuously in production?"
+  options={[
+    "It sends every event over HTTP to Jaeger in real time.",
+    "It writes only error logs to stdout.",
+    "It keeps a bounded in-memory ring buffer of recent trace events and only serializes a snapshot to disk/storage when an anomaly triggers.",
+    "It replaces the garbage collector with tracing."
+  ]}
+  answer={2}
+>
+  By retaining only a rolling window (`MinAge` / `MaxBytes`) in RAM and flushing only on rare triggers (slow requests, panics, alerts), `FlightRecorder` delivers full microsecond execution traces of rare production anomalies without gigabytes/minute of storage overhead.
+</Quiz>
+
+<Think
+  id="go-mastery-06-observability"
+  prompt="An engineer adds an OpenTelemetry counter metric http_requests_total with labels {method, raw_path, user_id, status_code} so dashboards can filter by customer. Predict what happens to your Prometheus/Mimir backend at 500,000 daily active users, and design the right signal split instead."
+>
+  Each unique label combination creates a **separate time series** in Prometheus/Mimir memory: `500k users × 50 paths × 4 methods × 3 statuses` = **hundreds of millions of series** (a cardinality explosion), causing OOM crashes, slow PromQL queries, and massive billing spikes. Fix by keeping metric labels **strictly low-cardinality** (`{method, route_template, status_class}` where `route_template` is `/orders/{id}`), and put `user_id`, `order_id`, and `raw_path` onto **structured `slog` logs** and **OpenTelemetry trace span attributes** (which are built for high-cardinality filtering).
+</Think>

@@ -1,0 +1,449 @@
+---
+title: "06 · Goroutines, Channels, Select & Worker Pools"
+description: "Run safe concurrent workloads in ShopStack using buffered vs unbuffered channels, select with cancellation, errgroup, bounded worker pools, goroutine leak prevention, and Go 1.25 testing/synctest."
+sidebar:
+  label: "06 · Concurrency & Worker Pools"
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Concurrency turns subtle bugs into production outages fast. Refresh these fundamentals first:
+- [Control flow and loops](../../basic/01-go-from-college-cs/#control-flow-and-loops)
+- [Functions and multiple returns](../../basic/03-functions-errors-and-defer/#functions-and-multiple-returns) & [defer, panic, and recover](../../basic/03-functions-errors-and-defer/#defer-panic-and-recover)
+- [Slice internals and gotchas](../../basic/04-slices-maps-and-strings/#slice-internals-and-gotchas)
+- [Lesson 0: `-race` & `context.Context`](../00-production-go-and-debugging-bridge/)
+</Aside>
+
+When a customer completes checkout in ShopStack, you want to send a receipt email, notify the warehouse webhook, and resize product thumbnails—**without** stalling the HTTP response or spawning 50,000 unbounded goroutines during a flash sale.
+
+Go's concurrency primitives—**goroutines**, **channels**, and **`select`**—make that remarkably clean once you respect one golden rule: **never start a goroutine without knowing exactly how and when it will stop.**
+
+## Unbuffered vs Buffered Channels
+
+Think of channels as typed pipes between goroutines:
+- **Unbuffered (`make(chan Job)`)**: send blocks until a receiver is ready (**synchronization handoff**).
+- **Buffered (`make(chan Job, 100)`)**: send only blocks when the buffer is full (**bounded queue / backpressure**).
+
+Remember two fatal channel rules (and keep [Control flow and loops](../../basic/01-go-from-college-cs/#control-flow-and-loops) fresh for `for ... range` over channels):
+1. Sending to a **closed** channel panics. Only the **sender** (never the receiver!) should call `close(ch)`.
+2. Sending to or receiving from a **`nil`** channel blocks forever (useful intentionally inside `select` to disable a branch!).
+
+## Fan-Out Safely with `errgroup`
+
+When ShopStack's order detail page needs to fetch order info, shipping quotes, and loyalty points concurrently, use **`golang.org/x/sync/errgroup`** instead of raw `sync.WaitGroup` + error channels:
+
+```bash
+go get golang.org/x/sync
+```
+
+```go
+// internal/order/summary.go
+package order
+
+import (
+	"context"
+	"fmt"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type OrderSummary struct {
+	Order     OrderResponse
+	Shipping  ShippingQuote
+	Points    int
+}
+
+func (s *Service) GetSummary(ctx context.Context, userID, orderID string) (OrderSummary, error) {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(3) // bound max concurrent goroutines!
+
+	var out OrderSummary
+	g.Go(func() error {
+		o, err := s.repo.GetByID(ctx, userID, orderID)
+		if err != nil {
+			return fmt.Errorf("load order: %w", err)
+		}
+		out.Order = o
+		return nil
+	})
+	g.Go(func() error {
+		q, err := s.shipping.Quote(ctx, orderID)
+		if err != nil {
+			return fmt.Errorf("quote shipping: %w", err)
+		}
+		out.Shipping = q
+		return nil
+	})
+	g.Go(func() error {
+		pts, err := s.loyalty.Balance(ctx, userID)
+		if err != nil {
+			return fmt.Errorf("load points: %w", err)
+		}
+		out.Points = pts
+		return nil
+	})
+
+	if err := g.Wait(); err != nil {
+		return OrderSummary{}, err
+	}
+	return out, nil
+}
+```
+
+Why is `errgroup.WithContext` safe against races here? Because each goroutine writes to a **distinct struct field** (`out.Order`, `out.Shipping`, `out.Points`) returning `(OrderSummary, error)` via [Functions and multiple returns](../../basic/03-functions-errors-and-defer/#functions-and-multiple-returns), and `g.Wait()` establishes a happens-before memory barrier before `out` is returned! Plus, if *any* call fails, `ctx` is immediately canceled so the other two slow calls abort early.
+
+## Bounded Worker Pool (v1 → v2 → v3)
+
+```mermaid
+flowchart LR
+  Prod["Order / Outbox Producer"]
+  Queue["Buffered chan Job (cap 64)"]
+  W1["Worker 1"]
+  W2["Worker 2"]
+  W3["Worker 3"]
+  W4["Worker 4"]
+  Done["WaitGroup.Wait() on SIGTERM"]
+
+  Prod -- "select (enqueue or ctx.Done)" --> Queue
+  Queue --> W1 & W2 & W3 & W4
+  W1 & W2 & W3 & W4 --> Done
+```
+
+Watch how our receipt-email worker pool evolves from a leaky goroutine fire-and-forget into a graceful, bounded production pool:
+
+<Tabs>
+  <TabItem label="v1 · Unbounded & leaky">
+```go
+// BAD: flash sale spawns 20,000 concurrent SMTP goroutines; SIGTERM kills emails mid-send!
+go func() {
+	_ = mailer.SendReceipt(context.Background(), order)
+}()
+```
+  </TabItem>
+  <TabItem label="v2 · Fixed worker pool (select)">
+```go
+// internal/worker/pool.go
+package worker
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+)
+
+var ErrQueueFull = errors.New("worker queue is full")
+
+type Job struct {
+	ID      string
+	Execute func(ctx context.Context) error
+}
+
+type Pool struct {
+	jobs   chan Job
+	log    *slog.Logger
+	wg     sync.WaitGroup
+	size   int
+}
+
+func NewPool(size, queueCap int, log *slog.Logger) *Pool {
+	return &Pool{
+		jobs: make(chan Job, queueCap),
+		log:  log,
+		size: size,
+	}
+}
+
+func (p *Pool) Start(ctx context.Context) {
+	for i := range p.size {
+		p.wg.Add(1)
+		go func(workerID int) {
+			defer p.wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					// Drain already-queued jobs cleanly before exiting!
+					for {
+						select {
+						case job, ok := <-p.jobs:
+							if !ok {
+								return
+							}
+							p.runJob(context.WithoutCancel(ctx), workerID, job)
+						default:
+							return
+						}
+					}
+				case job, ok := <-p.jobs:
+					if !ok {
+						return
+					}
+					p.runJob(ctx, workerID, job)
+				}
+			}
+		}(i + 1)
+	}
+}
+
+func (p *Pool) runJob(ctx context.Context, workerID int, job Job) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.log.Error("worker panicked", "worker_id", workerID, "job_id", job.ID, "panic", r)
+		}
+	}()
+	if err := job.Execute(ctx); err != nil {
+		p.log.Error("worker job failed", "worker_id", workerID, "job_id", job.ID, "err", err)
+	}
+}
+
+// Submit applies non-blocking backpressure when the queue is saturated.
+func (p *Pool) Submit(job Job) error {
+	select {
+	case p.jobs <- job:
+		return nil
+	default:
+		return ErrQueueFull
+	}
+}
+
+func (p *Pool) Wait() {
+	p.wg.Wait()
+}
+```
+  </TabItem>
+</Tabs>
+
+Look at the **`recover()` inside `runJob`** (reusing [defer, panic, and recover](../../basic/03-functions-errors-and-defer/#defer-panic-and-recover)): in Go, an unrecovered panic inside **any** background goroutine crashes the **entire** server process! Catching it per job keeps all other workers and HTTP requests alive. And remember never to share mutable slice backing arrays across worker jobs (see [Slice internals and gotchas](../../basic/04-slices-maps-and-strings/#slice-internals-and-gotchas))—clone slices before sending them through `p.jobs`.
+
+Also notice `context.WithoutCancel(ctx)` during drain: it preserves request/trace values while letting in-flight receipt emails finish (pair it with a short `context.WithTimeout` in production!).
+
+## Preventing Goroutine Leaks
+
+**Confused?** Watch [Practical Concurrency in Go (sigfault)](https://www.youtube.com/watch?v=X24qXb4uWms) and [Golang context.Context in 5 Minutes (Cloud Explainers)](https://www.youtube.com/watch?v=omLFM3VDPPg) for cancellation and `select` leak patterns.
+
+The #1 silent memory leak in Go APIs is a blocked goroutine sitting forever on a channel nobody reads:
+
+```go
+// LEAK: if ctx times out before work finishes, sending to unbuffered ch blocks FOREVER!
+ch := make(chan int)
+go func() {
+	ch <- slowWork() // stuck forever once caller returns on ctx.Done()!
+}()
+select {
+case v := <-ch:
+	return v, nil
+case <-ctx.Done():
+	return 0, ctx.Err()
+}
+
+// FIX: buffer size 1 lets the goroutine send and exit even after caller moved on!
+ch := make(chan int, 1)
+```
+
+Even better, pass `ctx` into `slowWork(ctx)` so it stops computing early too.
+
+## Preview: Deterministic Time with Go 1.25 `testing/synctest`
+
+**Confused?** Watch [Testing Time (and other asynchronous code) — Damien Neil (GopherCon EU 2025)](https://www.youtube.com/watch?v=oIC3zhTAOsY) alongside [Testing concurrent code with `testing/synctest`](https://go.dev/blog/synctest).
+
+Ever had a flaky concurrency test with `time.Sleep(100 * time.Millisecond)` that passes on your laptop and fails on a slow CI runner?
+
+Starting as experimental in Go 1.24 (`GOEXPERIMENT=synctest`) and **generally available in Go 1.25**, the standard library's **`testing/synctest`** runs concurrent code inside a virtual-clock **bubble**: `time.Sleep` and `time.After` advance **instantaneously** once all goroutines in the bubble are durably blocked—zero flakiness, millisecond test suites!
+
+```go
+// Go 1.25+ example (testing/synctest)
+package worker_test
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestTimeoutFiresWithoutRealSleep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		time.Sleep(5 * time.Second) // advances virtual clock instantly!
+		synctest.Wait()
+
+		if ctx.Err() != context.DeadlineExceeded {
+			t.Fatalf("got %v, want DeadlineExceeded", ctx.Err())
+		}
+	})
+}
+```
+
+*(If you are on Go 1.24, the API was `synctest.Run(...)` behind `GOEXPERIMENT=synctest`; in Go 1.25+ use `synctest.Test(t, ...)`.)*
+
+## Troubleshooting / Production Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---|---|---|
+| Unrecovered panic in background goroutine | Entire ShopStack API exits instantly with stack trace | Always wrap worker job execution in `defer recover()` and log the panic |
+| Calling `close(ch)` from receiver or twice | `panic: send on closed channel` or `close of closed channel` | Only the single producer closes `ch` (or cancel via `context.Context` instead of closing!) |
+| Sending to unbuffered result channel on timeout path | Goroutine count climbs steadily in metrics/pprof | Use `make(chan T, 1)` or `select` with `<-ctx.Done()` |
+| Closing `pool.jobs` while `Submit()` can still run | Race + panic during graceful shutdown | Drain HTTP server (`srv.Shutdown`) **first**, then cancel worker ctx, then `pool.Wait()` |
+| Missing `g.SetLimit(n)` on large fan-out | Spawns 10,000 DB queries for 10,000 cart items | Always bound concurrency with `errgroup.SetLimit` or a worker pool |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Fix the Leaky Goroutine
+Rewrite a `raceFetch(ctx context.Context, fn func() string) (string, error)` helper so it never leaks a goroutine when `ctx` expires before `fn()` finishes.
+
+<details>
+<summary>Hint</summary>
+
+Give the result channel a buffer capacity of `1` (`make(chan string, 1)`).
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func raceFetch(ctx context.Context, fn func() string) (string, error) {
+	ch := make(chan string, 1) // buffer of 1 prevents send block after timeout
+	go func() {
+		ch <- fn()
+	}()
+	select {
+	case res := <-ch:
+		return res, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+```
+
+</details>
+
+### 2. Core: Verify Graceful Worker Drain with `-race`
+Write a test in `internal/worker/pool_test.go` that starts a `Pool(2, 10, slog.Default())`, submits 6 jobs that each take 20ms and increment an `atomic.Int32`, cancels `ctx`, calls `pool.Wait()`, and asserts all 6 jobs completed with `go test -race ./...`.
+
+<details>
+<summary>Hint</summary>
+
+Call `cancel()` right after submitting all 6 jobs, then `pool.Wait()`—the drain loop inside `Start` should pick up every buffered job before exiting.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func TestPool_DrainsQueuedJobsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	pool := NewPool(2, 10, slog.New(slog.DiscardHandler))
+	pool.Start(ctx)
+
+	var done atomic.Int32
+	for i := range 6 {
+		err := pool.Submit(Job{
+			ID: fmt.Sprintf("job-%d", i),
+			Execute: func(context.Context) error {
+				time.Sleep(20 * time.Millisecond)
+				done.Add(1)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("submit %d: %v", i, err)
+		}
+	}
+	cancel()
+	pool.Wait()
+	if got := done.Load(); got != 6 {
+		t.Fatalf("got %d completed jobs, want 6", got)
+	}
+}
+```
+
+</details>
+
+### 3. Stretch: Build a `rate`-Limited Outbox Poller
+Build an outbox poller loop using `time.NewTicker(500 * time.Millisecond)` (remember `defer ticker.Stop()`!) that exits cleanly on `<-ctx.Done()` and submits pending `outbox_events` (from Lesson 4) into `worker.Pool`.
+
+<details>
+<summary>Hint</summary>
+
+Use `select { case <-ctx.Done(): return; case <-ticker.C: ... }` and stop the ticker with `defer ticker.Stop()`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func PollOutbox(ctx context.Context, interval time.Duration, dispatch func(context.Context) error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := dispatch(ctx); err != nil {
+				slog.Error("outbox dispatch failed", "err", err)
+			}
+		}
+	}
+}
+```
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="What happens if a background goroutine panics and does NOT have a recover()?"
+  options={[
+    "Only that single goroutine exits quietly.",
+    "The HTTP Recoverer middleware catches it automatically.",
+    "The entire Go process crashes immediately.",
+    "The Go runtime restarts the goroutine."
+  ]}
+  answer={2}
+>
+  Middleware <code>recover()</code> only protects the goroutine handling that HTTP request. An unrecovered panic in a separate spawned goroutine terminates the whole server process—so always guard worker loops with <code>defer recover()</code>.
+</Quiz>
+
+<Quiz
+  question="In ShopStack's Pool.Submit(job), why do we use select { case p.jobs <- job: return nil; default: return ErrQueueFull }?"
+  options={[
+    "To guarantee unlimited memory growth.",
+    "To apply non-blocking backpressure and fail fast instead of piling up blocked HTTP request goroutines when workers fall behind.",
+    "Because Go forbids blocking sends inside methods.",
+    "To close the channel automatically."
+  ]}
+  answer={1}
+>
+  If the queue is full during a burst, returning <code>ErrQueueFull</code> lets the caller shed load cleanly (or leave the row in Postgres <code>outbox_events</code> for retry) instead of blocking thousands of HTTP handlers and exhausting RAM.
+</Quiz>
+
+<Think
+  id="go-inter-06-shutdown-order"
+  prompt="During SIGTERM shutdown in cmd/api/main.go, should you stop the HTTP server FIRST or stop the background worker Pool FIRST? Trace what happens if you pick the wrong order."
+>
+  Stop the **HTTP server FIRST** (`srv.Shutdown`), wait for all active HTTP handlers to finish submitting any final jobs, and **THEN** cancel the worker pool context and call `pool.Wait()`. If you cancel or close the worker queue while HTTP handlers are still accepting traffic, late checkout requests will fail with `ErrQueueFull` or even panic if the channel was closed!
+</Think>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- [Practical Concurrency in Go - GoRoutines, Mutexes, Channels and more — sigfault](https://www.youtube.com/watch?v=X24qXb4uWms)
+- [Testing Time (and other asynchronous code) - Damien Neil | GopherCon EU 2025 — GopherCon Europe](https://www.youtube.com/watch?v=oIC3zhTAOsY)
+- [Testing concurrent code with `testing/synctest` (Official Go Blog)](https://go.dev/blog/synctest) & [The Go Memory Model](https://go.dev/ref/mem)
+</Aside>
+
+## Official References
+
+- [Go Blog: Go Concurrency Patterns: Pipelines and Cancellation](https://go.dev/blog/pipelines)
+- [Go Doc: `golang.org/x/sync/errgroup`](https://pkg.go.dev/golang.org/x/sync/errgroup)
+- [Go Blog: Testing Concurrent Code with `testing/synctest`](https://go.dev/blog/synctest)
+- [Go Memory Model](https://go.dev/ref/mem)

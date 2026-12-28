@@ -1,0 +1,334 @@
+---
+title: '10 · Cross-Compile, Docker & Deploy Live'
+description: Cross-compile static Go binaries with GOOS/GOARCH, build tiny multi-stage Docker images, deploy to Fly.io, Render, or a VPS with systemd and Caddy HTTPS, and automate CI with GitHub Actions.
+sidebar:
+  label: '10 · Docker & Deploy Live'
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 10 · Ship your single binary to the world">
+One of Go's biggest superpowers is deployment simplicity. No Node/Python runtime to install on the server, no JVM to tune, and no giant container images — just one ~10 MB static binary running behind HTTPS.
+</Aside>
+
+Official reading: [go.dev/doc/install/source#environment](https://go.dev/doc/install/source#environment) and [Docker Multi-stage builds](https://docs.docker.com/build/building/multi-stage/).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - [Docker and Go: Complete Containerization Tutorial 2025 — CodeLucky](https://www.youtube.com/watch?v=nWXvzINx10I) — Multi-stage builds and container optimization for Go apps.
+  - [Docker Multi-Stage Builds: From 900 MB to a Tiny Go Image — codewildsdev](https://www.youtube.com/watch?v=8e62NrDr8M8) — Visual comparison of single-stage vs tiny static runtime images.
+  - Official docs: [Docker Multi-stage builds](https://docs.docker.com/build/building/multi-stage/) · [GitHub Actions: Build & Test Go](https://docs.github.com/en/actions/tutorials/build-and-test-code/go)
+</Aside>
+
+## Cross-Compiling Single Binaries
+
+From **any** laptop (Windows, macOS, or Linux), Go can compile a native binary for another OS and CPU simply by setting two environment variables: **`GOOS`** and **`GOARCH`**. Setting **`CGO_ENABLED=0`** produces a fully static binary with zero C library dependencies.
+
+<Tabs>
+  <TabItem label="macOS / Linux (Bash/Zsh)">
+```bash
+# Linux x86_64 server (most cloud VMs & VPS)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o portfolio-linux-amd64 .
+
+# Linux ARM64 server (AWS Graviton / Hetzner Ampere / Raspberry Pi)
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o portfolio-linux-arm64 .
+
+# Windows 64-bit
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o portfolio.exe .
+```
+  </TabItem>
+  <TabItem label="Windows (PowerShell)">
+```powershell
+$env:CGO_ENABLED="0"; $env:GOOS="linux"; $env:GOARCH="amd64"
+go build -trimpath -ldflags="-s -w" -o portfolio-linux-amd64 .
+
+# Reset afterward so local builds target Windows again:
+Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
+```
+  </TabItem>
+</Tabs>
+
+What do those two optional flags do?
+- `-trimpath` strips your local laptop folder paths from stack traces.
+- `-ldflags="-s -w"` omits the symbol table and DWARF debug info, shrinking binary size by ~25–30%.
+
+## Multi-Stage Docker Build
+
+Shipping the full Go compiler inside your production container wastes ~800 MB of disk and increases your attack surface. A **multi-stage `Dockerfile`** compiles your binary in a builder stage and copies *only* the final binary into a tiny runtime image (`gcr.io/distroless/static-debian12:nonroot` or `scratch`).
+
+### `Dockerfile`
+
+```dockerfile
+# Stage 1: Build the static binary
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+
+# Cache module downloads (only re-runs when go.mod/go.sum change)
+COPY go.mod ./
+# If you have external deps, also copy go.sum:
+# COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/portfolio .
+
+# Stage 2: Tiny, non-root runtime image (~12 MB total!)
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /out/portfolio /portfolio
+
+ENV PORT=8080
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["/portfolio"]
+```
+
+### `.dockerignore`
+
+```text
+.git
+.github
+portfolio
+portfolio.exe
+*.md
+```
+
+### Build and test locally
+
+```bash
+docker build -t my-portfolio:local .
+docker run --rm -p 8080:8080 my-portfolio:local
+```
+
+<Aside type="note" title="distroless vs scratch">
+`scratch` is completely empty (0 bytes extra), whereas `gcr.io/distroless/static-debian12:nonroot` adds only ~2 MB while including **root TLS CA certificates** (so outbound HTTPS calls work!) and a ready-made **`nonroot`** user for security.
+</Aside>
+
+## Deploying to Cloud and VPS
+
+Pick whichever hosting path fits your budget and learning goals:
+
+<Tabs>
+  <TabItem label="Fly.io (Containers)">
+<Steps>
+1. Install `flyctl` and sign in (`fly auth login`).
+2. Inside your `portfolio/` folder (with the `Dockerfile` above), run:
+   ```bash
+   fly launch --no-deploy
+   ```
+   Fly detects your `Dockerfile`, creates `fly.toml`, and maps port `8080`.
+3. Deploy:
+   ```bash
+   fly deploy
+   ```
+   Fly automatically gives you a public `https://your-app.fly.dev` URL with TLS!
+</Steps>
+  </TabItem>
+  <TabItem label="Render (Zero-Config)">
+<Steps>
+1. Push your `portfolio/` repo (including `Dockerfile`) to GitHub.
+2. In the Render dashboard, click **New → Web Service** and connect your repo.
+3. Choose **Docker** as the runtime and set the **Health Check Path** to `/healthz`.
+4. Click **Create Web Service**. Every push to `main` rebuilds and deploys automatically.
+</Steps>
+  </TabItem>
+  <TabItem label="Linux VPS (systemd + Caddy)">
+<Steps>
+1. Copy your cross-compiled `portfolio-linux-amd64` binary to `/usr/local/bin/portfolio` and `chmod +x /usr/local/bin/portfolio`.
+2. Create `/etc/systemd/system/portfolio.service` so Linux auto-restarts it on reboot or crash:
+   ```ini
+   [Unit]
+   Description=Go Portfolio Server
+   After=network.target
+
+   [Service]
+   Type=simple
+   User=www-data
+   Environment=PORT=8080
+   ExecStart=/usr/local/bin/portfolio
+   Restart=always
+   RestartSec=3
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+3. Enable and start it:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now portfolio
+   ```
+4. Install **Caddy** for automatic Let's Encrypt HTTPS and add `/etc/caddy/Caddyfile`:
+   ```txt
+   yourdomain.com {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+   Reload Caddy (`sudo systemctl reload caddy`). Done — automatic HTTPS with zero certbot cron jobs!
+</Steps>
+  </TabItem>
+</Tabs>
+
+## GitHub Actions CI/CD
+
+Automate formatting checks, `go vet`, tests (with `-race`), and a production build check on every push and pull request. Save this file at `.github/workflows/ci.yml`:
+
+```yaml
+name: Go CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o portfolio .
+```
+
+<Aside type="tip" title="Why go-version-file: go.mod?">
+Instead of hardcoding a Go version in two places, `setup-go` reads the exact version declared in your `go.mod` automatically.
+</Aside>
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `exec format error` on Linux server | Built binary for macOS/Windows or wrong CPU (`amd64` vs `arm64`) | Rebuild with matching `GOOS=linux` and `GOARCH` (`uname -m` on server) |
+| `x509: certificate signed by unknown authority` in `FROM scratch` | Empty `scratch` image has no CA root certificates | Switch runtime stage to `gcr.io/distroless/static-debian12:nonroot` |
+| Cloud health check fails / container killed | App listens on `localhost:8080` instead of `:8080`, or ignores `PORT` env var | Bind `Addr: ":" + port` reading `os.Getenv("PORT")` |
+| `COPY go.sum ./` fails in Docker build | Zero-dependency modules have no `go.sum` file yet | Remove `go.sum` from `COPY` or run `go mod tidy` when you add deps |
+| Docker image is 800+ MB | Used `FROM golang:1.26` as the final runtime image | Switch to a two-stage build copying only the compiled binary |
+| GitHub Actions fails `Check formatting` | A `.go` file wasn't formatted with `gofmt` | Run `go fmt ./...` locally and commit |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Cross-compile for Linux
+Inside your `portfolio/` folder from [Lesson 09](../09-capstone-portfolio-server/), cross-compile a static `linux/amd64` binary and verify its file size is small and clean.
+
+<details>
+<summary>Hint</summary>
+
+Use `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o portfolio-linux .`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o portfolio-linux .
+ls -lh portfolio-linux
+rm portfolio-linux
+```
+
+You should see a single ~6–8 MB static executable containing your entire app, HTML templates, and CSS!
+
+</details>
+
+#### Core: Containerize and curl `/healthz`
+Add the `Dockerfile` and `.dockerignore` above to `portfolio/`, build the image, run it on port `8080`, and confirm `curl http://localhost:8080/healthz` returns `{"status":"ok"}`.
+
+<details>
+<summary>Hint</summary>
+
+Remember `-p 8080:8080` on `docker run` to forward your laptop's port `8080` to the container.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+docker build -t portfolio:local .
+docker run -d --name portfolio-test -p 8080:8080 portfolio:local
+curl -i http://localhost:8080/healthz
+docker stop portfolio-test
+docker rm portfolio-test
+```
+
+</details>
+
+#### Stretch: Add Go CI to your repository
+Push `portfolio/` to a new GitHub repo with `.github/workflows/ci.yml` and watch the green checkmark run `gofmt`, `go vet`, `go test -race`, and `go build`.
+
+<details>
+<summary>Hint</summary>
+
+Make sure `.github/workflows/ci.yml` sits at the root of your repository next to `go.mod`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+mkdir -p .github/workflows
+# Save the YAML from "GitHub Actions CI/CD" into .github/workflows/ci.yml
+git add .github/workflows/ci.yml
+git commit -m "ci: add Go vet, race tests, and static build workflow"
+git push
+```
+
+Open the **Actions** tab on GitHub to confirm every step passes.
+
+</details>
+
+<Quiz
+  question="Why do production Go servers use a multi-stage Dockerfile instead of running directly inside `FROM golang:1.26`?"
+  options={[
+    "Go binaries cannot run inside the golang base image.",
+    "A multi-stage build copies only the static binary into a tiny non-root runtime image (~12 MB), cutting size and attack surface.",
+    "Docker refuses to expose port 8080 from golang images.",
+    "Multi-stage builds automatically add PostgreSQL."
+  ]}
+  answer={1}
+/>
+
+<Quiz
+  question="Which combination of flags compiles a static Linux x86_64 binary from macOS or Windows?"
+  options={[
+    "GOOS=linux GOARCH=amd64 CGO_ENABLED=0",
+    "GOOS=darwin GOARCH=x86",
+    "GOSTATIC=true PLATFORM=linux",
+    "go build --target=linux-amd64"
+  ]}
+  answer={0}
+/>
+
+<Think
+  id="go-basic-10-distroless"
+  prompt="Why is `gcr.io/distroless/static-debian12:nonroot` often a safer beginner choice than `FROM scratch` for a Go web service?"
+  revealLabel="Compare your reasoning"
+>
+  `distroless/static` stays tiny (only ~2 MB over `scratch`), still removes shells and package managers attackers abuse, AND includes root CA certificates (so outbound HTTPS requests work immediately) plus a built-in `nonroot` user so your app doesn't run as root.
+</Think>
+
+## Congratulations — Basic Track Complete!
+
+You went from installing Go on Day Zero to shipping a tested, containerized, single-binary web app with CI/CD!
+
+Ready to level up into production engineering (structured debugging, SQL & Postgres, auth, goroutines & channels, graceful shutdown, and observability)? Head straight to:
+- [Intermediate Track · Lesson 00: Production Go & Debugging Bridge](../../intermediate/00-production-go-and-debugging-bridge/)
+- [Track Hub](../../) · [Glossary](../../glossary/) · [Original Go Track](../../../golang/)

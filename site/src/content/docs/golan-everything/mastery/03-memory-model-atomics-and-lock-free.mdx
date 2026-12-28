@@ -1,0 +1,318 @@
+---
+title: "03 · Go Memory Model, Atomics & Lock-Free Design"
+description: "Mastering Go's happens-before memory model, typed sync/atomic primitives (atomic.Pointer[T]), CPU cache-line false sharing and padding, sync.Pool, sync.Map, sharded mutexes, and hardware memory reordering."
+sidebar:
+  label: "03 · Memory Model & Atomics"
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of **CPUs reading shared memory** like two analysts editing separate copies of a spreadsheet on their own desks (**L1 CPU caches**) before eventually mailing updates to a central filing cabinet (**main RAM**). Even if you write line 1 before line 2 in Go, the compiler *and* the CPU are legally allowed to reorder them for speed—so without an explicit **synchronization rule (happens-before edge)**, Analyst B can see your "Done!" sticky note *before* the actual numbers arrive! **Atomics** and **mutexes** are the certified couriers that force both the compiler and CPU to flush desks in a strict order. Need a primer on channels and mutex basics first? Review [Goroutines, Channels & Worker Pools](../../intermediate/06-goroutines-channels-and-worker-pools/) and [Production Go & `-race`](../../intermediate/00-production-go-and-debugging-bridge/).
+</Aside>
+
+"Don't communicate by sharing memory; share memory by communicating" is great high-level design advice—until you're writing a zero-allocation metrics counter, a hot-path config snapshot reader hit 5 million times/sec, or a sharded cache inside a proxy like Cloudflare's Pingora/Go edge nodes. At Staff scale, you must know the **exact contract** of the Go Memory Model (`go.dev/ref/mem`) so you neither write subtle data races that pass tests on `amd64` and crash on `arm64`, nor pay mutex contention costs where lock-free reads shine.
+
+---
+
+## Happens-Before & Memory Reordering
+
+**Confused?** Watch [Go race detector and memory model — SyntaxPilot](https://www.youtube.com/watch?v=tYmev21Pom8) and read [The Go Memory Model](https://go.dev/ref/mem) & [Data Race Detector](https://go.dev/doc/articles/race_detector).
+
+The **Go Memory Model** defines when a write to variable `v` in goroutine A is guaranteed to be observable by a read of `v` in goroutine B. If neither write nor read *happens before* the other, they are **concurrent**—and if at least one is a write, the program has a **data race** (undefined/arbitrary behavior, including torn interface headers or infinite loops!).
+
+### Why Reordering Happens (Even Without Locks)
+
+1. **Compiler reordering**: The Go compiler may reorder independent loads/stores, hoist loop invariants into registers, or drop dead stores.
+2. **CPU store buffers & out-of-order execution**: x86 (`amd64`) provides **Total Store Order (TSO)** (stores aren't reordered with other stores, so buggy code *often hides*!). **ARM64 (`graviton`, Apple Silicon)** has a **weakly ordered** memory model—loads and stores reorder freely across cores unless fenced by hardware barriers (`DMB`/`LDAR`/`STLR`).
+
+```go
+// BUG: Classic data race — MAY spin forever or print empty string on ARM64!
+var payload string
+var ready bool
+
+func writer() {
+	payload = "hello" // may be reordered AFTER ready = true!
+	ready = true
+}
+
+func reader() {
+	for !ready { // compiler may hoist `ready` into a register forever!
+	}
+	println(payload) // race: can print "" even after ready == true
+}
+```
+
+### Core Happens-Before Edges in Go
+
+| Primitive | Exact Guarantee |
+|---|---|
+| **Package `init`** | If package `p` imports `q`, completion of `q`'s `init` happens before any of `p`'s `init`. |
+| **`go` statement** | The `go f()` statement happens before `f`'s execution begins. *(Exit of `f` has NO guarantee without explicit sync!)* |
+| **Unbuffered channel** | Receive from an unbuffered channel happens before the matching send **completes**; closing a channel happens before a receive that returns the zero value because of close. |
+| **Buffered channel (cap `C`)** | The *k*-th receive happens before the *(k+C)*-th send completes (counting semaphore property!). |
+| **`sync.Mutex` / `RWMutex`** | The *n*-th `Unlock()` happens before the *(n+1)*-th `Lock()` returns. |
+| **`sync.Once`** | A single call `f()` from `once.Do(f)` happens before any `once.Do(f)` call returns. |
+| **`sync/atomic` (Go 1.19+)** | All atomic operations behave as **sequentially consistent**! If atomic write `W` is observed by atomic read `R`, `W` happens before `R`—and carries full acquire/release ordering for non-atomic memory written prior to `W`. |
+
+---
+
+## Typed Atomics: `atomic.Pointer[T]` & Config Snapshots
+
+**Confused?** Check sequential consistency in [The Go Memory Model](https://go.dev/ref/mem) and watch [Rethinking Classical Concurrency Patterns — Bryan C. Mills](https://www.youtube.com/watch?v=5zXAHh5tJqQ).
+
+Since Go 1.19, `sync/atomic` provides generic typed wrappers (`atomic.Bool`, `atomic.Int64`, `atomic.Uint64`, `atomic.Pointer[T]`) that eliminate `unsafe.Pointer` and `atomic.Value` type-assertion panics.
+
+### Idiomatic Lock-Free Hot-Path Reads (Read-Copy-Update / RCU Pattern)
+
+When thousands of goroutines read configuration on every HTTP request and a background watcher updates it once a minute, an `RWMutex` still forces every reader to perform an atomic increment/decrement on the **same cache line**—causing L1 cache-line ping-ponging across 64 cores!
+
+Using `atomic.Pointer[Config]` makes reads a single wait-free load with zero cross-core writes:
+
+```go
+package config
+
+import (
+	"sync/atomic"
+	"time"
+)
+
+type Snapshot struct {
+	RateLimit int
+	Timeout   time.Duration
+	Features  map[string]bool // MUST be treated as immutable after Store!
+}
+
+type Store struct {
+	current atomic.Pointer[Snapshot]
+}
+
+func NewStore(initial *Snapshot) *Store {
+	s := &Store{}
+	s.current.Store(initial)
+	return s
+}
+
+// Get is wait-free: no mutex, no atomic write, zero cache-line invalidation.
+func (s *Store) Get() *Snapshot {
+	return s.current.Load()
+}
+
+// Update publishes a brand-new immutable snapshot atomically.
+// Writers must serialize updates externally (or use a mutex / CAS loop).
+func (s *Store) Update(next *Snapshot) {
+	s.current.Store(next)
+}
+```
+
+<Aside type="caution" title="Immutability Is Non-Negotiable">
+Never mutate a field or map inside `*Snapshot` after calling `Store()`. Build a fresh copy first, populate it completely, and then publish the pointer via `Store(next)`. The Go Memory Model guarantees every reader calling `Load()` observes all writes performed before `Store()`.
+</Aside>
+
+---
+
+## Cache-Line False Sharing & Padding
+
+Modern CPUs do not fetch individual bytes from RAM—they fetch **64-byte cache lines** (128 bytes on Apple M-series coherence pairs). If two hot atomic counters sit side by side inside the same struct, Core 0 incrementing `CounterA` **invalidates the entire cache line** for Core 1 incrementing `CounterB`, destroying multicore scaling by **5x–20x**!
+
+```mermaid
+flowchart LR
+    subgraph BAD["Bad: Same 64B Cache Line (False Sharing)"]
+        A1["CounterA (8B) - Core 0 writes"]
+        B1["CounterB (8B) - Core 1 writes"]
+        REST1["48B padding / other fields"]
+    end
+    subgraph GOOD["Good: Separate Cache Lines (Padded)"]
+        A2["CounterA (8B)"]
+        P1["_ [56]byte"]
+        B2["CounterB (8B)"]
+        P2["_ [56]byte"]
+    end
+```
+
+```go
+import (
+	"sync/atomic"
+	"golang.org/x/sys/cpu"
+)
+
+// Better than hardcoded [56]byte across amd64 (64B) and arm64/Apple Silicon (128B):
+type PaddedCounters struct {
+	Requests atomic.Uint64
+	_        cpu.CacheLinePad
+	Errors   atomic.Uint64
+	_        cpu.CacheLinePad
+}
+```
+
+Note that `golang.org/x/sys/cpu.CacheLinePad` automatically matches the target architecture's cache-line size (64 bytes on `amd64`, 128 bytes on `darwin/arm64`, etc.).
+
+---
+
+## Concurrency Data Structures: `sync.Pool`, `sync.Map`, and Sharded Mutexes
+
+### 1. `sync.Pool` (Temporary Object Reuse)
+
+`sync.Pool` stores temporary, interchangeable objects (like `bytes.Buffer` or encoder scratch slices) in **per-`P` private/shared pools** to slash GC allocations.
+
+- **Critical gotcha**: The GC **drops pooled objects at any cycle** (two-stage victim cache). Never store durable resources (DB connections, file descriptors) in `sync.Pool`.
+- **Pointer-safety rule**: Always reset sensitive data before `Put`, and **guard against huge-buffer pinning** (don't return a 64 MB buffer from one outlier request back to the pool!).
+
+```go
+var bufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
+func formatPayload(id string) []byte {
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 { // prevent one huge request from pinning 64 MB
+			bufPool.Put(buf)
+		}
+	}()
+	buf.WriteString("id=")
+	buf.WriteString(id)
+	return bytes.Clone(buf.Bytes()) // MUST copy before returning buf to pool!
+}
+```
+
+### 2. `sync.Map` (Specialized, Not a Default Replacement!)
+
+As of Go 1.24+, `sync.Map` internals evolved to a high-concurrency **HashTrieMap** design (`internal/sync.HashTrieMap`), improving scalability even further on mixed workloads—yet the standard guidance still holds:
+- Use **`sync.Map`** for **(a)** write-once / read-many caches (disjoint/stable keys) or **(b)** disjoint keys written by many cores where `RWMutex` contends on one lock.
+- For strongly typed, bounded, mixed read/write maps, a **sharded map** (`[64]shard` with `sync.RWMutex` + FNV-1a/maphash) beats `sync.Map` on type safety and predictable memory footprint.
+
+### 3. Sharded Mutex Map
+
+```go
+const numShards = 64 // power of 2 for bitmasking
+
+type shard[V any] struct {
+	mu sync.RWMutex
+	m  map[string]V
+	_  [64]byte // prevent false sharing between adjacent shard mutexes
+}
+
+type ShardedMap[V any] struct {
+	shards [numShards]shard[V]
+}
+
+func (sm *ShardedMap[V]) getShard(key string) *shard[V] {
+	var h uint64 = 14695981039346656037 // FNV-1a 64-bit offset basis
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	return &sm.shards[h&(numShards-1)]
+}
+```
+
+<Aside type="tip" title="Always Verify With -race (and Understand Its Limits)">
+The race detector (`go test -race`) tracks happens-before edges dynamically using ThreadSanitizer—it has **zero false positives**, but it can only catch races on **code paths actually executed** during your test! Pair `-race` with stress/concurrency tests (`t.Parallel()`, `-count=100`) and Go 1.25's `testing/synctest` for deterministic concurrency verification.
+</Aside>
+
+### Official References
+
+- [The Go Memory Model](https://go.dev/ref/mem)
+- [`sync/atomic` Package Reference](https://pkg.go.dev/sync/atomic)
+- [Data Race Detector Guide](https://go.dev/doc/articles/race_detector)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2017: Understanding Channels - Kavya Joshi — Gopher Academy](https://www.youtube.com/watch?v=KBZlN0izeiY)
+- **Watch:** [GopherCon 2018: Rethinking Classical Concurrency Patterns - Bryan C. Mills — Gopher Academy](https://www.youtube.com/watch?v=5zXAHh5tJqQ)
+- **Read:** [The Go Memory Model](https://go.dev/ref/mem) · [Data Race Detector](https://go.dev/doc/articles/race_detector)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Spot the `sync.Pool` Use-After-Put Bug
+
+A service writes `func encode(v Item) ([]byte, error)` that grabs a `*bytes.Buffer` from `sync.Pool`, encodes JSON into it, calls `defer bufPool.Put(buf)`, and returns `buf.Bytes(), nil`. Tests pass, yet production occasionally sends corrupted JSON from User A to User B. Why?
+
+<details>
+<summary>Hint</summary>
+
+Look at the backing array lifetime of `buf.Bytes()` after `defer bufPool.Put(buf)` runs.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+`buf.Bytes()` returns a **slice header pointing directly into `buf`'s internal backing array**—it does not copy. When `encode` returns, `defer bufPool.Put(buf)` puts `buf` back into the pool *while the caller is still writing `buf.Bytes()` to the network socket*. Another goroutine grabs the same `*bytes.Buffer`, calls `Reset()`, and overwrites the backing array with User B's JSON. Fix by either passing an `io.Writer` directly into `encode` (zero copy, caller holds buffer until write finishes) or returning `bytes.Clone(buf.Bytes())`.
+
+</details>
+
+### Drill 2 · Lock-Free Compare-And-Swap (CAS) Update
+
+Implement `AddMax(target *atomic.Int64, candidate int64)` that atomically updates `target` only if `candidate` is strictly greater than the current value, using a lock-free CAS loop.
+
+<details>
+<summary>Hint</summary>
+
+Loop calling `Load()`, break if `candidate <= cur`, otherwise retry if `CompareAndSwap(cur, candidate)` returns `false`.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```go
+func AddMax(target *atomic.Int64, candidate int64) {
+	for {
+		cur := target.Load()
+		if candidate <= cur {
+			return
+		}
+		if target.CompareAndSwap(cur, candidate) {
+			return
+		}
+	}
+}
+```
+
+Wait—under extreme contention across 64+ cores, CAS loops can retry repeatedly. For pure stats like max latency, shard the `atomic.Int64` per worker or batch locally before calling `AddMax`.
+
+</details>
+
+---
+
+<Quiz
+  question="Why can a data race involving two plain variables (payload = 'ok'; ready = true) appear to pass reliably on amd64 laptops yet fail intermittently on ARM64 cloud instances (e.g., AWS Graviton)?"
+  options={[
+    "ARM64 runs goroutines with smaller stacks that overwrite adjacent globals.",
+    "amd64 enforces Total Store Order (preventing store-store reordering), whereas ARM64 has a weakly ordered memory model that freely reorders loads and stores across cores without atomic/lock barriers.",
+    "The Go race detector is disabled on amd64.",
+    "sync/atomic only guarantees ordering on ARM64."
+  ]}
+  answer={1}
+>
+  Without a happens-before synchronization edge (`sync/atomic`, mutex, or channel), both the compiler and weakly ordered CPUs like ARM64 are permitted to reorder memory accesses. Always enforce synchronization via Go's memory model primitives and verify with `-race`.
+</Quiz>
+
+<Quiz
+  question="Two goroutines on different CPU cores increment separate atomic.Uint64 fields placed adjacently in the same struct. Throughput drops 10x as cores increase. What is happening?"
+  options={[
+    "atomic.Uint64 acquires a process-wide mutex inside the Go runtime.",
+    "False sharing: both 8-byte fields live on the same 64-byte CPU cache line, so each core's write invalidates the other core's cache line.",
+    "The garbage collector treats the struct as a scan span and pauses both goroutines.",
+    "The Go scheduler prevents two goroutines from accessing the same package concurrently."
+  ]}
+  answer={1}
+>
+  CPUs maintain cache coherence at cache-line granularity (64 B on `amd64`, 128 B on some `arm64` chips). Inserting padding (`cpu.CacheLinePad`) separates hot fields onto independent cache lines.
+</Quiz>
+
+<Think
+  id="go-mastery-03-memory-model"
+  prompt="You are replacing a global sync.RWMutex guarding a 50 KB feature-flag struct read 2M times/sec and updated every 30 seconds with atomic.Pointer[Flags]. List TWO concrete safety invariants you must enforce in code review so this refactor stays 100% race-free."
+>
+  1. **Strict immutability after publication**: Neither readers nor writers may mutate any field, slice element, or map inside a `*Flags` once passed to `Store()`. Updates must allocate/deep-copy a fresh `Flags`, finish all mutations, and then publish the pointer via `Store(next)`.
+  2. **Serialized writer updates**: Two concurrent writers doing `old := ptr.Load(); next := copy(old); next.X = 1; ptr.Store(next)` will **lose updates** (write skew). Either guard the writer path with a `sync.Mutex` (readers stay lock-free!) or loop with `CompareAndSwap(old, next)`.
+</Think>

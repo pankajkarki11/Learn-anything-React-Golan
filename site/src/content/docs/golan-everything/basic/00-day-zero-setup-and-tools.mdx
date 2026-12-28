@@ -1,0 +1,327 @@
+---
+title: '00 · Day Zero: Terminal, Go 1.26 & VS Code'
+description: Install Go 1.26, learn the 10 terminal commands you actually need, configure VS Code with gopls, run your first Go program, and fix common setup errors.
+sidebar:
+  label: '00 · Day Zero Setup'
+  order: 0
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 00 · Zero Go experience assumed">
+Before writing real Go programs, let's make sure your toolchain works smoothly on Windows, macOS, or Linux. Every lesson in this track targets **Go 1.24–1.26** (with **Go 1.26** as the recommended default) and uses plain standard-library tools — no heavy IDEs or paid extensions required.
+</Aside>
+
+If you have already compiled C with `gcc`, Java with `javac`, or run Python scripts in a terminal, Go will feel refreshing. One download gives you the compiler, formatter, test runner, dependency manager, linter (`go vet`), and documentation viewer — all under a single `go` command.
+
+For official references as you work through this track, bookmark [go.dev/doc/install](https://go.dev/doc/install), [pkg.go.dev](https://pkg.go.dev/), and [gobyexample.com](https://gobyexample.com/).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [Learn Go Programming - Golang Tutorial for Beginners](https://www.youtube.com/watch?v=YS4e4q9oBaU) *(freeCodeCamp.org)* — Full beginner walkthrough if you prefer learning alongside video.
+  - 🎥 [Learn GO Fast: Full Tutorial](https://www.youtube.com/watch?v=8uiZC0l4Ajw) *(Alex Mux)* — Fast-paced overview of the entire language.
+  - 📖 [A Tour of Go](https://go.dev/tour/) — Official interactive sandbox in the browser.
+</Aside>
+
+## Installing Go
+
+Pick your operating system below and follow the steps to install Go 1.26 (or the latest Go 1.24+ release if your package manager ships one minor behind).
+
+<Tabs>
+  <TabItem label="Windows">
+<Steps>
+1. Download the official MSI installer (`go1.26.x.windows-amd64.msi`) from [go.dev/dl](https://go.dev/dl/).
+2. Run the installer with the default options. It installs Go to `C:\Program Files\Go` and adds `C:\Program Files\Go\bin` to your `PATH`.
+3. **Close and reopen** PowerShell or Windows Terminal so the updated `PATH` loads.
+4. Verify the install:
+   ```powershell
+   go version
+   ```
+   Expected output looks like `go version go1.26.0 windows/amd64`.
+</Steps>
+  </TabItem>
+  <TabItem label="macOS">
+<Steps>
+1. Either download the `.pkg` installer from [go.dev/dl](https://go.dev/dl/) or install via Homebrew:
+   ```bash
+   brew install go
+   ```
+2. Open a fresh Terminal window and verify:
+   ```bash
+   go version
+   ```
+   Expected output looks like `go version go1.26.0 darwin/arm64` (Apple Silicon) or `darwin/amd64` (Intel).
+</Steps>
+  </TabItem>
+  <TabItem label="Linux (Ubuntu/Debian/WSL)">
+<Steps>
+1. Download the tarball from [go.dev/dl](https://go.dev/dl/) and extract it to `/usr/local`:
+   ```bash
+   sudo rm -rf /usr/local/go
+   sudo tar -C /usr/local -xzf go1.26.0.linux-amd64.tar.gz
+   ```
+   *(Skip the distro's `apt install golang` if it installs an older version like 1.18 or 1.22 — modern Go routing and `range`-over-int require Go 1.22+ and this track uses Go 1.24–1.26.)*
+2. Add `/usr/local/go/bin` to your shell profile (`~/.bashrc` or `~/.zshrc`):
+   ```bash
+   export PATH="$PATH:/usr/local/go/bin:$(go env GOPATH)/bin"
+   ```
+3. Reload your shell (`source ~/.bashrc`) and verify:
+   ```bash
+   go version
+   ```
+</Steps>
+  </TabItem>
+</Tabs>
+
+### Two `go env` paths worth knowing
+
+Run `go env` once to peek at how Go configures itself. You only need to care about three values right now:
+
+| Setting | What it means | Typical default |
+|---|---|---|
+| `GOROOT` | Where the Go compiler and standard library live | `/usr/local/go` or `C:\Program Files\Go` |
+| `GOPATH` | Where downloaded packages and `go install` binaries go | `~/go` or `%USERPROFILE%\go` |
+| `GOMODCACHE` | Local cache of third-party modules | `$GOPATH/pkg/mod` |
+
+Unlike older tutorials from 2016, **you do NOT need to put your projects inside `GOPATH/src`**. With Go modules, your projects can live anywhere on disk (for example `~/code/hello-go`).
+
+## Terminal Basics
+
+You only need a small handful of shell commands to be productive in Go. Note the small differences between PowerShell (Windows) and Bash/Zsh (macOS/Linux):
+
+| Task | macOS / Linux (Bash/Zsh) | Windows (PowerShell) |
+|---|---|---|
+| Print current folder | `pwd` | `pwd` |
+| List files | `ls -la` | `ls` |
+| Create a folder | `mkdir hello-go` | `mkdir hello-go` |
+| Change into a folder | `cd hello-go` | `cd hello-go` |
+| Go up one folder | `cd ..` | `cd ..` |
+| Clear screen | `clear` | `cls` |
+| Delete a file | `rm old.go` | `rm old.go` |
+| Delete a folder | `rm -rf old-dir` | `Remove-Item -Recurse -Force old-dir` |
+| Stop a running server | `Ctrl+C` | `Ctrl+C` |
+
+### Your daily `go` command cheat sheet
+
+| Command | Equivalent in C / Java / Python | What it does |
+|---|---|---|
+| `go mod init example.com/hello` | `pyproject.toml` / `pom.xml` init | Creates `go.mod` to track your project |
+| `go run .` | `javac` + `java` / `python main.py` | Compiles and runs your program immediately |
+| `go build` | `gcc main.c -o app` | Produces a single standalone executable binary |
+| `go test ./...` | `pytest` / `junit` | Runs every test in the current module |
+| `go fmt ./...` | `black` / `clang-format` | Formats all `.go` files to the official style |
+| `go vet ./...` | `javac -Xlint` / compiler warnings | Catches likely bugs (bad `Printf` verbs, dead code) |
+| `go doc fmt.Println` | `man` / Javadoc lookup | Prints standard-library docs straight in the terminal |
+
+## VS Code and gopls
+
+VS Code paired with the official Go extension gives you autocomplete, jump-to-definition, inline error squiggles, automatic formatting on save, and a one-click debugger.
+
+<Steps>
+1. Install [Visual Studio Code](https://code.visualstudio.com/).
+2. Open the Extensions panel (`Ctrl+Shift+X` / `Cmd+Shift+X`) and install **Go** by the **Go Team at Google** (`golang.go`).
+3. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`), type **Go: Install/Update Tools**, check **all** listed tools (especially `gopls` and `dlv`), and click **OK**.
+4. Open User Settings (JSON) via the Command Palette (`Preferences: Open User Settings (JSON)`) and add these safe defaults:
+   ```json
+   {
+     "go.useLanguageServer": true,
+     "[go]": {
+       "editor.formatOnSave": true,
+       "editor.codeActionsOnSave": {
+         "source.organizeImports": "explicit"
+       }
+     },
+     "gopls": {
+       "ui.semanticTokens": true
+     }
+   }
+   ```
+</Steps>
+
+What is **`gopls`**? It is Go's official **language server** (pronounced "go please"). VS Code runs `gopls` in the background to type-check your code, fix missing imports on save, and rename symbols safely across multiple files.
+
+<Aside type="note" title="Auto-import magic">
+When you type `fmt.Println("hi")` and press **Save**, `gopls` automatically adds `import "fmt"` at the top of the file—and removes any unused imports so your code keeps compiling.
+</Aside>
+
+## Your First Go Program
+
+Let's create a real Go module (not just a loose file) and run it from the terminal.
+
+<Steps>
+1. Create a project folder and initialize a module:
+   ```bash
+   mkdir hello-go
+   cd hello-go
+   go mod init example.com/hello
+   ```
+   This writes a tiny `go.mod` file declaring your module path and Go version.
+
+2. Create `main.go` with the following code:
+   ```go
+   package main
+
+   import (
+   	"fmt"
+   	"runtime"
+   )
+
+   func main() {
+   	name := "Gopher"
+   	fmt.Printf("Hello, %s!\n", name)
+   	fmt.Printf("Running %s on %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+   }
+   ```
+
+3. Run it:
+   ```bash
+   go run .
+   ```
+   Output:
+   ```text
+   Hello, Gopher!
+   Running go1.26.0 on linux/amd64
+   ```
+
+4. Build a standalone binary and run the executable directly:
+   ```bash
+   go build -o hello
+   ./hello
+   ```
+   *(On Windows PowerShell: `go build -o hello.exe` then `.\hello.exe`.)*
+</Steps>
+
+Notice what just happened: `go build` compiled your code **and** the parts of the Go runtime it needs into one native executable file. You can copy that single file onto another machine with the same OS/CPU and run it without installing Go there.
+
+### How this compares to C, Java, and Python
+
+| Language | Entry point | Run command | Output artifact |
+|---|---|---|---|
+| **C** | `int main(void)` | `gcc main.c -o app && ./app` | Native binary (manual memory) |
+| **Java** | `public static void main(String[] args)` | `javac Main.java && java Main` | `.class` bytecode (needs JVM) |
+| **Python** | `if __name__ == "__main__":` | `python3 main.py` | Interpreted source (needs Python) |
+| **Go** | `func main()` in `package main` | `go run .` or `go build` | Native binary (with garbage collector) |
+
+## Troubleshooting Setup
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `go: command not found` (or not recognized) | Terminal opened before installer updated `PATH`, or `/usr/local/go/bin` missing | Restart your terminal; on Linux/macOS confirm `echo $PATH` includes Go's `bin` directory |
+| `go: go.mod file not found` | You ran `go run .` or `go build` outside a folder with `go.mod` | `cd` into your project folder or run `go mod init example.com/hello` |
+| `package main is not a main package` | Missing `package main` at the top of `main.go` | Change line 1 to `package main` for runnable programs |
+| `dlv` or `gopls` not found in VS Code | Tools weren't installed, or `$(go env GOPATH)/bin` isn't on `PATH` | Run **Go: Install/Update Tools** in VS Code and add `GOPATH/bin` to your `PATH` |
+| `apt install golang` gives Go 1.18/1.22 | Linux distro package repositories lag behind Go releases | Remove the distro package and extract the official tarball from [go.dev/dl](https://go.dev/dl/) |
+| Old Go version still prints after upgrading | An earlier Go binary appears earlier in `PATH` | Run `which -a go` (macOS/Linux) or `where.exe go` (Windows) and remove the old install |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Check your environment
+Run `go version`, `go env GOPATH`, and `go doc runtime.Version` in your terminal. Confirm all three succeed without errors.
+
+<details>
+<summary>Hint</summary>
+
+Each `go` subcommand works from any folder — no `go.mod` needed for `go version`, `go env`, or `go doc`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+go version
+go env GOPATH
+go doc runtime.Version
+```
+
+You should see your Go version (`go1.26.x`), your `GOPATH` folder (typically `~/go`), and the doc comment for `runtime.Version`.
+
+</details>
+
+#### Core: Personal greeting CLI
+Modify `hello-go/main.go` to read your name from the first command-line argument (using `os.Args`), falling back to `"World"` if no argument is passed. Run both `go run .` and `go run . Ada`.
+
+<details>
+<summary>Hint</summary>
+
+`os.Args` is a slice of strings where `os.Args[0]` is the program path. Check `if len(os.Args) > 1` before reading `os.Args[1]`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	name := "World"
+	if len(os.Args) > 1 {
+		name = os.Args[1]
+	}
+	fmt.Printf("Hello, %s!\n", name)
+}
+```
+
+Test it:
+
+```bash
+go run .
+# Hello, World!
+
+go run . Ada
+# Hello, Ada!
+```
+
+</details>
+
+#### Stretch: Inspect your compiled binary
+Build `hello` with `go build`, check its file size (`ls -lh hello` or `dir hello.exe`), and run `go vet ./...` to confirm zero warnings. Then remove the binary so your folder stays clean.
+
+<details>
+<summary>Hint</summary>
+
+In PowerShell, `(Get-Item hello.exe).Length / 1MB` prints the size in megabytes.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+go vet ./...
+go build -o hello
+ls -lh hello       # roughly 2 MB static binary with runtime + GC included
+rm hello
+```
+
+</details>
+
+<Quiz
+  question="You just wrote a new program in ~/code/my-app/main.go and ran 'go run .' — Go prints 'go.mod file not found'. What should you do?"
+  options={[
+    "Move the folder inside GOPATH/src/my-app.",
+    "Run 'go mod init example.com/my-app' inside ~/code/my-app.",
+    "Rename main.go to index.go.",
+    "Reinstall Go using the MSI or pkg installer."
+  ]}
+  answer={1}
+/>
+
+<Think
+  id="go-basic-00-single-binary"
+  prompt="A classmate sends you a Python script and it crashes because you lack their packages and Python version. Why doesn't a compiled Go binary usually have that problem?"
+  revealLabel="Compare your reasoning"
+>
+  A Go binary compiled with `go build` statically compiles your code, its third-party Go dependencies, and the Go runtime (scheduler + garbage collector) into one self-contained native executable for that OS and CPU architecture. As long as the receiver runs the same OS/CPU, they don't need Go or `go.mod` installed to execute it.
+</Think>
+
+## Where to go next
+
+With Go installed and your first binary built, head to [Lesson 01: From C/Java/Python to Go](../01-go-from-college-cs/) to map the programming habits you already know onto idiomatic Go syntax. For the full curriculum map, see the [Track Hub](../../) or [Glossary](../../glossary/).

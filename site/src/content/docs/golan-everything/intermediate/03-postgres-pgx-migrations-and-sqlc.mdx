@@ -1,0 +1,468 @@
+---
+title: "03 · PostgreSQL, pgx/v5, goose & sqlc"
+description: "Connect ShopStack to PostgreSQL 17 using pgxpool, versioned SQL migrations with goose, type-safe Go codegen with sqlc, and fast keyset (cursor) pagination."
+sidebar:
+  label: "03 · Postgres, pgx, goose & sqlc"
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This lesson replaces our in-memory slice with real PostgreSQL storage. Refresh these Pure Basic topics first if helpful:
+- [Error handling in Go](../../basic/03-functions-errors-and-defer/#error-handling-in-go) & [Wrapping and inspecting errors](../../basic/03-functions-errors-and-defer/#wrapping-and-inspecting-errors)
+- [Struct tags and constructors](../../basic/05-structs-methods-and-pointers/#struct-tags-and-constructors)
+- [Type safety without boilerplate](../../basic/01-go-from-college-cs/#type-safety-without-boilerplate)
+- [Arrays vs slices](../../basic/04-slices-maps-and-strings/#arrays-vs-slices)
+</Aside>
+
+In-memory maps vanish on every restart and cannot share state across multiple server replicas. Real e-commerce backends live on **PostgreSQL**—and in the Go ecosystem, the gold-standard data stack is:
+1. **`pgx/v5` (`pgxpool`)** — native, high-performance PostgreSQL driver and connection pool.
+2. **`goose`** — plain-SQL, versioned schema migrations (`00001_init.sql`, `00002_auth.sql`, ...).
+3. **`sqlc`** — compiles your real SQL queries into **type-safe Go structs and methods** with zero ORM reflection magic.
+
+```mermaid
+flowchart LR
+  Schema["db/migrations/*.sql (goose)"]
+  Queries["db/queries/*.sql"]
+  SQLC["sqlc generate"]
+  GenGo["internal/platform/db/sqlc/*.go"]
+  Repo["catalog.PostgresRepo"]
+  PG[("PostgreSQL 17 via pgxpool")]
+
+  Schema --> SQLC
+  Queries --> SQLC
+  SQLC --> GenGo --> Repo --> PG
+  Schema -. "goose up" .-> PG
+```
+
+## Step 1: Start Local PostgreSQL & Configure `pgxpool`
+
+Spin up Postgres 17 locally with Docker (we assemble full Docker Compose with Redis + Go in Lesson 9):
+
+```bash
+docker run --name shopstack-pg -d \
+  -e POSTGRES_USER=shopstack \
+  -e POSTGRES_PASSWORD=shopstack \
+  -e POSTGRES_DB=shopstack \
+  -p 5432:5432 postgres:17-alpine
+```
+
+Install `pgx/v5`:
+
+```bash
+go get github.com/jackc/pgx/v5
+```
+
+Now configure a pooled connection in `internal/platform/db/pool.go`. Never open a new TCP connection per HTTP request! A connection pool reuses healthy sockets and caps total connections so a traffic spike doesn't crush Postgres.
+
+```go
+// internal/platform/db/pool.go
+package db
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse database url: %w", err)
+	}
+
+	// Production-sensible starter defaults (tune per pod replica count!)
+	cfg.MaxConns = 20
+	cfg.MinConns = 2
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.HealthCheckPeriod = 30 * time.Second
+	cfg.ConnConfig.ConnectTimeout = 5 * time.Second
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create pgx pool: %w", err)
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return pool, nil
+}
+```
+
+Remember the math: if Postgres allows `max_connections = 100` and you run 4 API pods with `MaxConns = 20` each, peak connections = `80`, leaving `20` headroom for migrations, monitoring, and psql debugging!
+
+## Step 2: Versioned Migrations with `goose`
+
+Install `goose` (or declare it as a Go 1.24+ tool dependency in `go.mod` with `go get -tool github.com/pressly/goose/v3/cmd/goose@latest`):
+
+```bash
+go install github.com/pressly/goose/v3/cmd/goose@latest
+```
+
+Create `db/migrations/00001_catalog.sql`:
+
+```sql
+-- +goose Up
+CREATE TABLE products (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    sku         TEXT NOT NULL UNIQUE,
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    price_cents BIGINT NOT NULL CHECK (price_cents > 0),
+    currency    CHAR(3) NOT NULL DEFAULT 'USD',
+    stock_qty   INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0),
+    active      BOOLEAN NOT NULL DEFAULT TRUE,
+    version     INTEGER NOT NULL DEFAULT 1,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Index supports fast keyset pagination for active products
+CREATE INDEX idx_products_active_created_id
+    ON products (created_at DESC, id DESC)
+    WHERE active = TRUE;
+
+-- +goose Down
+DROP TABLE IF EXISTS products;
+```
+
+Notice the `CHECK (price_cents > 0)` and `CHECK (stock_qty >= 0)` database constraints! Even if a future bug sneaks past Go validation, **PostgreSQL refuses negative prices or negative stock**.
+
+Run the migration:
+
+```bash
+export GOOSE_DRIVER=postgres
+export GOOSE_DBSTRING="postgres://shopstack:shopstack@localhost:5432/shopstack?sslmode=disable"
+goose -dir db/migrations up
+goose -dir db/migrations status
+```
+
+<Aside type="tip" title="Zero-downtime migration rule">
+In production, prefer **expand-and-contract** migrations: add new nullable columns first, deploy code that writes both, backfill, then tighten constraints in a later migration. Never rename or drop a column in the same deploy that stops reading it.
+</Aside>
+
+## Step 3: Type-Safe SQL with `sqlc`
+
+Why does ShopStack choose `sqlc` over a heavy ORM? ORMs hide slow N+1 queries behind method calls and weaken compile-time checks. With **`sqlc`**, you write real PostgreSQL SQL and get exact Go structs (building on [Type safety without boilerplate](../../basic/01-go-from-college-cs/#type-safety-without-boilerplate)).
+
+Create `sqlc.yaml` at the repo root:
+
+```yaml
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "db/migrations"
+    queries: "db/queries"
+    gen:
+      go:
+        package: "sqlcdb"
+        out: "internal/platform/db/sqlcdb"
+        sql_package: "pgx/v5"
+        emit_json_tags: false
+        emit_empty_slices: true
+        overrides:
+          - db_type: "uuid"
+            go_type: "github.com/google/uuid.UUID"
+          - db_type: "timestamptz"
+            go_type: "time.Time"
+```
+
+Create `db/queries/products.sql`:
+
+```sql
+-- name: GetProductBySlug :one
+SELECT id, sku, slug, name, description, price_cents, currency, stock_qty, active, version, created_at, updated_at
+FROM products
+WHERE slug = $1 AND active = TRUE;
+
+-- name: CreateProduct :one
+INSERT INTO products (sku, slug, name, description, price_cents, currency, stock_qty)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, sku, slug, name, description, price_cents, currency, stock_qty, active, version, created_at, updated_at;
+
+-- name: ListProductsPage :many
+SELECT id, sku, slug, name, description, price_cents, currency, stock_qty, active, version, created_at, updated_at
+FROM products
+WHERE active = TRUE
+  AND (
+    sqlc.narg('cursor_created_at')::timestamptz IS NULL
+    OR (created_at, id) < (sqlc.narg('cursor_created_at')::timestamptz, sqlc.narg('cursor_id')::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT $1;
+```
+
+Run:
+
+```bash
+go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
+sqlc generate
+```
+
+`sqlc` parses your schema migrations **and** validates every column name, `$1` type, and return type—catching SQL typos before your server even starts!
+
+## Cursor (Keyset) Pagination vs `OFFSET`
+
+Compare how product listing scales from 100 rows to 10,000,000 rows:
+
+<Tabs>
+  <TabItem label="v1 · OFFSET (slow at depth)">
+```sql
+-- Page 5000 scans and discards 100,000 rows, AND skips/duplicates items
+-- whenever a new product is inserted between page fetches!
+SELECT * FROM products
+WHERE active = TRUE
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 100000;
+```
+  </TabItem>
+  <TabItem label="v2 · Keyset / Cursor (O(log N) always)">
+```sql
+-- Uses idx_products_active_created_id directly; zero skipped/duplicate rows!
+SELECT id, sku, slug, name, price_cents, currency, stock_qty, created_at
+FROM products
+WHERE active = TRUE
+  AND (created_at, id) < ($1, $2)
+ORDER BY created_at DESC, id DESC
+LIMIT 21; -- fetch limit+1 to know whether next_cursor exists!
+```
+  </TabItem>
+</Tabs>
+
+The **fetch `limit + 1` trick** avoids an expensive `SELECT COUNT(*)`: if Postgres returns 21 rows when the client asked for 20, trim to 20 rows (remember [Arrays vs slices](../../basic/04-slices-maps-and-strings/#arrays-vs-slices)) and encode the 20th row's `(created_at, id)` as an opaque base64 `next_cursor`!
+
+## Mapping PostgreSQL Errors to Domain Errors
+
+In `internal/catalog/postgres_repo.go`, translate driver-specific errors into domain sentinel errors from [Error handling in Go](../../basic/03-functions-errors-and-defer/#error-handling-in-go) so your service and handler never import `pgx`:
+
+```go
+// internal/catalog/postgres_repo.go
+package catalog
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/yourname/shopstack/internal/platform/db/sqlcdb"
+)
+
+var ErrDuplicateSKU = errors.New("product sku or slug already exists")
+
+type PostgresRepo struct {
+	q *sqlcdb.Queries
+}
+
+func NewPostgresRepo(db sqlcdb.DBTX) *PostgresRepo {
+	return &PostgresRepo{q: sqlcdb.New(db)}
+}
+
+func (r *PostgresRepo) GetBySlug(ctx context.Context, slug string) (Product, error) {
+	row, err := r.q.GetProductBySlug(ctx, slug)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Product{}, ErrNotFound
+		}
+		return Product{}, fmt.Errorf("get product by slug %q: %w", slug, err)
+	}
+	return toDomain(row), nil
+}
+
+func (r *PostgresRepo) Create(ctx context.Context, in CreateInput) (Product, error) {
+	row, err := r.q.CreateProduct(ctx, sqlcdb.CreateProductParams{
+		Sku:         in.SKU,
+		Slug:        in.Slug,
+		Name:        in.Name,
+		Description: in.Description,
+		PriceCents:  in.PriceCents,
+		Currency:    in.Currency,
+		StockQty:    in.StockQty,
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation
+			return Product{}, ErrDuplicateSKU
+		}
+		return Product{}, fmt.Errorf("create product: %w", err)
+	}
+	return toDomain(row), nil
+}
+```
+
+Key PostgreSQL SQLSTATE codes to know by heart:
+- `23505` — `unique_violation` → map to HTTP `409 Conflict`
+- `23503` — `foreign_key_violation` → map to HTTP `400`/`422`
+- `23514` — `check_violation` → map to HTTP `422`
+- `40001` — `serialization_failure` → safe to retry transaction!
+- `40P01` — `deadlock_detected` → safe to retry transaction!
+
+Also update `GET /readyz` in `cmd/api/main.go` to call `pool.Ping` with a 2-second context timeout!
+
+## Troubleshooting / Production Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---|---|---|
+| Total `MaxConns × pods` exceeds Postgres `max_connections` | `FATAL: sorry, too many clients already` during traffic spike | Size `MaxConns` conservatively or add PgBouncer in front of Postgres |
+| Using `OFFSET` on large product catalogs | P99 latency climbs linearly with page number | Switch to `(created_at, id) < ($1, $2)` cursor pagination with a matching composite index |
+| Ignoring `pgx.ErrNoRows` | Returns 500 instead of 404 when a slug doesn't exist | Check `errors.Is(err, pgx.ErrNoRows)` in repo and return domain `ErrNotFound` |
+| Missing `NOT NULL` / `CHECK` constraints in SQL | Corrupt negative stock or blank SKUs sneak in from scripts | Enforce invariants in Postgres schema **and** Go validation |
+| Editing generated `sqlcdb/*.go` files by hand | Changes wiped on next `sqlc generate` | Always edit `db/queries/*.sql` and regenerate |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Write an Opaque Cursor Codec
+Write `EncodeCursor(createdAt time.Time, id uuid.UUID) string` and `DecodeCursor(raw string) (time.Time, uuid.UUID, error)` using `encoding/base64.RawURLEncoding` and RFC 3339 nanosecond timestamps.
+
+<details>
+<summary>Hint</summary>
+
+Join `createdAt.UTC().Format(time.RFC3339Nano)` and `id.String()` with `"|"`, then base64url-encode. Validate both parts when decoding.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func EncodeCursor(createdAt time.Time, id uuid.UUID) string {
+	raw := createdAt.UTC().Format(time.RFC3339Nano) + "|" + id.String()
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func DecodeCursor(encoded string) (time.Time, uuid.UUID, error) {
+	b, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return time.Time{}, uuid.Nil, fmt.Errorf("invalid cursor encoding: %w", err)
+	}
+	tsStr, idStr, ok := strings.Cut(string(b), "|")
+	if !ok {
+		return time.Time{}, uuid.Nil, errors.New("invalid cursor format")
+	}
+	ts, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		return time.Time{}, uuid.Nil, fmt.Errorf("invalid cursor timestamp: %w", err)
+	}
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		return time.Time{}, uuid.Nil, fmt.Errorf("invalid cursor id: %w", err)
+	}
+	return ts, id, nil
+}
+```
+
+</details>
+
+### 2. Core: Wire `PostgresRepo` + Real `/readyz`
+Replace `MemoryRepo` in `cmd/api/main.go` with `db.NewPool` + `catalog.NewPostgresRepo(pool)`, add `defer pool.Close()`, and make `/readyz` ping Postgres with a 2-second timeout (returning `503 Service Unavailable` if it fails).
+
+<details>
+<summary>Hint</summary>
+
+`pool` implements `sqlcdb.DBTX` directly, AND a `pgx.Tx` also implements `sqlcdb.DBTX`—making transactions effortless in Lesson 4!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Status: http.StatusServiceUnavailable,
+			Title:  "Database Unavailable",
+		})
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+})
+```
+
+</details>
+
+### 3. Stretch: Add a Down-and-Up Migration Check
+Verify your migration is cleanly reversible by running `goose down`, `goose status`, `goose up`, and adding a seed script (`db/seed.sql`) inserting 5 sample ShopStack products idempotently using `ON CONFLICT (sku) DO NOTHING`.
+
+<details>
+<summary>Hint</summary>
+
+Using `ON CONFLICT (sku) DO NOTHING` lets developers run `psql -f db/seed.sql` repeatedly without duplicate-key failures.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```sql
+INSERT INTO products (sku, slug, name, price_cents, currency, stock_qty)
+VALUES
+  ('SS-MUG-01', 'shopstack-ceramic-mug', 'ShopStack Ceramic Mug', 1800, 'USD', 50),
+  ('SS-TEE-01', 'gopher-heavy-tee', 'Gopher Heavyweight Tee', 3200, 'USD', 25),
+  ('SS-CAP-01', 'minimal-dad-cap', 'Minimal Dad Cap', 2400, 'USD', 40)
+ON CONFLICT (sku) DO NOTHING;
+```
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="Why does ShopStack's cursor pagination query include BOTH created_at AND id in (created_at, id) < ($1, $2)?"
+  options={[
+    "PostgreSQL requires two columns in every WHERE clause.",
+    "Two products inserted at the same timestamp would otherwise be tied, causing skipped or duplicated rows without id as a unique tie-breaker.",
+    "sqlc cannot generate code for a single timestamp parameter.",
+    "UUIDs automatically sort faster without timestamps."
+  ]}
+  answer={1}
+>
+  Because timestamps can collide (especially during bulk imports or seed scripts), pairing <code>created_at</code> with the unique primary key <code>id</code> guarantees a deterministic total ordering across pages.
+</Quiz>
+
+<Quiz
+  question="Which PostgreSQL SQLSTATE code indicates a UNIQUE constraint violation (for example, duplicate SKU)?"
+  options={[
+    "23503",
+    "23505",
+    "40001",
+    "42P01"
+  ]}
+  answer={1}
+>
+  <code>23505</code> is <code>unique_violation</code>. Inspecting <code>*pgconn.PgError</code> with <code>errors.As</code> lets your repository return domain <code>ErrDuplicateSKU</code> so handlers return HTTP <code>409 Conflict</code>.
+</Quiz>
+
+<Think
+  id="go-inter-03-sqlc"
+  prompt="A teammate proposes switching from sqlc to a dynamic ORM because 'writing SQL is repetitive'. When is sqlc clearly the stronger choice for ShopStack, and when might an ORM or query builder still earn its keep?"
+>
+  `sqlc` shines for fixed, performance-critical e-commerce queries (checkout locking, cursor pagination, inventory updates, aggregations) because the Go compiler catches schema drift immediately and you keep full control over PostgreSQL features (`FOR UPDATE`, CTEs, `RETURNING`, partial indexes). Dynamic query builders earn their keep when building highly combinatorial admin search screens with 15 optional filters—where you can pair `sqlc` for 90% of queries with a small builder like `squirrel` (or parameterized SQL) for dynamic filters.
+</Think>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- [PostgreSQL with Go Tutorial for Beginners: pgx, Connection Pools, and sqlc — Elite Dev News](https://www.youtube.com/watch?v=hquJPAztawI)
+- [Complete REST API in Go – Build an Event App (GIn, JWT, SQL, Swagger) — Coding with Patrik](https://www.youtube.com/watch?v=ERZadn9artM)
+- [Error handling and Go (Official Go Blog)](https://go.dev/blog/error-handling-and-go)
+</Aside>
+
+## Official References
+
+- [pgx/v5 Documentation & `pgxpool`](https://pkg.go.dev/github.com/jackc/pgx/v5/pgxpool)
+- [sqlc Documentation](https://docs.sqlc.dev/)
+- [pressly/goose Database Migrations](https://pressly.github.io/goose/)
+- [PostgreSQL Error Codes (SQLSTATE)](https://www.postgresql.org/docs/current/errcodes-appendix.html)

@@ -1,0 +1,527 @@
+---
+title: 'Go Glossary & Quick-Reference Cheat Sheet'
+description: Plain-English A-Z definitions of Go (Golang) terms badged from [Basic] to [Research], with a Starter 15 quick-glance box, confusing-pair comparisons, and a 1-page Go 1.24–1.26 CLI, stdlib & syntax cheat sheet.
+sidebar:
+  label: 'Glossary & cheat sheet'
+  order: 1
+---
+
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Bookmark this page. Whenever a lesson drops a Go term you half-remember — from **Blank Identifier** and **Zero Value** to **Escape Analysis** and **Green Tea GC** — jump straight to the letter below, read the 20-second analogy, and click back to the exact lesson.
+
+<CardGrid>
+  <Card title="A–Z Plain-English Glossary" icon="open-book">
+    Organized into **Section 1: Beginner & Intermediate Core A–Z** (`[Basic]`/`[Intermediate]`) and **Section 2: Advanced Mastery & Research A–Z** (`[Mastery]`/`[Research]`) so beginners never drown in runtime internals on Week 1!
+  </Card>
+  <Card title="1-Page Go CLI & Stdlib Cheat Sheet" icon="list-format">
+    Jump straight to the **[1-Page Go Syntax, Stdlib & CLI Cheat Sheet](#1-page-go-syntax-stdlib--cli-cheat-sheet)** for `go mod`, `go test -race`, `go vet`, `pprof`, `net/http`, `context`, `slices`/`maps`, and Go 1.24–1.26 highlights.
+  </Card>
+</CardGrid>
+
+**Track legend:** **`[Basic]`** = Day 1–10 essentials · **`[Intermediate]`** = ShopStack API & production Go · **`[Mastery]`** = Runtime internals & Staff design · **`[Research]`** = Go R&D, compiler & OSS core.
+
+**Jump to:** **[Core A–Z](#section-1-beginner--intermediate-core-az)** · **[Advanced A–Z](#section-2-advanced-mastery--research-az)** · **[Cheat Sheet](#1-page-go-syntax-stdlib--cli-cheat-sheet)** · **[Overview](../)**
+
+<Aside type="tip" title="Starter 15 [Basic] Terms — Read These First!">
+  New to Go? Start with just these 15 core terms before browsing the full A–Z reference:
+  1. **[Blank Identifier (`_`)](#blank-identifier-_--basic)** · 2. **[`defer`](#defer--basic)** · 3. **[Error Value (`error`)](#error-value-error--basic)** · 4. **[Exported Identifier](#exported-identifier--basic)** · 5. **[`go.mod` / Module](#gomod--module--basic)** · 6. **[Goroutine](#goroutine--basic)** · 7. **[Interface](#interface--basic)** · 8. **[Map](#map--basic)** · 9. **[Package](#package--basic)** · 10. **[Pointer](#pointer--basic)** · 11. **[Rune](#rune--basic)** · 12. **[Slice](#slice--basic)** · 13. **[Struct](#struct--basic)** · 14. **[Table-Driven Test](#table-driven-test--basic)** · 15. **[Zero Value](#zero-value--basic)**
+</Aside>
+
+### Quick Side-by-Side Comparisons
+
+| Confusing Pair | Pick Option A when… | Pick Option B when… |
+|---|---|---|
+| **Slice vs Array** | Dynamic length, passed to functions, 99% of Go code (`[]T`) | Fixed compile-time length, exact memory layout/lookup tables (`[N]T`) |
+| **Value vs Pointer** | Small read-only structs, immutable copies, safe defaults (`User`) | Method mutates receiver, optional `nil` field, or large struct (`*User`) |
+| **Buffered vs Unbuffered Channel** | Decouple fast sender/slow receiver, fixed queue/semaphore (`make(chan T, n)`) | Strict handoff synchronization — sender waits until receiver reads (`make(chan T)`) |
+| **Interface vs Struct** | Behavior contract defined by callers for decoupling & mocking | Concrete data fields and memory layout owning the implementation |
+| **`defer` vs `panic`/`recover`** | Normal deterministic cleanup (close file, unlock mutex, rollback tx) | Truly unrecoverable programmer bugs or catching panics at server boundaries |
+| **Sentinel Error vs Wrapped Error** | Callers check exact condition (`errors.Is(err, ErrNotFound)`) | Adding context while keeping original cause intact (`fmt.Errorf("load: %w", err)`) |
+| **`sync.Mutex` vs Channel** | Guarding shared in-memory state (map, counter, cache struct) | Transferring ownership of data, coordinating pipelines, or `select` timeouts |
+
+```mermaid
+flowchart LR
+  S["Source (*.go + go.mod)"] --> V["go vet and go test -race"]
+  V --> B["go build (Static Binary)"]
+  B --> R["Runtime (G-M-P + Netpoller + Green Tea GC)"]
+```
+
+---
+
+## Section 1: Beginner & Intermediate Core A–Z
+
+Everyday **`[Basic]`** and **`[Intermediate]`** terms used across Tiers 1 and 2 (Pure Basic & ShopStack API).
+
+### B
+
+#### Blank Identifier (`_`) — `[Basic]`
+- **Meaning:** Special write-only name that explicitly discards an unwanted return value or triggers a package's `init()` side effect via blank import (`_ "github.com/..."`).
+- **Analogy:** A labeled recycling chute — you prove to the compiler you meant to drop the value rather than forgetting it.
+- **1-line takeaway:** `_, err := f.Write(b)` ignores byte count while still checking `err`.
+- **Learn more:** [Basic 01 · Variables and Zero Values](../basic/01-go-from-college-cs/#variables-and-zero-values)
+
+#### Buffered Channel — `[Intermediate]`
+- **Meaning:** A channel created with capacity (`make(chan Job, 16)`) so sends succeed without blocking until the buffer fills.
+- **Analogy:** A mail tray holding 16 letters — senders drop work and walk away unless the tray is full.
+- **1-line takeaway:** Never confuse buffering with avoiding deadlocks; size buffers from measured backpressure.
+- **Learn more:** [Intermediate 06 · Goroutines, Channels & Worker Pools](../intermediate/06-goroutines-channels-and-worker-pools/)
+
+### C
+
+#### Channel — `[Intermediate]`
+- **Meaning:** A typed, concurrency-safe pipe (`chan T`) letting goroutines send and receive values with synchronization.
+- **Analogy:** A conveyor belt between two stations where workers hand off parcels safely without grabbing the same box.
+- **1-line takeaway:** Only the **sender** should call `close(ch)` — closing from a receiver risks panicking on a later send.
+- **Learn more:** [Intermediate 06 · Goroutines, Channels & Worker Pools](../intermediate/06-goroutines-channels-and-worker-pools/)
+
+#### Circuit Breaker — `[Intermediate]`
+- **Meaning:** A resilience wrapper that temporarily stops calling a failing downstream dependency so it can recover instead of cascading timeouts.
+- **Analogy:** An electrical breaker tripping before overloaded wiring melts the whole house.
+- **1-line takeaway:** Fail fast during upstream outages, then probe carefully in half-open state.
+- **Learn more:** [Intermediate 07 · Redis Caching, singleflight & Resilient HTTP](../intermediate/07-caching-redis-singleflight-and-resilience/)
+
+#### Composition (Embedding) — `[Basic]`
+- **Meaning:** Placing one struct or interface inside another without a field name so its methods are promoted directly onto the outer type.
+- **Analogy:** Mounting a radio inside a dashboard — you press the radio's volume knob directly without inheriting from a "Radio" ancestor.
+- **1-line takeaway:** Embedding is delegation, **not** inheritance — promoted methods still receive the *inner* struct.
+- **Learn more:** [Basic 05 · Structs and Embedding](../basic/05-structs-methods-and-pointers/#structs-and-embedding)
+
+#### `context.Context` — `[Intermediate]`
+- **Meaning:** Standard-library interface carrying cancellation signals, deadlines, and request-scoped values across API boundaries.
+- **Analogy:** A group hike leader shouting "turn back!" so every scout on the trail stops walking immediately.
+- **1-line takeaway:** Always pass `ctx` as the first parameter; never store it inside a struct.
+- **Learn more:** [Intermediate 00 · Production Go & Debugging Bridge](../intermediate/00-production-go-and-debugging-bridge/)
+
+#### Cursor Pagination — `[Intermediate]`
+- **Meaning:** Paging database results by comparing an indexed key/timestamp (`WHERE (created_at, id) < ($1, $2)`) instead of slow `OFFSET`.
+- **Analogy:** Placing a bookmark on the last line you read instead of recounting from page 1 every time.
+- **1-line takeaway:** Constant-time index seeks and zero skipped/duplicated rows during concurrent inserts.
+- **Learn more:** [Intermediate 03 · PostgreSQL, pgx/v5, goose & sqlc](../intermediate/03-postgres-pgx-migrations-and-sqlc/)
+
+### D
+
+#### `defer` — `[Basic]`
+- **Meaning:** Schedules a function call to run right before the surrounding function returns, executed in last-in, first-out (LIFO) order.
+- **Analogy:** Setting an alarm on the door saying "turn off the stove on your way out" the moment you turn it on.
+- **1-line takeaway:** Arguments to a deferred call are evaluated **immediately**, not when it runs.
+- **Learn more:** [Basic 03 · Defer, Panic, and Recover](../basic/03-functions-errors-and-defer/#defer-panic-and-recover)
+
+#### Delve (`dlv`) — `[Intermediate]`
+- **Meaning:** The standard Go debugger for stepping through code, inspecting goroutines, setting breakpoints, and examining stack frames.
+- **Analogy:** Pausing a live movie frame-by-frame to inspect every actor's pocket.
+- **1-line takeaway:** Powers VS Code's Go debugging experience out of the box.
+- **Learn more:** [Intermediate 00 · Production Go & Debugging Bridge](../intermediate/00-production-go-and-debugging-bridge/)
+
+### E
+
+#### `embed.FS` — `[Basic]`
+- **Meaning:** Go standard-library virtual read-only filesystem populated at compile time via `//go:embed`.
+- **Analogy:** Packing your recipe cards inside the lunchbox itself so you never lose them when moving kitchens.
+- **1-line takeaway:** Embed HTML templates, SQL migrations, or static assets straight into one binary.
+- **Learn more:** [Basic 08 · html/template and embed.FS](../basic/08-first-http-server-and-templates/#htmltemplate-and-embedfs)
+
+#### `errgroup` — `[Intermediate]`
+- **Meaning:** Helper (`golang.org/x/sync/errgroup`) that runs a group of goroutines, waits for all of them, and returns the first non-nil error (with context cancellation).
+- **Analogy:** A project manager who cancels sibling errands the moment one critical errand fails.
+- **1-line takeaway:** `g.SetLimit(n)` gives you bounded concurrency in one line.
+- **Learn more:** [Intermediate 06 · Goroutines, Channels & Worker Pools](../intermediate/06-goroutines-channels-and-worker-pools/)
+
+#### Error Value (`error`) — `[Basic]`
+- **Meaning:** Built-in interface (`type error interface { Error() string }`) returned explicitly from functions that can fail.
+- **Analogy:** A receipt stamped with either "OK" (`nil`) or the exact reason the transaction failed.
+- **1-line takeaway:** Check `err` immediately, wrap with `%w` for callers, and never silently swallow it.
+- **Learn more:** [Basic 03 · Error Handling in Go](../basic/03-functions-errors-and-defer/#error-handling-in-go)
+
+#### Exported Identifier — `[Basic]`
+- **Meaning:** Any package-level type, function, variable, constant, or struct field starting with an **uppercase** letter — visible outside its package.
+- **Analogy:** An uppercase sign sits in the shop window; a lowercase label stays in the back storeroom.
+- **1-line takeaway:** Remember `encoding/json` can only serialize **exported** struct fields.
+- **Learn more:** [Basic 02 · Packages and Visibility](../basic/02-modules-packages-and-tooling/#packages-and-visibility)
+
+### F
+
+#### Fuzzing — `[Intermediate]`
+- **Meaning:** Automated testing built into `go test -fuzz` that mutates inputs to discover panics, edge cases, and crashes you never thought to write.
+- **Analogy:** Hiring a curious toddler to press every weird button combo on your keyboard.
+- **1-line takeaway:** Great for parsers, decoders, routers, and money/input validators.
+- **Learn more:** [Intermediate 08 · Testing: httptest, Testcontainers & Fuzzing](../intermediate/08-testing-httptest-testcontainers-and-fuzzing/)
+
+### G
+
+#### Generics — `[Basic]`
+- **Meaning:** Type parameters (`func Keys[K comparable, V any](m map[K]V) []K`) letting functions and data structures work safely across multiple types without reflection.
+- **Analogy:** A cookie cutter labeled "any dough" that still guarantees every cookie comes out the exact same shape.
+- **1-line takeaway:** Use interfaces for behavior; use generics when the exact algorithm repeats across types.
+- **Learn more:** [Basic 06 · Generics and Type Constraints](../basic/06-interfaces-and-generics/#generics-and-type-constraints)
+
+#### `go.mod` / Module — `[Basic]`
+- **Meaning:** A tree of Go packages rooted at a `go.mod` file declaring the module path, minimum Go version, and pinned dependencies (verified by `go.sum`).
+- **Analogy:** The shipping manifest listing your project's exact name and every verified ingredient version.
+- **1-line takeaway:** Go 1.24 added the `tool` directive so CLI tools can be tracked right in `go.mod`.
+- **Learn more:** [Basic 02 · Go Modules and go.mod](../basic/02-modules-packages-and-tooling/#go-modules-and-gomod)
+
+#### Goroutine — `[Basic]`
+- **Meaning:** A lightweight concurrent function execution started with `go fn()`, managed by the Go runtime with a growable ~2 KB initial stack.
+- **Analogy:** Lightweight sticky-note tasks juggled rapidly by a small team of cooks rather than hiring one whole chef per egg.
+- **1-line takeaway:** Always know how and when every goroutine you launch will **exit** (prevent leaks!).
+- **Learn more:** [Intermediate 06 · Goroutines, Channels & Worker Pools](../intermediate/06-goroutines-channels-and-worker-pools/)
+
+### H
+
+#### `httptest` — `[Intermediate]`
+- **Meaning:** Standard-library package providing `ResponseRecorder` and ephemeral localhost servers (`httptest.NewServer`) for testing HTTP handlers without external ports.
+- **Analogy:** A miniature rehearsal stage built right inside your test suite.
+- **1-line takeaway:** Test middleware, status codes, headers, and timeouts in milliseconds with zero mocks.
+- **Learn more:** [Intermediate 08 · Testing: httptest, Testcontainers & Fuzzing](../intermediate/08-testing-httptest-testcontainers-and-fuzzing/)
+
+### I
+
+#### Idempotency Key — `[Intermediate]`
+- **Meaning:** A client-supplied unique token sent with state-changing requests (e.g., `POST /orders`) so retries return the original result instead of charging twice.
+- **Analogy:** A stamped claim ticket — handing it in twice gets you the same receipt, never a second charge.
+- **1-line takeaway:** Store the key and response atomically in the same database transaction as the order.
+- **Learn more:** [Intermediate 04 · Transactions, Inventory Locking & Idempotency](../intermediate/04-transactions-inventory-and-idempotency/)
+
+#### Interface — `[Basic]`
+- **Meaning:** A named set of method signatures satisfied **implicitly** by any type implementing those methods.
+- **Analogy:** An electrical wall outlet — any appliance with matching prongs plugs right in without calling the electrician.
+- **1-line takeaway:** Accept interfaces, return concrete structs; keep interfaces small (1–3 methods).
+- **Learn more:** [Basic 06 · Implicit Interfaces](../basic/06-interfaces-and-generics/#implicit-interfaces)
+
+### M
+
+#### Map — `[Basic]`
+- **Meaning:** Built-in hash table (`map[K]V`) providing average O(1) lookup, insertion, and deletion (backed by **Swiss Tables** since Go 1.24).
+- **Analogy:** A labeled filing cabinet where you jump straight to folder `"alice"` instead of reading every folder.
+- **1-line takeaway:** Reading from a `nil` map returns the zero value safely; **writing** to a `nil` map panics — always `make` it first!
+- **Learn more:** [Basic 04 · Maps and Zero Values](../basic/04-slices-maps-and-strings/#maps-and-zero-values)
+
+#### Middleware — `[Intermediate]`
+- **Meaning:** A function wrapping an `http.Handler` (`func(http.Handler) http.Handler`) to run cross-cutting logic like logging, auth, rate limiting, or panic recovery.
+- **Analogy:** Airport checkpoints you walk through before reaching the boarding gate.
+- **1-line takeaway:** Order matters: put request ID & panic recovery outermost, auth/RBAC inner.
+- **Learn more:** [Intermediate 02 · REST Routing, Middleware & Validation](../intermediate/02-rest-routing-middleware-and-validation/)
+
+#### Mutex (`sync.Mutex`) — `[Intermediate]`
+- **Meaning:** Mutual-exclusion lock ensuring only one goroutine accesses a protected memory region at a time.
+- **Analogy:** A single bathroom key — whoever holds it finishes safely before the next person enters.
+- **1-line takeaway:** Always pair `mu.Lock()` with `defer mu.Unlock()`, and never copy a struct containing a mutex.
+- **Learn more:** [Intermediate 06 · Goroutines, Channels & Worker Pools](../intermediate/06-goroutines-channels-and-worker-pools/)
+
+### P
+
+#### Package — `[Basic]`
+- **Meaning:** A directory of `.go` files compiled together as one unit sharing identifiers and visibility scope.
+- **Analogy:** A labeled toolbox — tools inside work together freely; other rooms only use the exported handle.
+- **1-line takeaway:** Name packages cleanly and singularly (`http`, `user`, `json`) — avoid catch-all `util` or `helpers`.
+- **Learn more:** [Basic 02 · Packages and Visibility](../basic/02-modules-packages-and-tooling/#packages-and-visibility)
+
+#### Pointer — `[Basic]`
+- **Meaning:** A variable holding the memory address of another value (`*T`), letting functions mutate the caller's value or represent optional absence (`nil`).
+- **Analogy:** Giving a friend your street address instead of photocopying your whole house.
+- **1-line takeaway:** Take an address with `&x`, dereference with `*p`, and use Go 1.26's `new(expr)` for inline value pointers.
+- **Learn more:** [Basic 05 · Pointers Without Fear](../basic/05-structs-methods-and-pointers/#pointers-without-fear)
+
+### R
+
+#### Race Detector (`-race`) — `[Intermediate]`
+- **Meaning:** Compile-time instrumentation (`go test -race`) that catches unsynchronized concurrent reads/writes to the same memory address.
+- **Analogy:** A referee blowing a whistle the instant two runners grab the exact same baton simultaneously.
+- **1-line takeaway:** Turn `-race` on in every CI run; it finds subtle concurrency bugs before production does.
+- **Learn more:** [Intermediate 00 · Production Go & Debugging Bridge](../intermediate/00-production-go-and-debugging-bridge/)
+
+#### Rune — `[Basic]`
+- **Meaning:** Go's alias for `int32`, representing a single Unicode code point (not a raw UTF-8 byte).
+- **Analogy:** One whole letter or emoji (`'é'`, `'न'`, `'🚀'`) even when UTF-8 stores it across 2–4 bytes.
+- **1-line takeaway:** `for _, r := range s` iterates runes safely; `len(s)` counts **bytes**!
+- **Learn more:** [Basic 04 · Strings, Bytes, and Runes](../basic/04-slices-maps-and-strings/#strings-bytes-and-runes)
+
+### S
+
+#### `singleflight` — `[Intermediate]`
+- **Meaning:** Concurrency helper (`golang.org/x/sync/singleflight`) that deduplicates simultaneous identical calls (e.g., cache misses) so only one request hits the database.
+- **Analogy:** If 50 people ask for the same newspaper at once, send one runner to the kiosk and photocopy the result for all 50.
+- **1-line takeaway:** Stops thundering-herd cache stampedes cleanly in 5 lines of code.
+- **Learn more:** [Intermediate 07 · Redis Caching, singleflight & Resilient HTTP](../intermediate/07-caching-redis-singleflight-and-resilience/)
+
+#### Slice — `[Basic]`
+- **Meaning:** Dynamically sized view (`[]T`) over an underlying array, represented internally by a 3-word header: pointer, length, and capacity.
+- **Analogy:** A sliding picture frame looking at a row of lockers — two frames can look at the same lockers unless `append` allocates a bigger row.
+- **1-line takeaway:** Always reassign `s = append(s, v)`, and use `slices.Clone` or 3-index slicing (`s[:n:n]`) to prevent aliasing surprises.
+- **Learn more:** [Basic 04 · Slice Internals and Gotchas](../basic/04-slices-maps-and-strings/#slice-internals-and-gotchas)
+
+#### `sqlc` — `[Intermediate]`
+- **Meaning:** Code generator that reads real SQL queries and emits fast, type-safe Go methods using `pgx` with zero runtime ORM reflection.
+- **Analogy:** A translator who turns your tested SQL notebook directly into typed Go functions before you compile.
+- **1-line takeaway:** Write real Postgres SQL (CTEs, `FOR UPDATE`, indexes) while catching typos at build time.
+- **Learn more:** [Intermediate 03 · PostgreSQL, pgx/v5, goose & sqlc](../intermediate/03-postgres-pgx-migrations-and-sqlc/)
+
+#### Struct — `[Basic]`
+- **Meaning:** Composite value type grouping named, typed fields together in memory (with optional tags like `` `json:"id"` ``).
+- **Analogy:** A printed contact card with fixed slots for Name, Email, and Age.
+- **1-line takeaway:** Structs are copied by value when assigned or passed unless you pass a pointer (`*T`).
+- **Learn more:** [Basic 05 · Structs and Embedding](../basic/05-structs-methods-and-pointers/#structs-and-embedding)
+
+### T
+
+#### Table-Driven Test — `[Basic]`
+- **Meaning:** Idiomatic Go test pattern defining a slice of input/expected test-case structs and looping over them with `t.Run(tc.name, ...)`.
+- **Analogy:** Running one automated checklist down every row of a spreadsheet.
+- **1-line takeaway:** Easy to read, easy to add edge cases, and lets you target one case with `go test -run TestFoo/edge`.
+- **Learn more:** [Basic 07 · Table-Driven Tests](../basic/07-testing-files-and-json/#table-driven-tests)
+
+#### `testcontainers-go` — `[Intermediate]`
+- **Meaning:** Testing library that spins up real ephemeral Docker containers (PostgreSQL, Redis) inside Go integration tests and cleans them up automatically.
+- **Analogy:** Setting up a real disposable mini-kitchen for each health inspection instead of pretending a cardboard stove cooks food.
+- **1-line takeaway:** Catches SQL dialect, constraint, and locking bugs that mocked databases hide.
+- **Learn more:** [Intermediate 08 · Testing: httptest, Testcontainers & Fuzzing](../intermediate/08-testing-httptest-testcontainers-and-fuzzing/)
+
+### Z
+
+#### Zero Value — `[Basic]`
+- **Meaning:** Deterministic default value assigned automatically to every declared variable with no initializer (`0`, `0.0`, `false`, `""`, `nil`).
+- **Analogy:** Every new whiteboard arrives clean and blank instead of scribbled with the last meeting's notes.
+- **1-line takeaway:** Design structs so their zero value is ready to use (`bytes.Buffer`, `sync.Mutex`, `http.ServeMux`).
+- **Learn more:** [Basic 01 · Variables and Zero Values](../basic/01-go-from-college-cs/#variables-and-zero-values)
+
+---
+
+## Section 2: Advanced Mastery & Research A–Z
+
+Runtime internals, performance, security, distributed systems, and compiler terms (**`[Mastery]`** and **`[Research]`**). Feel free to skip these while on Tier 1!
+
+### C
+
+#### `cgo` — `[Mastery]`
+- **Meaning:** Go toolchain feature allowing Go code to call C libraries (`import "C"`), trading cross-compilation simplicity and call speed for C interoperability.
+- **Analogy:** Passing paperwork through a customs booth between two countries — every crossing carries real overhead and strict pointer rules.
+- **1-line takeaway:** Avoid `cgo` in hot loops or pure-Go alternatives; remember `CGO_ENABLED=0` for static `FROM scratch` binaries.
+- **Learn more:** [Mastery 08 · Reflection, go/ast, Custom Linters, cgo & unsafe](../mastery/08-reflection-ast-linters-cgo-and-unsafe/)
+
+### E
+
+#### Escape Analysis — `[Mastery]`
+- **Meaning:** Compiler pass deciding whether a variable can stay safely on the fast goroutine **stack** or must **escape** to the garbage-collected **heap**.
+- **Analogy:** Deciding whether a sticky note stays on your desk (stack) or goes into the central warehouse (heap) because someone else might read it after you leave.
+- **1-line takeaway:** Inspect decisions directly with `go build -gcflags='-m'`.
+- **Learn more:** [Mastery 02 · Memory Allocator, Escape Analysis & Green Tea GC](../mastery/02-memory-allocator-escape-analysis-and-gc/)
+
+### F
+
+#### False Sharing — `[Mastery]`
+- **Meaning:** Performance cliff where two goroutines on different CPU cores update *unrelated* variables that happen to share the same 64-byte CPU cache line, causing constant cache invalidation.
+- **Analogy:** Two writers constantly snatching the same notebook back and forth just to write on opposite margins.
+- **1-line takeaway:** Fix hot atomic counters by padding or aligning structs to cache lines (`_ [64]byte` / `cpu.CacheLinePad`).
+- **Learn more:** [Mastery 03 · Go Memory Model, Atomics & Lock-Free Design](../mastery/03-memory-model-atomics-and-lock-free/)
+
+#### FIPS 140-3 Mode — `[Mastery]`
+- **Meaning:** Built-in Go 1.24+ cryptographic module mode restricting `crypto/*` algorithms to FIPS-validated implementations for regulated workloads.
+- **Analogy:** Locking your safe room to accept only government-certified brass locks.
+- **1-line takeaway:** Eliminates relying on custom OpenSSL forks for regulated cloud deployments.
+- **Learn more:** [Mastery 07 · Security, Cryptography & Supply Chain](../mastery/07-security-cryptography-and-supply-chain/)
+
+#### `FlightRecorder` — `[Mastery]`
+- **Meaning:** Go 1.25 `runtime/trace.FlightRecorder` API maintaining a rolling in-memory ring buffer of recent execution traces so you can snapshot the seconds *right before* an anomaly.
+- **Analogy:** An airplane black box — always recording quietly, saved to disk only when turbulence hits.
+- **1-line takeaway:** Capture rare latency spikes in production without leaving expensive full tracing on forever.
+- **Learn more:** [Mastery 06 · Observability: slog, OpenTelemetry, pprof & FlightRecorder](../mastery/06-observability-slog-otel-pprof-and-trace/)
+
+### G
+
+#### G-M-P Scheduler — `[Mastery]`
+- **Meaning:** Go's M:N runtime scheduler mapping many **G**oroutines onto **M** (OS threads) via **P** (logical processors holding local run queues).
+- **Analogy:** `G` = customer orders, `M` = cooks, `P` = kitchen stations holding their own ticket rails so cooks rarely fight over one queue.
+- **1-line takeaway:** Work stealing keeps busy cores fed; Go 1.25 sizes default `P` (`GOMAXPROCS`) from container cgroup quotas.
+- **Learn more:** [Mastery 01 · Runtime & G-M-P Scheduler Internals](../mastery/01-runtime-gmp-scheduler-internals/)
+
+#### `GOMEMLIMIT` — `[Mastery]`
+- **Meaning:** Soft memory ceiling telling Go's garbage collector to work harder before the process hits its container OOM limit.
+- **Analogy:** A smart thermostat that kicks on the cooling fan before the room ever overheats.
+- **1-line takeaway:** Typically set to ~85–90% of a Kubernetes pod's memory limit alongside `GOGC`.
+- **Learn more:** [Mastery 02 · Memory Allocator, Escape Analysis & Green Tea GC](../mastery/02-memory-allocator-escape-analysis-and-gc/)
+
+#### `GOSSAFUNC` — `[Research]`
+- **Meaning:** Compiler environment variable (`GOSSAFUNC=MyFunc go build`) generating an interactive `ssa.html` showing every IR/SSA optimization pass for one function.
+- **Analogy:** An X-ray video revealing exactly how the compiler simplified your Go code step by step into assembly.
+- **1-line takeaway:** Best tool for checking bounds-check elimination, inlining, and unexpected allocations.
+- **Learn more:** [Research 03 · Inside github.com/golang/go: Runtime & Compiler](../research/03-inside-golang-go-compiler-and-runtime/)
+
+#### `govulncheck` — `[Mastery]`
+- **Meaning:** Official Go vulnerability scanner using call-graph analysis to warn only about vulnerabilities your code *actually reaches*.
+- **Analogy:** Telling you only about recalls affecting parts *installed in your car*, not every bolt in the factory catalog.
+- **1-line takeaway:** Add `govulncheck ./...` to CI for high-signal supply-chain security.
+- **Learn more:** [Mastery 07 · Security, Cryptography & Supply Chain](../mastery/07-security-cryptography-and-supply-chain/)
+
+#### Green Tea GC — `[Research]`
+- **Meaning:** Modern page/span-oriented mark phase algorithm in Go's garbage collector (experimental in Go 1.25, **default in Go 1.26**) designed to drastically improve CPU cache locality and reduce GC CPU cost.
+- **Analogy:** Cleaning one entire messy room before walking down the hall instead of zig-zagging across ten rooms chasing random crumbs.
+- **1-line takeaway:** Lowers GC overhead meaningfully on allocation-heavy services with zero code changes.
+- **Learn more:** [Mastery 02 · Memory Allocator, Escape Analysis & Green Tea GC](../mastery/02-memory-allocator-escape-analysis-and-gc/) · [Research 01 · Active Go R&D](../research/01-active-go-research-and-roadmap/)
+
+### H
+
+#### Happens-Before — `[Mastery]`
+- **Meaning:** Formal partial-ordering guarantee from the Go Memory Model defining when a write in one goroutine is guaranteed visible to a read in another.
+- **Analogy:** A relay baton pass — the runner behind *definitely* sees everything done before the baton changed hands.
+- **1-line takeaway:** Channel ops, mutexes, `WaitGroup`, `Once`, and atomics establish happens-before; bare reads/writes do not.
+- **Learn more:** [Mastery 03 · Go Memory Model, Atomics & Lock-Free Design](../mastery/03-memory-model-atomics-and-lock-free/)
+
+### N
+
+#### Netpoller — `[Mastery]`
+- **Meaning:** Runtime subsystem wrapping OS readiness notifications (`epoll`/`kqueue`/IOCP) so goroutines blocked on sockets park efficiently without tying up OS threads.
+- **Analogy:** A restaurant pager system — guests sit comfortably until their table buzzes, instead of one waiter staring at each oven.
+- **1-line takeaway:** Lets Go scale massive I/O concurrency while keeping code cleanly synchronous.
+- **Learn more:** [Mastery 01 · Runtime & G-M-P Scheduler Internals](../mastery/01-runtime-gmp-scheduler-internals/)
+
+### O
+
+#### `os.Root` — `[Mastery]`
+- **Meaning:** Go 1.24 filesystem API confining file opens, stats, and creates strictly within a rooted directory — blocking `..` traversal and symlink escapes.
+- **Analogy:** A security guard who checks *every* doorway so nobody slips out the back alley via a shortcut.
+- **1-line takeaway:** Always prefer `os.OpenRoot` when serving or writing user-influenced file paths.
+- **Learn more:** [Mastery 07 · Security, Cryptography & Supply Chain](../mastery/07-security-cryptography-and-supply-chain/)
+
+### P
+
+#### PGO (Profile-Guided Optimization) — `[Research]`
+- **Meaning:** Feeding a real production CPU profile (`default.pgo`) back into `go build` so the compiler aggressively inlines and optimizes hot paths.
+- **Analogy:** Paving the worn dirt shortcuts across a park because you watched where people actually walk.
+- **1-line takeaway:** Usually delivers free single-digit percentage throughput wins with zero code rewrites.
+- **Learn more:** [Research 01 · Active Go R&D & Roadmap](../research/01-active-go-research-and-roadmap/)
+
+### S
+
+#### SSA (Static Single Assignment) — `[Research]`
+- **Meaning:** Compiler intermediate representation where every variable is assigned exactly once, simplifying dead-code elimination, bounds-check removal, and register allocation.
+- **Analogy:** Numbering every revised draft (`x1`, `x2`, `x3`) so you never accidentally overwrite what an earlier line read.
+- **1-line takeaway:** Located in `src/cmd/compile/internal/ssa` inside `github.com/golang/go`.
+- **Learn more:** [Research 03 · Inside github.com/golang/go: Runtime & Compiler](../research/03-inside-golang-go-compiler-and-runtime/)
+
+#### Swiss Tables — `[Research]`
+- **Meaning:** High-performance open-addressing hash-table design adopted as Go 1.24's default `map` implementation, using compact metadata control bytes for SIMD-friendly probing.
+- **Analogy:** Checking 8 locker labels on one glance card before opening a single locker door.
+- **1-line takeaway:** Faster lookups, lower memory footprint, zero API change for existing Go maps.
+- **Learn more:** [Research 01 · Active Go R&D & Roadmap](../research/01-active-go-research-and-roadmap/)
+
+### T
+
+#### `testing/synctest` — `[Research]`
+- **Meaning:** Standard-library package stabilized in Go 1.25 running concurrent tests inside an isolated fake-clock bubble where time advances instantly once all goroutines block.
+- **Analogy:** Fast-forwarding a video game cutscene the moment every character stops moving.
+- **1-line takeaway:** Turns flaky 2-second timeout/retry tests into deterministic sub-millisecond checks.
+- **Learn more:** [Research 01 · Active Go R&D & Roadmap](../research/01-active-go-research-and-roadmap/)
+
+#### Transactional Outbox — `[Mastery]`
+- **Meaning:** Distributed pattern writing domain state and an outgoing event row in the **same** database transaction, letting a relay publish reliably to Kafka/NATS afterward.
+- **Analogy:** Putting the receipt and the stamped envelope inside one sealed folder so you never charge a card while forgetting to mail the notice.
+- **1-line takeaway:** Eliminates dual-write inconsistency between Postgres and message brokers.
+- **Learn more:** [Mastery 05 · Distributed Systems Patterns in Go](../mastery/05-distributed-systems-patterns-in-go/)
+
+### U
+
+#### `unsafe.Pointer` — `[Mastery]`
+- **Meaning:** Special pointer type bypassing Go's type safety for low-level memory conversions — only valid under six strictly documented rules in `pkg.go.dev/unsafe`.
+- **Analogy:** Taking the plastic guard rail off a circular saw — genuinely useful for pros, dangerous by default.
+- **1-line takeaway:** Verify every `unsafe` change with `go vet` and `-race -d=checkptr`.
+- **Learn more:** [Mastery 08 · Reflection, go/ast, Custom Linters, cgo & unsafe](../mastery/08-reflection-ast-linters-cgo-and-unsafe/)
+
+---
+
+## 1-Page Go Syntax, Stdlib & CLI Cheat Sheet
+
+### Essential Go CLI Commands
+
+| Command | What It Does | Habit to Build |
+|---|---|---|
+| `go mod init example.com/app` | Creates a new `go.mod` module root | Run once when starting a new repo |
+| `go mod tidy` | Adds missing deps, removes unused deps, updates `go.sum` | Run before every commit touching imports |
+| `go vet ./...` | Static analyzer catching printf, lock-copy, shadow & struct-tag bugs | Gate every CI pipeline |
+| `go test -race -v ./...` | Runs all unit tests with data-race detection | Default local + CI test command |
+| `go test -bench=. -benchmem ./...` | Runs benchmarks showing ns/op, B/op, and allocs/op | Measure before optimizing |
+| `go test -fuzz=FuzzX -fuzztime=30s` | Mutates inputs to expose panics and edge cases | Run on parsers, validators, routers |
+| `go build -gcflags='-m' .` | Prints inlining & escape-analysis decisions | Spot surprising heap allocations |
+| `go tool pprof cpu.prof` | Interactive CPU/heap/mutex/block profiler (`top`, `web`, `list`) | Diagnose bottlenecks with real evidence |
+| `go fix ./...` | Applies automatic Go version modernizers (revamped in Go 1.26) | Keep older codebases idiomatic |
+| `GOOS=linux GOARCH=amd64 go build` | Cross-compiles a Linux binary from Windows/macOS | Combine with `CGO_ENABLED=0` for `scratch` |
+
+### Core Standard Library Quick Reference
+
+| Package | Everyday Primitives | Watch Out For |
+|---|---|---|
+| `net/http` | `http.ServeMux` (`"GET /items/{id}"`), `r.PathValue("id")`, `http.Server` | Always set `ReadHeaderTimeout`/`ReadTimeout`/`WriteTimeout`; never use `http.DefaultClient` without a timeout |
+| `context` | `context.WithTimeout`, `context.WithCancel`, `signal.NotifyContext` | Always `defer cancel()`; pass `ctx` as arg 1; check `ctx.Err()` in long loops |
+| `errors` | `errors.New`, `fmt.Errorf("op: %w", err)`, `errors.Is`, `errors.As`, `errors.Join` | Use `%w` only when callers should inspect the wrapped cause |
+| `slices` / `maps` | `slices.Clone`, `slices.Contains`, `slices.SortFunc`, `maps.Clone`, `maps.Keys` | Use `slices.Delete` carefully — zero tail elements if holding pointers |
+| `encoding/json` | `json.NewDecoder(r.Body).Decode(&v)`, `json.Marshal`, `DisallowUnknownFields()` | Export struct fields; wrap `r.Body` with `http.MaxBytesReader` |
+| `log/slog` | `slog.NewJSONHandler`, `slog.InfoContext(ctx, "msg", "id", id)` | Pass structured key-value pairs — avoid `fmt.Sprintf` formatting inside log messages |
+| `sync` / `sync/atomic` | `sync.Mutex`, `sync.RWMutex`, `sync.WaitGroup`, `sync.Once`, `atomic.Pointer[T]` | Never copy a struct holding a `Mutex` or `WaitGroup` |
+| `io` / `os` | `io.Reader`, `io.Writer`, `io.Copy`, `io.LimitReader`, `os.OpenRoot` (Go 1.24+) | Close `io.ReadCloser` bodies (`defer resp.Body.Close()`) |
+
+### Everyday Idiomatic Snippets
+
+<Tabs>
+  <TabItem label="Modern net/http Server">
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+})
+srv := &http.Server{
+	Addr:              ":8080",
+	Handler:           mux,
+	ReadHeaderTimeout: 5 * time.Second,
+}
+```
+  </TabItem>
+  <TabItem label="Context + Timeout">
+```go
+ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+defer cancel()
+
+req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+if err != nil {
+	return err
+}
+resp, err := client.Do(req)
+if err != nil {
+	return fmt.Errorf("fetch %s: %w", url, err)
+}
+defer resp.Body.Close()
+```
+  </TabItem>
+  <TabItem label="Slices, Maps & Go 1.24–1.26">
+```go
+// Range over int (Go 1.22+)
+for i := range 3 {
+	fmt.Println(i)
+}
+
+// Pointer directly from expression (Go 1.26+)
+age := new(28) // *int pointing to 28
+
+// Traversal-safe directory access (Go 1.24+)
+root, err := os.OpenRoot("./public")
+if err == nil {
+	defer root.Close()
+	data, _ := root.ReadFile("index.html")
+	_ = data
+}
+_ = age
+```
+  </TabItem>
+</Tabs>
+
+### Go 1.24–1.26 Highlights at a Glance
+
+| Version | Key Highlights |
+|---|---|
+| **Go 1.24** | Swiss Tables default maps · `os.Root` traversal-safe FS · FIPS 140-3 mode · generic type aliases · `go.mod` `tool` directive |
+| **Go 1.25** | Container-aware `GOMAXPROCS` · stable `testing/synctest` · `runtime/trace.FlightRecorder` · experimental Green Tea GC |
+| **Go 1.26** | Green Tea GC **default** · `new(expr)` pointer init · recursive generic constraints · revamped `go fix` modernizers |
+
+---
+
+**Ready to build?** Head back to **[golan:everything Overview](../)**, skim **[0 · Preface: Why Go & the 20/80 Rule](../preface/)**, or start coding at **[Part 1 · Lesson 0](../basic/00-day-zero-setup-and-tools/)**.

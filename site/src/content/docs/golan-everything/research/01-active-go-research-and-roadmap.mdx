@@ -1,0 +1,245 @@
+---
+title: '01 · Active Go R&D & Roadmap (1.24–1.26+)'
+description: Deep dive into Go's active engineering frontiers from Go 1.24 through Go 1.26+ — Green Tea GC, Swiss Tables maps, testing/synctest, FlightRecorder, os.Root, FIPS 140-3, container-aware GOMAXPROCS, iter, generic type aliases, new(expr), recursive generics, revamped go fix, GOEXPERIMENT=simd, WASI, and PGO.
+sidebar:
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+If you have worked through the [Mastery track](../../mastery/01-runtime-gmp-scheduler-internals/), you know how Go runs *today* — the GMP scheduler, escape analysis, concurrent GC, and lock-free memory ordering. Moving into **Go research and core engineering** means tracking how the Go team and community evolve the language, runtime, compiler, and standard library *without breaking production code written a decade ago*.
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of Go's release cycle like **upgrading a commercial airliner while keeping every passenger seat identical**. You still sit in the same cabin (Go 1 syntax and compatibility), while underneath the floor engineers swap in quieter, lighter engines: **Swiss Tables** make maps pack tighter in CPU cache, **Green Tea GC** sweeps small objects in memory blocks instead of chasing scattered pointers, and **`testing/synctest`** puts concurrent tests inside a tiny time-travel bubble so they run in microseconds instead of sleeping for real seconds. If any runtime term is fuzzy, keep the [Glossary](../../glossary/) open beside this page.
+</Aside>
+
+## The Go 1.23–1.26+ Evolution Map
+
+Go ships every six months (February and August). Rather than sweeping rewrites, the team graduates improvements behind `GOEXPERIMENT` flags, collects telemetry and production feedback, and then flips them on by default.
+
+| Feature / Frontier | Origin / Experiment | Default / Stable | Why It Matters |
+| --- | --- | --- | --- |
+| Range-over-func (`iter`) | Go 1.22 `GOEXPERIMENT=rangefunc` | Go 1.23 | Composable pull/push iterators without slice allocations |
+| Generic type aliases | Go 1.23 `GOEXPERIMENT=aliastypeparams` | Go 1.24 | Seamless gradual refactoring across packages with generics |
+| Swiss Tables maps | Hash-table redesign | Go 1.24 (`noswissmap` opt-out) | Better cache locality, lower memory overhead, faster lookups |
+| `os.Root` | Directory-scoped FS security | Go 1.24 | Blocks symlink/path-traversal escapes at the OS handle level |
+| FIPS 140-3 mode | Go Cryptographic Module v1.0.0 | Go 1.24 (`GOFIPS140`) | Built-in FIPS-approved crypto with zero app code changes |
+| Container-aware `GOMAXPROCS` | cgroup CPU quota awareness | Go 1.25 | Stops Kubernetes pods from thrashing on oversubscribed cores |
+| `testing/synctest` | Go 1.24 `GOEXPERIMENT=synctest` | Go 1.25 | Deterministic, fast virtual-clock tests for concurrent code |
+| `runtime/trace.FlightRecorder` | Always-on ring buffer tracing | Go 1.25 | Snapshots the last few seconds before a rare latency spike |
+| Green Tea GC | Go 1.25 `GOEXPERIMENT=greenteagc` | Go 1.26 (`nogreenteagc` opt-out) | 10–40% lower GC overhead via span/block-oriented marking |
+| `new(expr)` built-in | Language ergonomics proposal | Go 1.26 | `new(int64(300))` replaces temp variables for pointer fields |
+| Recursive generic constraints | Lifting self-referential ban | Go 1.26 | Clean CRDT, graph, and builder constraints (`Adder[A Adder[A]]`) |
+| Revamped `go fix` modernizers | Built on `go/analysis` (vet) | Go 1.26 | Push-button upgrades to modern Go idioms and stdlib APIs |
+| `crypto/hpke` | RFC 9180 hybrid encryption | Go 1.26 | Standard-library HPKE with post-quantum hybrid KEM support |
+| `simd/archsimd` | Vector intrinsics R&D | Go 1.26 (`GOEXPERIMENT=simd`) | Experimental idiomatic SIMD vector types (`amd64` first) |
+| `goroutineleak` profile | GC-assisted reachability check | Go 1.26 (`GOEXPERIMENT=goroutineleakprofile`) | Reports permanently blocked goroutines via `pprof` |
+| `runtime/secret` | Forward-secrecy zeroization | Go 1.26 (`GOEXPERIMENT=runtimesecret`) | Wipes registers, stack frames, and heap temps (Linux `amd64`/`arm64`) |
+| WASI (`wasip1` / `wasip2`) | WebAssembly toolchain | `wasip1` + `go:wasmexport` (1.24) | Official `wasip2` still in R&D; TinyGo & `componentize-go` bridge today |
+| Profile-Guided Optimization (PGO) | Go 1.20 preview | Go 1.21+ (ongoing tuning) | Typical 2–14% CPU gains from production `default.pgo` profiles |
+
+```mermaid
+flowchart LR
+  A["Proposal or Bottleneck"] --> B["GOEXPERIMENT Flag"]
+  B --> C["Real-World Benchmarks and Dogfooding"]
+  C --> D["Enabled by Default with Opt-Out"]
+  D --> E["Opt-Out Flag Removed in Next Release"]
+```
+
+---
+
+## 1. Runtime & Garbage Collector Frontiers
+
+### Green Tea GC (Experimental Go 1.25 → Default Go 1.26)
+
+**Confused?** Watch [Advancing Go Garbage Collection with Green Tea — Michael Knyszek](https://www.youtube.com/watch?v=gPJkM95KpKo) and read [The Green Tea Garbage Collector](https://go.dev/blog/greenteagc).
+
+Traditional Go concurrent mark-and-sweep follows individual objects: pop a pointer from a mark queue, jump to a random cache line to inspect its bitmap/fields, and push child pointers back. On modern many-core servers with heaps packed with small objects (`< 512` bytes), that creates **cache misses and queue contention**.
+
+**Green Tea GC** shifts the unit of marking work from an *individual object* to a **memory span (block)**. When a worker visits a span, it scans the marked objects packed side-by-side inside that contiguous memory block, keeping hardware prefetchers happy and dramatically improving CPU scalability. Real-world benchmarks typically see **10–40% lower GC CPU overhead** with zero code changes (default in Go 1.26; opt out temporarily with `GOEXPERIMENT=nogreenteagc`). For foundational GC mechanics, revisit [Memory Allocator, Escape Analysis & GC](../../mastery/02-memory-allocator-escape-analysis-and-gc/).
+
+### Swiss Tables Maps (Default Go 1.24)
+
+**Confused?** Watch [Faster Go Maps With Swiss Tables — Michael Pratt](https://www.youtube.com/watch?v=aqtIM5AK9t4) and read [Faster Go maps with Swiss Tables](https://go.dev/blog/swisstable).
+
+Go's classic map stored key/value pairs in linked buckets of 8 slots. In Go 1.24, the runtime replaced it with an extendable-hashing variant of **Swiss Tables** (inspired by Abseil's flat hash table):
+
+- **Control bytes:** Each group of 8 slots keeps a compact 8-byte metadata word storing 7-bit hash fingerprints (`h2`) plus empty/deleted markers.
+- **SIMD-friendly probing:** Checking all 8 slots in a group happens in parallel via bit operations or CPU vector instructions, skipping full key comparisons when the fingerprint doesn't match.
+- **Extendable directories:** Tables split incrementally instead of triggering giant stop-the-world map growth pauses on huge maps.
+
+Combined with Go 1.24's runtime-internal mutex and small-object allocation improvements, representative benchmarks dropped **2–3% in total CPU overhead** automatically.
+
+### Container-Aware `GOMAXPROCS` (Go 1.25)
+
+Before Go 1.25, a Go binary inside a Kubernetes pod with `limits.cpu: "2"` on a 64-core host booted with `GOMAXPROCS=64`, causing excessive OS thread switching and Linux CFS quota throttling unless operators imported third-party packages like `automaxprocs`. Go 1.25 built this directly into the runtime:
+
+- On Linux, it reads the enclosing **cgroup CPU bandwidth limit**.
+- Across all OSes, it periodically updates `GOMAXPROCS` when available logical CPUs or cgroup quotas change at runtime.
+
+---
+
+## 2. Observability, Concurrency Testing & Security
+
+### `testing/synctest` (Stable Go 1.25)
+
+**Confused?** Watch [Testing Time — Damien Neil](https://www.youtube.com/watch?v=oIC3zhTAOsY) and read [Testing concurrent code with `testing/synctest`](https://go.dev/blog/synctest).
+
+Testing timers, retries, or context cancellations used to force a bad choice: slow `time.Sleep` tests (flaky on overloaded CI) or invasive mock-clock interfaces. `testing/synctest` runs a test inside an isolated **bubble** with virtualized time:
+
+```go
+package lab_test
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestTimeoutDeterministic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		time.Sleep(4 * time.Second)
+		synctest.Wait() // wait until all bubble goroutines are durably blocked
+		if ctx.Err() != nil {
+			t.Fatalf("canceled too early: %v", ctx.Err())
+		}
+
+		time.Sleep(1 * time.Second)
+		synctest.Wait()
+		if ctx.Err() != context.DeadlineExceeded {
+			t.Fatalf("got %v, want DeadlineExceeded", ctx.Err())
+		}
+	})
+}
+```
+
+Whenever every goroutine in the bubble is *durably blocked* (waiting on a timer, channel send/receive inside the bubble, `select`, etc.), the runtime **fast-forwards the fake clock immediately** — so that 5-second test finishes in sub-millisecond wall time.
+
+### `runtime/trace.FlightRecorder` (Go 1.25)
+
+**Confused?** Read [Flight Recorder in Go 1.25](https://go.dev/blog/flight-recorder) for production trigger examples.
+
+Continuous execution tracing creates gigabytes of data. `FlightRecorder` keeps a lightweight **in-memory ring buffer** of the most recent few seconds of runtime events. When your HTTP handler detects a rare p99 latency spike (say, `> 500ms`), it calls `fr.WriteTo(f)` to snapshot *only* the moments leading up to the anomaly.
+
+### `os.Root` & FIPS 140-3 Mode (Go 1.24) & `crypto/hpke` (Go 1.26)
+
+**Confused?** Read [Traversal-resistant file APIs (`os.Root`)](https://go.dev/blog/osroot) and [The FIPS 140-3 Go Cryptographic Module](https://go.dev/blog/fips140).
+
+- **`os.Root`:** Opens a directory handle and confines `Open`, `Create`, `Stat`, and `Mkdir` strictly inside that subtree, preventing `../` traversal and symlink escape vulnerabilities (TOCTOU-resistant using OS primitives like `openat2` where supported).
+- **FIPS 140-3:** Built-in Go Cryptographic Module (`v1.0.0`) enabled via `GOFIPS140=v1.0.0` at build time and `GODEBUG=fips140=on` at runtime — no CGO or patched forks required.
+- **`crypto/hpke` (Go 1.26):** Standard-library RFC 9180 Hybrid Public Key Encryption, including post-quantum hybrid KEM support.
+
+---
+
+## 3. Language & Tooling Ergonomics (Go 1.23–1.26)
+
+### `iter` Range-Over-Func & Generic Type Aliases
+
+- **`iter` (`iter.Seq[V]`, `iter.Seq2[K, V]`):** Lets functions yield elements lazily straight into `for v := range mySeq` loops without allocating an intermediate slice.
+- **Generic type aliases (Go 1.24):** `type Set[T comparable] = otherpkg.Set[T]` lets large monorepos migrate generic APIs incrementally across packages without breaking callers.
+
+### Go 1.26 `new(expr)` and Recursive Generics
+
+Go 1.26 finally removes two classic sources of boilerplate:
+
+<Tabs>
+  <TabItem label="new(expr) — Optional Pointers">
+```go
+package main
+
+type Config struct {
+	TimeoutMs *int64
+	DryRun    *bool
+}
+
+func main() {
+	// Before Go 1.26: required a temp variable or generic ptr() helper
+	cfg := Config{
+		TimeoutMs: new(int64(300)),
+		DryRun:    new(false),
+	}
+	_ = cfg
+}
+```
+  </TabItem>
+  <TabItem label="Recursive Generic Constraints">
+```go
+package main
+
+// Allowed in Go 1.26: a generic type may refer to itself in its type parameter list.
+type Adder[A Adder[A]] interface {
+	Add(A) A
+}
+
+func Sum[A Adder[A]](x, y A) A {
+	return x.Add(y)
+}
+```
+  </TabItem>
+</Tabs>
+
+### Revamped `go fix` Modernizers (Go 1.26)
+
+`go fix` was completely rewritten on top of the `go/analysis` framework (the same engine behind `go vet`). Running `go fix ./...` automatically modernizes older patterns — such as converting boilerplate loops to `slices`/`maps` helpers, adopting `for range n`, or replacing legacy pointer helpers — safely and deterministically.
+
+---
+
+## 4. Active Experiments: SIMD, WASI & PGO
+
+- **`GOEXPERIMENT=simd` (`simd/archsimd`, Go 1.26):** Exposes idiomatic, architecture-specific vector types and intrinsics (initially focused on `amd64`, without forcing developers to memorize raw Intel `_mm512_*` mnemonics). Because it is experimental, it is *not* covered by the Go 1 compatibility promise.
+- **WebAssembly & WASI (`wasip1` vs `wasip2`):** Upstream Go provides stable `GOOS=wasip1 GOARCH=wasm`, enhanced in Go 1.24 with `//go:wasmexport` and reactor mode (`-buildmode=c-shared`). Native `GOOS=wasip2` is **still open R&D** in upstream `golang/go` due to Component Model ABI complexity. Today, teams targeting WASI Preview 2 either compile upstream `wasip1` modules and lift them with **`componentize-go`**, or use **TinyGo** (`-target=wasip2`).
+- **Profile-Guided Optimization (PGO):** Checking a representative CPU profile (`default.pgo`) into a `main` package lets the compiler aggressively inline hot interface/virtual calls and devirtualize dispatch paths. You will practice profiling A/B comparisons in [Lesson 6](../06-hands-on-research-lab-and-roadmap/).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [GopherCon 2025: Advancing Go Garbage Collection with Green Tea - Michael Knyszek — Gopher Academy](https://www.youtube.com/watch?v=gPJkM95KpKo) — Deep dive into Green Tea GC's span-based marking design.
+- **Video:** [Faster Go Maps With Swiss Tables - Michael Pratt | GopherCon EU 2025 — GopherCon Europe](https://www.youtube.com/watch?v=aqtIM5AK9t4) — How Go 1.24 implemented Swiss Tables maps.
+- **Video:** [Testing Time (and other asynchronous code) - Damien Neil | GopherCon EU 2025 — GopherCon Europe](https://www.youtube.com/watch?v=oIC3zhTAOsY) — Virtual-clock bubbles in `testing/synctest`.
+- **Video:** [Golang 1.25: What is new? — Mario Carrion](https://www.youtube.com/watch?v=iK4evFHCzWw) & [Go 1.26 Release Party — JetBrains](https://www.youtube.com/watch?v=MxPjWSsgsiM) — Quick guided tours of the latest releases.
+- **Blog:** [Go 1.24](https://go.dev/blog/go1.24), [Go 1.25](https://go.dev/blog/go1.25), [Go 1.26](https://go.dev/blog/go1.26), [Swiss Tables](https://go.dev/blog/swisstable), [`os.Root`](https://go.dev/blog/osroot), [`testing/synctest`](https://go.dev/blog/synctest), [Flight Recorder in Go 1.25](https://go.dev/blog/flight-recorder), and [The Green Tea Garbage Collector](https://go.dev/blog/greenteagc).
+</Aside>
+
+<Aside type="note" title="Official Primary Sources">
+- [Go 1.24 Release Notes](https://go.dev/doc/go1.24) — Swiss Tables, `os.Root`, FIPS 140-3, generic type aliases, `//go:wasmexport`.
+- [Go 1.25 Release Notes](https://go.dev/doc/go1.25) — `testing/synctest`, `FlightRecorder`, container-aware `GOMAXPROCS`, experimental Green Tea GC.
+- [Go 1.26 Release Notes](https://go.dev/doc/go1.26) — Green Tea GC default, `new(expr)`, recursive generics, revamped `go fix`, `crypto/hpke`, `simd/archsimd`, `goroutineleak` profile.
+- [Profile-Guided Optimization Guide](https://go.dev/doc/pgo) — Collecting and validating `default.pgo` profiles.
+</Aside>
+
+<Quiz
+  question="Why does Green Tea GC (default in Go 1.26) outperform Go's previous object-by-object marker on modern many-core servers?"
+  options={[
+    "It disables garbage collection entirely for slices under 64 KB",
+    "It marks and scans small objects grouped by contiguous memory span, improving CPU cache locality and scalability",
+    "It compiles Go structs into manual malloc/free calls at build time",
+    "It runs mark-and-sweep exclusively on a single dedicated OS thread to avoid locks"
+  ]}
+  answer={1}
+>
+  Green Tea GC shifts the marking work unit from scattered individual objects to contiguous memory blocks (spans), sharply reducing cache misses and queue contention for small-object-heavy workloads.
+</Quiz>
+
+<Quiz
+  question="In Go 1.26, what is the accurate status of WASI Preview 2 (wasip2)?"
+  options={[
+    "GOOS=wasip2 is enabled by default for all web builds",
+    "Go dropped WebAssembly support in favor of native containers",
+    "Upstream golang/go provides stable wasip1 (with //go:wasmexport), while native wasip2 remains in R&D; TinyGo and componentize-go bridge Preview 2 today",
+    "Only JavaScript browsers can run Go Wasm binaries"
+  ]}
+  answer={2}
+>
+  Upstream Go supports `wasip1` (with `//go:wasmexport` reactor support added in Go 1.24). Native `GOOS=wasip2` is not yet merged in upstream Go 1.26; teams targeting WASI Preview 2 components use TinyGo (`-target=wasip2`) or lift a `wasip1` module with `componentize-go`.
+</Quiz>
+
+<Think
+  id="go-research-01-experiments"
+  prompt="Suppose your team's production API runs in Kubernetes with 2-CPU limits and suffers occasional 1-second latency spikes once an hour. Which three Go 1.25–1.26 features from this lesson would you enable or investigate first, and in what order?"
+>
+  Start with low-risk observability and runtime defaults: (1) upgrade to Go 1.25+/1.26 so **container-aware `GOMAXPROCS`** prevents cgroup CPU throttling and **Green Tea GC** lowers mark overhead automatically; (2) attach **`runtime/trace.FlightRecorder`** triggered whenever a request exceeds your latency threshold (e.g., 500ms) to capture the exact goroutine/GC activity before the spike without running full tracing continuously; (3) optionally test **`GOEXPERIMENT=goroutineleakprofile`** in staging (or reproduce the timing scenario deterministically with **`testing/synctest`**) if you suspect stuck goroutines or timer backlogs.
+</Think>

@@ -1,0 +1,267 @@
+---
+title: "08 · Reflection, go/ast, Custom Linters, cgo & unsafe"
+description: "Go metaprogramming and low-level escape hatches: reflect internals and costs, go/parser + go/ast + go/types, writing a custom go/analysis linter, cgo call overhead and runtime.Pinner rules, and the 6 valid unsafe.Pointer patterns."
+sidebar:
+  label: "08 · Reflection, AST, cgo & unsafe"
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+These are Go's **power tools behind the glass case**—most apps rarely need them, yet platform teams (Kubernetes, Datadog, Uber, SQLC) use them constantly. **`reflect`** lets code inspect unknown types *at runtime* (flexible, but ~10–100x slower and bypasses compile-time safety). **`go/ast` + `go/analysis`** lets code inspect *Go source code itself* at build time—so you can ban bug patterns across 500 engineers automatically like a custom compiler warning! **`cgo`** builds a bridge to C libraries (paying a border-crossing toll on every call). And **`unsafe.Pointer`** removes Go's memory seatbelts completely—only **6 specific rules** in the entire language spec keep the garbage collector from corrupting your memory!
+</Aside>
+
+When an organization scales past 50 Go engineers, code review alone cannot enforce invariants like *"never call `http.Get` without a timeout"* or *"never forget `rows.Close()`"*. Meanwhile, infra teams squeeze every microsecond from parsers, serializers, and C bindings. Mastering these four mechanisms separates Staff Go engineers from everyday API authors.
+
+---
+
+## `reflect` Internals & When to Replace It
+
+**Confused?** Watch [GopherCon 2024: Interface Internals — Keith Randall](https://www.youtube.com/watch?v=7_h9iT672HQ) to see how two-word interfaces and type descriptors actually work.
+
+Every `any` (interface value) in Go is a two-word pair: **`(type_descriptor_ptr, data_ptr)`**. `reflect.TypeOf(x)` and `reflect.ValueOf(x)` simply expose that runtime metadata (`rtype` structs embedded in the binary by the compiler).
+
+### Why Reflection Costs 10x–100x More
+
+- **Heap allocations**: Passing a value into `any` often forces escape to the heap.
+- **No inlining / devirtualization**: Every `v.Field(i).SetInt(...)` goes through dynamic flag checks, kind switches, and pointer arithmetic instead of a single CPU `MOV` instruction.
+- **Silent runtime panics**: Calling `v.Int()` on a `string` or `v.Set(...)` on an unaddressable value (`reflect.ValueOf(x)` instead of `reflect.ValueOf(&x).Elem()`) panics in production!
+
+### Staff Best Practice: Compile-Time Caching / Codegen
+
+- **One-time startup caching**: Frameworks like `encoding/json` or ORMs inspect struct tags **once per `reflect.Type`** and cache field offsets in a `sync.Map`—never re-parse tags on every request.
+- **Prefer generics or `go generate`**: If a type set is known, generics (see [Interfaces, Composition & Generics](../../basic/06-interfaces-and-generics/)) compile down to near-zero-cost native code. For serialization/SQL mapping (`sqlc`, `protobuf`, `easyjson`), code generation beats runtime reflection every time.
+
+---
+
+## `go/parser`, `go/ast`, `go/types`, and Custom `go/analysis` Linters
+
+Go's entire compiler front-end is shipped right inside the standard library (`go/token`, `go/parser`, `go/ast`, `go/types`), and **`golang.org/x/tools/go/analysis`** wraps it into a reusable analyzer framework compatible with `go vet` and `golangci-lint`.
+
+```mermaid
+flowchart LR
+    SRC[".go source files"] --> PARSE["go/parser -> *ast.File"]
+    PARSE --> TYPES["go/types -> exact types & packages (Pass.TypesInfo)"]
+    TYPES --> ANA["go/analysis.Analyzer (inspect AST + type info)"]
+    ANA --> DIAG["pass.Reportf(...) -> CI error / SuggestedFix"]
+```
+
+### Example: Custom Linter Banning `http.DefaultClient` / `http.Get`
+
+This real analyzer flags every call to `net/http.Get`, `Post`, `Head`, or `DefaultClient`—even when `net/http` is imported under an alias like `h "net/http"`:
+
+```go
+package nohttpget
+
+import (
+	"go/ast"
+	"go/types"
+
+	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/passes/inspect"
+	"golang.org/x/tools/go/ast/inspector"
+)
+
+var Analyzer = &analysis.Analyzer{
+	Name:     "nohttpget",
+	Doc:      "forbids net/http.Get/Post/Head (use a *http.Client with explicit Timeout)",
+	Requires: []*analysis.Analyzer{inspect.Analyzer},
+	Run:      run,
+}
+
+func run(pass *analysis.Pass) (any, error) {
+	ins := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+	nodeFilter := []ast.Node{(*ast.CallExpr)(nil)}
+
+	ins.Preorder(nodeFilter, func(n ast.Node) {
+		call := n.(*ast.CallExpr)
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return
+		}
+		// Use pass.TypesInfo (NOT string matching "http") so import aliases work!
+		obj, ok := pass.TypesInfo.Uses[sel.Sel].(*types.Func)
+		if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "net/http" {
+			return
+		}
+		switch obj.Name() {
+		case "Get", "Post", "PostForm", "Head":
+			pass.Reportf(call.Pos(), "avoid net/http.%s (no timeout); use an injected *http.Client", obj.Name())
+		}
+	})
+	return nil, nil
+}
+```
+
+<Aside type="tip" title="Always Match via pass.TypesInfo, Never AST Strings">
+String-checking `ident.Name == "http"` breaks on aliased imports (`myhttp "net/http"`) and produces false positives on a developer's own `http` helper package. `pass.TypesInfo.Uses[sel.Sel]` resolves the **exact canonical package path** (`"net/http"`). Test analyzers cleanly with `analysistest.Run(t, testdata, Analyzer, "p")`.
+</Aside>
+
+---
+
+## `cgo` Call Overhead & Pointer Pinning Rules
+
+`cgo` is **not** a free function call—it bridges two fundamentally different runtimes (growable Go stacks + cooperative/preemptive GC vs fixed OS C stacks):
+
+- **Call cost**: ~**40–100+ ns per call** (vs ~1 ns for a Go call)—switching stacks, calling `entersyscall`/`exitsyscall`, masking signals, and losing compiler inlining.
+- **Hidden costs**: Breaks simple cross-compilation (`CGO_ENABLED=0`), increases static linking complexity (glibc vs musl), and ties up an OS thread `M` for the entire duration of the C call.
+- **Rule of thumb**: **Batch** work across the `cgo` boundary (pass 10,000 items once, never 1 item 10,000 times) or seek pure-Go replacements (`modernc.org/sqlite`, `wazero`, pure-Go assembly).
+
+### `cgo` Pointer Rules & `runtime.Pinner`
+
+Because Go's GC moves stack objects and tracks heap pointers strictly, **Go enforces strict pointer-passing rules** (checked at runtime via `GODEBUG=cgocheck=1`, default; `=2` for strict debugging):
+1. You **cannot** pass a Go pointer to a Go pointer (e.g., `**int` or a struct containing a slice/string pointer) into C memory where C might save it.
+2. C must **never** keep a Go pointer after the C function returns.
+3. Since Go 1.21, **`runtime.Pinner`** lets you pin a Go heap object in place for the lifetime of a `cgo` or OS syscall (e.g., `io_uring`), always pairing with `defer pinner.Unpin()`!
+
+---
+
+## The 6 Valid `unsafe.Pointer` Patterns
+
+**Confused?** Cross-check against [The Go Programming Language Specification](https://go.dev/ref/spec) and the [`unsafe` package rules](https://pkg.go.dev/unsafe).
+
+`unsafe.Pointer` is the **only** pointer type in Go that bypasses the type system while remaining **visible to the garbage collector**. The official Go spec guarantees **only six** valid patterns (anything else can silently crash during GC or stack growth!):
+
+| # | Valid Pattern | Typical Use |
+|---|---|---|
+| **1** | `*T1` → `unsafe.Pointer` → `*T2` (where `T2` is no larger than `T1` and shares equivalent memory layout) | Zero-copy reinterpretation (e.g., `float64` ↔ `uint64` via `math.Float64bits`) |
+| **2** | `unsafe.Pointer` → `uintptr` (printing / debugging **only**, never converting back!) | Logging a raw pointer address |
+| **3** | `unsafe.Pointer(uintptr(p) + offset)` **in a single expression** | Accessing a known field offset inside a struct/array without storing `uintptr` in a variable! |
+| **4** | `reflect.Value` / `syscall.Syscall` conversions (`uintptr(p)` passed **directly** as an argument to `syscall.Syscall`) | Kernel syscalls where the compiler preserves liveness across the call |
+| **5** | `reflect.Value.Pointer()` / `UnsafeAddr()` → `unsafe.Pointer` in a single expression | Interoperating with `reflect` |
+| **6** | `unsafe.Slice` / `unsafe.String` / `unsafe.StringData` / `unsafe.SliceData` (Go 1.17–1.20+) | Replaced deprecated `reflect.SliceHeader` / `reflect.StringHeader`! |
+
+### Zero-Copy `string` ↔ `[]byte` (Modern Go 1.20+ Idiom)
+
+```go
+package zerocopy
+
+import "unsafe"
+
+// UnsafeString converts b to a string WITHOUT allocating.
+// SAFETY: caller MUST NEVER mutate b while the returned string is in use!
+func UnsafeString(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+// UnsafeBytes returns a read-only byte slice aliasing s's backing memory.
+// SAFETY: NEVER write to the returned slice (strings live in read-only memory)!
+func UnsafeBytes(s string) []byte {
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+```
+
+<Aside type="caution" title="Never Store a uintptr Across Statements!">
+
+```go
+// BUG: Stack growth or GC can move/collect p BETWEEN these two lines!
+u := uintptr(unsafe.Pointer(p))
+// ... GC runs here! u is now a dangling integer, NOT a tracked root! ...
+q := (*MyStruct)(unsafe.Pointer(u + 8)) // CRASH / CORRUPTION!
+```
+
+Always validate `unsafe` code with `go vet -unsafeptr` and **`go test -gcflags=all=-d=checkptr`**.
+
+</Aside>
+
+### Official References
+
+- [`unsafe` Package Specification (6 Rules)](https://pkg.go.dev/unsafe)
+- [`go/analysis` Framework Docs](https://pkg.go.dev/golang.org/x/tools/go/analysis)
+- [`cgo` Reference & Pointer Rules](https://pkg.go.dev/cmd/cgo)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2024: Interface Internals - Keith Randall — Gopher Academy](https://www.youtube.com/watch?v=7_h9iT672HQ)
+- **Watch:** [Gopherfest 2015 | Go Proverbs with Rob Pike — The Go Programming Language](https://www.youtube.com/watch?v=PAAkCSZUG1c)
+- **Read:** [The Go Programming Language Specification](https://go.dev/ref/spec)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Catch the Illegal `unsafe.Pointer` Conversion
+
+Explain why the snippet below passes tests 99% of the time yet randomly crashes under high memory pressure, and fix it in one expression:
+
+```go
+addr := uintptr(unsafe.Pointer(&header))
+addr += unsafe.Offsetof(header.Version)
+version := (*uint32)(unsafe.Pointer(addr))
+```
+
+<details>
+<summary>Hint</summary>
+
+Check Pattern #3 in the 6 valid `unsafe.Pointer` rules: why can't `addr` live in its own `uintptr` variable?
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+`uintptr` is just an integer—the garbage collector does **not** track it as a pointer and will not update it if `header`'s stack grows/moves or reclaim/move heap objects between statements. Fix by doing the arithmetic inside a **single expression** (or using `unsafe.Add` added in Go 1.17):
+
+```go
+version := (*uint32)(unsafe.Add(unsafe.Pointer(&header), unsafe.Offsetof(header.Version)))
+```
+
+(Even better: simply write `version := &header.Version` whenever the field type is normal Go!)
+
+</details>
+
+### Drill 2 · When Should You Use `cgo` vs Pure Go?
+
+You need to compress 50 MB HTTP payloads with Zstandard (zstd) in a Go service deployed to both `linux/amd64` and `linux/arm64` scratch containers. Compare `klauspost/compress/zstd` (pure Go) vs wrapping `libzstd` via `cgo`.
+
+<details>
+<summary>Hint</summary>
+
+Consider build/cross-compile complexity, binary size, scheduler blocking, and per-call overhead.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Prefer **`klauspost/compress/zstd` (pure Go)** unless a benchmark proves the C library delivers a decisive throughput gain on your exact payload size and compression level. Pure Go keeps `CGO_ENABLED=0`, trivial cross-compilation (`FROM scratch`), native preemption/stack growth, and zero `cgo` thread-pinning/boundary overhead. If `cgo` *does* win, pass large 1 MB+ chunks per call (amortizing the ~50–100 ns boundary cost) and guard calls with a bounded worker pool.
+
+</details>
+
+---
+
+<Quiz
+  question="In a custom go/analysis linter checking for forbidden calls to net/http.Get, why should you inspect pass.TypesInfo.Uses[sel.Sel] instead of checking if sel.X is the identifier 'http'?"
+  options={[
+    "AST identifiers are encrypted in Go 1.24+.",
+    "pass.TypesInfo resolves the canonical package path ('net/http'), preventing misses on aliased imports and false positives on unrelated local packages named 'http'.",
+    "pass.TypesInfo automatically rewrites the code to use a timeout.",
+    "SelectorExpr does not expose field X in go/ast."
+  ]}
+  answer={1}
+>
+  Type resolution (`go/types`) distinguishes `myhttp "net/http"` (should trigger) from a custom package `internal/http` (should not trigger), making organizational lint rules accurate and low-noise.
+</Quiz>
+
+<Quiz
+  question="Which flag activates Go's strict runtime checker for invalid unsafe.Pointer conversions (such as misaligned casts or out-of-bounds unsafe.Slice) during tests?"
+  options={[
+    "go test -checkunsafe",
+    "go test -gcflags=all=-d=checkptr",
+    "go test -unsafe=strict",
+    "GODEBUG=checkptr=0 go test"
+  ]}
+  answer={1}
+>
+  `-d=checkptr` instruments `unsafe.Pointer` conversions and pointer arithmetic at test time (and is also enabled automatically by `-race`), catching misaligned pointers and allocations escaping object boundaries immediately.
+</Quiz>
+
+<Think
+  id="go-mastery-08-metaprogramming"
+  prompt="Your team writes UnsafeBytes(s) using unsafe.Slice(unsafe.StringData(s), len(s)) to avoid allocating when passing a string to a third-party library function hash(b []byte) uint64. Under what exact condition is that safe, and what catastrophic bug occurs if a later refactor mutates b[0] = 'x'?"
+>
+  It is safe **only** if `hash` strictly reads `b` and never stores or mutates any element (and `s` is guaranteed non-empty/immutable). Go places string literals (and read-only data) in **read-only memory pages** (`.rodata`); mutating `b[0] = 'x'` triggers an **unrecoverable `SIGSEGV` fault** (not a catchable Go panic!)—and if `s` lived on the heap, it silently corrupts every other reference sharing that immutable `string` across goroutines, creating data races that break Go's core memory guarantees.
+</Think>

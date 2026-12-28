@@ -1,0 +1,378 @@
+---
+title: '04 · Arrays, Slices, Maps & Strings'
+description: Master Go's core collections — fixed arrays vs dynamic slices, slice internals and aliasing gotchas, maps with zero values and comma-ok, and UTF-8 strings vs runes.
+sidebar:
+  label: '04 · Slices, Maps & Strings'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 04 · The 4 data structures you use every day">
+Almost every Go program is built out of **slices**, **maps**, and **strings** (plus structs in [Lesson 05](../05-structs-methods-and-pointers/)). Knowing *why* slices share backing memory and *why* strings count bytes instead of letters will save you hours of debugging.
+</Aside>
+
+Official deep dives: [Go Slices: usage and internals](https://go.dev/blog/slices-intro), [Strings, bytes, runes and characters](https://go.dev/blog/strings), and [pkg.go.dev/slices](https://pkg.go.dev/slices).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [Go Slices Internals: Pointer, Length & Capacity Deep Dive](https://www.youtube.com/watch?v=w4nr3B2KiLM) *(Artechsano EN)* — See slice headers and backing-array aliasing animated clearly.
+  - 📖 [Go Slices: usage and internals](https://go.dev/blog/slices-intro) — The canonical official explanation of `len`, `cap`, and `append`.
+  - 📖 [Go by Example](https://gobyexample.com/) — Quick runnable snippets for slices, maps, strings, and runes.
+</Aside>
+
+## Arrays vs Slices
+
+In Go, an **array** `[3]int` has a fixed length baked into its type and is **copied by value** when assigned or passed to a function. In practice, you almost always use a **slice** `[]int` — a dynamic, resizable view over an underlying array.
+
+| Collection | C | Java | Python | Go |
+|---|---|---|---|---|
+| Fixed-size array | `int a[3]` | `int[] a = new int[3]` | *(rarely used)* | `[3]int` |
+| Resizable list | manual `realloc` | `ArrayList<Integer>` | `list` | `[]int` (slice) |
+| Hash map / dict | manual | `HashMap<K, V>` | `dict` | `map[K]V` |
+| Unicode text | `char*` (bytes) | `String` (UTF-16) | `str` (code points) | `string` (UTF-8 bytes) |
+
+```go
+package main
+
+import "fmt"
+
+func main() {
+	// Array: length is part of the type ([3]int != [4]int)
+	fixed := [3]int{10, 20, 30}
+
+	// Slice: dynamic length, idiomatic everywhere
+	scores := []int{85, 90}
+	scores = append(scores, 95, 100) // ALWAYS assign the result back to scores!
+
+	// Pre-allocate with make(type, length, capacity)
+	buf := make([]string, 0, 10)
+	buf = append(buf, "alpha", "beta")
+
+	fmt.Println(fixed, scores, len(scores), cap(scores), buf)
+}
+```
+
+## Slice Internals and Gotchas
+
+**Confused?** Watch [Go Slices Internals: Pointer, Length & Capacity Deep Dive (Artechsano EN)](https://www.youtube.com/watch?v=w4nr3B2KiLM) alongside [Go Slices: usage and internals](https://go.dev/blog/slices-intro) to visualize `len` vs `cap` and backing-array mutation.
+
+Think of a slice value as a tiny 3-word struct (header) passed by value:
+
+```mermaid
+flowchart LR
+  s["Slice header (scores)"] --> ptr["ptr (pointer to backing array)"]
+  s --> length["len: 3 (visible elements)"]
+  s --> capacity["cap: 4 (room before realloc)"]
+  ptr --> arr["[ 85 | 90 | 95 | _ ]"]
+```
+
+Because slicing (`a[1:3]`) creates a new header pointing into the **same backing array**, mutating one slice can silently mutate another!
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+func main() {
+	orig := []int{1, 2, 3, 4}
+	window := orig[1:3] // shares backing array with orig!
+	window[0] = 99
+	fmt.Println("orig:", orig) // [1 99 3 4] <-- mutated!
+
+	// Safe independent copy using slices.Clone (standard library):
+	safe := slices.Clone(orig)
+	safe[0] = 777
+	fmt.Println("orig:", orig, "safe:", safe) // orig unchanged!
+}
+```
+
+### Three slice rules that prevent 90% of bugs
+
+1. **Always reassign `append`:** `s = append(s, x)`. When `len == cap`, `append` allocates a larger backing array and returns a new header.
+2. **Use `nil` slices cleanly:** `var s []int` has `len(s) == 0` and supports `append` right away — no `make` needed unless you know the size ahead of time.
+3. **Use the standard library `slices` package** instead of hand-rolling loops: `slices.Sort`, `slices.Contains`, `slices.Clone`, `slices.Delete`, `slices.Equal`, and `slices.Reverse`.
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+func main() {
+	names := []string{"Zoe", "Ada", "Maya"}
+	slices.Sort(names)
+	fmt.Println(names, slices.Contains(names, "Ada")) // [Ada Maya Zoe] true
+}
+```
+
+<Aside type="note" title="Full-slice expression to block aliasing">
+Writing `sub := orig[0:2:2]` caps `sub`'s capacity at `2`, so calling `append(sub, 99)` forces a fresh allocation instead of overwriting `orig[2]`.
+</Aside>
+
+## Maps and Zero Values
+
+Go maps (`map[K]V`) are built-in hash tables. Any comparable type (`string`, `int`, `bool`, simple structs) can be a key; slices, maps, and functions cannot.
+
+<Tabs>
+  <TabItem label="Go">
+```go
+package main
+
+import "fmt"
+
+func main() {
+	// Always initialize before writing (var m map[string]int is nil!)
+	counts := make(map[string]int)
+
+	// Zero-value magic: missing key returns 0, so ++ works immediately!
+	words := []string{"go", "is", "fast", "go"}
+	for _, w := range words {
+		counts[w]++
+	}
+	fmt.Println("go count:", counts["go"]) // 2
+
+	// Comma-ok idiom: distinguish "missing" from "present with value 0"
+	if v, ok := counts["rust"]; ok {
+		fmt.Println("rust:", v)
+	} else {
+		fmt.Println("rust is not in the map")
+	}
+
+	delete(counts, "is")
+	fmt.Println("final:", counts)
+}
+```
+  </TabItem>
+  <TabItem label="Python">
+```python
+from collections import Counter
+
+counts = Counter(["go", "is", "fast", "go"])
+print("go count:", counts["go"])
+if "rust" in counts:
+    print("rust:", counts["rust"])
+else:
+    print("rust is not in the map")
+counts.pop("is", None)
+```
+  </TabItem>
+</Tabs>
+
+### Watch out: two map rules
+
+- **Reading a `nil` map is safe** (returns the zero value). **Writing to a `nil` map panics** with `assignment to entry in nil map`. Always use `make(map[K]V)` or a literal `map[K]V{}`.
+- **Map iteration order is intentionally randomized.** Never depend on key order. If you need sorted output, collect keys with `slices.Sorted(maps.Keys(m))` (available in Go 1.23+).
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+)
+
+func main() {
+	grades := map[string]int{"Zoe": 92, "Ada": 98, "Maya": 88}
+	for _, name := range slices.Sorted(maps.Keys(grades)) {
+		fmt.Printf("%s: %d\n", name, grades[name])
+	}
+}
+```
+
+## Strings, Bytes, and Runes
+
+A Go `string` is an **immutable sequence of UTF-8 bytes**. That distinction matters the moment your text contains accented characters, Hindi/Arabic/CJK scripts, or emoji.
+
+- **`len(s)`** returns the number of **bytes**, NOT characters!
+- **`s[i]`** indexes a single **byte** (`uint8`), NOT a character!
+- **`for i, r := range s`** decodes **UTF-8 runes** (`int32` Unicode code points) correctly!
+
+```go
+package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+func main() {
+	word := "café 🚀"
+
+	fmt.Println("bytes (len):", len(word))                    // 10 bytes
+	fmt.Println("runes (count):", utf8.RuneCountInString(word)) // 6 characters
+
+	for i, r := range word {
+		fmt.Printf("byteIdx=%d rune=%c code=%U\n", i, r, r)
+	}
+
+	// To index or reverse by character, convert to []rune:
+	runes := []rune(word)
+	fmt.Println("last char:", string(runes[len(runes)-1])) // 🚀
+}
+```
+
+<Aside type="tip" title="Building strings in a loop">
+Because Go strings are immutable, writing `s += x` inside a big loop allocates a new string every iteration (`O(n^2)`). Use `strings.Builder` instead — or `strings.Join(parts, ", ")` when you already have a `[]string`.
+</Aside>
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| `panic: assignment to entry in nil map` | Declared `var m map[string]int` and wrote `m["a"] = 1` | Initialize with `m := make(map[string]int)` or `m := map[string]int{}` |
+| `len("café")` prints `5` instead of `4` | `len` counts UTF-8 bytes, and `é` takes 2 bytes | Use `utf8.RuneCountInString(s)` for user-visible character length |
+| Modifying a sub-slice corrupts the original slice | Sub-slices share the same backing array | Copy with `slices.Clone(sub)` or limit capacity `s[a:b:b]` |
+| `append(s, x)` seems to do nothing | Ignored the returned slice header | Assign back: `s = append(s, x)` |
+| Random output order when printing a map | Go randomizes map iteration on purpose | Sort keys with `slices.Sorted(maps.Keys(m))` |
+| `invalid map key type []string` | Slices aren't comparable with `==` | Use a `string` key (e.g., joined) or a comparable struct |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Word frequency counter
+Write a function `wordCounts(text string) map[string]int` that lowercases `text`, splits on whitespace with `strings.Fields`, and returns a map of word counts. Print results in alphabetical key order using `slices.Sorted(maps.Keys(...))`.
+
+<details>
+<summary>Hint</summary>
+
+`strings.ToLower` + `strings.Fields` gives you clean lowercase tokens, and `counts[w]++` works automatically thanks to map zero values.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+)
+
+func wordCounts(text string) map[string]int {
+	counts := make(map[string]int)
+	for _, w := range strings.Fields(strings.ToLower(text)) {
+		counts[w]++
+	}
+	return counts
+}
+
+func main() {
+	counts := wordCounts("Go is simple and Go is fast")
+	for _, w := range slices.Sorted(maps.Keys(counts)) {
+		fmt.Printf("%s: %d\n", w, counts[w])
+	}
+}
+```
+
+</details>
+
+#### Core: Reverse a Unicode string safely
+Write `reverseRunes(s string) string` that reverses `"héllo 🌍"` without garbling multi-byte UTF-8 characters.
+
+<details>
+<summary>Hint</summary>
+
+Convert to `[]rune(s)`, call `slices.Reverse(r)`, and convert back to `string(r)`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"fmt"
+	"slices"
+)
+
+func reverseRunes(s string) string {
+	r := []rune(s)
+	slices.Reverse(r)
+	return string(r)
+}
+
+func main() {
+	fmt.Println(reverseRunes("héllo 🌍")) // 🌍 olléh
+}
+```
+
+</details>
+
+#### Stretch: Spot and fix slice aliasing
+Predict what `orig` prints below, then fix `firstTwo` so editing its returned slice never changes `orig`.
+
+```go
+func firstTwo(nums []int) []int {
+	return nums[:2]
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+`nums[:2]` reuses `nums`'s backing array. Return a cloned slice.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+With `nums[:2]`, writing `head[0] = 999` also mutates `orig[0]`. Return a copy instead:
+
+```go
+func firstTwo(nums []int) []int {
+	if len(nums) < 2 {
+		return slices.Clone(nums)
+	}
+	return slices.Clone(nums[:2])
+}
+```
+
+</details>
+
+<Quiz
+  question={"What happens if you declare 'var m map[string]int' and run 'm[\"hits\"]++'?"}
+  options={[
+    "m[\"hits\"] becomes 1 automatically.",
+    "It causes a compile error.",
+    "It panics at runtime with 'assignment to entry in nil map'.",
+    "It silently does nothing."
+  ]}
+  answer={2}
+/>
+
+<Quiz
+  question={"Why does len(\"🚀\") return 4 in Go?"}
+  options={[
+    "Emoji are stored as 4-byte UTF-8 sequences, and len() counts bytes.",
+    "Go strings have a 3-byte hidden header.",
+    "len() counts UTF-16 code units multiplied by 2.",
+    "It is a bug fixed in Go 1.26."
+  ]}
+  answer={0}
+/>
+
+<Think
+  id="go-basic-04-slice-aliasing"
+  prompt="Why did Go design sub-slicing (`s[1:4]`) to share the backing array instead of copying elements like Python slicing (`s[1:4]`)?"
+  revealLabel="Compare your reasoning"
+>
+  Zero-copy slicing makes parsing, buffering, and streaming data extremely fast and allocation-free — you can pass `buf[:n]` or split headers without copying megabytes of memory. The trade-off is that callers must be aware of shared backing arrays and use `slices.Clone` or full-slice expressions (`s[a:b:b]`) when they need isolation.
+</Think>
+
+## Where to go next
+
+Now that you can store and transform data cleanly, move to [Lesson 05: Structs, Methods & Pointers](../05-structs-methods-and-pointers/) to model your own domain types.

@@ -1,0 +1,295 @@
+---
+title: "05 · Distributed Systems Patterns in Go"
+description: "Staff-level distributed systems in Go: Transactional Outbox, Kafka and NATS JetStream consumers, distributed leases and fencing tokens, Sagas, Raft consensus intuition via etcd/raft, and backpressure with load shedding."
+sidebar:
+  label: "05 · Distributed Systems Patterns"
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Distributed systems boil down to **two harsh truths**: messages can be lost or delivered *twice*, and any computer can freeze mid-sentence (like a GC pause or network hiccup) while everyone else assumes it died. Every pattern in this lesson is a seatbelt against those two truths: an **Outbox** writes your "I need to mail this" note inside the *same* database lock as your order so nothing is half-done; a **Fencing Token** is a monotonically increasing badge number so a zombie worker waking up from a nap gets rejected at the door; **Raft** is a tiny parliament electing one speaker per term; and **Load Shedding** is a restaurant turning away walk-ins when the kitchen hits capacity so seated guests still get warm food. Need DB transaction fundamentals first? Revisit [Transactions, Inventory Locking & Idempotency](../../intermediate/04-transactions-inventory-and-idempotency/).
+</Aside>
+
+In distributed Go services, `db.Commit()` followed by `kafka.Publish()` is the single most expensive bug pattern in backend engineering—it silently creates split-brain state whenever the process crashes, restarts, or hits a network blip between the two lines. Let's build the core patterns used inside Uber, Cloudflare, Stripe, and Kubernetes control planes.
+
+---
+
+## The Transactional Outbox Pattern
+
+You can never atomically commit to **both** PostgreSQL and Kafka/NATS in one distributed transaction (2PC kills availability and throughput). Instead, commit your business row **and** an `outbox_events` row inside the **exact same local Postgres transaction**, then relay unpublished rows asynchronously.
+
+```mermaid
+sequenceDiagram
+    participant API as "Order Service (Go)"
+    participant DB as "PostgreSQL"
+    participant R as "Outbox Relay / CDC"
+    participant MQ as "Kafka / NATS JetStream"
+    API->>DB: "BEGIN"
+    API->>DB: "INSERT orders (...)"
+    API->>DB: "INSERT outbox_events (id, topic, payload, published_at=NULL)"
+    API->>DB: "COMMIT (atomic!)"
+    R->>DB: "SELECT ... FOR UPDATE SKIP LOCKED (or Debezium WAL CDC)"
+    R->>MQ: "Publish event (at-least-once)"
+    R->>DB: "UPDATE outbox_events SET published_at = NOW()"
+```
+
+### Core Go Relay Loop (Safe for Multiple Replicas)
+
+Using `FOR UPDATE SKIP LOCKED` lets multiple relay pods poll in parallel without blocking each other or duplicating most claims—while downstream consumers **must still be idempotent** because a crash *after* `Publish` and *before* `UPDATE` will re-deliver the event (**at-least-once**):
+
+```go
+func relayBatch(ctx context.Context, pool *pgxpool.Pool, pub Publisher) (int, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, topic, payload
+		FROM outbox_events
+		WHERE published_at IS NULL
+		ORDER BY created_at
+		LIMIT 100
+		FOR UPDATE SKIP LOCKED
+	`)
+	if err != nil {
+		return 0, err
+	}
+	var events []OutboxEvent
+	for rows.Next() {
+		var e OutboxEvent
+		if err := rows.Scan(&e.ID, &e.Topic, &e.Payload); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		events = append(events, e)
+	}
+	rows.Close()
+	if len(events) == 0 {
+		return 0, nil
+	}
+
+	publishedIDs := make([]string, 0, len(events))
+	for _, e := range events {
+		// Pass e.ID as broker dedup/message key so consumers stay idempotent.
+		if err := pub.Publish(ctx, e.Topic, e.ID, e.Payload); err != nil {
+			break // mark what succeeded so far, retry remainder next tick
+		}
+		publishedIDs = append(publishedIDs, e.ID)
+	}
+	if len(publishedIDs) > 0 {
+		_, err = tx.Exec(ctx,
+			`UPDATE outbox_events SET published_at = NOW() WHERE id = ANY($1)`,
+			publishedIDs,
+		)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return len(publishedIDs), tx.Commit(ctx)
+}
+```
+
+<Aside type="tip" title="Polling vs Log-Based CDC">
+`SKIP LOCKED` polling works great up to a few thousand events/sec with zero extra infrastructure. At higher scale (or strict sub-100 ms fanout without DB read load), tail Postgres's WAL (`pglogical` / Debezium) and **periodically partition-drop** old `outbox_events` rows to avoid vacuum bloat.
+</Aside>
+
+---
+
+## Kafka vs NATS JetStream Consumers in Go
+
+| Concern | Apache Kafka (`franz-go` / `segmentio/kafka-go`) | NATS JetStream (`nats.go/jetstream`) |
+|---|---|---|
+| **Ordering & Partitioning** | Strict ordering per **partition**; parallelism bounded by partition count | Ordered per stream/subject; **work-queue** ack allows competing consumers without strict partition pinning |
+| **Go Ecosystem Fit** | `twmb/franz-go` (pure Go, fast, KIP-complete) | Official Go-native server + client (`nats-server` is a single Go binary!) |
+| **Poison-Pill Handling** | Offset-based: one stuck message blocks the partition unless routed to a **DLQ** | Per-message `NakWithDelay` + `MaxDeliver` → advisory event / DLQ |
+| **Operational Rule** | Never commit offset *before* processing finishes; bound in-flight concurrency per partition | Send `InProgress()` heartbeats for long jobs exceeding `AckWait` |
+
+---
+
+## Distributed Leases & Fencing Tokens
+
+A distributed lock with a TTL (e.g., Redis `SET key token NX PX 10000` or etcd lease) **cannot by itself guarantee mutual exclusion**!
+
+**Why?** Worker A acquires Lease (TTL 10 s), hits a **12-second GC pause / VM freeze**, and its lease expires. Worker B legitimately acquires the lock and starts writing. Worker A wakes up thinking it still owns the lock and **silently corrupts Worker B's data**!
+
+```mermaid
+sequenceDiagram
+    participant L as "Lease Service (etcd / Postgres)"
+    participant WA as "Worker A"
+    participant WB as "Worker B"
+    participant S as "Storage (checks fencing token)"
+    WA->>L: "Acquire lease -> token = 33"
+    Note over WA: "GC / network freeze (12s) - lease expires!"
+    WB->>L: "Acquire lease -> token = 34"
+    WB->>S: "WRITE (token=34)"
+    S-->>WB: "OK (last_token = 34)"
+    WA->>S: "Stale WRITE (token=33)"
+    S-->>WA: "REJECTED (33 < 34)!"
+```
+
+### The Fix: Monotonically Increasing Fencing Tokens
+
+Storage (PostgreSQL, S3 conditional writes, Raft state machine) must **reject any write whose token is strictly lower than the highest token seen** for that resource:
+
+```sql
+UPDATE inventory_shards
+SET owner_state = $1, fencing_token = $2
+WHERE shard_id = $3 AND fencing_token < $2;
+-- If rows_affected == 0, this worker is a stale zombie -> abort!
+```
+
+<Aside type="caution" title="Use etcd / Postgres — Not Blind Redis Locks — for Correctness">
+Redis asynchronous replication can lose an acknowledged lock during failover even before considering pauses. Use **CP consensus systems** (`etcd` lease + `CreateRevision`/`ModRevision`, or PostgreSQL transactions/sequences) for leader election and fencing tokens.
+</Aside>
+
+---
+
+## Sagas: Long-Lived Multi-Service Workflows
+
+When checkout spans **Orders → Payments → Inventory → Shipping** across separate microservices, model it as a **Saga**—a sequence of local transactions paired with **idempotent compensating actions**:
+
+- **Choreography** (events only): Simple for 2–3 steps, becomes invisible spaghetti past 4 services.
+- **Orchestration** (explicit state machine, e.g., **Temporal** Go SDK or a Postgres-backed workflow table): Every step, retry, timeout, and compensation (`RefundPayment`, `ReleaseInventory`) lives in readable, testable Go code.
+
+**Golden rule of Sagas:** Compensations must be **idempotent AND retryable** (e.g., `ReleaseInventory` succeeds cleanly even if the reservation never existed), and always run in **reverse order** of completed steps.
+
+---
+
+## Raft Consensus Intuition (via `etcd/raft`)
+
+Kubernetes stores all cluster state in **etcd**, powered by **Raft** (whose Go reference library `go.etcd.io/raft/v3` powers etcd, CockroachDB, TiKV, and Dapr).
+
+You don't need to memorize every proof line—know the **3 invariants** that matter when debugging quorum outages:
+
+1. **Quorum math (`N = 2f + 1`)**: A 3-node cluster tolerates **1** node loss (quorum 2); a 5-node cluster tolerates **2** (quorum 3). Adding a **4th** node *reduces* availability (still tolerates only 1 failure, yet requires 3/4 nodes alive!). **Always run odd cluster sizes (3 or 5).**
+2. **Terms & Leader Election**: Every leader holds a strictly increasing integer `term` (logical clock). If followers miss heartbeats within a randomized election timeout (e.g., 150–300 ms), they increment `term` and request votes. Only a node with an **up-to-date log** can win—guaranteeing committed entries are never lost.
+3. **Log Replication + State Machine**: Writes go to the leader, append to disk (`WAL`), replicate to a majority (`quorum`), and only then **commit & apply** to the local state machine. `etcd/raft` models this cleanly as a **deterministic sans-I/O state machine**: your Go loop reads `node.Ready()`, persists entries + sends network messages, calls `node.Advance()`, and applies committed entries.
+
+---
+
+## Backpressure & Load Shedding
+
+An unbounded channel (`go func() { queue <- req }()`) does **not** absorb overload—it **converts a brief slowdown into a full OOM crash** and destroys tail latency for *every* user (Queueing Theory / Little's Law: `L = λ × W`).
+
+Apply **three layers of defense** in Go services:
+
+1. **Bounded queues & concurrency limits**: Reject excess work immediately with HTTP `429` / `503` + `Retry-After` (or gRPC `codes.ResourceExhausted`).
+2. **Adaptive concurrency (e.g., CoDel / gradient limiter)**: Shrink in-flight limit automatically when observed latency diverges sharply from baseline min-RTT—instead of waiting for static CPU thresholds.
+3. **Priority shedding**: Shed low-priority traffic (analytics, prefetch, non-critical background sync) first so checkout and auth stay green at 99.99% SLO.
+
+```go
+type Shedder struct {
+	sem chan struct{}
+}
+
+func NewShedder(maxInFlight int) *Shedder {
+	return &Shedder{sem: make(chan struct{}, maxInFlight)}
+}
+
+func (s *Shedder) Allow() (release func(), ok bool) {
+	select {
+	case s.sem <- struct{}{}:
+		return func() { <-s.sem }, true
+	default:
+		return nil, false // fail fast! never block into an unbounded queue
+	}
+}
+```
+
+### Official References
+
+- [Kubernetes / etcd Raft Library (`go.etcd.io/raft`)](https://pkg.go.dev/go.etcd.io/raft/v3)
+- [NATS JetStream Go Client](https://pkg.go.dev/github.com/nats-io/nats.go/jetstream)
+- [Google SRE Book: Handling Overload](https://sre.google/sre-book/handling-overload/)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2023: Build Your Own Distributed System Using Go - Philip O'Toole — Gopher Academy](https://www.youtube.com/watch?v=8XbxQ1Epi5w)
+- **Watch:** [How to implement the Outbox pattern in Go and Postgres — package main](https://www.youtube.com/watch?v=hJ4S-5MirvU)
+- **Watch:** [Beyond Kafka: Leveraging Event-Driven Architectures with Go and NATS JetStream - Ludovico Russo — GoLab conference](https://www.youtube.com/watch?v=wgcsDoGNFhY)
+- **Watch:** [Day 08 - etcd Under the Hood: Raft, Quorum and What Happens When It Breaks — Mr Inventor](https://www.youtube.com/watch?v=RXYoq_mOlZo)
+- **Read:** [etcd API Guarantees (v3.5)](https://etcd.io/docs/v3.5/learning/api_guarantees/) · [Transactional Outbox Pattern](https://microservices.io/patterns/data/transactional-outbox.html) · [NATS JetStream Concepts](https://docs.nats.io/concepts/jetstream)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Spot the Dual-Write & Duplicate Bug
+
+An engineer removes the `outbox_events` table to "simplify" checkout: they call `tx.Commit()`, then `kafka.Produce(orderCreated)`, logging an error if Kafka fails. When pressed, they add a retry loop around `Produce`. Identify TWO distinct failure modes that remain.
+
+<details>
+<summary>Hint</summary>
+
+Ask what happens when (a) the pod receives `SIGKILL` right after `tx.Commit()`, and (b) Kafka accepts the message but the network drops the ACK.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. **Lost event (silent inconsistency):** If the pod crashes, OOMs, or restarts between `tx.Commit()` and `kafka.Produce()`, the order exists in Postgres forever while downstream billing/shipping never hear about it.
+2. **Duplicate event:** If Kafka writes the message but the TCP ACK drops, the retry loop sends it again—if downstream consumers aren't idempotent (deduplicated by `event_id`), customers get billed or emailed twice.
+
+</details>
+
+### Drill 2 · Size a Raft Cluster for High Availability
+
+Your team proposes expanding a 3-node etcd cluster to 4 nodes during an upcoming migration "for extra redundancy." Explain why that actually hurts fault tolerance and what size to pick instead.
+
+<details>
+<summary>Hint</summary>
+
+Compute quorum `floor(N/2) + 1` for `N = 3`, `N = 4`, and `N = 5`.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+- **3 nodes**: quorum = **2** → tolerates **1** node failure (33% loss).
+- **4 nodes**: quorum = **3** → still tolerates only **1** node failure (25% loss), while *increasing* write-replication latency and failure probability because 4 machines can now lose 2!
+- **5 nodes**: quorum = **3** → tolerates **2** node failures (40% loss). Always deploy odd counts (**3** or **5**).
+
+</details>
+
+---
+
+<Quiz
+  question="Why can a TTL-based distributed lock alone (without fencing tokens) still cause silent data corruption in a Go worker fleet?"
+  options={[
+    "Go's mutex package cannot interact with external Redis keys.",
+    "A worker can pause (GC, CPU throttling, VM freeze) longer than the lock TTL; when it resumes after a second worker acquires the lock, both workers write concurrently to storage.",
+    "TTL clocks only measure minutes, not seconds.",
+    "etcd does not support leases."
+  ]}
+  answer={1}
+>
+  Because of asynchronous delays and GC/VM pauses, a worker can never be certain it still holds a lease at the exact instant its storage write lands. Passing a monotonically increasing **fencing token** checked atomically by storage rejects stale zombie writers.
+</Quiz>
+
+<Quiz
+  question="During a downstream database slowdown, why does immediately returning HTTP 503 (load shedding) outperform queuing requests inside a 100,000-element Go channel?"
+  options={[
+    "Go channels drop items silently after 1,000 elements.",
+    "Unbounded queuing blows up memory and increases wait time for every request past client timeouts—causing retry storms and wasting CPU on already-abandoned work.",
+    "HTTP 503 forces browsers to disable HTTP/2.",
+    "Load shedding speeds up Postgres disk IOPS directly."
+  ]}
+  answer={1}
+>
+  By Little's Law, deep queues inflate latency without increasing service throughput. Fast failure lets healthy requests finish within their SLO and prevents OOM crashes and wasted work on timed-out callers.
+</Quiz>
+
+<Think
+  id="go-mastery-05-distributed"
+  prompt="Design a dead-simple idempotency contract between a Transactional Outbox relay (at-least-once delivery) and a Go Kafka consumer updating a customer's wallet balance. What table/key do you need, and inside what transaction must you record it?"
+>
+  Include a globally unique immutable `event_id` (UUID/ULID generated when inserting into `outbox_events`). Maintain a `processed_events (event_id PRIMARY KEY, processed_at TIMESTAMPTZ)` table in the **consumer's** database. Inside a **single Postgres transaction**, run `INSERT INTO processed_events(event_id) VALUES ($1) ON CONFLICT DO NOTHING` (checking `RowsAffected() == 1`); only if inserted, apply the wallet balance update and `COMMIT`—then commit the Kafka offset. If the event replays, the unique constraint short-circuits cleanly with zero double credit.
+</Think>

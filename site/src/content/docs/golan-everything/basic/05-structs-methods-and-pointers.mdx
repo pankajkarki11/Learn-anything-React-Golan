@@ -1,0 +1,423 @@
+---
+title: '05 · Structs, Methods & Pointers'
+description: Model domain data in Go with structs and embedding, choose value vs pointer receivers confidently, use pointers safely without C nightmares, and write tags and constructors.
+sidebar:
+  label: '05 · Structs & Pointers'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 05 · Go's alternative to classes">
+Go has **no classes and no inheritance**. Instead, it uses **structs** (plain data), **methods** (functions attached to a type), and **embedding** (composition). And if C pointers ever scared you, breathe easy: Go has **no pointer arithmetic** and a garbage collector.
+</Aside>
+
+Official reference: [A Tour of Go — Pointers, Structs, and Methods](https://go.dev/tour/methods/1).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [Go (Golang) Tutorial #14 - Pointers](https://www.youtube.com/watch?v=4B2rwYvuiBo) *(Net Ninja)* — Short, friendly intro to `&`, `*`, and passing pointers into functions.
+  - 📖 [A Tour of Go](https://go.dev/tour/) — Interactive exercises on pointers, structs, and receivers.
+  - 📖 [Effective Go](https://go.dev/doc/effective_go) — Idiomatic guidance on value vs pointer receivers and constructors.
+</Aside>
+
+## Structs and Embedding
+
+A `struct` groups related fields under one type name — just like a C `struct`, a Java `record`/class of fields, or a Python `@dataclass`.
+
+<Tabs>
+  <TabItem label="Go">
+```go
+package main
+
+import "fmt"
+
+type Author struct {
+	Name  string
+	Email string
+}
+
+type Post struct {
+	Title string
+	Views int
+	Author // embedded struct (composition, NOT inheritance!)
+}
+
+func main() {
+	p := Post{
+		Title:  "Hello Go",
+		Author: Author{Name: "Aarav", Email: "aarav@example.com"},
+	}
+
+	// Promoted fields can be accessed directly:
+	fmt.Println(p.Title, "by", p.Name) // "Hello Go by Aarav"
+	fmt.Println("full field:", p.Author.Email)
+}
+```
+  </TabItem>
+  <TabItem label="Python (@dataclass)">
+```python
+from dataclasses import dataclass
+
+@dataclass
+class Author:
+    name: str
+    email: str
+
+@dataclass
+class Post:
+    title: str
+    author: Author
+    views: int = 0
+```
+  </TabItem>
+  <TabItem label="Java (record)">
+```java
+record Author(String name, String email) {}
+record Post(String title, int views, Author author) {}
+```
+  </TabItem>
+</Tabs>
+
+Notice that **embedding is NOT subclassing**: `Post` *has an* `Author` (composition), it *is not* an `Author`. You cannot pass a `Post` where an `Author` is expected.
+
+## Value vs Pointer Receivers
+
+**Confused?** Watch [Go Tutorial #14 - Pointers (Net Ninja)](https://www.youtube.com/watch?v=4B2rwYvuiBo) and check [Effective Go](https://go.dev/doc/effective_go) for when to choose `(t *T)` vs `(t T)`.
+
+You can attach a method to any type defined in the same package by placing a **receiver** before the function name:
+
+```go
+package main
+
+import "fmt"
+
+type Counter struct {
+	value int
+}
+
+// Value receiver: works on a COPY of Counter (cannot mutate caller's struct)
+func (c Counter) Value() int {
+	return c.value
+}
+
+// Pointer receiver: receives the address *Counter (MUTATES caller's struct)
+func (c *Counter) Increment() {
+	c.value++
+}
+
+func main() {
+	c := Counter{value: 1}
+	c.Increment() // Go automatically takes (&c).Increment() for convenience!
+	c.Increment()
+	fmt.Println("value:", c.Value()) // 3
+}
+```
+
+### When to choose pointer vs value receiver
+
+| Choose Pointer Receiver `(t *T)` when... | Choose Value Receiver `(t T)` when... |
+|---|---|
+| The method **modifies** fields on `t` | The struct is small and immutable (e.g., `Point`, `time.Time`) |
+| The struct is **large** and copying would be wasteful | You want safe read-only semantics |
+| The struct contains a `sync.Mutex` or similar non-copyable field | It's a basic type alias (`type Celsius float64`) |
+| **Other methods on `T` already use `*T`** (stay consistent!) | |
+
+<Aside type="note" title="Consistency rule">
+Don't mix value and pointer receivers on the same struct without a clear reason. If one method needs `*Counter` to mutate state, giving all methods on `Counter` a pointer receiver keeps interface satisfaction predictable (we explore that in [Lesson 06](../06-interfaces-and-generics/)).
+</Aside>
+
+## Pointers Without Fear
+
+**Confused?** Practice `&`, `*`, and `nil` pointer checks interactively in [A Tour of Go](https://go.dev/tour/) or skim [Go by Example](https://gobyexample.com/).
+
+A pointer `*T` simply holds the memory address of a value of type `T`:
+- `&x` means **"address of `x`"** (produces `*T`).
+- `*p` means **"value stored at address `p`"** (dereferences `*T` back to `T`).
+- Its zero value is **`nil`**.
+
+Unlike C:
+- **No pointer arithmetic** (`p++` is a compile error).
+- **Safe to return the address of a local variable!** Go's compiler performs *escape analysis* and automatically moves it to the garbage-collected heap.
+- **Automatic dereferencing for struct fields:** Go lets you write `p.Name` instead of C's `p->Name`.
+
+```go
+package main
+
+import "fmt"
+
+type User struct {
+	Name string
+}
+
+// Totally safe in Go! (Would be a dangling-pointer bug in C!)
+func makeUser(name string) *User {
+	u := User{Name: name}
+	return &u
+}
+
+func main() {
+	u := makeUser("Maya")
+	fmt.Println(u.Name) // Go auto-dereferences (*u).Name
+
+	// Go 1.26 shorthand: new(expr) creates a pointer initialized to expr!
+	// Super handy for optional struct fields (e.g., *int or *string in JSON/APIs).
+	age := new(21)
+	fmt.Printf("type=%T value=%d\n", age, *age) // type=*int value=21
+}
+```
+
+<Aside type="tip" title="Always guard against nil pointers">
+Dereferencing a `nil` pointer (`var u *User; fmt.Println(u.Name)`) crashes with `panic: runtime error: invalid memory address or nil pointer dereference`. Whenever a function receives a pointer that might be `nil`, check `if u == nil` first.
+</Aside>
+
+<Aside type="note" title="Go 1.26 new(expr) vs older Go">
+In Go 1.26+, `new(21)` allocates an `int` initialized to `21` and returns `*int`. On Go 1.24–1.25, write a two-liner instead: `v := 21; age := &v`.
+</Aside>
+
+## Struct Tags and Constructors
+
+### Struct tags drive JSON, validation, and databases
+
+Backtick strings after a struct field attach metadata read by libraries like `encoding/json`:
+
+```go
+type Project struct {
+	ID       int      `json:"id"`
+	Title    string   `json:"title"`
+	Tags     []string `json:"tags,omitempty"` // omitted if empty slice
+	Internal string   `json:"-"`              // never included in JSON
+}
+```
+
+*(Note: fields must be **Exported** — start with a capital letter — for `encoding/json` to see them!)*
+
+### Idiomatic constructors: `New<Type>(...)`
+
+Go doesn't have constructor methods inside structs. Instead, write a plain package function named `New<Type>` (or just `New` if the package has one main type) that validates inputs and sets sensible defaults:
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+type Server struct {
+	host string
+	port int
+}
+
+func NewServer(host string, port int) (*Server, error) {
+	if host == "" {
+		host = "localhost"
+	}
+	if port < 1 || port > 65535 {
+		return nil, errors.New("port must be between 1 and 65535")
+	}
+	return &Server{host: host, port: port}, nil
+}
+
+func (s *Server) Addr() string {
+	return fmt.Sprintf("%s:%d", s.host, s.port)
+}
+
+func main() {
+	srv, err := NewServer("", 8080)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Println("listening on", srv.Addr()) // localhost:8080
+}
+```
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| Setter method runs, but struct field doesn't change | Method used a **value receiver** `(s User)` instead of `(s *User)` | Change receiver to pointer `(s *User)` |
+| `panic: invalid memory address or nil pointer dereference` | Called field/method on a `nil` pointer | Initialize with `&User{...}` or check `if u == nil` |
+| JSON output is `{}` even though struct has values | Struct fields are lowercase (unexported) | Capitalize field names and add `` `json:"lower"` `` tags |
+| `invalid operation: p++` on a pointer | Tried C-style pointer arithmetic | Use slice indexing instead of pointer arithmetic |
+| Struct tag silently ignored | Typo like `` `json: "name"` `` (space after colon!) | Never put a space between `json:` and `"name"` |
+| Mutating a map/slice field on a copied struct affects original | Copying a struct copies the slice/map header, not underlying data | Clone slice/map if you need an isolated copy |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Bank account with pointer receiver
+Create a `BankAccount` struct with `Owner string` and `balance int` (cents). Add `Deposit(amount int) error`, `Withdraw(amount int) error`, and `Balance() int` methods. Reject negative deposits and overdrafts.
+
+<details>
+<summary>Hint</summary>
+
+Use `*BankAccount` receivers for consistency so `Deposit` and `Withdraw` mutate `a.balance`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+type BankAccount struct {
+	Owner   string
+	balance int
+}
+
+func (a *BankAccount) Deposit(amount int) error {
+	if amount <= 0 {
+		return errors.New("deposit must be positive")
+	}
+	a.balance += amount
+	return nil
+}
+
+func (a *BankAccount) Withdraw(amount int) error {
+	if amount <= 0 || amount > a.balance {
+		return errors.New("invalid withdrawal amount")
+	}
+	a.balance -= amount
+	return nil
+}
+
+func (a *BankAccount) Balance() int {
+	return a.balance
+}
+
+func main() {
+	acct := &BankAccount{Owner: "Priya"}
+	_ = acct.Deposit(5000)
+	if err := acct.Withdraw(1500); err != nil {
+		fmt.Println("err:", err)
+	}
+	fmt.Printf("%s balance: %d cents\n", acct.Owner, acct.Balance())
+}
+```
+
+</details>
+
+#### Core: Embedding for shared metadata
+Define a `Timestamps` struct with `CreatedAt` and `UpdatedAt` strings, embed it in `Note`, and access `note.CreatedAt` directly. Write `NewNote(title, body string) *Note`.
+
+<details>
+<summary>Hint</summary>
+
+List `Timestamps` without a field name inside `type Note struct { ... }`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+type Timestamps struct {
+	CreatedAt string
+	UpdatedAt string
+}
+
+type Note struct {
+	Title string
+	Body  string
+	Timestamps
+}
+
+func NewNote(title, body string) *Note {
+	now := time.Now().Format(time.RFC3339)
+	return &Note{
+		Title:      title,
+		Body:       body,
+		Timestamps: Timestamps{CreatedAt: now, UpdatedAt: now},
+	}
+}
+
+func main() {
+	n := NewNote("Go structs", "Composition over inheritance")
+	fmt.Println(n.Title, "created:", n.CreatedAt)
+}
+```
+
+</details>
+
+#### Stretch: Fix broken JSON struct tags
+Look at this struct — explain **two** reasons `json.Marshal` produces `{}` and fix both:
+
+```go
+type Profile struct {
+	name  string `json: "name"`
+	token string `json:"-"`
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+Check both capitalization and spacing inside the struct tag.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. `name` and `token` are unexported (lowercase), so `encoding/json` ignores them.
+2. `` `json: "name"` `` has an illegal space after `json:`.
+
+Fixed version (`Token` stays hidden intentionally via `json:"-"`):
+
+```go
+type Profile struct {
+	Name  string `json:"name"`
+	Token string `json:"-"`
+}
+```
+
+</details>
+
+<Quiz
+  question={"You write 'func (u User) Rename(newName string) { u.Name = newName }' and call 'user.Rename(\"Ada\")'. What happens to user.Name?"}
+  options={[
+    "user.Name changes to 'Ada'.",
+    "It fails to compile because methods can't assign to fields.",
+    "user.Name stays unchanged because the method used a value receiver (a copy).",
+    "It panics at runtime."
+  ]}
+  answer={2}
+/>
+
+<Quiz
+  question="Is returning the pointer '&localVar' from a Go function safe?"
+  options={[
+    "No — it always causes a dangling pointer bug like in C.",
+    "Yes — Go's escape analysis allocates it on the heap and garbage collects it when unused.",
+    "Only if the variable is an int.",
+    "Only when using the unsafe package."
+  ]}
+  answer={1}
+/>
+
+<Think
+  id="go-basic-05-composition"
+  prompt="Why is `type Post struct { Author }` (embedding) different from Java's `class Post extends Author`?"
+  revealLabel="Compare your reasoning"
+>
+  Embedding delegates field and method lookups to `Author` without creating a subtype relationship. A `Post` cannot be passed as an `Author`, avoiding fragile class hierarchies while still reusing behavior cleanly. Polymorphism in Go is handled separately through small interfaces (Lesson 06).
+</Think>
+
+## Where to go next
+
+Ready to decouple your code with Go's cleanest feature? Head to [Lesson 06: Interfaces, Composition & Generics](../06-interfaces-and-generics/).

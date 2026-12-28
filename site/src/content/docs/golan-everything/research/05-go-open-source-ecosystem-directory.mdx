@@ -1,0 +1,131 @@
+---
+title: '05 · Go Open Source Ecosystem Directory (25+ Repos)'
+description: A curated field guide to 25 flagship Go open-source repositories across cloud-native infra, databases, web/RPC, CLI/TUI, and developer tooling — with architecture highlights, difficulty tiers, and good-first-issue entry paths.
+sidebar:
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+If you want to become a Staff-level Go engineer, reading **one** great production Go repository teaches more than ten tutorials. Go quietly powers the backbone of modern cloud infrastructure, developer tooling, databases, and observability — and almost all of it is open source on GitHub under permissive licenses.
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of this directory like a **museum map with difficulty badges**. Do not start your open-source journey by jumping into Kubernetes' scheduler on Day 1! Start with **Starter** repos (clean CLI/library boundaries like `chi`, `cobra`, `bubbletea`, or `sqlc`), move up to **Intermediate** servers and tooling (`caddy`, `golangci-lint`, `gitea`, `testcontainers-go`), and study **Expert** distributed systems (`etcd`, `prometheus`, `cockroachdb`, `vitess`, `kubernetes`) once you know what you are looking for.
+</Aside>
+
+## 1. Master Directory: 25 Flagship Go Repositories
+
+| # | Project | Domain | Difficulty | Architecture Highlight | Good First Contribution Path |
+| --- | --- | --- | --- | --- | --- |
+| 1 | [Kubernetes](https://github.com/kubernetes/kubernetes) | Container orchestration | Expert | Declarative reconciliation loops, `client-go` informers, API machinery | `label:"good first issue"` in subprojects (`kubectl`, `kubeadm`, `sigs/*`) |
+| 2 | [Moby / Docker](https://github.com/moby/moby) | Containers | Advanced | Daemon/CLI split, BuildKit DAG engine, containerd runtime shim | Docs, CLI validation, `status/good-first-issue` in `docker/cli` or `moby` |
+| 3 | [Prometheus](https://github.com/prometheus/prometheus) | Monitoring & TSDB | Advanced | Custom append-only TSDB, PromQL parser/evaluator, scrape loop | `good first issue` / `low-hanging-fruit`, exporter & PromQL tests |
+| 4 | [etcd](https://github.com/etcd-io/etcd) | Distributed KV | Expert | Raft consensus + BoltDB MVCC storage, watch streams, lease TTLs | `good first issue` / `help wanted`, tests & `etcdctl` |
+| 5 | [Terraform](https://github.com/hashicorp/terraform) / [OpenTofu](https://github.com/opentofu/opentofu) | IaC | Advanced | Dependency DAG planning, gRPC plugin protocol for providers | OpenTofu `good first issue`, HCL diagnostics & provider tests |
+| 6 | [Caddy](https://github.com/caddyserver/caddy) | Web server / TLS | Intermediate | Module registry, automatic ACME/HTTPS, JSON-native config graph | Small directive tests, docs, or Caddy community modules |
+| 7 | [Tailscale](https://github.com/tailscale/tailscale) | Mesh VPN | Advanced | Userspace WireGuard (`wireguard-go`), NAT traversal (DERP/STUN), `tsnet` | `good-first-issue`, `tailscale` CLI diagnostics & tests |
+| 8 | [CockroachDB](https://github.com/cockroachdb/cockroach) | Distributed SQL | Expert | Multi-Raft range leasing, Hybrid Logical Clocks, Pebble LSM engine | `good first issue`, SQL planner tests & error messages |
+| 9 | [NATS Server](https://github.com/nats-io/nats-server) | Messaging | Advanced | Zero-dependency high-throughput broker, JetStream Raft persistence | `good first issue`, protocol edge-case tests & docs |
+| 10 | [Jaeger](https://github.com/jaegertracing/jaeger) / [OTel Collector](https://github.com/open-telemetry/opentelemetry-collector) | Observability | Intermediate | Pluggable receiver → processor → exporter pipeline via interfaces | `good first issue` in `opentelemetry-collector-contrib` receivers |
+| 11 | [`pgx`](https://github.com/jackc/pgx) | Postgres driver | Intermediate | Pure-Go binary wire protocol, connection pool (`pgxpool`), COPY | Type codec edge cases, doc examples, integration tests |
+| 12 | [`sqlc`](https://github.com/sqlc-dev/sqlc) | SQL codegen | Intermediate | Parses SQL ASTs, type-checks queries, emits zero-reflection Go code | `good first issue`, SQL dialect parsing bugs & golden tests |
+| 13 | [`chi`](https://github.com/go-chi/chi) | HTTP router | Starter | Idiomatic `net/http` radix tree, zero external deps, composable middleware | Middleware unit tests, docs, small routing edge cases |
+| 14 | [`grpc-go`](https://github.com/grpc/grpc-go) | RPC / HTTP/2 | Advanced | Custom HTTP/2 framing, pluggable resolvers/balancers, interceptors | `Status: Help Wanted`, resolver tests & examples |
+| 15 | [`cobra`](https://github.com/spf13/cobra) | CLI framework | Starter | Command tree, shell completions, flag integration (`pflag`) | Shell completion edge cases, docs, unit tests |
+| 16 | [`bubbletea`](https://github.com/charmbracelet/bubbletea) | TUI framework | Starter | Elm Architecture (`Model`/`Update`/`View`) over terminal events | Examples, rendering tests, docs across Charm ecosystem |
+| 17 | [`golangci-lint`](https://github.com/golangci/golangci-lint) | Meta-linter | Intermediate | Concurrent `go/analysis` runner with package caching & plugin config | Linter config docs, false-positive tests, integrating analyzers |
+| 18 | [`testcontainers-go`](https://github.com/testcontainers/testcontainers-go) | Integration tests | Starter | Docker API wrapper + wait strategies + Ryuk auto-cleanup sidecar | Module templates, wait-strategy tests, docs |
+| 19 | [`delve`](https://github.com/go-delve/delve) | Go debugger | Expert | `ptrace`/DWARF inspection, goroutine-aware stepping, DAP server | `kind/good first issue`, CLI/DAP output tests |
+| 20 | [`esbuild`](https://github.com/evanw/esbuild) | JS/TS bundler | Advanced | Parallel multi-pass AST pipeline, minimal allocations, custom parser | Small bug repros, spec compliance edge cases (note: conservative PR policy) |
+| 21 | [`hugo`](https://github.com/gohugoio/hugo) | Static site generator | Advanced | Concurrent page rendering pipeline, virtual union FS, caching | Docs, shortcode/template edge-case tests |
+| 22 | [`gitea`](https://github.com/go-gitea/gitea) | Self-hosted Git | Intermediate | Classic modular Go web app (routes, services, models, templates) | `issue/good-first-issue`, API/UI bug fixes |
+| 23 | [`minio`](https://github.com/minio/minio) | Object storage | Advanced | S3-compatible server, Reed-Solomon erasure coding, zero-alloc I/O | Review current repo license/maintenance status & community issues |
+| 24 | [`traefik`](https://github.com/traefik/traefik) | Reverse proxy | Intermediate | Dynamic provider watchers → router/middleware DAG → hot reload | `contributor/good-first-issue`, middleware & provider tests |
+| 25 | [`vitess`](https://github.com/vitessio/vitess) | MySQL sharding | Expert | `VTGate` query router, `VTTablet` sidecars, topology-aware resharding | `Good First Issue`, SQL parser/AST tests |
+
+---
+
+## 2. Deep Notes by Category
+
+<Tabs>
+  <TabItem label="Cloud & Distributed Systems">
+    **Why study them:** Kubernetes, etcd, CockroachDB, Vitess, and NATS are living textbooks on Go concurrency, Raft, graceful shutdown, backpressure, and failure recovery.
+
+    - **Best single file to read first:** `pkg/controller/` in any Kubernetes operator or `raft/raft.go` in `etcd` — notice how state machines run on a single event loop receiving channels instead of tangling dozens of mutexes.
+    - **Tailscale's engineering blog & repo** are legendary for practical Go craft: `mem`, `netmon`, `tsnet`, and leak-checking tests (`leaktest`).
+  </TabItem>
+  <TabItem label="Web, RPC & Data">
+    **Why study them:** `chi`, `caddy`, `traefik`, `pgx`, `sqlc`, and `grpc-go` show how to build fast, zero-magic APIs on top of Go's standard library.
+
+    - **`chi`** proves you can build a production radix-tree router in ~1,000 lines with zero dependencies while staying 100% compatible with `http.Handler`.
+    - **`pgx`** + **`sqlc`** is the gold-standard Go data layer (used in the [ShopStack API](../../intermediate/03-postgres-pgx-migrations-and-sqlc/)): binary protocol speed plus compile-time SQL type safety.
+  </TabItem>
+  <TabItem label="CLI, TUI & Dev Tooling">
+    **Why study them:** `cobra`, `bubbletea`, `golangci-lint`, `testcontainers-go`, `delve`, and `esbuild` showcase why Go dominates developer CLI distribution — single static binary, instant startup, trivial cross-compilation.
+
+    - **`esbuild`** is Evan Wallace's masterclass in allocation-light parallel Go (10–100x faster than JS bundlers thanks to flat AST arrays, goroutine fan-out, and cache-friendly data layouts).
+    - **`golangci-lint`** teaches you the `go/analysis` ecosystem so you can write custom static analyzers for your own company.
+  </TabItem>
+</Tabs>
+
+---
+
+## 3. How to Read an Unfamiliar 100k-Line Go Repo in 30 Minutes
+
+```mermaid
+flowchart LR
+  A["cmd/ Entrypoint"] --> B["Config & Dependency Wiring"]
+  B --> C["Core Interface Boundaries"]
+  C --> D["One Happy-Path Request/Command"]
+  D --> E["Test Suite (go test -v)"]
+```
+
+1. **Start at `cmd/<binary>/main.go`**, not random internal packages. Trace how flags, config, logger, and shutdown context get wired.
+2. **List the top 3 interfaces** (storage, transport, scheduler). In idiomatic Go, interfaces are small and tell you the exact seams where tests mock behavior.
+3. **Run one test under the debugger or `-v`** — trace a single request or command end-to-end before trying to understand every subsystem.
+4. **Read `CONTRIBUTING.md` before coding.** Check commit conventions, code generators (`go generate`), linter rules (`.golangci.yml`), and whether the repo requires opening an issue before sending a PR.
+
+<Aside type="caution" title="A Reality Check on Licenses & PR Policies">
+Always verify a repo's `LICENSE` and `CONTRIBUTING.md` before investing deep time — some high-profile Go projects use copyleft or BSL licenses, and solo-maintainer masterpieces like `esbuild` prefer well-scoped issue reproducers over large unsolicited feature PRs.
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [Code Base Tour: github.com/kubernetes/kubernetes — Kubernetes](https://www.youtube.com/watch?v=yqB_le-N6EE)
+- **Watch:** [Open Source with Matt, Ep. 5: Refactoring Caddy's Reverse Proxy (Part 1) — Matthew Holt](https://www.youtube.com/watch?v=hj7yzXb11jU)
+- **Explore:** [`kubernetes/kubernetes`](https://github.com/kubernetes/kubernetes) · [`caddyserver/caddy`](https://github.com/caddyserver/caddy) · [`go-chi/chi`](https://github.com/go-chi/chi)
+</Aside>
+
+<Quiz
+  question="You want to study how a clean, zero-dependency HTTP router stays 100% compatible with Go's standard library http.Handler while supporting middleware and route groups. Which repo is the best Starter pick?"
+  options={[
+    "kubernetes/kubernetes",
+    "go-chi/chi",
+    "cockroachdb/cockroach",
+    "go-delve/delve"
+  ]}
+  answer={1}
+>
+  `go-chi/chi` is a compact, idiomatic radix-tree router built directly on `net/http` with zero external dependencies — ideal for reading end-to-end in an afternoon.
+</Quiz>
+
+<Quiz
+  question="When opening a massive unfamiliar Go repository for the first time, which file gives the highest-signal starting point?"
+  options={[
+    "The oldest file in vendor/",
+    "The largest generated protobuf file",
+    "cmd/<binary>/main.go to trace config, wiring, and graceful shutdown",
+    "Every file inside internal/ in alphabetical order"
+  ]}
+  answer={2}
+>
+  Starting at `cmd/<binary>/main.go` shows the exact runtime composition, flags, core interfaces, and shutdown lifecycle without getting lost in helper packages.
+</Quiz>
+
+<Think
+  id="go-research-05-repo-pick"
+  prompt="Pick ONE repository from the table above that matches your current skill level and career goal. Explain in 3–4 sentences which package you will read first, what kind of small first PR you would look for, and how it connects to a project you have already built."
+>
+  A strong plan is specific and small. For example: *"`sqlc` (`Intermediate`) — I will start at `internal/cmd/generate.go` and trace how a single PostgreSQL query gets parsed into Go code. For a first PR I would look for a `good first issue` with a reproducible SQL syntax test case, which directly deepens my understanding of AST-based code generation from the ShopStack database layer."*
+</Think>

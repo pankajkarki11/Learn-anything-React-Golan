@@ -1,0 +1,143 @@
+---
+title: 'golan:everything — Complete Go Guide (4 Tiers)'
+description: A unified 4-tier, 40-page Go (Golang) curriculum covering Go 1.24–1.26 — overview, Preface (Why Go & the 20/80 Rule), A–Z Glossary & Cheat Sheet, Pure Basic → Portfolio Server, ShopStack E-Commerce API, Google/Staff Go Mastery, and Go Research & Open Source Lab.
+sidebar:
+  label: Overview & learning path
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+Welcome to **golan:everything** — **40 pages across 4 progressive tiers** targeting **Go 1.24–1.26**: this overview, **[0 · Preface: Why Go & the 20/80 Rule](./preface/)**, the **[Glossary & Cheat Sheet](./glossary/)**, and **37 deep-dive lessons** taking you from Day Zero terminal setup all the way to runtime internals, Staff system design, and contributing to `golang/go` itself.
+
+```mermaid
+flowchart LR
+  P["0 · Preface (Why Go and 20/80 Rule)"] --> B["1 · Pure Basic (11 lessons): Zero → Portfolio"]
+  B --> I["2 · Intermediate (10 lessons): ShopStack API"]
+  I --> M["3 · Mastery (10 lessons): Google and Staff Go"]
+  M --> R["4 · Research and OSS (6 lessons): Go 1.26 → Core PRs"]
+```
+
+*New to Go? Ignore Tiers 3–4 until you deploy your first Pure Go server at the end of Tier 1!*
+
+<Aside type="tip" title="Day-1 reassurance: Go is intentionally small">
+  Unlike languages that take years just to read unfamiliar syntax, **Go has only 25 keywords**. You do not need to memorize `G-M-P` scheduling, Green Tea GC, or `unsafe.Pointer` before building something useful. Start with **[0 · Preface](./preface/)** (5 minutes), then jump straight into **[Part 1 · Lesson 0](./basic/00-day-zero-setup-and-tools/)** — you will compile and run your first Go program on Day 1.
+</Aside>
+
+<Aside type="note" title="Bookmark the Glossary & Cheat Sheet">
+  Hit an unfamiliar term like *zero value*, *rune*, *slice header*, *singleflight*, *escape analysis*, or *Green Tea GC*? Keep the **[Glossary & Quick-Reference Cheat Sheet](./glossary/)** open in another tab — alphabetical plain-English definitions badged from `[Basic]` to `[Research]`, Starter 15 quick-glance links, side-by-side comparisons, and a 1-page Go 1.24–1.26 stdlib & CLI cheat sheet.
+</Aside>
+
+<Aside type="tip" title="Looking for the existing Maths Duel / Sriniously Go track?">
+  The original **[Go (Golang): from scratch](../golang/)** track remains completely intact — including its 7 Maths Duel backend lessons, the Go Backend Mastery notes, and the Sriniously Go Basics companion guide. **golan:everything** sits right alongside it as a standalone, end-to-end 40-page Go curriculum.
+</Aside>
+
+## Choose your tier
+
+<CardGrid>
+  <Card title="1 · Pure Basic (Zero → Portfolio)" icon="rocket">
+    **11 lessons · Zero → Deployed binary.** Starts before Day 1 with terminal basics, Go 1.26, and VS Code/`gopls`, then builds through modules, multiple returns, errors, slices/maps/strings, structs/pointers, interfaces/generics, testing/JSON, and modern `net/http` + `html/template`. Ends with a complete embedded **Pure Go Portfolio & Blog** server deployed via Docker & GitHub Actions.
+  </Card>
+  <Card title="2 · Intermediate (ShopStack E-Commerce API)" icon="laptop">
+    **10 lessons · Basics → Production backend.** Opens with a practical debugging bridge (`dlv`, `-race`, `context.Context`), then builds **ShopStack** — a real PostgreSQL-backed REST API using `pgx/v5`, `goose`, `sqlc`, transactions & idempotency, Argon2id/sessions/JWT/RBAC, goroutine worker pools, Redis + `singleflight`, `testcontainers-go`, fuzzing, Docker Compose, and CI.
+  </Card>
+  <Card title="3 · Mastery (Google & Staff Go)" icon="setting">
+    **10 lessons · Practitioner → Staff engineer.** Deep runtime internals and large-scale engineering: `G-M-P` scheduler & container-aware `GOMAXPROCS`, allocator & **Green Tea GC**, Go Memory Model & lock-free atomics, gRPC/HTTP/2-3, distributed systems patterns, `slog`/OTel/`pprof`/`FlightRecorder`, FIPS 140-3 & `os.Root`, AST/linters/`cgo`/`unsafe`, monorepos/Bazel, and 3 Staff system design walkthroughs.
+  </Card>
+  <Card title="4 · Research & Open Source" icon="open-book">
+    **6 lessons · Advanced user → Core contributor.** Active Go 1.24–1.26+ R&D frontiers (`SIMD`, Green Tea GC, `testing/synctest`, `wasip1`/`wasip2`, PGO), Go governance & the Go 1 Compatibility Promise, touring `golang/go` (`src/runtime` & `cmd/compile`), Gerrit & CLA contributions, a 25+ repo OSS directory, and a tested stdlib-only Mini Worker Pool & Router lab.
+  </Card>
+</CardGrid>
+
+## How to pick your starting point
+
+| If you are here today... | Start at | Milestone you will reach |
+|---|---|---|
+| Want the big picture, verified adoption stats, 50 comparisons, and the 20% that unlocks 80% | **[0 · Preface: Why Go & the 20/80 Rule](./preface/)** | Clear mental model of where Go excels (and where it doesn't) |
+| Brand new to Go, terminals, or VS Code | **[Part 1 · Lesson 0](./basic/00-day-zero-setup-and-tools/)** | Go 1.26 + `gopls` working and your first binary compiled |
+| Know loops and functions in C, Java, or Python | **[Part 1 · Lesson 1](./basic/01-go-from-college-cs/)** | Idiomatic Go foundations → deployed Portfolio & Blog server |
+| Know basic Go syntax, ready for databases & APIs | **[Part 2 · Lesson 0](./intermediate/00-production-go-and-debugging-bridge/)** | Production **ShopStack** E-Commerce API with Postgres, Redis & CI |
+| Building production Go services and targeting Staff depth | **[Part 3 · Lesson 1](./mastery/01-runtime-gmp-scheduler-internals/)** | Mastery of runtime internals, GC tuning, security & distributed design |
+| Curious about Go 1.26+ R&D, compiler passes, or OSS PRs | **[Part 4 · Lesson 1](./research/01-active-go-research-and-roadmap/)** | Working benchmarked Go lab, `GOSSAFUNC` fluency, and 90-day OSS plan |
+| Want the compact companion track for Maths Duel | **[Go (Golang): from scratch](../golang/)** | Maths Duel HTTP/WebSocket backend + embedding React |
+
+## Complete syllabus (40 pages)
+
+Every page in **golan:everything** is linked below: **3 hub pages** (Overview, Preface, Glossary) + **11 Pure Basic** + **10 Intermediate** + **10 Mastery** + **6 Research**.
+
+### Hub pages (3 pages)
+
+| Page | Purpose |
+|---|---|
+| [Overview & learning path](./) | This page — roadmap, tier selector, and full 40-page syllabus |
+| [0 · Preface: Why Go & the 20/80 Rule](./preface/) | The vital 20%, Go 1.24–1.26 context, 50 comparisons, and when *not* to pick Go |
+| [Glossary & cheat sheet](./glossary/) | Starter 15 `[Basic]` terms, Core & Advanced A–Z definitions, and 1-page CLI/stdlib cheat sheet |
+
+### Part 1 · Pure Basic (Zero → Portfolio) (11 pages)
+
+Build from Day Zero to a complete, tested, Dockerized Pure Go Portfolio & Blog server using the standard library.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 0 | [00 · Day Zero: Terminal, Go 1.26 & VS Code](./basic/00-day-zero-setup-and-tools/) | Installing Go, terminal basics, VS Code & `gopls`, first Go program, troubleshooting |
+| 1 | [01 · From C/Java/Python to Go](./basic/01-go-from-college-cs/) | Why Go feels different, zero values, control flow & `range` over int, type safety without boilerplate |
+| 2 | [02 · Modules, Packages & Go Tooling](./basic/02-modules-packages-and-tooling/) | `go.mod`, exported visibility, `gofmt`/`go vet`, clean project layout |
+| 3 | [03 · Functions, Multiple Returns, Errors & Defer](./basic/03-functions-errors-and-defer/) | Multiple returns, idiomatic `error` handling, wrapping (`%w`, `errors.Is`/`As`), `defer`, `panic`, `recover` |
+| 4 | [04 · Arrays, Slices, Maps & Strings](./basic/04-slices-maps-and-strings/) | Arrays vs slices, backing-array internals & gotchas, map zero values, UTF-8 strings, bytes & runes |
+| 5 | [05 · Structs, Methods & Pointers](./basic/05-structs-methods-and-pointers/) | Struct embedding, value vs pointer receivers, pointers safely (`new(expr)` in Go 1.26), struct tags & constructors |
+| 6 | [06 · Interfaces, Composition & Generics](./basic/06-interfaces-and-generics/) | Implicit interfaces, `any` & type assertions, `io.Reader`/`Writer`, generics & type constraints |
+| 7 | [07 · Testing, Files & JSON](./basic/07-testing-files-and-json/) | Table-driven tests, files & `io`, `encoding/json`, subtests & benchmarks |
+| 8 | [08 · Your First net/http Server & HTML Templates](./basic/08-first-http-server-and-templates/) | Go 1.22+ `net/http` routing, handlers & middleware, `html/template` + `embed.FS`, JSON APIs & status codes |
+| 9 | [09 · Capstone: Pure Go Portfolio & Blog Web App](./basic/09-capstone-portfolio-server/) | Complete runnable Pure Go portfolio/blog server with embedded templates, static assets, and tests |
+| 10 | [10 · Cross-Compile, Docker & Deploy Live](./basic/10-deploy-binary-docker-and-ci/) | `GOOS`/`GOARCH` single binaries, multi-stage Docker build, Fly.io/Render/VPS + Caddy TLS, GitHub Actions CI/CD |
+
+### Part 2 · Intermediate (ShopStack E-Commerce API) (10 pages)
+
+Level up to production backend engineering by building **ShopStack**, a PostgreSQL + Redis E-Commerce REST API. Every lesson links straight back to exact **Pure Basic** refreshers.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 0 | [00 · Production Go & Debugging Bridge](./intermediate/00-production-go-and-debugging-bridge/) | Delve (`dlv`), `-race`, `context.Context`, decoding 10 scary Go errors |
+| 1 | [01 · ShopStack Architecture & Project Layout](./intermediate/01-shopstack-architecture-and-layout/) | `cmd/` + `internal/`, handler → service → repo layering, manual DI, config, graceful shutdown |
+| 2 | [02 · REST Routing, Middleware & Validation](./intermediate/02-rest-routing-middleware-and-validation/) | `http.ServeMux` vs `chi`, middleware chains, strict JSON decoding, RFC 9457 Problem Details |
+| 3 | [03 · PostgreSQL, pgx/v5, goose & sqlc](./intermediate/03-postgres-pgx-migrations-and-sqlc/) | Connection pooling, migrations, type-safe SQL codegen, cursor pagination |
+| 4 | [04 · Transactions, Inventory Locking & Idempotency](./intermediate/04-transactions-inventory-and-idempotency/) | ACID checkout, `SELECT ... FOR UPDATE`, optimistic concurrency, idempotency keys & webhook dedup |
+| 5 | [05 · Auth: Argon2id, Sessions, JWTs & RBAC](./intermediate/05-auth-argon2-jwt-sessions-and-rbac/) | Password hashing, opaque DB sessions vs JWTs, refresh token rotation, RBAC middleware |
+| 6 | [06 · Goroutines, Channels, Select & Worker Pools](./intermediate/06-goroutines-channels-and-worker-pools/) | Channels, `select`, `errgroup`, bounded worker pools, leak prevention, `testing/synctest` preview |
+| 7 | [07 · Redis Caching, singleflight & Resilient HTTP](./intermediate/07-caching-redis-singleflight-and-resilience/) | Cache-aside, `singleflight` stampede protection, resilient `http.Client` timeouts/retries/circuit breakers |
+| 8 | [08 · Testing: httptest, Testcontainers & Fuzzing](./intermediate/08-testing-httptest-testcontainers-and-fuzzing/) | `httptest`, real Postgres tests with `testcontainers-go`, native fuzzing, `-race`, benchmarks |
+| 9 | [09 · Capstone: ShopStack API, Docker Compose & CI](./intermediate/09-capstone-shopstack-api-and-ci/) | Full assembly, `compose.yaml` (Go + Postgres + Redis), `Makefile`, GitHub Actions CI & launch checklist |
+
+### Part 3 · Mastery (Google & Staff Go) (10 pages)
+
+Deep runtime internals, concurrency theory, security boundaries, observability, and Staff-level architecture.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 1 | [01 · Runtime & G-M-P Scheduler Internals](./mastery/01-runtime-gmp-scheduler-internals/) | G-M-P queues, work stealing, `netpoller`, `sysmon`, async preemption, Go 1.25 container-aware `GOMAXPROCS` |
+| 2 | [02 · Memory Allocator, Escape Analysis & Green Tea GC](./mastery/02-memory-allocator-escape-analysis-and-gc/) | Stack vs heap, `-gcflags='-m'`, `mcache`/`mcentral`/`mheap`, `GOMEMLIMIT`, **Green Tea GC**, **Swiss Tables** |
+| 3 | [03 · Go Memory Model, Atomics & Lock-Free Design](./mastery/03-memory-model-atomics-and-lock-free/) | Happens-before, `atomic.Pointer[T]`, false sharing & padding, `sync.Pool`, `sync.Map`, sharded mutexes |
+| 4 | [04 · gRPC, Protobuf, HTTP/2-3 & High-Throughput Networking](./mastery/04-grpc-protobuf-http2-and-networking/) | Protobuf wire format, unary/streaming gRPC, interceptors, HTTP/2 & HTTP/3 QUIC, zero-copy `io.Copy` |
+| 5 | [05 · Distributed Systems Patterns in Go](./mastery/05-distributed-systems-patterns-in-go/) | Transactional Outbox, Kafka/NATS JetStream, leases & fencing tokens, Sagas, Raft intuition, load shedding |
+| 6 | [06 · Observability: slog, OpenTelemetry, pprof & FlightRecorder](./mastery/06-observability-slog-otel-pprof-and-trace/) | Structured `log/slog`, OTel traces/metrics, continuous `pprof`, `go tool trace`, Go 1.25 `FlightRecorder` |
+| 7 | [07 · Security, Cryptography & Supply Chain](./mastery/07-security-cryptography-and-supply-chain/) | AES-GCM/Ed25519/TLS 1.3, Go 1.24 **FIPS 140-3**, **`os.Root`**, `govulncheck`, SBOMs, SSRF defense |
+| 8 | [08 · Reflection, go/ast, Custom Linters, cgo & unsafe](./mastery/08-reflection-ast-linters-cgo-and-unsafe/) | `reflect` costs, `go/ast` + `go/analysis` custom linters, `cgo` pinning, the 6 valid `unsafe.Pointer` rules |
+| 9 | [09 · Large-Scale Go Architecture, Monorepos & Bazel](./mastery/09-large-scale-go-architecture-and-monorepos/) | `go.work`, `internal/` boundaries, Go 1.24 `tool` directives, Bazel + Gazelle, v2+ module evolution |
+| 10 | [10 · Capstone: 3 Staff Go System Design Walkthroughs](./mastery/10-capstone-staff-go-system-design/) | Rate Limiter & Gateway, Double-Entry Fintech Ledger, and Real-Time Log Ingestion Pipeline |
+
+### Part 4 · Research & Open Source (6 pages)
+
+Go beyond consuming Go — understand how the language evolves, inspect the compiler, and contribute upstream.
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 1 | [01 · Active Go R&D & Roadmap (1.24–1.26+)](./research/01-active-go-research-and-roadmap/) | Green Tea GC, Swiss Tables, `synctest`, `FlightRecorder`, `os.Root`, FIPS 140-3, `new(expr)`, `simd`, WASI, PGO |
+| 2 | [02 · Go Governance, Compatibility & Proposals](./research/02-go-governance-compatibility-and-proposals/) | Go 1 Compatibility Promise, `GODEBUG` toolchain switching, Proposal Review Committee, experience reports |
+| 3 | [03 · Inside github.com/golang/go: Runtime & Compiler](./research/03-inside-golang-go-compiler-and-runtime/) | Navigating `src/runtime` & `src/cmd/compile`, SSA pipeline, `GOSSAFUNC`, testing stdlib changes |
+| 4 | [04 · Contributing to Go Core (CLA, Gerrit & GitHub PRs)](./research/04-contributing-to-go-core-and-gerrit/) | Google CLA, `git-codereview`/Gerrit, `./make.bash`, LUCI trybots, commit conventions & starter issues |
+| 5 | [05 · Go Open Source Ecosystem Directory (25+ Repos)](./research/05-go-open-source-ecosystem-directory/) | Kubernetes, Docker, Prometheus, etcd, Caddy, Tailscale, CockroachDB, NATS, `pgx`, `sqlc`, `esbuild` & more |
+| 6 | [06 · Hands-On Research Lab: Mini Worker Pool & Router](./research/06-hands-on-research-lab-and-roadmap/) | Tested stdlib-only generic `WorkerPool[T, R]` & `:param` HTTP `Router`, `benchstat`, proposal template, 90-day plan |
+
+<Aside type="note" title="Ready to start?">
+  Read **[0 · Preface: Why Go & the 20/80 Rule](./preface/)**, then write your first binary in **[Part 1 · Lesson 0](./basic/00-day-zero-setup-and-tools/)** — or jump straight to **[ShopStack](./intermediate/00-production-go-and-debugging-bridge/)** if you already write everyday Go.
+</Aside>

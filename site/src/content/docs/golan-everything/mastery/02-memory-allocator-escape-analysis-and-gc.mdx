@@ -1,0 +1,271 @@
+---
+title: "02 · Memory Allocator, Escape Analysis & Green Tea GC"
+description: "Inside Go's stack vs heap escape analysis, TCMalloc-inspired mcache/mcentral/mheap allocator, tri-color concurrent mark-sweep, GOGC/GOMEMLIMIT tuning, Go 1.24 Swiss Tables maps, and Go 1.26's default Green Tea GC."
+sidebar:
+  label: "02 · Allocator, GC & Swiss Tables"
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Imagine your Go program is a **workshop** with two work surfaces. Every function gets its own tiny **personal notepad (the stack)**—tearing off a page when the function returns is free and instant. Anything that outlives the function or is too big goes into a **shared warehouse (the heap)**, which has to be neatly organized into bins by box size (`mcache` → `mcentral` → `mheap`) and cleaned up periodically by a janitor (**the Garbage Collector**). **Escape analysis** is the foreman deciding at compile time what fits on the notepad vs. what must go to the warehouse. And Go 1.26's new **Green Tea GC** changes how the janitor sweeps the warehouse: instead of running back and forth chasing one item at a time across aisles, it cleans an **entire shelf (memory page/span)** in one pass—dramatically cutting wasted walking (CPU cache misses). For basics on slices, maps, and pointers first, check [Arrays, Slices, Maps & Strings](../../basic/04-slices-maps-and-strings/) and [Structs, Methods & Pointers](../../basic/05-structs-methods-and-pointers/).
+</Aside>
+
+When a Go service burns 35% of its CPU in `runtime.scanobject` or gets OOM-killed under traffic bursts, throwing more pods at the cluster is a band-aid. Staff engineers read **escape-analysis output**, shape structs around **allocator size classes**, tune **`GOGC` / `GOMEMLIMIT`**, and understand the two biggest runtime memory upgrades in modern Go: **Swiss Tables maps (Go 1.24)** and the **Green Tea GC (experimental in Go 1.25, default in Go 1.26)**.
+
+---
+
+## Stack vs Heap & Escape Analysis
+
+Unlike C/C++, whether a variable lives on the stack or heap is **not** decided by whether you write `&x`—it is decided at **compile time** by Go's escape analysis pass.
+
+- **Stack allocation**: Virtually free. Each goroutine starts with a 2 KB contiguous stack that grows by copying (updating pointers on its own stack) when needed. Popping a frame requires zero GC work.
+- **Heap allocation**: Requires finding a slot via `mallocgc`, zeroing memory (or tracking pointer maps), and later being traced and swept by the GC.
+
+### Inspecting Escapes with `-gcflags='-m'`
+
+```bash
+go build -gcflags='-m' ./...        # basic escape reasons
+go build -gcflags='-m -m' ./...     # verbose (includes inlining cost)
+```
+
+Common triggers that force a value to **escape to the heap**:
+
+1. **Returning a pointer** to a local variable (`return &user`).
+2. **Storing a pointer in a slice/map/channel/global** whose lifetime outlives the frame.
+3. **Boxing into an interface** (`any`), especially via `fmt.Printf("%v", x)`—because the callee takes `...any`, whose backing slice/header obscures ownership (unless inlined and devirtualized).
+4. **Unknown slice length at compile time**: `make([]byte, n)` where `n` is a runtime variable escapes (whereas `var buf [64]byte` stays on the stack).
+5. **Closures capturing a mutated variable** that escapes the enclosing function.
+6. **Stack frame too large**: Objects > ~64 KB (or large dynamic structures) are placed on the heap so goroutine stacks don't balloon.
+
+```go
+// Run: go build -gcflags='-m' main.go
+func bad() *int {
+	x := 42
+	return &x // moved to heap: x (outlives stack frame)
+}
+
+func good() int {
+	x := 42
+	return x // copied in register / stack; 0 heap allocs
+}
+```
+
+<Aside type="tip" title="Watch the Pointer-in-Slice Trap">
+A slice of `[]User` with zero pointer fields is marked **noscan** (`noscan` span): the GC does **not** have to scan its contents for pointers at all! Changing a single `string` or `*int` field in a 10-million-entry cache turns a `noscan` span into a **scan** span—multiplying GC mark time by orders of magnitude.
+</Aside>
+
+---
+
+## Go's Memory Allocator (`mcache` / `mcentral` / `mheap`)
+
+Go's allocator is modeled on **TCMalloc**—a three-tier hierarchy designed to eliminate global locking on the hot path:
+
+```mermaid
+flowchart TD
+    G["Goroutine allocates <= 32 KB object"]
+    MC["P's mcache (lock-free, per-P, ~68 size classes x scan/noscan)"]
+    MCL["mcentral (per size-class mutex, manages mspan lists)"]
+    MH["mheap (global arena / page allocator, OS mmap/VirtualAlloc)"]
+    BIG["Objects > 32 KB bypass mcache/mcentral -> straight to mheap"]
+
+    G --> MC
+    MC -. "span full: grab fresh mspan" .-> MCL
+    MCL -. "no partial spans: alloc pages" .-> MH
+    G -. "> 32 KB" .-> BIG
+    BIG --> MH
+```
+
+| Tier | Scope | Contention | Responsibility |
+|---|---|---|---|
+| **`mcache`** | Per `P` | **Lock-free** | Serves tiny (`< 16 B` noscan, packed into a single 16 B block) and small (`≤ 32 KB`) allocations across ~68 size classes (8 B, 16 B, 32 B, …, 32 KB), split into **`scan`** (contains pointers) and **`noscan`** (pointer-free) spans. |
+| **`mcentral`** | Per size class | Per-class mutex | Pools partially filled `mspan`s (8 KB+ contiguous runs of pages) shared across all `P`s. |
+| **`mheap`** | Global | Rare global lock | Requests multi-MB chunks (arenas, 64 MB on 64-bit Linux) from the OS and hands pages to `mcentral` or large (`> 32 KB`) allocations. Uses `madvise(MADV_DONTNEED)` / `MADV_FREE` to return unused physical RAM to the OS. |
+
+---
+
+## Tri-Color Concurrent Mark-Sweep & Barriers
+
+Go's classic collector is a **non-generational, non-compacting, concurrent tri-color mark-and-sweep GC**:
+
+- **White**: Candidate garbage (unvisited).
+- **Grey**: Reachable, pushed to a work queue; its outgoing pointers haven't been scanned yet.
+- **Black**: Reachable, and all outgoing pointers have been scanned.
+
+```mermaid
+stateDiagram-v2
+    [*] --> MarkSetup: "STW #1 (~tens of us): enable write barrier, scan roots"
+    MarkSetup --> ConcurrentMark: "Resume mutators (~25% CPU + mark assists)"
+    ConcurrentMark --> MarkTermination: "STW #2 (~tens of us): flush wbBuf, disable write barrier"
+    MarkTermination --> ConcurrentSweep: "Resume mutators: sweep unmarked spans lazily"
+    ConcurrentSweep --> [*]
+```
+
+While mutator goroutines run concurrently with the marker, a mutator could hide a white object behind a black pointer and break reachability. Go prevents this with a **hybrid write barrier** (combining Dijkstra insertion and Yuasa deletion semantics): any pointer overwritten or installed in the heap during marking is buffered into a per-P `wbBuf` and shaded grey.
+
+### Mark Assists (Why Allocation Spikes Hurt Latency)
+
+If goroutines allocate heap memory **faster** than the background mark workers can trace it, Go **pauses the allocating goroutine to perform mark work itself** (*mark assist*). That shows up in execution traces as sudden latency stalls inside innocent `make()` or `json.Unmarshal()` calls.
+
+---
+
+## Green Tea GC (Experimental Go 1.25 → Default Go 1.26)
+
+**Confused?** Watch [Advancing Go Garbage Collection with Green Tea — Michael Knyszek](https://www.youtube.com/watch?v=gPJkM95KpKo) and read [The Green Tea Garbage Collector](https://go.dev/blog/greenteagc) or [A Guide to the Go Garbage Collector](https://go.dev/doc/gc-guide).
+
+In traditional tri-color marking, the GC performs a **depth-first / graph-walk traversal object by object**. When your heap has tens of millions of small structs spread across RAM, chasing each pointer jumps randomly across memory pages—causing constant **L1/L2/L3 cache misses and TLB misses**. The CPU spends most of its GC time *waiting on DRAM*, not computing.
+
+**Green Tea GC** flips the unit of work from **individual objects** to **memory pages (`mspan`s)**—enabled experimentally in Go 1.25 via `GOEXPERIMENT=greenteagc` and **enabled by default in Go 1.26**:
+
+- **Span-based work queues**: Instead of queuing individual object pointers, Green Tea queues **pages/spans** that contain at least one grey object.
+- **Linear, cache-friendly scanning**: When a worker pops a span, it scans **every grey object on that same 8 KB page together** in sequential memory order, dramatically improving prefetching and cache locality.
+- **SIMD acceleration**: On newer `amd64` CPUs supporting vector instructions (AVX-512), Green Tea scans metadata bitmaps and pointer masks in wide vectors for additional savings.
+- **Measured impact**: **10%–40% reduction in GC CPU overhead** on allocation-heavy cloud services and microservices (with ~10% extra gains on vector-capable `amd64` hardware).
+- **Temporary opt-out (Go 1.26)**: `GOEXPERIMENT=nogreenteagc go build` reverts to the classic collector if you ever need to A/B benchmark or isolate a regression (planned to be removed in a future release).
+
+<Aside type="note" title="No App Code Changes Needed">
+Upgrading to Go 1.26 automatically enables Green Tea GC. Run your load-test benchmarks with and without `GOEXPERIMENT=nogreenteagc` and compare `gc-cycles`, `/sched/pauses/total/gc:seconds`, and CPU flame graphs (`runtime.scanobject` / `scanSpan`).
+</Aside>
+
+---
+
+## Swiss Tables Maps (Go 1.24+)
+
+**Confused?** Watch [Faster Go Maps With Swiss Tables — Michael Pratt](https://www.youtube.com/watch?v=aqtIM5AK9t4) and read [Faster Go maps with Swiss Tables](https://go.dev/blog/swisstable).
+
+In **Go 1.24**, Go replaced its decade-old bucket-chaining hash map with an implementation based on **Swiss Tables** (inspired by Google's Abseil C++ hash tables):
+
+- **Group layout**: Entries live in **groups of 8 slots**, accompanied by an 8-byte **control word** holding 7-bit hash fingerprints (`h2`) plus empty/deleted markers.
+- **Probe with SIMD / SWAR**: Lookup compares all 8 fingerprints **in parallel** using a single 64-bit register instruction (or AVX2/SSE where available) before touching keys or values.
+- **Extendible hashing**: Instead of pausing to rehash a massive multi-GB map all at once, Swiss Tables splits large maps into directory-indexed sub-tables that grow incrementally—smoothing tail-latency spikes on large caches.
+- **Zero-change speedup**: Microbenchmarks show up to ~30%–60% faster lookups/inserts for large maps and lower memory overhead for sparse/growing maps. (Disable only for testing via `GOEXPERIMENT=noswissmap` in Go 1.24.)
+
+Remember: map iteration order remains intentionally randomized, and maps are **still not safe for concurrent writes**.
+
+---
+
+## Tuning `GOGC` and `GOMEMLIMIT`
+
+Go exposes two complementary GC knobs (set via env vars or `runtime/debug`):
+
+| Knob | Default | Meaning |
+|---|---|---|
+| **`GOGC`** | `100` | Next GC triggers when heap grows by `GOGC%` above the live heap size after the last cycle (`target = live × (1 + GOGC/100)`). Higher = fewer GC cycles, more RAM. |
+| **`GOMEMLIMIT`** | `math.MaxInt64` (off) | **Soft** total Go runtime memory limit (heap + stacks + runtime metadata, e.g., `1800MiB` inside a `2GiB` container). Forces GC to run more frequently as usage approaches the ceiling to avoid OOM kills. |
+
+### The Classic Container Recipe
+
+Set `GOMEMLIMIT` to **~80%–90%** of your Kubernetes container memory limit (leaving headroom for OS page cache, `cgo` allocations, and non-Go memory). Only pair it with `GOGC=off` if you fully understand **GC thrashing**: if live heap reaches 99% of `GOMEMLIMIT`, Go runs back-to-back GC cycles burning 99% CPU (though the runtime caps GC CPU at ~50% in extreme soft-limit emergencies—meaning it *can* still OOM if live heap truly exceeds the limit!).
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime/debug"
+)
+
+func main() {
+	// Often set via env var GOMEMLIMIT=1800MiB instead of hardcoding.
+	prev := debug.SetMemoryLimit(1800 << 20)
+	fmt.Printf("Previous limit: %d, GOGC: %d\n", prev, debug.SetGCPercent(-1))
+	debug.SetGCPercent(100) // keep default pacing below the soft limit
+}
+```
+
+### Official References
+
+- [A Guide to the Go Garbage Collector](https://go.dev/doc/gc-guide)
+- [Go Blog: The Green Tea Garbage Collector](https://go.dev/blog/greenteagc)
+- [Go Blog: Faster Go Maps with Swiss Tables](https://go.dev/blog/swisstable)
+- [Go 1.26 Release Notes](https://go.dev/doc/go1.26)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2025: Advancing Go Garbage Collection with Green Tea - Michael Knyszek — Gopher Academy](https://www.youtube.com/watch?v=gPJkM95KpKo)
+- **Watch:** [Faster Go Maps With Swiss Tables - Michael Pratt | GopherCon EU 2025 — GopherCon Europe](https://www.youtube.com/watch?v=aqtIM5AK9t4)
+- **Read:** [A Guide to the Go Garbage Collector](https://go.dev/doc/gc-guide) · [Go 1.26 Release Blog](https://go.dev/blog/go1.26)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Eliminate Pointer Scanning in a Hot Cache
+
+You store 5 million feature-flag entries in `map[uint64]Entry`, where `Entry` currently contains `{ Name string; Enabled bool; UpdatedAt time.Time }`. GC mark cycles take 120 ms. Redesign `Entry` and explain why GC time drops sharply.
+
+<details>
+<summary>Hint</summary>
+
+Count how many pointer fields exist inside `string` and `time.Time`. Think about `noscan` spans.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+`string` contains a data pointer (`{ptr, len}`), and `time.Time` contains a `*time.Location` pointer! That forces every map group and value span into a **scan** span, making the GC trace 5 million entries. Store `UpdatedAtUnix int64` (no pointer) and either replace `Name` with an interned integer ID (`uint32`) referencing a small side table, or a fixed `[32]byte` array if names are bounded. Once `Entry` has **zero pointers**, Go allocates it in `noscan` spans—GC ignores the entire 5M-entry payload!
+
+</details>
+
+### Drill 2 · Benchmark Green Tea vs Classic GC
+
+Write the exact shell command to run Go microbenchmarks in Go 1.26 comparing the default Green Tea GC against the classic collector, capturing memory allocations as well.
+
+<details>
+<summary>Hint</summary>
+
+Remember the temporary opt-out `GOEXPERIMENT` flag in Go 1.26 and `go test -bench=. -benchmem -count=6`.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```bash
+go test -bench=. -benchmem -count=6 ./... > greentea.txt
+GOEXPERIMENT=nogreenteagc go test -bench=. -benchmem -count=6 ./... > classic.txt
+go tool benchstat classic.txt greentea.txt
+```
+
+Running `-count=6` lets `benchstat` compute statistically significant p-values across CPU time, bytes allocated, and GC pause behavior.
+
+</details>
+
+---
+
+<Quiz
+  question="What is the core architectural change in Go 1.26's default Green Tea garbage collector compared to Go's classic tri-color marker?"
+  options={[
+    "It introduces a compacting young generation (nursery) that moves objects during STW pauses.",
+    "It replaces Go's write barrier with reference counting on noscan objects.",
+    "It queues and scans memory pages/spans instead of chasing individual objects randomly, dramatically improving CPU cache locality.",
+    "It disables concurrent marking whenever GOMEMLIMIT is set."
+  ]}
+  answer={2}
+>
+  Green Tea GC remains non-compacting and concurrent, but switches the marking work queue from individual objects to **spans (memory pages)** so workers scan nearby grey objects linearly (and with SIMD on supported `amd64` CPUs), reducing GC overhead by ~10%–40% on allocation-heavy workloads.
+</Quiz>
+
+<Quiz
+  question="Inside a 2 GiB Kubernetes pod, which GC configuration best prevents OOM kills from sudden traffic spikes without sacrificing normal CPU efficiency?"
+  options={[
+    "GOGC=off and no GOMEMLIMIT",
+    "GOMEMLIMIT=1750MiB combined with GOGC=100 (default)",
+    "GOMEMLIMIT=2048MiB so the Go runtime can use 100% of container memory",
+    "GOGC=10 and no GOMEMLIMIT"
+  ]}
+  answer={1}
+>
+  Setting `GOMEMLIMIT` to ~85% of the container limit (`~1750MiB`) leaves headroom for non-Go memory (`cgo`, OS stacks, kernel buffers), while keeping `GOGC=100` maintains smooth GC pacing when usage is well below the limit. Setting `GOMEMLIMIT=2048MiB` leaves zero margin for overhead and invites Linux OOM-kills.
+</Quiz>
+
+<Think
+  id="go-mastery-02-gc"
+  prompt="Your team upgrades a Go 1.23 service with a 12 GB in-memory cache (mostly structs with pointer fields) to Go 1.26, sets GOMEMLIMIT=14GiB inside a 16 GiB pod, and notices GC CPU drops by 25% — yet during a surge that adds 1.5 GB of live data, CPU spikes briefly to 95%. Explain BOTH effects."
+>
+  The **25% GC CPU drop** comes from Go 1.24's Swiss Tables map efficiency plus Go 1.26's **Green Tea GC** scanning spans linearly with far fewer cache misses. The **95% CPU spike during the 1.5 GB surge** is **soft-limit GC thrashing**: live heap jumped to ~13.5 GB against `GOMEMLIMIT=14GiB`, leaving only ~500 MB of headroom. Because the allocator runs out of headroom rapidly, GC cycles trigger nearly back-to-back (and mark assists kick in on mutators). Raising the pod limit/`GOMEMLIMIT`, shedding cache entries, or removing pointers so the cache moves to `noscan` spans fixes the root cause.
+</Think>

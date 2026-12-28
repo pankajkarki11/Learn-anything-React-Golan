@@ -1,0 +1,585 @@
+---
+title: "01 · ShopStack Architecture & Project Layout"
+description: "Architect the ShopStack Go E-Commerce REST API with cmd/ and internal/, layered handler→service→repository boundaries, manual dependency injection, typed env config, and graceful shutdown."
+sidebar:
+  label: "01 · Architecture & Layout"
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+New to Go modules, interfaces, or debugging? Start with [Lesson 0: Production Go & Debugging Bridge](../00-production-go-and-debugging-bridge/) first, and review these Pure Basic sections if needed:
+- [Go modules and go.mod](../../basic/02-modules-packages-and-tooling/#go-modules-and-gomod) & [Organizing a project](../../basic/02-modules-packages-and-tooling/#organizing-a-project)
+- [Implicit interfaces](../../basic/06-interfaces-and-generics/#implicit-interfaces) & [Structs and embedding](../../basic/05-structs-methods-and-pointers/#structs-and-embedding)
+- [Project architecture (capstone portfolio)](../../basic/09-capstone-portfolio-server/#project-architecture)
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - [GopherCon UK 2018: Kat Zien - How do you structure your Go apps? — GopherCon UK](https://www.youtube.com/watch?v=VQym87o91f8) — Practical walkthrough comparing flat, layered, and domain-driven Go layouts.
+  - Official & community references: [Organizing a Go module](https://go.dev/doc/modules/layout) · [`golang-standards/project-layout`](https://github.com/golang-standards/project-layout) *(community reference, not official Go spec)*
+</Aside>
+
+In the Pure Basic capstone, a single server wired routes, data, and templates together in a handful of files. That simplicity is fantastic for learning—until your API grows to include products, carts, PostgreSQL transactions, Redis caching, Stripe webhooks, and background workers.
+
+Across Lessons 01–09, we build **ShopStack**: a real-world, production-style Go E-Commerce REST API. In this first build lesson, we lay down its **blueprint**:
+- Why Go's `cmd/` + `internal/` layout beats deeply nested frameworks.
+- Layered **handler → service → repository** boundaries using consumer-defined interfaces.
+- **Manual dependency injection** in `cmd/api/main.go` (no magic DI containers).
+- Fail-fast **typed environment configuration** and **graceful shutdown** on `SIGINT`/`SIGTERM`.
+
+## ShopStack System & Layer Architecture
+
+```mermaid
+flowchart TD
+  Client["Client (Web / Mobile / curl)"]
+  MW["HTTP Middleware (request_id, log, recover, CORS)"]
+  Handler["Handler Layer (JSON decode, validate, status codes)"]
+  Service["Service Layer (business rules, tx boundaries)"]
+  Repo["Repository Layer (sqlc / pgx SQL, Redis cache)"]
+  DB[("PostgreSQL 17")]
+  Redis[("Redis 7")]
+
+  Client --> MW --> Handler --> Service --> Repo
+  Repo --> DB
+  Repo --> Redis
+```
+
+Notice the strict **one-way dependency rule**:
+- **Handlers** know about HTTP (`http.ResponseWriter`, `*http.Request`), status codes, and DTO JSON structs. They **never** write SQL.
+- **Services** know about business rules (stock checks, pricing, coupon rules, order states). They **never** import `net/http` or `pgx`.
+- **Repositories** know about SQL, `sqlc` queries, and Redis keys. They **never** return HTTP status codes.
+
+Because services accept small Go interfaces instead of concrete Postgres structs, you can swap in fakes for blazing-fast unit tests—a superpower of [implicit interfaces](../../basic/06-interfaces-and-generics/#implicit-interfaces).
+
+## The `cmd/` + `internal/` Project Layout
+
+Go gives `internal/` **compiler-enforced privacy**: no external module can import anything inside `internal/`. That prevents accidental coupling while letting you reorganize freely as ShopStack grows. This builds on [Packages and visibility](../../basic/02-modules-packages-and-tooling/#packages-and-visibility) and [Organizing a project](../../basic/02-modules-packages-and-tooling/#organizing-a-project).
+
+<FileTree>
+- shopstack/
+  - go.mod
+  - go.sum
+  - Makefile
+  - compose.yaml
+  - Dockerfile
+  - sqlc.yaml
+  - .env.example
+  - cmd/
+    - api/
+      - main.go # composition root: config, deps, router, graceful shutdown
+  - internal/
+    - config/
+      - config.go # typed env loading + validation
+    - platform/
+      - db/ # pgxpool setup (Lesson 3)
+      - cache/ # Redis + singleflight (Lesson 7)
+      - httpx/ # JSON helpers, Problem Details, middleware (Lesson 2)
+      - auth/ # Argon2id, JWT, session helpers (Lesson 5)
+      - logger/ # slog setup
+    - catalog/ # handler.go, service.go, repo.go, model.go
+    - cart/ # shopping cart domain
+    - order/ # checkout, locking, idempotency (Lesson 4)
+    - user/ # accounts, sessions, RBAC (Lesson 5)
+    - webhook/ # payment webhook verification & dedup (Lesson 4)
+    - worker/ # bounded background pools (Lesson 6)
+    - testutil/ # testcontainers helpers (Lesson 8)
+  - db/
+    - migrations/ # goose SQL migrations (Lesson 3)
+    - queries/ # sqlc SQL query files (Lesson 3)
+  - api/
+    - openapi.yaml # OpenAPI 3.1 spec (Lesson 9)
+</FileTree>
+
+<Aside type="tip" title="Create files incrementally!">
+You do **not** create all of these folders today. In Lesson 1, create only `go.mod`, `.env.example`, `internal/config/config.go`, `internal/catalog/model.go`, `internal/catalog/service.go`, `internal/catalog/handler.go`, and `cmd/api/main.go`. Later lessons add the database, auth, cache, and worker packages.
+</Aside>
+
+## Step 1: Initialize the Module & `.env.example`
+
+<Steps>
+1. Create the directory and initialize the Go module (see [Go modules and go.mod](../../basic/02-modules-packages-and-tooling/#go-modules-and-gomod)):
+
+   ```bash
+   mkdir -p shopstack/cmd/api shopstack/internal/config shopstack/internal/catalog
+   cd shopstack
+   go mod init github.com/yourname/shopstack
+   ```
+
+2. Create `.env.example` documenting every required variable (never commit real secrets in `.env`!):
+
+   ```dotenv
+   APP_ENV=development
+   PORT=8080
+   DATABASE_URL=postgres://shopstack:shopstack@localhost:5432/shopstack?sslmode=disable
+   REDIS_ADDR=localhost:6379
+   JWT_SECRET=change-me-to-at-least-32-random-bytes
+   SHUTDOWN_TIMEOUT=10s
+   ```
+</Steps>
+
+## Step 2: Typed Configuration (Fail Fast at Boot)
+
+Compare how config handling matures from hardcoded defaults to fail-fast startup validation:
+
+<Tabs>
+  <TabItem label="v1 · Fragile inline os.Getenv">
+```go
+// Bad: typos silently yield "", errors show up hours later during checkout
+port := os.Getenv("PORT")
+if port == "" {
+	port = "8080"
+}
+secret := os.Getenv("JWT_SECRET") // could be empty string in production!
+```
+  </TabItem>
+  <TabItem label="v2 · Struct + validation">
+```go
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+type Config struct {
+	AppEnv          string
+	Port            int
+	DatabaseURL     string
+	RedisAddr       string
+	JWTSecret       string
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration
+	IdleTimeout     time.Duration
+	ShutdownTimeout time.Duration
+}
+
+func Load() (Config, error) {
+	port, err := envInt("PORT", 8080)
+	if err != nil {
+		return Config{}, err
+	}
+	shutdown, err := envDuration("SHUTDOWN_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg := Config{
+		AppEnv:          envStr("APP_ENV", "development"),
+		Port:            port,
+		DatabaseURL:     os.Getenv("DATABASE_URL"),
+		RedisAddr:       envStr("REDIS_ADDR", "localhost:6379"),
+		JWTSecret:       os.Getenv("JWT_SECRET"),
+		ReadTimeout:     5 * time.Second,
+		WriteTimeout:    10 * time.Second,
+		IdleTimeout:     60 * time.Second,
+		ShutdownTimeout: shutdown,
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func (c Config) Validate() error {
+	var errs []error
+	if c.Port < 1 || c.Port > 65535 {
+		errs = append(errs, fmt.Errorf("PORT must be 1..65535, got %d", c.Port))
+	}
+	if c.AppEnv == "production" {
+		if c.DatabaseURL == "" {
+			errs = append(errs, errors.New("DATABASE_URL is required in production"))
+		}
+		if len(c.JWTSecret) < 32 {
+			errs = append(errs, errors.New("JWT_SECRET must be at least 32 bytes in production"))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func envStr(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) (int, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	}
+	return n, nil
+}
+
+func envDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a duration (e.g. 10s): %w", key, err)
+	}
+	return d, nil
+}
+```
+  </TabItem>
+</Tabs>
+
+Using `errors.Join(errs...)` lets operators see **every** missing env var in a single crash log instead of fixing one, redeploying, and crashing again on the next one.
+
+## Step 3: Consumer-Defined Interfaces & Manual DI
+
+In Go, **the consumer defines the interface**, not the provider. Inside `internal/catalog/service.go`, the service declares the exact minimal `Repository` interface it needs—so `catalog` doesn't care whether data comes from Postgres, Redis, or an in-memory map during Lesson 1.
+
+```go
+// internal/catalog/model.go
+package catalog
+
+import (
+	"errors"
+	"time"
+)
+
+var ErrNotFound = errors.New("product not found")
+
+type Product struct {
+	ID          string    `json:"id"`
+	SKU         string    `json:"sku"`
+	Slug        string    `json:"slug"`
+	Name        string    `json:"name"`
+	PriceCents  int64     `json:"price_cents"`
+	Currency    string    `json:"currency"`
+	StockQty    int32     `json:"stock_qty"`
+	Active      bool      `json:"active"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+```
+
+Notice we store prices in **integer minor units (`PriceCents int64`)**, never `float64`! Floating-point arithmetic turns `$0.10 + $0.20` into `0.30000000000000004`, which breaks financial ledgers.
+
+```go
+// internal/catalog/service.go
+package catalog
+
+import "context"
+
+// Repository is defined where it is consumed (in catalog service).
+type Repository interface {
+	ListActive(ctx context.Context, limit int32) ([]Product, error)
+	GetBySlug(ctx context.Context, slug string) (Product, error)
+}
+
+type Service struct {
+	repo Repository
+}
+
+func NewService(repo Repository) *Service {
+	return &Service{repo: repo}
+}
+
+func (s *Service) ListProducts(ctx context.Context, limit int32) ([]Product, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	return s.repo.ListActive(ctx, limit)
+}
+
+func (s *Service) GetProductBySlug(ctx context.Context, slug string) (Product, error) {
+	if slug == "" {
+		return Product{}, ErrNotFound
+	}
+	return s.repo.GetBySlug(ctx, slug)
+}
+```
+
+## Step 4: Graceful Shutdown in `cmd/api/main.go`
+
+When Kubernetes, Docker, or `Ctrl+C` stops your server, it sends `SIGTERM` or `SIGINT`. Without graceful shutdown, in-flight checkout requests are severed mid-transaction, potentially leaving dangling records or 502 Bad Gateway errors during every deploy.
+
+```mermaid
+sequenceDiagram
+  participant OS as "OS / Orchestrator"
+  participant API as "ShopStack main()"
+  participant HTTP as "http.Server"
+  participant DB as "pgxpool / Redis"
+
+  OS->>API: SIGTERM / SIGINT
+  API->>API: signal.NotifyContext cancels ctx
+  API->>HTTP: srv.Shutdown(shutdownCtx with 10s deadline)
+  Note over HTTP: Stops accepting new conns, waits for active requests
+  HTTP-->>API: returns nil (or DeadlineExceeded)
+  API->>DB: defer pool.Close() / rdb.Close()
+  API-->>OS: exit 0 cleanly
+```
+
+Wire it all up cleanly using **manual dependency injection** (calling `New...` constructors explicitly in `main`):
+
+```go
+// cmd/api/main.go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/yourname/shopstack/internal/config"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("server exited with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+	slog.SetDefault(logger)
+
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		// Lesson 3 adds real pgxpool.Ping + Redis Ping checks here
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+	})
+
+	srv := &http.Server{
+		Addr:         fmt.Sprintf(":%d", cfg.Port),
+		Handler:      mux,
+		ReadTimeout:  cfg.ReadTimeout,
+		WriteTimeout: cfg.WriteTimeout,
+		IdleTimeout:  cfg.IdleTimeout,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("shopstack api listening", "addr", srv.Addr, "env", cfg.AppEnv)
+		errCh <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("http server: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		slog.Info("shutdown signal received, draining connections", "timeout", cfg.ShutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("graceful shutdown: %w", err)
+		}
+		slog.Info("shopstack api stopped cleanly")
+		return nil
+	}
+}
+```
+
+Why separate `main()` and `run() error`? Because `os.Exit(1)` skips all `defer` statements! Returning an `error` from `run()` guarantees every `defer pool.Close()`, `defer stop()`, and `defer cancel()` actually runs before the process exits.
+
+<Aside type="note" title="Health vs Readiness Probes">
+- **`GET /healthz` (liveness):** Answers *"Is the process alive and not deadlocked?"* Never ping Postgres here, or a brief DB blip will make Kubernetes restart every API pod into a crash loop.
+- **`GET /readyz` (readiness):** Answers *"Can this pod serve traffic right now?"* Check Postgres and Redis pings here with a short timeout so load balancers stop routing traffic while a dependency recovers.
+</Aside>
+
+## Troubleshooting / Production Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---|---|---|
+| Putting `os.Exit(1)` inside `run()` or helpers | Deferred DB/file closes never execute on crash | Return errors up to `main()`, call `os.Exit(1)` only once in `main()` |
+| Missing `ReadTimeout` / `WriteTimeout` on `http.Server` | Slowloris clients hold sockets open forever and exhaust memory | Always construct an explicit `&http.Server{}` instead of `http.ListenAndServe` |
+| Circular imports between `order` and `catalog` | Compiler rejects build with `import cycle not allowed` | Define a tiny consumer interface inside `order` (e.g., `ProductReader`) instead of importing `order` from `catalog` |
+| Storing prices as `float64` | Order totals off by `$0.01`, failed reconciliation | Always use `int64` minor units (cents) plus a `Currency` field |
+| Putting everything in `pkg/` | Leaky public API before you even have external consumers | Default to `internal/` for application code |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Run & Verify Graceful Shutdown
+Save the Lesson 1 files, run `go run ./cmd/api`, hit `http://localhost:8080/healthz` with `curl`, then press `Ctrl+C`. Confirm you see the structured JSON logs `"shutdown signal received, draining connections"` and `"shopstack api stopped cleanly"`.
+
+<details>
+<summary>Hint</summary>
+
+Use `curl -i http://localhost:8080/healthz` in a second terminal while the server runs in the first.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Expected output in the server terminal after pressing `Ctrl+C`:
+
+```json
+{"time":"...","level":"INFO","msg":"shopstack api listening","addr":":8080","env":"development"}
+{"time":"...","level":"INFO","msg":"shutdown signal received, draining connections","timeout":10000000000}
+{"time":"...","level":"INFO","msg":"shopstack api stopped cleanly"}
+```
+
+</details>
+
+### 2. Core: Wire an In-Memory Catalog Repository
+Implement `internal/catalog/memory_repo.go` with a thread-safe (`sync.RWMutex`) in-memory store seeded with 3 products, wire `catalog.NewService(repo)` in `cmd/api/main.go`, and add a quick unit test verifying `ListProducts(ctx, 500)` clamps to 20.
+
+<details>
+<summary>Hint</summary>
+
+Return `catalog.ErrNotFound` from `GetBySlug` when the slug is missing so the service/handler can translate it cleanly to HTTP 404.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package catalog
+
+import (
+	"context"
+	"sync"
+)
+
+type MemoryRepo struct {
+	mu       sync.RWMutex
+	products map[string]Product
+}
+
+func NewMemoryRepo(seed []Product) *MemoryRepo {
+	m := make(map[string]Product, len(seed))
+	for _, p := range seed {
+		m[p.Slug] = p
+	}
+	return &MemoryRepo{products: m}
+}
+
+func (r *MemoryRepo) ListActive(_ context.Context, limit int32) ([]Product, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Product, 0, min(len(r.products), int(limit)))
+	for _, p := range r.products {
+		if !p.Active {
+			continue
+		}
+		out = append(out, p)
+		if int32(len(out)) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (r *MemoryRepo) GetBySlug(_ context.Context, slug string) (Product, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p, ok := r.products[slug]
+	if !ok {
+		return Product{}, ErrNotFound
+	}
+	return p, nil
+}
+```
+
+</details>
+
+### 3. Stretch: Prove `ReadTimeout` & `Shutdown` Under Load
+Add a slow test route `GET /slow` that sleeps using `select { case <-time.After(3 * time.Second): ... case <-r.Context().Done(): ... }`. Start `curl http://localhost:8080/slow`, press `Ctrl+C` 1 second later, and confirm the request finishes with 200 OK instead of dropping!
+
+<details>
+<summary>Hint</summary>
+
+Remember `WriteTimeout` in `config.go` is `10s`, so a 3-second request completes well inside both `WriteTimeout` and `ShutdownTimeout`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
+	select {
+	case <-time.After(3 * time.Second):
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("finished safely\n"))
+	case <-r.Context().Done():
+		slog.Warn("client canceled slow request")
+	}
+})
+```
+
+Notice `srv.Shutdown` waits for the active `/slow` request to return before shutting down the server, while refusing new connections immediately.
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="Why does ShopStack place almost all packages inside internal/ instead of pkg/?"
+  options={[
+    "Go compiles code inside internal/ faster.",
+    "The Go compiler prevents external modules from importing packages under internal/, protecting you from unintended coupling.",
+    "http.ServeMux only works with handlers inside internal/.",
+    "pkg/ is deprecated in Go 1.24."
+  ]}
+  answer={1}
+>
+  <code>internal/</code> enforces encapsulation at compile time. For an application (rather than a published library), keeping packages inside <code>internal/</code> lets you refactor freely without breaking imaginary external callers.
+</Quiz>
+
+<Quiz
+  question="Why should main() call a run() error function instead of calling os.Exit(1) directly inside helper functions?"
+  options={[
+    "os.Exit(1) cannot run inside package main.",
+    "os.Exit(1) terminates immediately and skips all deferred cleanup calls like pool.Close() and cancel().",
+    "run() automatically enables the race detector.",
+    "go vet rejects os.Exit outside main."
+  ]}
+  answer={1}
+>
+  <code>defer</code> only runs when a function returns normally (or panics). Returning errors up to <code>main()</code> ensures every database pool, timer, and signal context cleans up cleanly.
+</Quiz>
+
+<Think
+  id="go-inter-01-di"
+  prompt="Teams coming from Java Spring or NestJS often ask why Go developers wire constructors manually in cmd/api/main.go instead of using a reflection-based DI container. What concrete benefits and trade-offs does manual DI give ShopStack?"
+>
+  Manual DI gives **compile-time verification** (missing dependency = compiler error, not a runtime startup crash), **zero reflection magic** (Cmd+Click jumps straight to the exact concrete implementation), and **explicit startup ordering** (easy to see what closes in what reverse `defer` order). The trade-off is slightly more boilerplate in `main.go` once an app passes ~30–50 services—at which point you can still organize helper constructors like `buildCatalogModule(pool, cache)` without needing a framework.
+</Think>
+
+## Official References
+
+- [Go Doc: Organizing a Go Module](https://go.dev/doc/modules/layout)
+- [Go Stdlib: `net/http` Server](https://pkg.go.dev/net/http#Server)
+- [Go Stdlib: `os/signal.NotifyContext`](https://pkg.go.dev/os/signal#NotifyContext)
+- [Go Stdlib: `errors.Join`](https://pkg.go.dev/errors#Join)

@@ -1,0 +1,952 @@
+---
+title: '09 · Capstone: Pure Go Portfolio & Blog Web App'
+description: Assemble a complete, copy-pasteable, zero-dependency Go portfolio and blog web server with embed.FS, html/template, tag filtering, JSON API, middleware, and automated tests.
+sidebar:
+  label: '09 · Capstone Portfolio App'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, FileTree, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 09 · Verified end-to-end">
+Every single file below is **complete, zero-dependency, and tested with `go vet` and `go test` on Go 1.26**. Copy the folder structure into a new `portfolio/` directory, swap in your own name, projects, and blog posts inside `posts.go`, and ship it live in [Lesson 10](../10-deploy-binary-docker-and-ci/)!
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - [Embed Directive - Go Programming — M // TRCX](https://www.youtube.com/watch?v=If7JnJBiMXY) — Quick demo of compiling static files and templates into a single binary with `//go:embed`.
+  - [The standard library now has all you need for advanced routing in Go — Dreams of Code](https://www.youtube.com/watch?v=H7tbjKFSg58) — Shows Go 1.22+ `http.ServeMux` method and `{slug}` path matching.
+  - Official docs: [`embed` package](https://pkg.go.dev/embed) · [`html/template` package](https://pkg.go.dev/html/template) · [Routing Enhancements for Go 1.22](https://go.dev/blog/routing-enhancements)
+</Aside>
+
+## Project Architecture
+
+What you are building:
+- **Home page (`GET /{$}`):** Personal hero, project cards, and latest two blog posts.
+- **Blog index (`GET /posts` & `GET /posts?tag=go`):** Tag filter pills + full post listing.
+- **Post detail (`GET /posts/{slug}`):** Clean article view + styled `404` page if missing.
+- **JSON API (`GET /api/posts`, `GET /api/posts/{slug}`, `GET /healthz`):** Ready for scripts, frontends, or uptime checks.
+- **Embedded assets (`GET /static/style.css`):** Responsive light/dark CSS compiled straight into the Go binary via `embed.FS`.
+- **Middleware:** Structured logging (`log/slog`) + panic recovery.
+
+<FileTree>
+- portfolio/
+  - go.mod
+  - main.go              (embed.FS, env PORT, http.Server timeouts)
+  - posts.go             (Profile, Project, Post structs + Store)
+  - handlers.go          (routes, per-page template parsing, JSON helpers, middleware)
+  - main_test.go         (table-driven httptest suite)
+  - README.md
+  - templates/
+    - layout.html        (shared header, nav, footer)
+    - home.html
+    - posts.html
+    - post.html
+    - 404.html
+  - static/
+    - style.css          (light/dark responsive styles)
+</FileTree>
+
+```mermaid
+flowchart TD
+  req["HTTP Request"] --> rec["recoverMiddleware"]
+  rec --> log["loggingMiddleware (slog)"]
+  log --> mux["http.ServeMux"]
+  mux --> html["HTML handlers (html/template)"]
+  mux --> api["JSON API handlers (encoding/json)"]
+  mux --> fs["Static files (embed.FS)"]
+  html --> store["Store (posts.go)"]
+  api --> store
+```
+
+### `go.mod`
+
+```go
+module example.com/portfolio
+
+go 1.24
+```
+
+### `main.go`
+
+`main.go` embeds both `templates/` and `static/`, reads `PORT` from the environment (so cloud platforms work out of the box), and sets explicit `ReadTimeout`, `WriteTimeout`, and `IdleTimeout` values.
+
+```go
+package main
+
+import (
+	"embed"
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+)
+
+//go:embed templates static
+var embeddedAssets embed.FS
+
+func main() {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	app, err := NewApp(DefaultStore(), embeddedAssets, logger)
+	if err != nil {
+		logger.Error("startup failed", "err", err)
+		os.Exit(1)
+	}
+
+	srv := &http.Server{
+		Addr:         ":" + port,
+		Handler:      app.Routes(),
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
+
+	logger.Info("server listening", "url", "http://localhost:"+port)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Error("server stopped", "err", err)
+		os.Exit(1)
+	}
+}
+```
+
+## Content and Data Layer
+
+Keeping all profile text, projects, and blog posts inside `posts.go` lets you customize the whole site in one place without touching HTTP handlers or HTML markup. Notice `ListPosts` returns `slices.Clone(s.posts)` so callers cannot accidentally mutate the store's backing slice.
+
+### `posts.go`
+
+```go
+package main
+
+import (
+	"slices"
+	"strings"
+)
+
+type Profile struct {
+	Name   string `json:"name"`
+	Role   string `json:"role"`
+	Bio    string `json:"bio"`
+	Email  string `json:"email"`
+	GitHub string `json:"github"`
+	Year   int    `json:"year"`
+}
+
+type Project struct {
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	Tech        []string `json:"tech"`
+	URL         string   `json:"url"`
+}
+
+type Post struct {
+	Slug       string   `json:"slug"`
+	Title      string   `json:"title"`
+	Date       string   `json:"date"`
+	Summary    string   `json:"summary"`
+	Tags       []string `json:"tags"`
+	Paragraphs []string `json:"paragraphs"`
+}
+
+type Store struct {
+	Profile  Profile
+	Projects []Project
+	posts    []Post
+}
+
+func DefaultStore() *Store {
+	return &Store{
+		Profile: Profile{
+			Name:   "Aarav Sharma",
+			Role:   "CS Student & Backend Engineer",
+			Bio:    "I build fast, reliable web services and developer tools using pure Go and SQL.",
+			Email:  "aarav@example.com",
+			GitHub: "https://github.com/example",
+			Year:   2026,
+		},
+		Projects: []Project{
+			{
+				Title:       "ClipURL",
+				Description: "Minimal URL shortener with click counts and zero external frameworks.",
+				Tech:        []string{"Go", "net/http", "SQLite"},
+				URL:         "https://github.com/example/clipurl",
+			},
+			{
+				Title:       "LogTail",
+				Description: "CLI utility for streaming and filtering structured JSON server logs.",
+				Tech:        []string{"Go", "bufio", "encoding/json"},
+				URL:         "https://github.com/example/logtail",
+			},
+			{
+				Title:       "StudySync",
+				Description: "Lightweight REST API helping student teams coordinate exam schedules.",
+				Tech:        []string{"Go", "embed.FS", "Docker"},
+				URL:         "https://github.com/example/studysync",
+			},
+		},
+		posts: []Post{
+			{
+				Slug:    "why-i-love-stdlib-go",
+				Title:   "Why I Build Small Web Apps With Only the Go Standard Library",
+				Date:    "2026-03-12",
+				Summary: "With Go's modern net/http router, html/template, and embed.FS, you can ship real apps with zero dependencies.",
+				Tags:    []string{"go", "http"},
+				Paragraphs: []string{
+					"Before reaching for a framework, it pays to see how far Go's standard library takes you. Since Go 1.22, net/http supports HTTP methods and path parameters like GET /posts/{slug} natively.",
+					"Pairing html/template with embed.FS compiles your HTML and CSS right into the binary. Deploying means copying a single executable file or building a tiny container image.",
+				},
+			},
+			{
+				Slug:    "table-driven-tests-saved-me",
+				Title:   "How Table-Driven Tests Made Refactoring Fearless",
+				Date:    "2026-02-24",
+				Summary: "A quick look at using slices of test cases and t.Run to cover edge cases cleanly.",
+				Tags:    []string{"go", "testing"},
+				Paragraphs: []string{
+					"When I started Go, I wrote long copy-pasted test functions. Adding one more edge case felt tedious, so I skipped it.",
+					"Switching to table-driven tests with t.Run turned each new edge case into a single line of data and made failures crystal clear.",
+				},
+			},
+			{
+				Slug:    "understanding-slice-aliasing",
+				Title:   "The Slice Aliasing Bug Every Go Beginner Hits Once",
+				Date:    "2026-01-18",
+				Summary: "Sub-slices share backing arrays—here is why that matters and how slices.Clone solves it.",
+				Tags:    []string{"go", "fundamentals"},
+				Paragraphs: []string{
+					"Slicing a Go slice does not copy its elements. Instead, it creates a lightweight header pointing into the same underlying array.",
+					"Whenever you need an independent slice, reach for slices.Clone from the standard library so unexpected mutations never sneak across functions.",
+				},
+			},
+		},
+	}
+}
+
+func (s *Store) ListPosts(tag string) []Post {
+	tag = strings.TrimSpace(strings.ToLower(tag))
+	if tag == "" {
+		return slices.Clone(s.posts)
+	}
+	var out []Post
+	for _, p := range s.posts {
+		if slices.Contains(p.Tags, tag) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (s *Store) GetPost(slug string) (Post, bool) {
+	for _, p := range s.posts {
+		if p.Slug == slug {
+			return p, true
+		}
+	}
+	return Post{}, false
+}
+
+func (s *Store) AllTags() []string {
+	seen := make(map[string]bool)
+	var tags []string
+	for _, p := range s.posts {
+		for _, t := range p.Tags {
+			if !seen[t] {
+				seen[t] = true
+				tags = append(tags, t)
+			}
+		}
+	}
+	slices.Sort(tags)
+	return tags
+}
+```
+
+## HTTP Routes and Templates
+
+Notice two subtle production habits inside `handlers.go`:
+1. **Per-page template parsing:** Each page (`home.html`, `posts.html`, `post.html`, `404.html`) is parsed together with `templates/layout.html` into its own `*template.Template` so two pages defining `{{define "content"}}` never overwrite each other.
+2. **Buffered template rendering:** We render into a `bytes.Buffer` *before* writing headers, so a template error returns a clean `500` instead of a half-rendered broken HTML page.
+
+### `handlers.go`
+
+```go
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"time"
+)
+
+type App struct {
+	store     *Store
+	templates map[string]*template.Template
+	staticFS  fs.FS
+	logger    *slog.Logger
+}
+
+func NewApp(store *Store, assets fs.FS, logger *slog.Logger) (*App, error) {
+	pages := []string{"home.html", "posts.html", "post.html", "404.html"}
+	templates := make(map[string]*template.Template, len(pages))
+
+	for _, page := range pages {
+		tmpl, err := template.ParseFS(assets, "templates/layout.html", "templates/"+page)
+		if err != nil {
+			return nil, fmt.Errorf("parse template %s: %w", page, err)
+		}
+		templates[page] = tmpl
+	}
+
+	return &App{
+		store:     store,
+		templates: templates,
+		staticFS:  assets,
+		logger:    logger,
+	}, nil
+}
+
+func (a *App) Routes() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.Handle("GET /static/", http.FileServerFS(a.staticFS))
+	mux.HandleFunc("GET /{$}", a.handleHome)
+	mux.HandleFunc("GET /posts", a.handlePosts)
+	mux.HandleFunc("GET /posts/{slug}", a.handlePostDetail)
+	mux.HandleFunc("GET /api/posts", a.handleAPIPosts)
+	mux.HandleFunc("GET /api/posts/{slug}", a.handleAPIPostDetail)
+	mux.HandleFunc("GET /healthz", a.handleHealth)
+	mux.HandleFunc("/", a.handleNotFound)
+
+	return a.recoverMiddleware(a.loggingMiddleware(mux))
+}
+
+type homeViewData struct {
+	Profile  Profile
+	Projects []Project
+	Posts    []Post
+}
+
+type postsViewData struct {
+	Profile   Profile
+	Posts     []Post
+	Tags      []string
+	ActiveTag string
+}
+
+type postDetailViewData struct {
+	Profile Profile
+	Post    Post
+}
+
+type notFoundViewData struct {
+	Profile Profile
+	Path    string
+}
+
+func (a *App) handleHome(w http.ResponseWriter, r *http.Request) {
+	posts := a.store.ListPosts("")
+	if len(posts) > 2 {
+		posts = posts[:2]
+	}
+	a.render(w, http.StatusOK, "home.html", homeViewData{
+		Profile:  a.store.Profile,
+		Projects: a.store.Projects,
+		Posts:    posts,
+	})
+}
+
+func (a *App) handlePosts(w http.ResponseWriter, r *http.Request) {
+	tag := r.URL.Query().Get("tag")
+	a.render(w, http.StatusOK, "posts.html", postsViewData{
+		Profile:   a.store.Profile,
+		Posts:     a.store.ListPosts(tag),
+		Tags:      a.store.AllTags(),
+		ActiveTag: tag,
+	})
+}
+
+func (a *App) handlePostDetail(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	post, ok := a.store.GetPost(slug)
+	if !ok {
+		a.handleNotFound(w, r)
+		return
+	}
+	a.render(w, http.StatusOK, "post.html", postDetailViewData{
+		Profile: a.store.Profile,
+		Post:    post,
+	})
+}
+
+func (a *App) handleAPIPosts(w http.ResponseWriter, r *http.Request) {
+	tag := r.URL.Query().Get("tag")
+	posts := a.store.ListPosts(tag)
+	if posts == nil {
+		posts = []Post{}
+	}
+	a.writeJSON(w, http.StatusOK, posts)
+}
+
+func (a *App) handleAPIPostDetail(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	post, ok := a.store.GetPost(slug)
+	if !ok {
+		a.writeJSON(w, http.StatusNotFound, map[string]string{"error": "post not found"})
+		return
+	}
+	a.writeJSON(w, http.StatusOK, post)
+}
+
+func (a *App) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	a.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (a *App) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	a.render(w, http.StatusNotFound, "404.html", notFoundViewData{
+		Profile: a.store.Profile,
+		Path:    r.URL.Path,
+	})
+}
+
+func (a *App) render(w http.ResponseWriter, status int, page string, data any) {
+	tmpl, ok := a.templates[page]
+	if !ok {
+		http.Error(w, "template not found", http.StatusInternalServerError)
+		return
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, "layout.html", data); err != nil {
+		a.logger.Error("render template failed", "page", page, "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = buf.WriteTo(w)
+}
+
+func (a *App) writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		a.logger.Error("encode json failed", "err", err)
+	}
+}
+
+func (a *App) loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		a.logger.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"duration", time.Since(start).String(),
+		)
+	})
+}
+
+func (a *App) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				a.logger.Error("panic recovered", "err", rec, "path", r.URL.Path)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+### `templates/layout.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{block "title" .}}{{.Profile.Name}}{{end}}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <nav class="container nav">
+      <a class="brand" href="/">{{.Profile.Name}}</a>
+      <div class="nav-links">
+        <a href="/">Home</a>
+        <a href="/posts">Blog</a>
+        <a href="/api/posts">API</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container">
+    {{block "content" .}}{{end}}
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <span>© {{.Profile.Year}} {{.Profile.Name}}</span>
+      <span>Built with Pure Go <code>net/http</code> · <a href="{{.Profile.GitHub}}">GitHub</a></span>
+    </div>
+  </footer>
+</body>
+</html>
+```
+
+### `templates/home.html`
+
+```html
+{{define "title"}}{{.Profile.Name}} — Portfolio{{end}}
+
+{{define "content"}}
+<section class="hero">
+  <p class="eyebrow">{{.Profile.Role}}</p>
+  <h1>Hi, I'm {{.Profile.Name}}.</h1>
+  <p class="lead">{{.Profile.Bio}}</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="/posts">Read the Blog</a>
+    <a class="btn" href="mailto:{{.Profile.Email}}">Email Me</a>
+  </div>
+</section>
+
+<section class="section">
+  <h2>Selected Projects</h2>
+  <div class="grid">
+    {{range .Projects}}
+    <article class="card">
+      <h3><a href="{{.URL}}">{{.Title}}</a></h3>
+      <p>{{.Description}}</p>
+      <ul class="tags">
+        {{range .Tech}}<li>{{.}}</li>{{end}}
+      </ul>
+    </article>
+    {{end}}
+  </div>
+</section>
+
+<section class="section">
+  <div class="section-head">
+    <h2>Latest Posts</h2>
+    <a href="/posts">View all →</a>
+  </div>
+  <div class="post-list">
+    {{range .Posts}}
+    <article class="post-item">
+      <time datetime="{{.Date}}">{{.Date}}</time>
+      <h3><a href="/posts/{{.Slug}}">{{.Title}}</a></h3>
+      <p>{{.Summary}}</p>
+    </article>
+    {{end}}
+  </div>
+</section>
+{{end}}
+```
+
+### `templates/posts.html`
+
+```html
+{{define "title"}}Blog — {{.Profile.Name}}{{end}}
+
+{{define "content"}}
+<section class="section">
+  <h1>Blog</h1>
+  <div class="filter-bar">
+    <a class="pill {{if eq .ActiveTag ""}}active{{end}}" href="/posts">All</a>
+    {{range .Tags}}
+      <a class="pill {{if eq $.ActiveTag .}}active{{end}}" href="/posts?tag={{.}}">#{{.}}</a>
+    {{end}}
+  </div>
+
+  {{if .Posts}}
+    <div class="post-list">
+      {{range .Posts}}
+      <article class="post-item">
+        <time datetime="{{.Date}}">{{.Date}}</time>
+        <h2><a href="/posts/{{.Slug}}">{{.Title}}</a></h2>
+        <p>{{.Summary}}</p>
+        <ul class="tags">
+          {{range .Tags}}<li><a href="/posts?tag={{.}}">#{{.}}</a></li>{{end}}
+        </ul>
+      </article>
+      {{end}}
+    </div>
+  {{else}}
+    <p class="empty">No posts found for tag <strong>{{.ActiveTag}}</strong>. <a href="/posts">Show all posts</a>.</p>
+  {{end}}
+</section>
+{{end}}
+```
+
+### `templates/post.html`
+
+```html
+{{define "title"}}{{.Post.Title}} — {{.Profile.Name}}{{end}}
+
+{{define "content"}}
+<article class="prose">
+  <p class="back"><a href="/posts">← Back to Blog</a></p>
+  <time datetime="{{.Post.Date}}">{{.Post.Date}}</time>
+  <h1>{{.Post.Title}}</h1>
+  <ul class="tags">
+    {{range .Post.Tags}}<li><a href="/posts?tag={{.}}">#{{.}}</a></li>{{end}}
+  </ul>
+  {{range .Post.Paragraphs}}
+    <p>{{.}}</p>
+  {{end}}
+</article>
+{{end}}
+```
+
+### `templates/404.html`
+
+```html
+{{define "title"}}Not Found — {{.Profile.Name}}{{end}}
+
+{{define "content"}}
+<section class="section">
+  <h1>404 — Page not found</h1>
+  <p>No page exists at <code>{{.Path}}</code>.</p>
+  <p><a class="btn btn-primary" href="/">Go back home</a></p>
+</section>
+{{end}}
+```
+
+### `static/style.css`
+
+```css
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --surface: #f6f8fa;
+  --text: #1f2328;
+  --muted: #59636e;
+  --border: #d0d7de;
+  --accent: #007d9c;
+  --accent-contrast: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --border: #30363d;
+    --accent: #4ec5e3;
+    --accent-contrast: #0d1117;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.6;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.container {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+}
+
+.site-header {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.nav {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  height: 60px;
+}
+
+.brand { font-weight: 700; color: var(--text); }
+.nav-links { display: flex; gap: 1.25rem; }
+
+.hero { padding: 3.5rem 0 2rem; }
+.eyebrow { color: var(--accent); font-weight: 600; margin: 0 0 0.5rem; }
+.hero h1 { font-size: clamp(2rem, 4vw, 2.75rem); margin: 0 0 0.75rem; line-height: 1.15; }
+.lead { color: var(--muted); max-width: 60ch; margin: 0 0 1.5rem; }
+
+.actions { display: flex; gap: 0.75rem; flex-wrap: wrap; }
+.btn {
+  display: inline-block;
+  padding: 0.55rem 1.05rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.section { padding: 2rem 0; }
+.section-head { display: flex; justify-content: space-between; align-items: baseline; }
+
+.grid {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.1rem;
+}
+.card h3 { margin: 0 0 0.4rem; }
+.card p { color: var(--muted); margin: 0 0 0.85rem; }
+
+.tags {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.tags li {
+  font-size: 0.82rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.filter-bar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1rem 0 1.5rem; }
+.pill {
+  padding: 0.25rem 0.75rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 0.9rem;
+}
+.pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.post-list { display: grid; gap: 1.25rem; }
+.post-item { border-bottom: 1px solid var(--border); padding-bottom: 1.1rem; }
+.post-item h2, .post-item h3 { margin: 0.2rem 0 0.4rem; }
+.post-item time, .prose time { color: var(--muted); font-size: 0.9rem; }
+
+.prose { padding: 2rem 0; max-width: 68ch; }
+.prose h1 { margin: 0.4rem 0 0.75rem; line-height: 1.2; }
+.back { margin: 0 0 1rem; }
+
+.site-footer {
+  border-top: 1px solid var(--border);
+  margin-top: 3rem;
+  padding: 1.25rem 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.site-footer .container { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; }
+```
+
+## Testing and Running Locally
+
+### `main_test.go`
+
+```go
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func newTestServer(t *testing.T) http.Handler {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app, err := NewApp(DefaultStore(), embeddedAssets, logger)
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	return app.Routes()
+}
+
+func TestRoutes(t *testing.T) {
+	handler := newTestServer(t)
+
+	tests := []struct {
+		name        string
+		method      string
+		path        string
+		wantStatus  int
+		wantContain string
+	}{
+		{"home page", http.MethodGet, "/", http.StatusOK, "Aarav Sharma"},
+		{"posts index", http.MethodGet, "/posts", http.StatusOK, "Blog"},
+		{"posts tag filter", http.MethodGet, "/posts?tag=testing", http.StatusOK, "Table-Driven Tests"},
+		{"post detail", http.MethodGet, "/posts/why-i-love-stdlib-go", http.StatusOK, "Standard Library"},
+		{"missing post", http.MethodGet, "/posts/does-not-exist", http.StatusNotFound, "Page not found"},
+		{"unknown path", http.MethodGet, "/nope", http.StatusNotFound, "Page not found"},
+		{"static css", http.MethodGet, "/static/style.css", http.StatusOK, "--accent"},
+		{"health check", http.MethodGet, "/healthz", http.StatusOK, `"status":"ok"`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Errorf("%s %s status = %d; want %d", tc.method, tc.path, rec.Code, tc.wantStatus)
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantContain) {
+				t.Errorf("%s %s body missing %q", tc.method, tc.path, tc.wantContain)
+			}
+		})
+	}
+}
+
+func TestAPIPosts(t *testing.T) {
+	handler := newTestServer(t)
+
+	t.Run("list all", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/posts", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d; want 200", rec.Code)
+		}
+		var posts []Post
+		if err := json.NewDecoder(rec.Body).Decode(&posts); err != nil {
+			t.Fatalf("decode json: %v", err)
+		}
+		if len(posts) != 3 {
+			t.Errorf("got %d posts; want 3", len(posts))
+		}
+	})
+
+	t.Run("filter unknown tag returns empty array", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/posts?tag=nonexistent", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if got := strings.TrimSpace(rec.Body.String()); got != "[]" {
+			t.Errorf("body = %q; want []", got)
+		}
+	})
+
+	t.Run("single post not found", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/posts/missing", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("status = %d; want 404", rec.Code)
+		}
+	})
+}
+```
+
+### `README.md`
+
+````markdown
+# Pure Go Portfolio & Blog
+
+Zero-dependency personal portfolio and blog built with Go's standard library (`net/http`, `html/template`, `embed.FS`, `encoding/json`, and `log/slog`).
+
+## Run locally
+
+```bash
+go run .
+```
+
+Visit `http://localhost:8080`.
+
+## Run checks
+
+```bash
+go fmt ./...
+go vet ./...
+go test -v ./...
+```
+
+## Build binary
+
+```bash
+go build -o portfolio .
+./portfolio
+```
+````
+
+### Run & verify
+
+<Steps>
+1. Inside `portfolio/`, run formatting, static checks, and tests:
+   ```bash
+   go fmt ./...
+   go vet ./...
+   go test -v ./...
+   ```
+   All 11 subtests in `TestRoutes` and `TestAPIPosts` should print `PASS`.
+2. Start the server:
+   ```bash
+   go run .
+   ```
+3. Open `http://localhost:8080`, click **Blog**, test a tag pill (`#testing`), open a post, and check `http://localhost:8080/api/posts` and `http://localhost:8080/healthz`.
+4. Swap `DefaultStore()` in `posts.go` with your own name, GitHub link, projects, and blog articles!
+</Steps>
+
+<Quiz
+  question="Why does `NewApp` parse `templates/layout.html` together with each individual page template into a `map[string]*template.Template`?"
+  options={[
+    "So each page can define its own `title` and `content` blocks without overwriting other pages.",
+    "Because embed.FS only supports reading one file at a time.",
+    "To disable HTML auto-escaping.",
+    "Because html/template cannot parse more than two files."
+  ]}
+  answer={0}
+/>
+
+<Think
+  id="go-basic-09-buffer-render"
+  prompt="In `handlers.go`, why does `render()` execute the template into a `bytes.Buffer` before calling `w.WriteHeader(status)`?"
+  revealLabel="Compare your reasoning"
+>
+  If a template fails partway through executing directly into `http.ResponseWriter`, Go has already sent `200 OK` and half of the HTML, so it's too late to change the status code to `500 Internal Server Error`. Buffering first guarantees we only send headers and HTML once the entire page rendered cleanly.
+</Think>
+
+## Next Step: Deploy Live!
+
+Your portfolio works locally and passes automated tests. In [Lesson 10: Cross-Compile, Docker & Deploy Live](../10-deploy-binary-docker-and-ci/), you will cross-compile a single Linux binary, build a tiny multi-stage Docker image, wire up GitHub Actions CI, and put it live on the internet!

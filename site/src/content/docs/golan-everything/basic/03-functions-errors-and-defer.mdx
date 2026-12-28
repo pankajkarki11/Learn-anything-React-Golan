@@ -1,0 +1,487 @@
+---
+title: '03 · Functions, Multiple Returns, Errors & Defer'
+description: Master Go functions, multiple return values, explicit error handling with errors.Is and errors.As, error wrapping with %w, and cleanup with defer.
+sidebar:
+  label: '03 · Functions & Errors'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 03 · Errors are just values">
+In Java and Python, failures jump invisibly up the call stack as exceptions. In Go, functions simply **return errors as a regular value** — right next to their result. Once this clicks, Go code becomes remarkably easy to read and debug.
+</Aside>
+
+Official reading: [Error handling and Go (go.dev/blog)](https://go.dev/blog/error-handling-and-go) and [pkg.go.dev/errors](https://pkg.go.dev/errors).
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - 🎥 [Go Class: 32 Error Handling](https://www.youtube.com/watch?v=oIxXp0OgK_0) *(Matt KØDVB)* — Clear visual walkthrough of Go's explicit error model and wrapping.
+  - 📖 [Error handling and Go](https://go.dev/blog/error-handling-and-go) — Official guide covering error interfaces and idioms.
+  - 📖 [Errors are values](https://go.dev/blog/errors-are-values) — Classic Rob Pike essay on treating errors as ordinary values.
+</Aside>
+
+## Functions and Multiple Returns
+
+Go functions look familiar, except parameter types come **after** the name and a function can return **multiple values** natively (no wrapper object or tuple unpacking hacks needed).
+
+```go
+package main
+
+import "fmt"
+
+// Parameter types can be shared when consecutive: (a, b int)
+func divide(a, b float64) (float64, error) {
+	if b == 0 {
+		return 0, fmt.Errorf("cannot divide %g by zero", a)
+	}
+	return a / b, nil
+}
+
+// Variadic function: accepts zero or more ints
+func sum(nums ...int) int {
+	total := 0
+	for _, n := range nums {
+		total += n
+	}
+	return total
+}
+
+func main() {
+	res, err := divide(10, 4)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Println("result:", res)        // 2.5
+	fmt.Println("sum:", sum(1, 2, 3))  // 6
+}
+```
+
+### Functions are first-class values
+
+Just like Python or modern Java lambdas, you can pass functions as arguments, return them, or assign them to variables (closures capture surrounding variables):
+
+```go
+func makeMultiplier(factor int) func(int) int {
+	return func(n int) int {
+		return n * factor
+	}
+}
+
+triple := makeMultiplier(3)
+fmt.Println(triple(7)) // 21
+```
+
+## Error Handling in Go
+
+Compare how the same "parse age" helper behaves across languages:
+
+<Tabs>
+  <TabItem label="Go (explicit value)">
+```go
+func parseAge(raw string) (int, error) {
+	age, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse age %q: %w", raw, err)
+	}
+	if age < 0 || age > 150 {
+		return 0, fmt.Errorf("age %d out of range", age)
+	}
+	return age, nil
+}
+
+// Caller MUST confront the error right where it happens:
+age, err := parseAge("21")
+if err != nil {
+	log.Println(err)
+	return
+}
+fmt.Println("age:", age)
+```
+  </TabItem>
+  <TabItem label="Python (exception)">
+```python
+def parse_age(raw: str) -> int:
+    age = int(raw)  # might raise ValueError (invisible from signature!)
+    if age < 0 or age > 150:
+        raise ValueError(f"age {age} out of range")
+    return age
+
+try:
+    age = parse_age("21")
+except ValueError as err:
+    print(err)
+```
+  </TabItem>
+  <TabItem label="Java (exception)">
+```java
+int parseAge(String raw) {
+    int age = Integer.parseInt(raw); // unchecked NumberFormatException
+    if (age < 0 || age > 150) {
+        throw new IllegalArgumentException("age out of range: " + age);
+    }
+    return age;
+}
+```
+  </TabItem>
+</Tabs>
+
+### The `error` type is tiny
+
+Under the hood, `error` is a built-in one-method interface:
+
+```go
+type error interface {
+	Error() string
+}
+```
+
+When a function succeeds, it returns `nil` for the error. When it fails, it returns a non-`nil` error (and usually the zero value for the other return values).
+
+### Golden rule: handle early and keep the happy path left-aligned
+
+Always check `if err != nil` first and `return` early. Avoid nesting your main logic inside `else { ... }`.
+
+```go
+// Clean: happy path stays unindented
+data, err := os.ReadFile("config.json")
+if err != nil {
+	return err
+}
+fmt.Println(len(data))
+```
+
+## Wrapping and Inspecting Errors
+
+**Confused?** Watch [Go Class: 32 Error Handling (Matt KØDVB)](https://www.youtube.com/watch?v=oIxXp0OgK_0) and skim [Error handling and Go](https://go.dev/blog/error-handling-and-go) or [Errors are values](https://go.dev/blog/errors-are-values) to see how `%w`, `errors.Is`, and `errors.As` chain together.
+
+Never silently return a raw low-level error if adding context helps the reader understand *what* failed — and never throw away the original error using `%v` when callers might need to inspect it.
+
+Use **`%w`** with `fmt.Errorf` to **wrap** the original error, creating an error chain:
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+// Sentinel error: a reusable, documented error value
+var ErrEmptyConfig = errors.New("config file is empty")
+
+func loadConfig(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("load config %q: %w", path, err)
+	}
+	if len(data) == 0 {
+		return "", ErrEmptyConfig
+	}
+	return string(data), nil
+}
+
+func main() {
+	_, err := loadConfig("missing.json")
+	if err != nil {
+		fmt.Println("logged:", err)
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Println("-> File does not exist; creating default config.")
+		}
+	}
+}
+```
+
+### Sentinel vs. custom error types (`errors.Is` vs `errors.As`)
+
+| Tool | When to use | Example |
+|---|---|---|
+| `errors.Is(err, target)` | Match a specific sentinel error anywhere in the wrap chain | `errors.Is(err, os.ErrNotExist)` |
+| `errors.As(err, &custom)` | Extract a custom error **type** carrying extra fields (status code, field name) | `var ve *ValidationError; errors.As(err, &ve)` |
+| `errors.Join(e1, e2)` | Combine multiple independent errors into one | Validating 3 form fields at once |
+
+<Aside type="tip" title="Always prefer errors.Is over ==">
+`err == os.ErrNotExist` breaks the moment someone wraps the error with `fmt.Errorf("...: %w", err)`. `errors.Is(err, os.ErrNotExist)` unwraps the entire chain automatically.
+</Aside>
+
+### Custom error type example
+
+```go
+type ValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *ValidationError) Error() string {
+	return fmt.Sprintf("invalid %s: %s", e.Field, e.Message)
+}
+
+func checkUsername(name string) error {
+	if len(name) < 3 {
+		return &ValidationError{Field: "username", Message: "must be at least 3 chars"}
+	}
+	return nil
+}
+
+// Caller:
+if err := checkUsername("ab"); err != nil {
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		fmt.Printf("bad field=%s reason=%s\n", ve.Field, ve.Message)
+	}
+}
+```
+
+*(In Go 1.26, you can even use the generic helper `errors.AsType[*ValidationError](err)` for shorter code — `errors.As` works everywhere from Go 1.13 onward.)*
+
+## Defer, Panic, and Recover
+
+### `defer`: guaranteed cleanup right next to setup
+
+**Confused?** For interactive walkthroughs of `defer` execution order and cleanup patterns, check [A Tour of Go](https://go.dev/tour/) and [Effective Go](https://go.dev/doc/effective_go).
+
+`defer` schedules a function call to run right before the enclosing function returns — whether it returns normally or hits an early `if err != nil` return.
+
+Think of it like Java's `try-with-resources` or Python's `with open(...)`, except it works for **any** function call: closing files, unlocking mutexes, rolling back DB transactions, or closing HTTP response bodies.
+
+```go
+func readFirstBytes(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() // runs no matter which return path is taken!
+
+	buf := make([]byte, 64)
+	n, err := f.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+```
+
+**Execution order rule:** Multiple `defer` statements execute in **LIFO (stack) order** — last deferred, first executed.
+
+```go
+func main() {
+	defer fmt.Println("1st deferred (runs last)")
+	defer fmt.Println("2nd deferred (runs second)")
+	defer fmt.Println("3rd deferred (runs first)")
+	fmt.Println("function body")
+}
+// Output:
+// function body
+// 3rd deferred (runs first)
+// 2nd deferred (runs second)
+// 1st deferred (runs last)
+```
+
+<Aside type="caution" title="Arguments to defer are evaluated immediately">
+If you write `defer fmt.Println(x)` when `x` is `1`, and later change `x` to `2`, Go prints `1` — the arguments were captured at the `defer` line. Wrap in a closure `defer func() { fmt.Println(x) }()` if you need the final value.
+</Aside>
+
+### `panic` and `recover`: only for truly unrecoverable bugs
+
+Do **not** use `panic` for expected failures like missing files, invalid user input, or failed network requests. Return an `error` instead.
+
+Reserve `panic` for:
+- Impossible programmer bugs (e.g., an internal invariant is broken)
+- Startup failures where the program cannot possibly run (like `regexp.MustCompile` on a hard-coded regex)
+
+`recover()` catches a panic **only** when called directly inside a deferred function — for example, inside HTTP middleware so one crashing request doesn't bring down the whole server.
+
+```go
+func safeRun(fn func()) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("recovered panic: %v", r)
+		}
+	}()
+	fn()
+	return nil
+}
+```
+
+## Troubleshooting & Common Mistakes
+
+| Error / Symptom | Likely Cause | Fix |
+|---|---|---|
+| Silently ignoring failures (`val, _ := ...`) | Used `_` to silence the compiler on a real error | Check `if err != nil` and return or handle the error |
+| `errors.Is` returns `false` even though the message matches | Wrapped error using `%v` instead of `%w` | Use `%w` in `fmt.Errorf("context: %w", err)` |
+| `defer f.Close()` called before checking `err != nil` | `f` is `nil` when `os.Open` fails → nil-pointer panic | Always check `if err != nil` **before** calling `defer f.Close()` |
+| Closing files inside a long `for` loop with `defer` | `defer` runs at **function** exit, not loop-iteration exit → leaks file descriptors | Extract the loop body into a helper function so `defer` fires on each iteration |
+| Error strings capitalized or ending in `.` | Java/prose style like `"Failed to load config."` | Go convention: lowercase, no trailing punctuation (`"load config: ..."`) so wrapped chains read cleanly |
+| `recover()` returns `nil` | Called directly in the function body instead of inside a `defer` | Call `recover()` inside `defer func() { ... }()` |
+
+### Graded Hands-On Practice
+
+#### Warm-Up: Safe integer parser with context
+Write `parsePort(raw string) (int, error)` that parses `raw` with `strconv.Atoi`, wraps parse errors with `%w`, and rejects ports outside `1..65535`. Test it with `"8080"`, `"abc"`, and `"70000"`.
+
+<details>
+<summary>Hint</summary>
+
+Return `fmt.Errorf("parse port %q: %w", raw, err)` on `Atoi` failure and use `errors.Is(err, strconv.ErrSyntax)` in `main` to detect non-numeric input.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+)
+
+func parsePort(raw string) (int, error) {
+	port, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse port %q: %w", raw, err)
+	}
+	if port < 1 || port > 65535 {
+		return 0, fmt.Errorf("port %d out of range (1-65535)", port)
+	}
+	return port, nil
+}
+
+func main() {
+	for _, raw := range []string{"8080", "abc", "70000"} {
+		p, err := parsePort(raw)
+		if err != nil {
+			fmt.Println("ERR:", err, "| syntax?", errors.Is(err, strconv.ErrSyntax))
+			continue
+		}
+		fmt.Println("OK:", p)
+	}
+}
+```
+
+</details>
+
+#### Core: Predict LIFO `defer` + early return
+Write a function `process(fail bool) error` that prints `"open"`, defers `"close"`, prints `"step 1"`, returns an error if `fail` is `true`, otherwise prints `"step 2"` and returns `nil`. Run it for both `true` and `false` and verify `"close"` always prints before `process` exits.
+
+<details>
+<summary>Hint</summary>
+
+Place `defer fmt.Println("close")` right after `fmt.Println("open")`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+func process(fail bool) error {
+	fmt.Println("open")
+	defer fmt.Println("close")
+
+	fmt.Println("step 1")
+	if fail {
+		return errors.New("boom at step 1")
+	}
+	fmt.Println("step 2")
+	return nil
+}
+
+func main() {
+	fmt.Println("result:", process(true))
+	fmt.Println("---")
+	fmt.Println("result:", process(false))
+}
+```
+
+</details>
+
+#### Stretch: Custom `ValidationError` with `errors.As`
+Extend `parsePort` so out-of-range ports return a `*PortRangeError` struct holding the bad `Port int`. In `main`, use `errors.As` to print the exact offending port number.
+
+<details>
+<summary>Hint</summary>
+
+Implement `func (e *PortRangeError) Error() string` so `*PortRangeError` satisfies `error`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+type PortRangeError struct {
+	Port int
+}
+
+func (e *PortRangeError) Error() string {
+	return fmt.Sprintf("port %d out of range", e.Port)
+}
+
+func parsePort(raw string) (int, error) {
+	port, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("parse port %q: %w", raw, err)
+	}
+	if port < 1 || port > 65535 {
+		return 0, &PortRangeError{Port: port}
+	}
+	return port, nil
+}
+
+// Inside main:
+if _, err := parsePort("99999"); err != nil {
+	var re *PortRangeError
+	if errors.As(err, &re) {
+		fmt.Println("Rejected port:", re.Port)
+	}
+}
+```
+
+</details>
+
+<Quiz
+  question="You wrap an error using fmt.Errorf('open user file: %v', err). What happens when the caller checks errors.Is(wrapped, os.ErrNotExist)?"
+  options={[
+    "It returns true because %v preserves the error chain.",
+    "It returns false because %v formats the error as plain text instead of wrapping it with %w.",
+    "It fails to compile.",
+    "It panics at runtime."
+  ]}
+  answer={1}
+/>
+
+<Quiz
+  question="When does a deferred statement inside a 'for' loop execute?"
+  options={[
+    "At the end of each loop iteration.",
+    "Immediately before the next iteration starts.",
+    "When the enclosing function returns.",
+    "Right after the program exits main()."
+  ]}
+  answer={2}
+/>
+
+<Think
+  id="go-basic-03-errors-as-values"
+  prompt="When reading an unfamiliar function in Java/Python vs Go, what can you tell immediately from `func readUser(id int) (User, error)` that an exception-based signature hides?"
+  revealLabel="Compare your reasoning"
+>
+  The Go signature explicitly declares that `readUser` can fail, and every caller is forced to see and handle (or explicitly return) that `error` at the call site. In Java (unchecked exceptions) or Python, a function can silently throw anywhere deep inside helper calls without any clue in its signature or caller code.
+</Think>
+
+## Where to go next
+
+Ready to work with collections? Continue to [Lesson 04: Arrays, Slices, Maps & Strings](../04-slices-maps-and-strings/).

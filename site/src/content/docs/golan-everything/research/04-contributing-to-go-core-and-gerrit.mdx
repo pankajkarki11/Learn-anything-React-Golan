@@ -1,0 +1,199 @@
+---
+title: '04 · Contributing to Go Core (CLA, Gerrit & GitHub PRs)'
+description: Step-by-step guide to landing your first patch in Go — Google CLA, Gerrit (git-codereview) vs GitHub PR workflow, building with ./make.bash, running targeted tests, LUCI trybots, Go commit message conventions, and finding NeedsInvestigation issues.
+sidebar:
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Contributing to Go itself sounds intimidating — until you realize most first patches are **small, focused improvements** to documentation, error messages, tests, or `go vet` checks. What trips up beginners is not the Go code; it is **Gerrit**, Go's code-review system (and how it differs from everyday GitHub pull requests).
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of **Gerrit** like **Google Docs track-changes for single commits**. On GitHub, a PR can accumulate 12 messy commits like *"fix typo"*, *"oops"*, and *"rebase"*. In Gerrit, **one Change List (CL) equals exactly one squashed commit**, tracked by a `Change-Id` trailer line inside the commit message. When reviewers leave feedback, you amend that single commit and push again — Gerrit automatically creates Patch Set 2, Patch Set 3, and shows clean diffs between them. Good news: if you prefer GitHub, Go's **GerritBot** mirrors GitHub PRs into Gerrit automatically for you!
+</Aside>
+
+## 1. Before Writing a Single Line: Rules & CLA
+
+1. **Google CLA (Contributor License Agreement):** Sign it once at [cla.developers.google.com](https://cla.developers.google.com/) using the same email address configured in `git config user.email`. Both Gerrit and GitHub PRs check this automatically.
+2. **Always check if an issue exists first:** Unlike small OSS repos, Go asks contributors **not** to send unsolicited feature or refactor CLs. For anything larger than a tiny typo or doc fix, open or claim an issue on [github.com/golang/go/issues](https://github.com/golang/go/issues) so maintainers agree on the direction *before* you spend a weekend coding.
+3. **Respect the Go Code of Conduct and release cycle:** Go alternates between **3 months of open development** and **3 months of release freeze** (bug fixes and docs only). Check the current milestone before sending non-bugfix changes.
+
+---
+
+## 2. Gerrit (`git-codereview`) vs GitHub PR Workflow
+
+Go accepts contributions through both paths. The canonical source of truth is **Gerrit** (`go-review.googlesource.com`).
+
+| Feature | Gerrit (`git-codereview`) | GitHub PR (GerritBot mirror) |
+| --- | --- | --- |
+| Best for | Repeat contributors, multi-CL stacks, core team work | First-time contributors sending a single small patch |
+| Review tool | [go-review.googlesource.com](https://go-review.googlesource.com/) | Familiar GitHub PR UI (synced to Gerrit behind the scenes) |
+| Updating after review | `git commit --amend` + `git codereview mail` | Push or force-push to your PR branch (bot updates Patch Set) |
+| Commit message edits | Edit directly with `git commit --amend` | Edit PR title/description (GerritBot syncs it) |
+| Triggering CI (LUCI) | Maintainer grants `+1` / runs trybots | Same — maintainer triggers LUCI trybots on the mirrored CL |
+
+```mermaid
+flowchart LR
+  A["Find Issue + Sign Google CLA"] --> B["Fork/Clone Repo & Make Local Fix"]
+  B --> C["Build & Test Locally (./make.bash + go test)"]
+  C --> D{"Submission Path"}
+  D -- "Gerrit" --> E["git codereview mail → CL on go-review"]
+  D -- "GitHub PR" --> F["Open PR → GerritBot mirrors to go-review"]
+  E --> G["Code Review + LUCI Trybots"]
+  F --> G
+  G --> H["Maintainer Gives +2 & Submits"]
+```
+
+---
+
+## 3. Step-by-Step: Your First Go Contribution
+
+<Steps>
+
+1. **Install `git-codereview` (for the Gerrit path)**
+   ```bash
+   go install golang.org/x/review/git-codereview@latest
+   ```
+   Make sure `$(go env GOPATH)/bin` is on your `PATH`, then clone the canonical repo:
+   ```bash
+   git clone https://go.googlesource.com/go
+   cd go
+   ```
+   When you commit inside this repo, `git-codereview`'s Git hook automatically inserts a unique `Change-Id:` trailer line.
+
+2. **Create a feature branch with `git codereview change`**
+   ```bash
+   git codereview change fix-typo
+   ```
+   Edit only the files needed for your issue. Keep changes **minimal and strictly scoped** — never bundle unrelated formatting or refactors in the same CL.
+
+3. **Build and run targeted tests locally**
+   Never run `all.bash` on every edit — build once, then test only the package you touched:
+
+   <Tabs>
+     <TabItem label="Linux / macOS">
+   ```bash
+   cd src
+   ./make.bash
+   ../bin/go test -v -run TestYourChange path/to/pkg
+   ../bin/go vet path/to/pkg
+   ```
+     </TabItem>
+     <TabItem label="Windows PowerShell">
+   ```powershell
+   Set-Location src
+   .\make.bat
+   ..\bin\go.exe test -v -run TestYourChange path/to/pkg
+   ..\bin\go.exe vet path/to/pkg
+   ```
+     </TabItem>
+   </Tabs>
+
+   If you also added or changed a public doc comment, verify formatting with `../bin/go doc path/to/pkg.Symbol`.
+
+4. **Format your commit message using Go's exact convention**
+   ```text
+   net/http: document Server.ReadHeaderTimeout zero value
+
+   Clarify that a zero ReadHeaderTimeout falls back to ReadTimeout
+   and disablement behavior when both are zero.
+
+   Fixes #12345
+   ```
+   Rules that reviewers check immediately:
+   - **First line:** `<pkg>: <short lowercase imperative summary>` (no trailing period, ~60–72 chars). Use `cmd/go:`, `runtime:`, `net/http:`, `doc:`, etc.
+   - **Blank line**, then a concise body explaining *why* (not just repeating the diff).
+   - **Issue footer:** `Fixes #12345` (auto-closes on merge) or `For #12345` / `Updates #12345` (partial progress).
+   - **No `Signed-off-by:` needed** — Google CLA replaces DCO.
+
+5. **Mail the CL and respond to review**
+   ```bash
+   git codereview mail
+   ```
+   When reviewers leave comments on Gerrit:
+   - Fix locally, run tests again, run `git add ...`, then `git commit --amend` (keep the **same `Change-Id`**!).
+   - Re-upload Patch Set 2 with `git codereview mail`.
+   - Click **Done** / reply on Gerrit comments and wait for **LUCI trybots**.
+
+</Steps>
+
+---
+
+## 4. Understanding LUCI Trybots & Review Votes
+
+Go uses **LUCI** (Google's open-source CI system, which replaced legacy `build.golang.org` coordinators) to test CLs across dozens of OS/CPU combinations (`linux/amd64`, `darwin/arm64`, `windows/amd64`, `js/wasm`, `wasip1/wasm`, race detector, etc.).
+
+- **You cannot trigger LUCI yourself on your first CL.** A Go maintainer sets **`Commit-Queue +1`** (dry run) or **`LUCI-TryBot-Result`** triggers once they confirm the patch is safe and aligned with the issue.
+- **Review vote meanings in Gerrit:**
+  - `Code-Review +1`: *"Looks good to me, waiting for a maintainer with submit rights."*
+  - `Code-Review +2`: *"Approved by an owner/maintainer."*
+  - `Hold +1`: *"Do not submit yet"* (e.g., waiting for release freeze to lift).
+  - `WaitRelease`: *"Good patch, wait until next dev window opens."*
+
+<Aside type="note" title="Tip: Checking Commit Failures">
+If a single exotic builder (like `openbsd/arm64` or `-race`) fails on LUCI, click the failing bot link, scan for `--- FAIL:`, and check whether your test assumed Linux paths, short `time.Sleep` timing, or fast CPU speed.
+</Aside>
+
+---
+
+## 5. Finding Good First Issues
+
+Start with issues labeled for newcomers and investigation — you will learn the codebase twice as fast:
+
+- **GitHub search filters on `golang/go`:**
+  - `is:open is:issue label:"help wanted"` — explicitly ready for community CLs.
+  - `is:open is:issue label:NeedsFix` — confirmed bugs awaiting a patch (often with a clear reproducer!).
+  - `is:open is:issue label:NeedsInvestigation` — great for practicing reading `src/` and writing minimal reproducers even *without* submitting a patch!
+  - `is:open is:issue label:Documentation` — lowest-friction first CLs in `doc/` or package doc comments.
+- **Don't forget `golang.org/x/*` repos:** `x/tools` (`gopls`), `x/net`, `x/sync`, `x/text`, and `x/crypto` share the exact same Gerrit/GitHub workflow and often have quicker maintainer review queues than `golang/go` core.
+
+### Writing a Great Reproducer (Often More Valuable Than a Patch)
+
+If an issue is tagged `NeedsInvestigation`, a tiny 20-line reproducer on the [Go Playground](https://go.dev/play/) or a `go test` bisect command identifying the exact commit that regressed behavior is an **enormous** contribution that earns immediate respect from core engineers.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [For the Love of Go: How to Contribute Really - Arati Rana | GopherCon EU 2025 — GopherCon Europe](https://www.youtube.com/watch?v=c0MntiRvTVA) — Practical walkthrough of landing real contributions via Gerrit.
+- **Docs:** [Contribution Guide](https://go.dev/doc/contribute) & [Effective Go](https://go.dev/doc/effective_go).
+</Aside>
+
+<Aside type="note" title="Official Contributor Documentation">
+- [Go Contribution Guide](https://go.dev/doc/contribute) — Canonical setup for Google CLA, Gerrit, `git-codereview`, and GitHub PRs.
+- [Code Review Comments](https://go.dev/wiki/CodeReviewComments) — Idiomatic Go style expectations enforced in core reviews.
+- [Go Release History & Cycle](https://go.dev/wiki/Go-Release-Cycle) — Knowing when the tree is open vs frozen.
+</Aside>
+
+<Quiz
+  question="Which commit message first line follows Go's core repository convention?"
+  options={[
+    "Fixed a nasty bug in net/http server timeout.",
+    "feat(http): Document ReadHeaderTimeout!",
+    "net/http: document Server.ReadHeaderTimeout zero value",
+    "Update server.go"
+  ]}
+  answer={2}
+>
+  Go CLs use `<pkg>: <lowercase imperative summary>` with no trailing period and no Conventional Commits prefixes like `feat(...)`.
+</Quiz>
+
+<Quiz
+  question="After a reviewer requests changes on your Gerrit CL, what should you do before running 'git codereview mail' again?"
+  options={[
+    "Run 'git commit --amend' so the single commit updates while keeping the exact same Change-Id trailer",
+    "Delete the Change-Id line and push 4 separate fixup commits",
+    "Close the CL and open a brand-new issue on GitHub",
+    "Run ./all.bash twice and delete your local branch"
+  ]}
+  answer={0}
+>
+  Gerrit tracks iterations of a Change List via its `Change-Id:` trailer line. Amending the commit preserves that ID so Gerrit creates Patch Set 2 cleanly rather than opening a duplicate CL.
+</Quiz>
+
+<Think
+  id="go-research-04-first-cl"
+  prompt="Suppose you spot a confusing error message inside Go's standard library while debugging your own app. List the exact 4 steps you would take before opening a CL on Gerrit or GitHub."
+>
+  (1) Search `golang/go/issues` to verify nobody already reported or claimed it (and verify you are not proposing a breaking change to an error string people check with `strings.Contains`); (2) open or comment on the issue explaining the confusion and your proposed wording; (3) make sure the **Google CLA** is signed with your Git commit email; (4) run `src/make.bash` (or `make.bat`), update both the code and relevant test, verify with `../bin/go test`, and write a `<pkg>: <short summary>` commit message referencing `Fixes #...`.
+</Think>

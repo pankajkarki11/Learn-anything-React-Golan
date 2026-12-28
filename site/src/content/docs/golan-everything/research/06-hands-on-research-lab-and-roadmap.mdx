@@ -1,0 +1,618 @@
+---
+title: '06 · Hands-On Research Lab: Mini Worker Pool & Router'
+description: Build and benchmark a zero-dependency Go 1.26 research lab (bounded generic WorkerPool and segment/param HTTP Router), trace allocations with GOSSAFUNC and benchstat, draft a real Go Proposal, and follow a 90-day OSS contribution roadmap.
+sidebar:
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+Reading about runtimes, proposals, and 25 famous repos is only half the journey. Real Go mastery clicks when you **build a small systems lab from scratch using only the standard library**, verify it under concurrency stress and benchmarks, inspect what the compiler actually emitted, and turn one hypothesis into an open-source contribution.
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of this lab like a **personal wind tunnel**. Instead of guessing how goroutine pools, HTTP routers, escape analysis, or `benchstat` behave, you build two tiny, realistic machines — a **bounded generic `WorkerPool[T, R]`** (keeps concurrency under a strict ceiling with clean shutdown) and a **segment/parameter `Router`** (dispatches URLs like `/users/:id` while favoring static `/users/me`) — then measure every nanosecond and byte allocated.
+</Aside>
+
+## 1. Lab Layout & Goals
+
+Create a fresh directory `golab/` anywhere outside this docs repo:
+
+<FileTree>
+- golab/
+  - go.mod       Go 1.26 module (zero external dependencies)
+  - pool.go      Bounded generic WorkerPool[T, R] + MapOrdered helper
+  - router.go    Static + :param HTTP Router implementing http.Handler (404/405/Allow)
+  - lab_test.go  Unit tests, concurrency stress test, and benchmarks
+</FileTree>
+
+Every line below uses **only the Go standard library** and has been formatted with `gofmt`, checked with `go vet`, tested with `go test -v .`, and benchmarked on **Go 1.26.6**.
+
+<Tabs>
+  <TabItem label="go.mod">
+```go
+module lab
+
+go 1.26
+```
+  </TabItem>
+  <TabItem label="pool.go">
+```go
+package lab
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+)
+
+var ErrPoolClosed = errors.New("worker pool is closed")
+
+type Result[R any] struct {
+	Index int
+	Value R
+	Err   error
+}
+
+type jobItem[T any] struct {
+	index int
+	value T
+}
+
+// WorkerPool runs jobs on a fixed number of goroutines.
+// Drain Results() concurrently with Submit() to avoid blocking on full buffers.
+type WorkerPool[T, R any] struct {
+	fn        func(context.Context, T) (R, error)
+	ctx       context.Context
+	cancel    context.CancelFunc
+	jobs      chan jobItem[T]
+	results   chan Result[R]
+	wg        sync.WaitGroup
+	mu        sync.RWMutex
+	closed    bool
+	closeOnce sync.Once
+	nextIdx   atomic.Int64
+}
+
+func NewWorkerPool[T, R any](parent context.Context, workers, queueSize int, fn func(context.Context, T) (R, error)) *WorkerPool[T, R] {
+	workers, queueSize = max(workers, 1), max(queueSize, 0)
+	ctx, cancel := context.WithCancel(parent)
+	p := &WorkerPool[T, R]{
+		fn: fn, ctx: ctx, cancel: cancel,
+		jobs:    make(chan jobItem[T], queueSize),
+		results: make(chan Result[R], queueSize),
+	}
+	p.wg.Add(workers)
+	for range workers {
+		go p.worker()
+	}
+	return p
+}
+
+func (p *WorkerPool[T, R]) worker() {
+	defer p.wg.Done()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case job, ok := <-p.jobs:
+			if !ok {
+				return
+			}
+			val, err := p.fn(p.ctx, job.value)
+			select {
+			case p.results <- Result[R]{Index: job.index, Value: val, Err: err}:
+			case <-p.ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (p *WorkerPool[T, R]) Submit(ctx context.Context, item T) error {
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
+		return ErrPoolClosed
+	}
+	job := jobItem[T]{index: int(p.nextIdx.Add(1) - 1), value: item}
+	select {
+	case p.jobs <- job:
+		p.mu.RUnlock()
+		return nil
+	case <-ctx.Done():
+		p.mu.RUnlock()
+		return ctx.Err()
+	case <-p.ctx.Done():
+		p.mu.RUnlock()
+		return p.ctx.Err()
+	}
+}
+
+func (p *WorkerPool[T, R]) Results() <-chan Result[R] { return p.results }
+
+func (p *WorkerPool[T, R]) Close() {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		close(p.jobs)
+		p.mu.Unlock()
+		p.wg.Wait()
+		close(p.results)
+		p.cancel()
+	})
+}
+
+// MapOrdered processes items concurrently and returns results in input order.
+func MapOrdered[T, R any](ctx context.Context, workers int, items []T, fn func(context.Context, T) (R, error)) ([]R, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pool := NewWorkerPool(ctx, workers, workers, fn)
+	out := make([]R, len(items))
+	var firstErr, submitErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for res := range pool.Results() {
+			if res.Err != nil && firstErr == nil {
+				firstErr = res.Err
+				cancel()
+				continue
+			}
+			out[res.Index] = res.Value
+		}
+	}()
+	for _, item := range items {
+		if err := pool.Submit(ctx, item); err != nil {
+			submitErr = err
+			break
+		}
+	}
+	pool.Close()
+	<-done
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if submitErr != nil {
+		return nil, submitErr
+	}
+	return out, nil
+}
+```
+  </TabItem>
+  <TabItem label="router.go">
+```go
+package lab
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"strings"
+)
+
+type paramsKey struct{}
+
+type route struct {
+	method   string
+	segments []string
+	static   int
+	handler  http.HandlerFunc
+}
+
+// Router matches HTTP method and path segments (static beats :param at same depth).
+type Router struct{ routes []route }
+
+func NewRouter() *Router { return &Router{} }
+
+func (rt *Router) Handle(method, pattern string, handler http.HandlerFunc) {
+	segs, static := splitPath(pattern), 0
+	for _, s := range segs {
+		if !strings.HasPrefix(s, ":") {
+			static++
+		}
+	}
+	rt.routes = append(rt.routes, route{strings.ToUpper(method), segs, static, handler})
+}
+
+func (rt *Router) Get(pattern string, h http.HandlerFunc)  { rt.Handle(http.MethodGet, pattern, h) }
+func (rt *Router) Post(pattern string, h http.HandlerFunc) { rt.Handle(http.MethodPost, pattern, h) }
+
+func Param(r *http.Request, name string) string {
+	params, _ := r.Context().Value(paramsKey{}).(map[string]string)
+	return params[name]
+}
+
+func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqSegs := splitPath(r.URL.Path)
+	var best *route
+	var bestParams map[string]string
+	var allowed []string
+	for i := range rt.routes {
+		c := &rt.routes[i]
+		params, ok := matchSegments(c.segments, reqSegs)
+		if !ok {
+			continue
+		}
+		if c.method != r.Method {
+			if !slices.Contains(allowed, c.method) {
+				allowed = append(allowed, c.method)
+			}
+			continue
+		}
+		if best == nil || c.static > best.static {
+			best, bestParams = c, params
+		}
+	}
+	if best != nil {
+		if len(bestParams) > 0 {
+			r = r.WithContext(context.WithValue(r.Context(), paramsKey{}, bestParams))
+		}
+		best.handler(w, r)
+		return
+	}
+	if len(allowed) > 0 {
+		slices.Sort(allowed)
+		w.Header().Set("Allow", strings.Join(allowed, ", "))
+		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func splitPath(path string) []string {
+	if trimmed := strings.Trim(path, "/"); trimmed != "" {
+		return strings.Split(trimmed, "/")
+	}
+	return nil
+}
+
+func matchSegments(pattern, actual []string) (map[string]string, bool) {
+	if len(pattern) != len(actual) {
+		return nil, false
+	}
+	var params map[string]string
+	for i, seg := range pattern {
+		if name, ok := strings.CutPrefix(seg, ":"); ok {
+			if params == nil {
+				params = make(map[string]string, 2)
+			}
+			params[name] = actual[i]
+			continue
+		}
+		if seg != actual[i] {
+			return nil, false
+		}
+	}
+	return params, true
+}
+```
+  </TabItem>
+  <TabItem label="lab_test.go">
+```go
+package lab
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestWorkerPoolOrderedAndBounded(t *testing.T) {
+	const workers = 3
+	var active, peak atomic.Int32
+	items := []int{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	got, err := MapOrdered(context.Background(), workers, items, func(_ context.Context, n int) (int, error) {
+		cur := active.Add(1)
+		for prev := peak.Load(); cur > prev && !peak.CompareAndSwap(prev, cur); prev = peak.Load() {
+		}
+		defer active.Add(-1)
+		time.Sleep(5 * time.Millisecond)
+		return n * n, nil
+	})
+	if err != nil {
+		t.Fatalf("MapOrdered: %v", err)
+	}
+	if peak.Load() > workers {
+		t.Fatalf("peak concurrency = %d, want <= %d", peak.Load(), workers)
+	}
+	for i, n := range items {
+		if got[i] != n*n {
+			t.Fatalf("got[%d] = %d, want %d", i, got[i], n*n)
+		}
+	}
+}
+
+func TestWorkerPoolErrorCancelAndClose(t *testing.T) {
+	sentinel := errors.New("boom")
+	_, err := MapOrdered(context.Background(), 2, []int{1, 2, 3, 4, 5}, func(ctx context.Context, n int) (int, error) {
+		if n == 2 {
+			return 0, sentinel
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+			return n, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want %v", err, sentinel)
+	}
+	pool := NewWorkerPool(context.Background(), 2, 2, func(_ context.Context, n int) (int, error) { return n, nil })
+	pool.Close()
+	pool.Close() // idempotent
+	if err := pool.Submit(context.Background(), 1); !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("Submit after Close = %v, want %v", err, ErrPoolClosed)
+	}
+}
+
+func TestWorkerPoolStressNoLeaks(t *testing.T) {
+	base := runtime.NumGoroutine()
+	pool := NewWorkerPool(context.Background(), 4, 8, func(_ context.Context, n int) (int, error) { return n + 1, nil })
+	var consumed atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range pool.Results() {
+			consumed.Add(1)
+		}
+	}()
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				if err := pool.Submit(context.Background(), id*100+i); err != nil {
+					t.Errorf("Submit: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	pool.Close()
+	<-done
+	if consumed.Load() != 200 {
+		t.Fatalf("consumed = %d, want 200", consumed.Load())
+	}
+	time.Sleep(15 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > base+2 {
+		t.Fatalf("goroutine leak: before=%d after=%d", base, after)
+	}
+}
+
+func TestRouterStaticParam404And405(t *testing.T) {
+	rt := NewRouter()
+	rt.Get("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "root") })
+	rt.Get("/users/:id", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "param:%s", Param(r, "id")) })
+	rt.Get("/users/me", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "static:me") })
+	rt.Post("/users/:id", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "post:%s", Param(r, "id")) })
+	rt.Get("/orgs/:org/repos/:repo", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s/%s", Param(r, "org"), Param(r, "repo"))
+	})
+	cases := []struct {
+		method, path, body, allow string
+		status                    int
+	}{
+		{http.MethodGet, "/", "root", "", http.StatusOK},
+		{http.MethodGet, "/users/42", "param:42", "", http.StatusOK},
+		{http.MethodGet, "/users/me", "static:me", "", http.StatusOK},
+		{http.MethodPost, "/users/42", "post:42", "", http.StatusOK},
+		{http.MethodGet, "/orgs/golang/repos/go", "golang/go", "", http.StatusOK},
+		{http.MethodDelete, "/users/42", "", "GET, POST", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/missing", "", "", http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.status {
+			t.Errorf("%s %s status = %d, want %d", tc.method, tc.path, rec.Code, tc.status)
+		}
+		if tc.body != "" && rec.Body.String() != tc.body {
+			t.Errorf("%s %s body = %q, want %q", tc.method, tc.path, rec.Body.String(), tc.body)
+		}
+		if tc.allow != "" && rec.Header().Get("Allow") != tc.allow {
+			t.Errorf("%s %s Allow = %q, want %q", tc.method, tc.path, rec.Header().Get("Allow"), tc.allow)
+		}
+	}
+}
+
+func BenchmarkRouterMatch(b *testing.B) {
+	rt := NewRouter()
+	rt.Get("/health", func(http.ResponseWriter, *http.Request) {})
+	rt.Get("/users/me", func(http.ResponseWriter, *http.Request) {})
+	rt.Get("/users/:id", func(http.ResponseWriter, *http.Request) {})
+	rt.Get("/orgs/:org/repos/:repo", func(http.ResponseWriter, *http.Request) {})
+	req, rec := httptest.NewRequest(http.MethodGet, "/orgs/golang/repos/go", nil), httptest.NewRecorder()
+	b.ReportAllocs()
+	for b.Loop() {
+		rt.ServeHTTP(rec, req)
+	}
+}
+
+func BenchmarkPoolSubmit(b *testing.B) {
+	pool := NewWorkerPool(context.Background(), 4, 64, func(_ context.Context, n int) (int, error) { return n * 2, nil })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range pool.Results() {
+		}
+	}()
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if err := pool.Submit(context.Background(), i); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	pool.Close()
+	<-done
+}
+```
+  </TabItem>
+</Tabs>
+
+### Run Tests & Benchmarks
+
+<Tabs>
+  <TabItem label="Linux / macOS">
+```bash
+go vet ./...
+go test -race -v ./...
+go test -run='^$' -bench='.' -benchtime=200ms ./...
+```
+  </TabItem>
+  <TabItem label="Windows PowerShell">
+```powershell
+go vet ./...
+go test -v .
+# Quote -run and -bench in PowerShell 5.1 so '.' and '^$' are not split!
+go test -v '-run=^$' '-bench=.' '-benchtime=200ms' .
+```
+  </TabItem>
+</Tabs>
+
+<Aside type="note" title="Baseline Output (Go 1.26.6, Windows amd64, No C Compiler for -race)">
+Running the exact code above produced `VET_EXIT=0`, all 4 tests passing (`1.339s`), and:
+
+```text
+BenchmarkRouterMatch-12    325489    752.6 ns/op    768 B/op    5 allocs/op
+BenchmarkPoolSubmit-12     283075    763.7 ns/op      0 B/op    0 allocs/op
+```
+
+*(Note: `-race` requires `CGO_ENABLED=1` and a C compiler like `gcc`/MinGW on Windows; run `go test -race -v ./...` in Linux, macOS, WSL, or GitHub Actions CI to verify zero data races dynamically.)*
+</Aside>
+
+---
+
+## 2. `GOSSAFUNC` Walkthrough: Hunting the 5 Router Allocations
+
+Notice the contrast right away: `BenchmarkPoolSubmit` allocates **0 B/op**, while `BenchmarkRouterMatch` allocates **768 B/op across 5 heap allocations per request**! Let's prove *why* using the compiler itself:
+
+1. **Print escape analysis reasons:**
+   ```bash
+   go build -gcflags="-m" .
+   ```
+   The compiler immediately pinpoints the culprits in `router.go`:
+   - `make(map[string]string, 2)` in `matchSegments` escapes to the heap on every parameterized match.
+   - `r.WithContext(context.WithValue(...))` allocates a new `context.valueCtx`, a boxed `paramsKey{}`, and a shallow-copied `http.Request`.
+   - `strings.Split` in `splitPath` allocates a fresh `[]string` slice per request.
+2. **Inspect the SSA passes for `matchSegments`:**
+   ```bash
+   # Linux / macOS:
+   GOSSAFUNC=matchSegments go build .
+
+   # Windows PowerShell:
+   $env:GOSSAFUNC = "matchSegments"; go build .; Remove-Item Env:GOSSAFUNC
+   ```
+   Open `ssa.html` and jump to `prove` (bounds checks on `actual[i]` vs `pattern[i]`) and `genssa` to see the exact runtime call to `runtime.makemap_small`.
+
+---
+
+## 3. `benchstat` A/B Profiling Workflow
+
+Never trust a single benchmark run! Use **`benchstat`** (`golang.org/x/perf/cmd/benchstat`) to compare statistical significance between a baseline and your optimization (for example, replacing `strings.Split` + `map[string]string` with a zero-alloc slice of `{key, val}` pairs or Go's built-in `net/http.ServeMux`):
+
+```bash
+go install golang.org/x/perf/cmd/benchstat@latest
+
+# 1. Capture baseline (10 samples)
+go test -run='^$' -bench=BenchmarkRouterMatch -count=10 . > before.txt
+
+# 2. Apply ONE focused optimization (e.g., avoid strings.Split allocation)
+go test -run='^$' -bench=BenchmarkRouterMatch -count=10 . > after.txt
+
+# 3. Compare with p-value confidence
+benchstat before.txt after.txt
+```
+
+Only keep an optimization if `benchstat` shows a **statistically significant improvement** (low `p` value, not `~`) that justifies any added code complexity.
+
+---
+
+## 4. Go Proposal Template (Copy-Paste Ready)
+
+If your research uncovers a real language or stdlib gap, draft it cleanly using Go's official proposal structure:
+
+````markdown
+# Proposal: <package or area>: <concise title>
+
+Author(s): <your name>
+Last updated: <YYYY-MM-DD>
+
+## Abstract
+One paragraph explaining *what* is proposed and *why* it matters.
+
+## Background & Experience Report
+Show concrete production code that hurts today. How often does this occur?
+What workarounds exist, and what do they cost?
+
+## Proposal
+Exact API signatures or language grammar changes:
+
+```go
+// Show minimal, idiomatic Go signatures here.
+```
+
+## Rationale
+- Why this belongs in the standard library (not a third-party module).
+- Alternatives considered and why they were rejected.
+
+## Compatibility
+Confirm compatibility with the Go 1 Compatibility Promise (or note any `GODEBUG` transition plan).
+
+## Implementation
+Who will implement it, rough scope, and whether a `GOEXPERIMENT` flag helps validate it first.
+````
+
+---
+
+## 5. Your 90-Day Go OSS Contribution Roadmap
+
+```mermaid
+flowchart LR
+  A["Days 1–30: Read & Reproduce"] --> B["Days 31–60: First Merged PRs"]
+  B --> C["Days 61–90: Deep Ownership"]
+```
+
+| Window | Weekly Commitment (3–5 hrs/wk) | Concrete Deliverable |
+| --- | --- | --- |
+| **Days 1–30: Read & Reproduce** | Pick 1 repo from [Lesson 5](../05-go-open-source-ecosystem-directory/) (`chi`, `sqlc`, `cobra`, or `golangci-lint`). Run its tests locally, read `cmd/` → core interface → 1 test. Triage 3 `NeedsInvestigation` or bug issues. | 2–3 high-signal bug reproducers or documentation fixes merged; Google CLA signed. |
+| **Days 31–60: First Code PRs** | Claim 2 `good first issue` / `help wanted` items. Write table-driven tests + fix + `benchstat` output if performance-related. Try 1 small Gerrit CL in `golang.org/x/*` or `golang/go` docs. | 2+ code PRs merged (at least 1 with new unit tests); comfortable with `git commit --amend` / `git codereview`. |
+| **Days 61–90: Deep Ownership** | Benchmark and profile a real hotspot in your chosen repo (or extend this lab with a radix tree + `testing/synctest` tests). Write a mini design doc or Go Proposal draft solving a real issue you hit. | 1 non-trivial PR merged + 1 public engineering write-up explaining what you measured with `pprof`/`GOSSAFUNC`/`benchstat`. |
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2017: Generating Better Machine Code with SSA - Keith Randall — Gopher Academy](https://www.youtube.com/watch?v=uTMvKVma5ms)
+- **Read:** [`benchstat`](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) · [Go Diagnostics](https://go.dev/doc/diagnostics) · [Go compiler intrinsics — Dave Cheney](https://dave.cheney.net/2019/08/20/go-compiler-intrinsics)
+</Aside>
+
+<Quiz
+  question="In our WorkerPool.Close() design, why do we protect p.closed = true and close(p.jobs) with p.mu.Lock() while Submit() holds p.mu.RLock()?"
+  options={[
+    "To guarantee jobs always finish in alphabetical order",
+    "To prevent a race and panic from Submit() sending on p.jobs after Close() has closed it",
+    "To make WorkerPool skip using Go channels completely",
+    "Because sync.WaitGroup cannot be called without a RWMutex"
+  ]}
+  answer={1}
+>
+  Sending on a closed Go channel panics. Pairing `p.mu.RLock()` in `Submit()` with `p.mu.Lock()` around `p.closed = true; close(p.jobs)` in `Close()` ensures no `Submit` is in flight on `p.jobs` when it is closed, while still letting multiple concurrent submitters run in parallel.
+</Quiz>
+
+<Think
+  id="go-research-06-lab-roadmap"
+  prompt="Our baseline BenchmarkRouterMatch runs at ~752 ns/op and 5 allocs/op. Describe ONE concrete refactor to router.go that would cut at least 2 of those allocations, and explain how you would prove it worked."
+>
+  Two clean wins: (1) scan `r.URL.Path` in place with index slicing instead of calling `strings.Split` in `splitPath`, eliminating the per-request `[]string` allocation; (2) pass captured params in a small pre-allocated slice/array or only allocate the map when at least one `:param` matches. Prove it by running `go test -run='^$' -bench=BenchmarkRouterMatch -count=10 .` before and after and checking `benchstat before.txt after.txt` for lower `ns/op`, `B/op`, and `allocs/op` with a statistically significant `p` value, while keeping all unit tests green (including `-race` in CI/Linux/WSL).
+</Think>

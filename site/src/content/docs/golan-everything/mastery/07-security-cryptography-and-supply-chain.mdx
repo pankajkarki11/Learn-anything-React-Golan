@@ -1,0 +1,315 @@
+---
+title: "07 · Security, Cryptography & Supply Chain"
+description: "Production Go security engineering: crypto/* (AES-GCM, Ed25519, TLS 1.3), Go 1.24 FIPS 140-3 mode, Go 1.24 os.Root traversal-safe filesystem access, govulncheck, SBOMs, constant-time comparisons, and SSRF defense."
+sidebar:
+  label: "07 · Security, Crypto & Supply Chain"
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of **security in Go** like designing a **bank vault** rather than trusting every visitor to stay in the lobby. **Authenticated encryption (AES-GCM)** is a tamper-evident lockbox (if anyone flips even one bit, it refuses to open). **Constant-time comparison (`crypto/subtle`)** ensures a thief can't guess your PIN by listening to how fast the lock says "wrong" on the first digit. **Go 1.24's `os.Root`** puts a clerk inside a locked room so even a clever symlink or `../../etc/passwd` trick can never reach outside that folder. And **`govulncheck`** scans your actual call graph—telling you whether a vulnerable dependency function is *truly reachable* by your code, not just crying wolf over an unused import! For authentication basics first, see [Auth: Argon2id, Sessions, JWTs & RBAC](../../intermediate/05-auth-argon2-jwt-sessions-and-rbac/).
+</Aside>
+
+Go ships one of the strongest standard-library cryptographic suites in systems programming—maintained by dedicated cryptography engineers with zero OpenSSL `cgo` dependency nightmares. Yet production breaches still happen regularly through **nonce reuse**, **symlink/path traversal**, **timing side channels**, **SSRF**, and **stale transitive dependencies**.
+
+---
+
+## Modern `crypto/*` Primitives (Don't Roll Your Own!)
+
+| Task | Use This (Stdlib / `x/crypto`) | Never Use |
+|---|---|---|
+| **Symmetric encryption** | `crypto/aes` + `cipher.NewGCM` (AES-256-GCM) or `chacha20poly1305` | AES-ECB, unauthenticated CBC, custom XOR |
+| **Digital signatures** | `crypto/ed25519` (fast, deterministic, immune to bad RNG nonces!) or ECDSA P-256 | RSA-1024, SHA-1 signatures |
+| **Password hashing** | `golang.org/x/crypto/argon2` (Argon2id) or `scrypt` / `bcrypt` | SHA-256, MD5, PBKDF2 with low rounds |
+| **Hashing / HMAC** | `crypto/sha256` / `sha512`, `crypto/hmac` | MD5, SHA-1 |
+| **Randomness / tokens** | `crypto/rand` (`crypto/rand.Text()` in Go 1.24 for base32 secret tokens!) | `math/rand`, `math/rand/v2` |
+| **TLS transport** | `crypto/tls` with `MinVersion: tls.VersionTLS13` (or `TLS12` min if legacy required) | `InsecureSkipVerify: true` in prod! |
+| **Secret comparison** | `crypto/subtle.ConstantTimeCompare` / `hmac.Equal` | `==` or `bytes.Equal` |
+
+### AES-256-GCM: The Nonce-Reuse Death Trap
+
+AES-GCM is **catastrophically broken** if you ever encrypt two different plaintexts with the **same `(key, nonce)` pair**—an attacker recovers the authentication key and decrypts traffic! With random 12-byte nonces, use `crypto/rand.Read(nonce)` (safe up to ~2³² messages per key; rotate keys well before that, or use deterministic counter nonces / AES-GCM-SIV).
+
+```go
+package vault
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"errors"
+	"io"
+)
+
+func Encrypt(key, plaintext, aad []byte) ([]byte, error) {
+	if len(key) != 32 {
+		return nil, errors.New("key must be 32 bytes (AES-256)")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, aead.NonceSize()) // 12 bytes
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	// Output layout: nonce || ciphertext || 16-byte tag
+	return aead.Seal(nonce, nonce, plaintext, aad), nil
+}
+
+func Decrypt(key, sealed, aad []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	ns := aead.NonceSize()
+	if len(sealed) < ns {
+		return nil, errors.New("ciphertext too short")
+	}
+	nonce, ct := sealed[:ns], sealed[ns:]
+	return aead.Open(nil, nonce, ct, aad)
+}
+```
+
+### Constant-Time Comparison & Ed25519
+
+Always compare HMAC signatures, webhook secrets, and API tokens using `hmac.Equal` or `crypto/subtle.ConstantTimeCompare`:
+
+```go
+if !hmac.Equal([]byte(gotMAC), []byte(expectedMAC)) {
+	return errors.New("invalid webhook signature")
+}
+```
+
+*(Never use `==` or `bytes.Equal`, which short-circuit on the first differing byte and leak timing signals.)*
+
+---
+
+## Go 1.24+ Native FIPS 140-3 Mode
+
+Historically, government and regulated fintech teams had to compile Go with brittle CGo BoringCrypto forks (`GOEXPERIMENT=boringcrypto`) just to satisfy FIPS 140 requirements.
+
+**Go 1.24 introduced a pure-Go/assembly native FIPS 140-3 Cryptographic Module** directly in the standard library—zero CGo, zero OpenSSL:
+
+- **Build-time module selection**: `GOFIPS140=v1.0.0 go build ./...` (selects a frozen, audited snapshot version; `latest` tracks the current tree).
+- **Runtime mode (`GODEBUG=fips140`)**:
+  - `off` (default): standard behavior.
+  - `on`: enables FIPS-approved algorithms inside the module; non-FIPS calls still work.
+  - `only`: **strict enforcement**—panics or returns errors if any code attempts non-FIPS algorithms (e.g., MD5, RC4, ChaCha20, unapproved curves)!
+
+```bash
+# Build with frozen FIPS 140-3 module and enforce strict mode at runtime
+GOFIPS140=v1.0.0 go build -o ./api ./cmd/api
+GODEBUG=fips140=only ./api
+```
+
+---
+
+## Go 1.24 `os.Root`: Traversal-Safe Filesystem Access
+
+Classic defense (`filepath.Clean` + `strings.HasPrefix(full, baseDir)`) is **notoriously bypassable** via:
+- **Prefix collisions**: `/var/uploads-secret/key` matches `HasPrefix(..., "/var/uploads")`!
+- **Symlink escapes**: A symlink `/var/uploads/avatar.png -> /etc/shadow` passes string checks cleanly.
+- **TOCTOU races**: An attacker swaps a directory for a symlink *between* `filepath.EvalSymlinks` and `os.Open`!
+
+**Go 1.24's `os.Root`** solves this at the **OS kernel boundary** (using `openat2` / `RESOLVE_BENEATH` on Linux and equivalent per-component safe opens on other OSes):
+
+```go
+package storage
+
+import (
+	"io"
+	"os"
+)
+
+func ReadTenantFile(uploadsDir, userRelativePath string) ([]byte, error) {
+	root, err := os.OpenRoot(uploadsDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	// Rejects "../etc/passwd", absolute paths, and symlinks escaping uploadsDir!
+	f, err := root.Open(userRelativePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	return io.ReadAll(io.LimitReader(f, 10<<20)) // cap read to prevent OOM
+}
+```
+
+```mermaid
+flowchart LR
+    REQ["User path: '../../etc/passwd' or symlink"] --> ROOT["os.OpenRoot('/var/uploads')"]
+    ROOT --> OS["Kernel openat2 / RESOLVE_BENEATH"]
+    OS -->|escape attempt| ERR["Rejected: path escapes from parent"]
+    OS -->|stays inside dir| OK["Safe *os.File handle"]
+```
+
+---
+
+## SSRF Defense in Outbound `net/http` Clients
+
+Any endpoint that fetches a user-supplied URL (webhooks, avatar importers, link previews) is vulnerable to **Server-Side Request Forgery (SSRF)**—allowing attackers to hit AWS metadata (`169.254.169.254`), Kubernetes APIs, or internal Redis!
+
+Naive URL string checks fail on **DNS rebinding** (domain resolves to a public IP during validation, then flips to `127.0.0.1` when `http.Get` connects!). **Validate the actual resolved IP inside `net.Dialer.Control` (post-DNS, pre-connect)**:
+
+```go
+func newSafeDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				return errors.New("invalid target IP")
+			}
+			ip = ip.Unmap() // handle IPv4-mapped IPv6 like ::ffff:127.0.0.1!
+			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+				ip.IsLinkLocalMulticast() || ip.IsUnspecified() || !ip.IsGlobalUnicast() {
+				return fmt.Errorf("blocked SSRF target IP: %s", ip)
+			}
+			return nil
+		},
+	}
+}
+```
+
+Pair this with a `CheckRedirect` policy that caps redirects and restricts schemes strictly to `https` / `http`.
+
+---
+
+## Supply Chain: `govulncheck`, Checksums & SBOMs
+
+1. **Reachability-aware scanning (`govulncheck`)**: Run `govulncheck ./...` in CI. Unlike naive SCA scanners that flag every transitive CVE, `govulncheck` builds a **call graph** and tells you whether your compiled binary actually calls the vulnerable symbol (reducing alert noise dramatically).
+2. **Immutable dependency verification**: Commit `go.sum` and never disable `GOSUMDB=sum.golang.org` for public modules (it's an append-only transparency log verifying every download globally). Use `GOPRIVATE` for internal repos.
+3. **SBOMs & Build Info**: Every Go binary automatically embeds module versions, compiler version, VCS revision, and build flags—inspect any production binary with **`go version -m ./api`**! Feed it into CycloneDX/SPDX SBOM generators (`syft`, `cdxgen`) and sign container images with Cosign / SLSA provenance.
+
+### Official References
+
+- [Go Security Policy & `govulncheck`](https://go.dev/security/)
+- [Go Blog: Traversal-Resistant File APIs (`os.Root`)](https://go.dev/blog/osroot)
+- [Go 1.24 Release Notes: FIPS 140-3](https://go.dev/doc/go1.24)
+- [Go Blog: FIPS 140-3](https://go.dev/doc/security/fips140)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2024: The Go Cryptography State of the Union - Filippo Valsorda — Gopher Academy](https://www.youtube.com/watch?v=F3iDp6LZtyk)
+- **Watch:** [GopherCon 2023: High-Assurance Go Cryptography - Filippo Valsorda — Gopher Academy](https://www.youtube.com/watch?v=lkEH3V3PkS0)
+- **Watch:** [Software Architecture in Golang: Vulnerability Management with govulncheck — Mario Carrion](https://www.youtube.com/watch?v=BOQfO60gWGM)
+- **Read:** [The FIPS 140-3 Go Cryptographic Module](https://go.dev/blog/fips140) · [Traversal-resistant file APIs (`os.Root`)](https://go.dev/blog/osroot) · [Vulnerability Management for Go](https://go.dev/blog/vuln) · [Go Vulnerability Docs](https://go.dev/doc/security/vuln/)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Spot the SSRF Bypass
+
+A webhook fetcher parses `u, err := url.Parse(rawURL)`, runs `net.LookupIP(u.Hostname())`, verifies none are private, and then calls `http.Get(rawURL)`. List **TWO** distinct ways an attacker can still hit `http://169.254.169.254/latest/meta-data/`.
+
+<details>
+<summary>Hint</summary>
+
+Think about (a) HTTP 302 responses and (b) TTL=0 DNS responses between `LookupIP` and `http.Get`.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. **DNS Rebinding**: The attacker's authoritative DNS returns a public IP (`93.184.216.34`) with TTL=0 to `net.LookupIP`, then returns `169.254.169.254` a millisecond later when `http.Get` resolves again.
+2. **Open Redirect**: The initial URL resolves to a legitimate public server that returns `HTTP 302 Location: http://169.254.169.254/...`—and `http.Get` blindly follows up to 10 redirects without re-checking the target IP! Enforcing the IP block inside `net.Dialer.Control` (with `ip.Unmap()`) stops **both** attacks plus IPv4-mapped IPv6 bypasses (`::ffff:169.254.169.254`).
+
+</details>
+
+### Drill 2 · Upgrade a File Server to `os.Root`
+
+Replace `filepath.Join("/srv/docs", req.URL.Path)` in a download handler with `os.Root` and ensure no path traversal or symlink escape succeeds.
+
+<details>
+<summary>Hint</summary>
+
+Strip leading `/` before passing to `root.Open(rel)`, because `os.Root.Open` rejects absolute paths.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```go
+func serveDoc(root *os.Root, w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/")
+	if rel == "" {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil || stat.IsDir() {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	http.ServeContent(w, r, stat.Name(), stat.ModTime(), f)
+}
+```
+
+Open `*os.Root` once at startup (and close on shutdown) for lower syscall overhead per request.
+
+</details>
+
+---
+
+<Quiz
+  question="Why does Go 1.24's os.Root provide stronger protection against directory traversal than filepath.Clean + strings.HasPrefix?"
+  options={[
+    "os.Root encrypts all filenames with AES-GCM.",
+    "os.Root rejects absolute paths, '..', prefix collisions, and symlink escapes at the OS syscall boundary (avoiding TOCTOU races between validation and open).",
+    "os.Root runs inside a separate Docker container.",
+    "filepath.Clean only works on Windows."
+  ]}
+  answer={1}
+>
+  Validating strings before calling `os.Open` is vulnerable to prefix mismatches (`/uploads-secret`), symlinks pointing outside the directory, and time-of-check-to-time-of-use (TOCTOU) races. `os.Root` enforces confinement per path component inside the OS kernel.
+</Quiz>
+
+<Quiz
+  question="What makes govulncheck significantly lower-noise than generic dependency scanners?"
+  options={[
+    "It ignores all CVEs older than 30 days.",
+    "It performs call-graph reachability analysis to distinguish vulnerabilities your code actually calls from unused transitive code.",
+    "It automatically patches go.mod with random versions.",
+    "It only checks the Go standard library."
+  ]}
+  answer={1}
+>
+  `govulncheck` analyzes your compiled packages' call graph and only promotes a vulnerability to actionable status when a vulnerable function is actually reachable from your code, while still reporting informational module matches.
+</Quiz>
+
+<Think
+  id="go-mastery-07-security"
+  prompt="An engineer encrypts user API keys using AES-256-GCM with a single master key stored in KMS and a constant 12-byte zero nonce ('000000000000') so identical API keys produce identical ciphertext for database lookup. Explain why this is a catastrophic cryptographic failure and how to solve lookup + encryption properly."
+>
+  Reusing a `(key, nonce)` pair under AES-GCM completely destroys confidentiality **and** integrity: XORing two ciphertexts reveals `P1 ⊕ P2` immediately, and the polynomial GHASH authentication key can be recovered algebraically (the Forbidden Attack). To support database lookup safely: store a **random 12-byte nonce** for AES-GCM encryption of each key (never reuse nonces!), and add a **separate indexed column** storing an **HMAC-SHA256** blind index of the API key using a distinct secret pepper key (constant-time compared on verification).
+</Think>

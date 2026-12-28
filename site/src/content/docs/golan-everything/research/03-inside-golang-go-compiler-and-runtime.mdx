@@ -1,0 +1,214 @@
+---
+title: '03 · Inside github.com/golang/go: Runtime & Compiler'
+description: Navigate the Go monorepo like a core engineer — touring src/runtime and src/cmd/compile, tracing the full compiler pipeline (parse → IR → escape analysis → SSA → machine code), inspecting live passes with GOSSAFUNC, and modifying the stdlib locally.
+sidebar:
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+Most Go developers treat the compiler and runtime as a magic black box: source code goes in, a fast static binary comes out. The secret of `github.com/golang/go` is that **Go is written in Go** — if you can read ordinary Go structs, slices, and switches, you can read the scheduler, the Swiss Tables map implementation, the garbage collector, and the SSA optimizer.
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of `go build` like a **factory assembly line with glass walls**. Raw Go text enters at the loading dock (**parser**), gets checked for missing parts (**type checker**), receives shipping labels saying *"stays on the desk (stack)"* or *"goes to the warehouse (heap)"* (**escape analysis**), gets reorganized into clean single-assignment instructions (**SSA**), and finally leaves as CPU-specific machine instructions. Best of all, **`GOSSAFUNC`** lets you hit a camera button and inspect every single workstation on that assembly line as an interactive HTML page!
+</Aside>
+
+## 1. Map of `github.com/golang/go`
+
+Clone `https://go.googlesource.com/go` (or mirror `https://github.com/golang/go`) and you will find a surprisingly approachable layout:
+
+<FileTree>
+- src/
+  - runtime/                  Scheduler (proc.go), GC (mgc*.go), maps, channels, slices
+    - proc.go                 GMP scheduler, work stealing, preemption
+    - mgc.go                  Concurrent mark-sweep & GC pacing state machine
+    - chan.go                 hchan ring buffer, waitq send/recv queues
+    - malloc.go               Size-classed slab allocator (mcache/mcentral/mheap)
+    - slice.go                growslice capacity growth logic
+    - runtime2.go             Core g, m, p struct definitions
+  - internal/
+    - runtime/maps/           Swiss Tables map implementation (Go 1.24+)
+  - cmd/
+    - go/                     The `go` CLI (build, test, mod, fix, vet)
+    - compile/
+      - internal/
+        - syntax/             Lexer & parser (source text → syntax tree)
+        - types2/             Type checker (shared ideas with go/types)
+        - noder/              Converts syntax tree → compiler IR
+        - ir/                 Abstract syntax / intermediate representation nodes
+        - inline/             Function inlining & PGO-guided devirtualization
+        - escape/             Escape analysis (stack vs heap decisions)
+        - ssagen/             Converts IR → SSA form
+        - ssa/                Optimization passes, register alloc, lowering
+        - amd64/ arm64/       Architecture-specific machine code generators
+    - link/                   Linker (combines archives, dead-code elimination, ELF/PE/Mach-O)
+    - asm/                    Plan 9-style Go assembler
+  - net/http/                 Standard library HTTP server & client
+  - sync/                     Mutex, WaitGroup, Once, Pool, Map
+  - testing/                  Unit test, benchmark, fuzzing, synctest harness
+</FileTree>
+
+<Aside type="note" title="Tip: Finding Any Runtime Function Fast">
+Use `git grep` inside `src/`. Want to see how `make(chan int, 4)` actually works? Search for `func makechan` in `src/runtime/chan.go`. Want to see how `append` grows a slice? Search for `func growslice` in `src/runtime/slice.go`. Want to inspect Swiss Tables? Open `src/internal/runtime/maps/`.
+</Aside>
+
+---
+
+## 2. The `cmd/compile` Pipeline
+
+Every package you compile flows through a clean, deterministic pipeline before handing object files to `cmd/link`:
+
+```mermaid
+flowchart LR
+  A["Go Source (.go)"] --> B["syntax: Lex & Parse"]
+  B --> C["types2: Type Check"]
+  C --> D["noder → ir: Compiler IR"]
+  D --> E["inline & devirtualize (PGO)"]
+  E --> F["escape: Stack vs Heap"]
+  F --> G["ssagen → ssa: 50+ Opt Passes"]
+  G --> H["arch (amd64/arm64): Machine Code"]
+  H --> I["cmd/link: Static Binary"]
+```
+
+### What Happens at Each Crucial Stage?
+
+1. **Parsing & Type Checking (`syntax`, `types2`):** Builds the AST, resolves identifiers, checks generic type constraints, and rejects invalid programs early.
+2. **Inlining & Devirtualization (`inline`, `devirtualize`):** Evaluates small functions against an inline *cost budget*. When PGO (`default.pgo`) is active, hot interface calls can be speculatively devirtualized into direct calls so they become inlineable.
+3. **Escape Analysis (`escape`):** Builds a data-flow graph tracking whether a pointer can *outlive* its function's stack frame (returned, stored in a global, sent on a channel, boxed into an interface that escapes, or too large). You can inspect every decision with `-gcflags="-m"`:
+   ```bash
+   go build -gcflags="-m -m" ./...
+   ```
+   Flags you can pass to `-gcflags`:
+   - `-m`: prints inlining, escape, and bounds-check elimination decisions.
+   - `-m -m`: prints *why* a value escaped (the exact assignment or call chain).
+   - `-S`: dumps generated Plan 9 assembly.
+4. **SSA Optimization (`ssa`):** Translates IR into **Static Single Assignment** form — every virtual variable is assigned exactly once. This makes data-flow optimizations straightforward:
+   - Dead-code elimination (`deadcode`)
+   - Common subexpression elimination (`cse`)
+   - Nil-check elimination (`nilcheckelim`)
+   - Bounds-check elimination (`prove`)
+   - Architecture-specific lowering (`lower`) and register allocation (`regalloc`)
+5. **Code Generation & Linking (`amd64`/`arm64`, `cmd/link`):** Writes machine instructions and metadata (GC pointer bitmaps, stack-growth prologues, reflection tables) into an archive, then links everything into a single binary.
+
+---
+
+## 3. Hands-On: Inspecting Compiler Passes with `GOSSAFUNC`
+
+Suppose you want to verify whether Go's compiler eliminates a slice bounds check or inlines a small helper function. `GOSSAFUNC` tells `cmd/compile` to emit an interactive side-by-side HTML dump of **every single SSA pass** for one named function!
+
+```bash
+# Linux / macOS:
+GOSSAFUNC=SumSlices go build -gcflags="-d=ssa/check_bce/debug=1" .
+
+# Windows PowerShell:
+$env:GOSSAFUNC = "SumSlices"
+go build .
+Remove-Item Env:GOSSAFUNC
+```
+
+This creates **`ssa.html`** in your working directory. Open it in a browser:
+
+- Click **`start`** to see the raw SSA straight out of `ssagen`.
+- Click **`prove`** to watch Go's range-analysis pass prove that `i < len(s)` holds and remove `IsInBounds` panics.
+- Click **`opt`**, **`lower`**, **`regalloc`**, and **`genssa`** to trace each line of your Go code right down to real `MOVQ`/`ADDQ`/`LEAQ` instructions — highlighted in matching colors when you click any value!
+
+<Aside type="tip" title="Debugging Only a Single Package">
+If your project has many packages and a function name appears in more than one, target just the package with `-gcflags="mypkg=..."` or run `go tool compile` directly on a single file. For method names on a struct, quote the receiver syntax (for example `GOSSAFUNC="(*Router).ServeHTTP"`).
+</Aside>
+
+---
+
+## 4. Reading `src/runtime`: Three High-Value Entry Points
+
+If you want to understand Go performance deeply, read these three files in order (see also [GMP Scheduler Internals](../../mastery/01-runtime-gmp-scheduler-internals/) and [Memory Allocator & GC](../../mastery/02-memory-allocator-escape-analysis-and-gc/)):
+
+| File | Key Symbols to Read | What You Learn |
+| --- | --- | --- |
+| `src/runtime/runtime2.go` | `type g struct`, `type m struct`, `type p struct` | The exact memory layout of goroutines, OS threads, and logical processors |
+| `src/runtime/chan.go` | `hchan`, `chansend`, `chanrecv` | How channels acquire a mutex, copy directly stack-to-stack when a waiter exists, and park goroutines with `gopark` |
+| `src/runtime/proc.go` | `schedule()`, `findRunnable()`, `stealWork()` | How a P checks its local run queue, global queue, netpoller, and steals half of another P's queue |
+
+---
+
+## 5. Testing a Local Standard Library Change
+
+When you explore or tweak a package inside your cloned `golang/go` repo, you do **not** have to rebuild the entire world every time. Build once using `./make.bash` (or `.\make.bat` on Windows), then point your shell at the newly built `bin/go` binary:
+
+<Tabs>
+  <TabItem label="Linux / macOS">
+```bash
+cd go/src
+./make.bash                  # builds compiler, runtime & stdlib (~30–90s)
+
+# After editing e.g. src/strings/strings.go:
+../bin/go test strings       # recompiles & tests only what changed
+../bin/go test -run TestCut strings
+```
+  </TabItem>
+  <TabItem label="Windows PowerShell">
+```powershell
+Set-Location go\src
+.\make.bat                   # builds compiler, runtime & stdlib
+
+# After editing e.g. src\strings\strings.go:
+..\bin\go.exe test strings
+..\bin\go.exe test -run TestCut strings
+```
+  </TabItem>
+</Tabs>
+
+For compiler changes inside `src/cmd/compile`, run:
+
+```bash
+../bin/go install cmd/compile   # rebuild just the compiler binary
+../bin/go test cmd/compile/...  # verify compiler unit/golden tests
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [GopherCon 2018: The Scheduler Saga - Kavya Joshi — Gopher Academy](https://www.youtube.com/watch?v=YHRO5WQGh0k) — Clear visual walkthrough of Go's GMP scheduler internals.
+- **Video:** [GopherCon 2017: Understanding Channels - Kavya Joshi — Gopher Academy](https://www.youtube.com/watch?v=KBZlN0izeiY) — Line-by-line tour of `hchan` inside `src/runtime/chan.go`.
+- **Video:** [GopherCon 2024: Interface Internals - Keith Randall — Gopher Academy](https://www.youtube.com/watch?v=7_h9iT672HQ) — How the compiler and runtime represent interfaces under the hood.
+- **Video:** [Dmitry Vyukov — Go scheduler: Implementing language with lightweight concurrency — Hydra](https://www.youtube.com/watch?v=-K11rY57K7k) — Design rationale directly from the scheduler's author.
+- **Docs:** [The Go Memory Model](https://go.dev/ref/mem) & [A Guide to the Go Garbage Collector](https://go.dev/doc/gc-guide).
+</Aside>
+
+<Aside type="note" title="Official Compiler & Runtime Docs">
+- [cmd/compile README](https://github.com/golang/go/blob/master/src/cmd/compile/README.md) — Official tour of every compiler phase and `GOSSAFUNC`.
+- [src/cmd/compile/internal/ssa/README.md](https://github.com/golang/go/blob/master/src/cmd/compile/internal/ssa/README.md) — How SSA rewrite rules (`.rules` files) work.
+- [Hacking the Go Runtime](https://go.dev/doc/contribute) — Building from source and running targeted tests.
+</Aside>
+
+<Quiz
+  question="What does setting GOSSAFUNC=MyFunc during 'go build' produce?"
+  options={[
+    "A flame graph of runtime CPU usage over HTTP",
+    "An interactive ssa.html file showing every SSA optimization pass and generated assembly for MyFunc",
+    "A fuzzing corpus for MyFunc stored in testdata/",
+    "A JSON report of all exported symbols in the module"
+  ]}
+  answer={1}
+>
+  `GOSSAFUNC` instructs `cmd/compile` to dump an interactive `ssa.html` page containing every SSA phase from `start` through `genssa` so you can see exactly which optimizations fired or failed.
+</Quiz>
+
+<Quiz
+  question="In src/cmd/compile, which phase decides whether a local variable can stay on the stack or must be allocated on the heap?"
+  options={[
+    "syntax (lexer & parser)",
+    "escape (escape analysis)",
+    "cmd/link (linker)",
+    "regalloc (register allocation)"
+  ]}
+  answer={1}
+>
+  Escape analysis (`cmd/compile/internal/escape`) tracks whether references to a value can outlive the current function frame; values that escape are heap-allocated, and you can inspect decisions with `go build -gcflags='-m'`.
+</Quiz>
+
+<Think
+  id="go-research-03-bce"
+  prompt="You run 'go build -gcflags=-m' on a hot loop indexing a slice and notice a variable unexpectedly says 'moved to heap: x'. How would you diagnose both *why* it escaped and *whether* the fix actually improved performance?"
+>
+  Run `go build -gcflags="-m -m"` first to print the exact escape reason (e.g., returned pointer, captured by escaping closure, passed to an interface parameter, or slice too big). After refactoring (e.g., passing a caller-owned buffer or avoiding boxing), verify with `go test -bench=. -benchmem -count=10` and `benchstat` — never assume eliminating one escape automatically wins without measuring allocations (`B/op`, `allocs/op`) and wall-clock time (`ns/op`).
+</Think>

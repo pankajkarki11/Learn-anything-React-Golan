@@ -1,0 +1,519 @@
+---
+title: "10 · Capstone: 3 Staff Go System Design Walkthroughs"
+description: "Three complete Google/Cloudflare/Uber Staff Go system designs with Mermaid architectures, latency/memory budgets, failure-mode tables, and core Go code: Distributed Rate Limiter & Gateway, Idempotent Double-Entry Fintech Ledger, and Real-Time Log Ingestion Pipeline."
+sidebar:
+  label: "10 · Capstone: Staff System Designs"
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Staff system design isn't about memorizing buzzwords or drawing 40 boxes on a whiteboard—it's about **doing the napkin math first** (RPS, bytes, RAM, p99 budget), **picking the single sharpest invariant** that cannot ever break (zero double charges, bounded gateway latency, never OOM on spikes), and **showing what happens when each box catches fire**. Below are three real-world Staff Go architectures pulling together every lesson from [01 · G-M-P Scheduler](../01-runtime-gmp-scheduler-internals/) through [09 · Monorepos & Bazel](../09-large-scale-go-architecture-and-monorepos/).
+</Aside>
+
+Use the same **4-step Staff Framework** for every design below:
+1. **Requirements & Back-of-Envelope Budget** (QPS, payload, latency, RAM, GC pressure)
+2. **Architecture Diagram** (Mermaid)
+3. **Core Go Implementation** (the hard piece—never boilerplate CRUD)
+4. **Failure-Mode Matrix** (exact blast radius & degraded behavior)
+
+---
+
+## Design 1 · Distributed API Rate Limiter & Edge Gateway
+
+### 1. Requirements & Latency/Memory Budget
+
+- **Scale**: **200,000 req/s** global peak across 40 stateless Go gateway pods (**5,000 req/s per pod**).
+- **SLO**: Added limiter overhead **p99 `< 1 ms`**; **fail-open** (with local fallback limiter!) if Redis is unreachable so a cache outage never takes down the entire API.
+- **Memory budget per pod**: 500k active API keys × ~64 B (sharded `noscan`-friendly counters) ≈ **~32 MB RAM** (tiny GC footprint!).
+- **Algorithm**: **Two-tier Token Bucket** — fast **in-process local bucket** per pod for bursts/fallback + asynchronous/batched **Redis Lua script** (sliding/token bucket) for global accuracy. *(Never pay a synchronous Redis RTT on every single sub-millisecond health check or blocked bot!)*
+
+### 2. Architecture
+
+```mermaid
+flowchart LR
+    C["Client Requests (200k req/s)"] --> GW["Go Edge Gateway Pod (5k req/s)"]
+    GW --> L1["L1 Local Sharded Token Bucket (0.01 ms, lock-sharded)"]
+    L1 -->|burst allowed / quota batch| L2["L2 Redis Cluster (atomic Lua token bucket)"]
+    L1 -->|hard bot flood / Redis down| DROP["HTTP 429 + Retry-After (or degraded L1 allow)"]
+    L2 -->|token granted| UP["Upstream Services (tuned http.Transport)"]
+```
+
+### 3. Core Go Implementation: Sharded Atomic Token Bucket + Redis Lua Fallback
+
+```go
+package ratelimit
+
+import (
+	"context"
+	"hash/maphash"
+	"sync"
+	"time"
+)
+
+const shards = 64
+
+type bucket struct {
+	tokens     float64
+	lastRefill time.Time
+}
+
+type bucketShard struct {
+	mu      sync.Mutex
+	buckets map[string]*bucket
+	_       [64]byte // avoid false sharing across shard mutexes
+}
+
+// LocalLimiter provides ~50 ns fallback and bot-flood shedding per pod.
+type LocalLimiter struct {
+	shards [shards]bucketShard
+	seed   maphash.Seed
+	rate   float64 // tokens/sec
+	burst  float64
+}
+
+func NewLocalLimiter(rate, burst float64) *LocalLimiter {
+	l := &LocalLimiter{seed: maphash.MakeSeed(), rate: rate, burst: burst}
+	for i := range l.shards {
+		l.shards[i].buckets = make(map[string]*bucket)
+	}
+	return l
+}
+
+func (l *LocalLimiter) Allow(key string, now time.Time) bool {
+	idx := maphash.String(l.seed, key) & (shards - 1)
+	s := &l.shards[idx]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	b, ok := s.buckets[key]
+	if !ok {
+		s.buckets[key] = &bucket{tokens: l.burst - 1, lastRefill: now}
+		return true
+	}
+	elapsed := now.Sub(b.lastRefill).Seconds()
+	b.tokens = min(l.burst, b.tokens+elapsed*l.rate)
+	b.lastRefill = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// DistributedAllow checks Redis (with tight 2 ms deadline), falling back to L1 on error.
+func DistributedAllow(
+	ctx context.Context,
+	redisCheck func(context.Context, string) (bool, error),
+	local *LocalLimiter,
+	key string,
+) (allowed bool, degraded bool) {
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Millisecond)
+	defer cancel()
+
+	ok, err := redisCheck(rctx, key)
+	if err != nil {
+		// Fail-open into local per-pod quota so traffic stays bounded without global outage.
+		return local.Allow(key, time.Now()), true
+	}
+	return ok, false
+}
+```
+
+### 4. Failure-Mode Matrix
+
+| Failure | Blast Radius | Mitigation |
+|---|---|---|
+| **Redis shard down / slow** | Global accuracy slips to per-pod | 2 ms timeout + circuit breaker → fallback to `LocalLimiter` (rate ÷ active pod count) |
+| **Hot tenant / DDoS key** | One Redis slot saturates | Detect via L1 denial cache: once a key hits 429, cache rejection locally for 500 ms–1 s without calling Redis! |
+| **Unbounded key map OOM** | Gateway RAM spikes under spoofed keys | Evict idle entries periodically or use a fixed-size **Count-Min Sketch / LRU** ring |
+| **Clock skew between pods** | Slight jitter in refills | Redis Lua runs `TIME` on the Redis server for L2; L1 uses monotonic `time.Time` |
+
+---
+
+## Design 2 · Idempotent Double-Entry Fintech Ledger
+
+### 1. Requirements & Budgets
+
+- **Hard Invariant**: **Every cent balances to zero** (`SUM(debits) == SUM(credits)` per journal entry), **zero lost updates**, **zero double postings** under retries/network partitions, and **immutable append-only history** (corrections are new reversing entries, never `UPDATE`/`DELETE`).
+- **Scale**: **5,000 ledger postings/sec** sustained (peak 15,000/s); p99 write latency `< 40 ms`.
+- **Precision rule**: **NEVER use `float64` for money!** Store exact minor units (`int64` cents/satoshis) + ISO 4217 currency code (`"USD"`).
+
+### 2. Architecture
+
+```mermaid
+sequenceDiagram
+    participant API as "Ledger API (Go)"
+    participant PG as "PostgreSQL (Primary, sync commit)"
+    participant OB as "Outbox Relay"
+    participant K as "Kafka (downstream statements/webhooks)"
+    API->>PG: "BEGIN"
+    API->>PG: "INSERT idempotency_keys (key, req_hash) ON CONFLICT DO NOTHING"
+    API->>PG: "SELECT accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE (deadlock-free!)"
+    API->>PG: "Verify balance >= amount & zero-sum lines"
+    API->>PG: "INSERT journal_entries + ledger_lines (append-only)"
+    API->>PG: "UPDATE accounts SET balance_minor = balance_minor + delta"
+    API->>PG: "INSERT outbox_events (entry_posted)"
+    API->>PG: "COMMIT (single ACID txn!)"
+    OB->>PG: "SKIP LOCKED relay"
+    OB->>K: "Publish entry_posted (at-least-once)"
+```
+
+### 3. Core Go Implementation: Deadlock-Free Sorted Locking & Zero-Sum Validation
+
+```go
+package ledger
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type Line struct {
+	AccountID   string
+	AmountMinor int64 // positive = credit, negative = debit
+	Currency    string
+}
+
+var (
+	ErrUnbalanced     = errors.New("journal entry does not sum to zero")
+	ErrIdempotencyBad = errors.New("idempotency key reused with different payload")
+	ErrInsufficient   = errors.New("insufficient account balance")
+)
+
+func ValidateZeroSum(lines []Line) error {
+	if len(lines) < 2 {
+		return ErrUnbalanced
+	}
+	totals := make(map[string]int64, 2)
+	for _, l := range lines {
+		if l.AmountMinor == 0 {
+			return errors.New("zero-amount line forbidden")
+		}
+		totals[l.Currency] += l.AmountMinor
+	}
+	for cur, sum := range totals {
+		if sum != 0 {
+			return fmt.Errorf("%w: currency %s net %d", ErrUnbalanced, cur, sum)
+		}
+	}
+	return nil
+}
+
+func PostEntry(ctx context.Context, pool *pgxpool.Pool, idemKey string, reqBytes []byte, lines []Line) (string, error) {
+	if err := ValidateZeroSum(lines); err != nil {
+		return "", err
+	}
+	reqHash := sha256.Sum256(reqBytes)
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+
+	// 1. Atomic idempotency claim (or return original entry on identical retry).
+	var existingHash []byte
+	var existingEntryID string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO idempotency_keys (key, request_hash, status)
+		VALUES ($1, $2, 'pending')
+		ON CONFLICT (key) DO NOTHING
+		RETURNING request_hash, COALESCE(entry_id, '')
+	`, idemKey, reqHash[:]).Scan(&existingHash, &existingEntryID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = tx.QueryRow(ctx,
+			`SELECT request_hash, COALESCE(entry_id, '') FROM idempotency_keys WHERE key = $1`,
+			idemKey,
+		).Scan(&existingHash, &existingEntryID)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Equal(existingHash, reqHash[:]) {
+			return "", ErrIdempotencyBad
+		}
+		return existingEntryID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	// 2. Lock accounts in STRICT SORTED ORDER to mathematically eliminate deadlocks!
+	acctIDs := make([]string, 0, len(lines))
+	for _, l := range lines {
+		acctIDs = append(acctIDs, l.AccountID)
+	}
+	slices.Sort(acctIDs)
+	acctIDs = slices.Compact(acctIDs)
+
+	balances := make(map[string]int64, len(acctIDs))
+	rows, err := tx.Query(ctx,
+		`SELECT id, balance_minor FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE`,
+		acctIDs,
+	)
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var id string
+		var bal int64
+		if err := rows.Scan(&id, &bal); err != nil {
+			rows.Close()
+			return "", err
+		}
+		balances[id] = bal
+	}
+	rows.Close()
+
+	// 3. Apply deltas & check overdrafts, then insert journal_entries + ledger_lines + outbox_events.
+	for _, l := range lines {
+		if balances[l.AccountID]+l.AmountMinor < 0 {
+			return "", ErrInsufficient
+		}
+		balances[l.AccountID] += l.AmountMinor
+	}
+	entryID := "je_" + idemKey // use UUIDv7 in production
+	// ... INSERT journal_entries, ledger_lines, UPDATE accounts, INSERT outbox_events ...
+	if _, err := tx.Exec(ctx,
+		`UPDATE idempotency_keys SET status = 'committed', entry_id = $1 WHERE key = $2`,
+		entryID, idemKey,
+	); err != nil {
+		return "", err
+	}
+	return entryID, tx.Commit(ctx)
+}
+```
+
+### 4. Failure-Mode Matrix
+
+| Failure | Blast Radius | Mitigation |
+|---|---|---|
+| **Deadlock (A→B vs B→A)** | Aborted txns, p99 spike | **Strict lexicographical lock ordering** (`slices.Sort` + `ORDER BY id FOR UPDATE`) |
+| **Client timeout + retry** | Risk of double debit | Unique `idempotency_keys` + SHA-256 request-body hash check inside the same transaction |
+| **Hot merchant settlement account** | Row-lock contention on 1 account | **Sharded sub-accounts** (e.g., 16 internal settlement buckets summed asynchronously) |
+| **Crash after DB commit, before webhook** | Downstream misses event | **Transactional Outbox** (`outbox_events`) + idempotent consumers |
+
+---
+
+## Design 3 · High-Throughput Real-Time Log Ingestion Pipeline
+
+### 1. Requirements & Latency/Memory Budget
+
+- **Scale**: **1,000,000 log lines/sec** (~500 B raw JSON avg = **500 MB/s** uncompressed, ~80 MB/s zstd-compressed).
+- **Durability**: At-least-once to Kafka/S3 object storage; zero OOM kills during downstream warehouse stalls.
+- **Allocation target**: **`< 2` heap allocations per log batch** via `sync.Pool`, batching, and `GOMEMLIMIT` + Green Tea GC (Go 1.26).
+- **Node sizing**: 10 Go collector pods (**100,000 lines/s = 50 MB/s raw per pod**), `limits.cpu: "4"`, `limits.memory: "4Gi"` (`GOMEMLIMIT=3400MiB`, container-aware `GOMAXPROCS=4` natively in Go 1.25+!).
+
+### 2. Architecture
+
+```mermaid
+flowchart LR
+    AG["Fluent Bit / OTel Agents (HTTP/gRPC zstd)"] --> ING["Go Ingest Handler (pooled buffers, bounded chan)"]
+    ING -->|chan full| SHED["429 / gRPC ResourceExhausted (backpressure!)"]
+    ING --> W["Batcher Workers (flush at 4,000 events OR 250 ms)"]
+    W --> COMP["zstd Compressor (pooled encoders)"]
+    COMP --> SINK["Kafka / ClickHouse / S3 Parquet Sink"]
+    ING -. "continuous pprof + FlightRecorder" .-> OBS["Slow-batch trigger snapshot"]
+```
+
+### 3. Core Go Implementation: Bounded Batcher with Graceful Flush
+
+```go
+package ingest
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+type Event struct {
+	Body []byte // owned by caller's pooled batch slice
+}
+
+type BatchSink interface {
+	WriteBatch(ctx context.Context, batch [][]byte) error
+}
+
+type Pipeline struct {
+	ch        chan []byte
+	batchSize int
+	flushEvery time.Duration
+	sink      BatchSink
+	wg        sync.WaitGroup
+}
+
+func NewPipeline(queueCap, batchSize, workers int, flushEvery time.Duration, sink BatchSink) *Pipeline {
+	p := &Pipeline{
+		ch:         make(chan []byte, queueCap),
+		batchSize:  batchSize,
+		flushEvery: flushEvery,
+		sink:       sink,
+	}
+	for range workers {
+		p.wg.Add(1)
+		go p.worker()
+	}
+	return p
+}
+
+// Enqueue is non-blocking: returns false immediately under backpressure (load shedding!).
+func (p *Pipeline) Enqueue(payload []byte) bool {
+	select {
+	case p.ch <- payload:
+		return true
+	default:
+		return false
+	}
+}
+
+// Close drains all buffered events cleanly during SIGTERM graceful shutdown.
+func (p *Pipeline) Close() {
+	close(p.ch)
+	p.wg.Wait()
+}
+
+func (p *Pipeline) worker() {
+	defer p.wg.Done()
+	batch := make([][]byte, 0, p.batchSize)
+	ticker := time.NewTicker(p.flushEvery)
+	defer ticker.Stop()
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = p.sink.WriteBatch(ctx, batch) // prod: retry w/ backoff + DLQ disk spill on persistent error
+		cancel()
+		clear(batch)     // zero slice pointers so GC frees underlying byte arrays immediately!
+		batch = batch[:0]
+	}
+
+	for {
+		select {
+		case item, ok := <-p.ch:
+			if !ok {
+				flush()
+				return
+			}
+			batch = append(batch, item)
+			if len(batch) >= p.batchSize {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+```
+
+<Aside type="tip" title="Notice clear(batch) Before Re-Slicing!">
+Writing `batch = batch[:0]` **without** `clear(batch)` (built-in since Go 1.21) leaves dangling pointers to the previous 4,000 `[]byte` payloads inside the backing array—preventing the GC from reclaiming them until overwritten! `clear(batch)` zeroes those slice headers in nanoseconds.
+</Aside>
+
+### 4. Failure-Mode Matrix
+
+| Failure | Blast Radius | Mitigation |
+|---|---|---|
+| **ClickHouse / Kafka stall** | `p.ch` fills in `< 1 s` | Non-blocking `Enqueue` returns `false` → HTTP `429` / agent retries with jitter (no Go OOM!) |
+| **Pod `SIGTERM` deploy** | In-flight logs lost | Readiness fails → wait drain grace → `p.Close()` flushes every worker batch before exit |
+| **Huge single log line (50 MB)** | Allocates huge buffer / pins pool | Reject/truncate lines `> 64 KB` at the HTTP reader via `http.MaxBytesReader` |
+| **GC CPU spikes on 1M lines/s** | p99 stalls, mark assists | Go 1.26 Green Tea GC + pooled `[]byte` slab buffers + `GOMEMLIMIT=3400MiB` |
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [Design a Rate Limiter: Token Bucket & Redis Lua | System Design #17 — Coding County](https://www.youtube.com/watch?v=q4vked-nl3w)
+- **Watch:** [Go Concurrency Patterns | Building Efficient Streaming Data Pipelines — Code & Learn](https://www.youtube.com/watch?v=odD6H2wdwnI)
+- **Read:** [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines) · [`x/time/rate`](https://pkg.go.dev/golang.org/x/time/rate)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Spot the Subtle Bug in Design 2's Idempotency Check
+
+Look closely at `PostEntry` when a second concurrent request arrives with the *same* `idemKey` **while Request 1 is still executing** (before Request 1 commits!). What does Postgres return from `SELECT ... FROM idempotency_keys WHERE key = $1` under `READ COMMITTED`, and how do you fix it?
+
+<details>
+<summary>Hint</summary>
+
+Remember MVCC visibility: an uncommitted `INSERT` from Request 1 is **invisible** to Request 2's `SELECT`, yet the unique index blocks Request 2's `INSERT ... ON CONFLICT DO NOTHING` until Request 1 commits or rolls back!
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+When Request 1 finishes and commits, Postgres unblocks Request 2's `INSERT ... ON CONFLICT DO NOTHING`—which returns `0` rows (`pgx.ErrNoRows`). Then Request 2's subsequent `SELECT` **does** see Request 1's committed row (`status='committed'`, `entry_id='je_...'`)! **Edge case**: if Request 1 had *rolled back*, Request 2 wouldn't have conflicted in the first place—it would have succeeded in inserting! Still, always assert `status == 'committed'` (and never return an empty `entryID` if a separate background step ever writes `pending` before committing).
+
+</details>
+
+### Drill 2 · Upgrade Design 3 Against Memory Leaks on Idle Tenants
+
+Suppose Design 1's `LocalLimiter` runs on edge servers handling 20 million ephemeral IP addresses per day. What happens to `s.buckets` memory over 7 days, and how do you bound it strictly in constant RAM?
+
+<details>
+<summary>Hint</summary>
+
+A plain `map[string]*bucket` grows monotonically unless entries expire or live in a fixed-size structure.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Replace the unbounded map with either (a) a **fixed-capacity LRU / sharded TTL sweep** (background ticker deleting buckets idle longer than `2 × refillWindow`, plus hard `maxEntriesPerShard` cap), or (b) a **fixed-memory probabilistic structure** like a **Count-Min Sketch** with periodic halving/rotation for abusive bot detection (exact zero heap growth, `noscan` integer slices, **O(1)** memory forever!).
+
+</details>
+
+---
+
+<Quiz
+  question="In Design 2 (Double-Entry Fintech Ledger), why do we sort account IDs before running SELECT ... FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE?"
+  options={[
+    "PostgreSQL cannot run ANY($1) on unsorted slices.",
+    "Acquiring row locks in a single global deterministic order mathematically prevents A→B / B→A circular lock deadlocks.",
+    "Sorting makes SHA-256 hashing twice as fast.",
+    "Go's pgxpool requires sorted strings for connection pooling."
+  ]}
+  answer={1}
+>
+  Two concurrent transfers (`Alice → Bob` and `Bob → Alice`) deadlock if they lock rows in opposite orders. Sorting IDs guarantees both transactions lock `Alice` first and `Bob` second—eliminating circular wait completely.
+</Quiz>
+
+<Quiz
+  question="In Design 3's batching worker, why is clear(batch) called immediately before batch = batch[:0]?"
+  options={[
+    "Without clear(batch), Go's slice append crashes with an index-out-of-range panic.",
+    "It zeroes the underlying []byte slice headers so the garbage collector can immediately reclaim those payloads instead of keeping them pinned until future appends overwrite them.",
+    "It flushes the OS network socket buffer.",
+    "It resets the time.Ticker."
+  ]}
+  answer={1}
+>
+  Re-slicing `batch[:0]` changes only length, leaving pointer references intact inside the backing array (capacity 4,000). Calling `clear(batch)` clears those pointers so the GC won't retain dead log batches across idle periods.
+</Quiz>
+
+<Think
+  id="go-mastery-10-capstone"
+  prompt="You just completed the entire Staff Go Mastery track! Pick ONE of the three capstones above and identify the single Go 1.24–1.26 runtime/stdlib feature that makes the biggest measurable improvement to it compared to Go 1.20—and explain HOW."
+>
+  Strong answers connect concrete features to real bottlenecks:
+  - **Design 1 (Rate Limiter)**: **Go 1.24 Swiss Tables** makes sharded map lookups faster with lower memory overhead, and **Go 1.25 container-aware `GOMAXPROCS`** prevents Kubernetes CFS throttling spikes that destroy sub-millisecond gateway p99.
+  - **Design 2 (Fintech Ledger)**: **Go 1.24 FIPS 140-3 mode** simplifies regulated compliance without CGo BoringCrypto, **Go 1.24 `tool` directives** standardize `sqlc` codegen, and **Go 1.25 `FlightRecorder`** captures rare tail-latency DB lock stalls cleanly.
+  - **Design 3 (Log Ingestion)**: **Go 1.26 default Green Tea GC** cuts GC CPU overhead by 10%–40% on allocation-heavy JSON/byte ingestion, and **Go 1.21+ `clear(batch)` + `GOMEMLIMIT`** eliminate pinned-slice memory leaks and container OOM kills.
+</Think>
+
+---
+
+**Next step:** Ready to go behind the curtain of the Go compiler, runtime proposals, and contributing to `golang/go` itself? Continue to [4 · Research & Open Source](../../research/01-active-go-research-and-roadmap/) — or revisit the [Glossary & Cheat Sheet](../../glossary/) and [Track Overview](../../).

@@ -1,0 +1,416 @@
+---
+title: "07 · Redis Caching, singleflight & Resilient HTTP"
+description: "Scale ShopStack with Redis cache-aside, singleflight stampede protection, hardened http.Client timeouts/retries/circuit breakers, and safe multipart/S3 product image uploads."
+sidebar:
+  label: "07 · Redis, singleflight & Resilience"
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This lesson combines files, HTTP clients, generics, and caching patterns. Refresh these Pure Basic guides if needed:
+- [Working with files and io](../../basic/07-testing-files-and-json/#working-with-files-and-io)
+- [Generics and type constraints](../../basic/06-interfaces-and-generics/#generics-and-type-constraints)
+- [Standard library interfaces](../../basic/06-interfaces-and-generics/#standard-library-interfaces)
+- [Lesson 3: PostgreSQL & pgx/v5](../03-postgres-pgx-migrations-and-sqlc/)
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+  - [Golang Redis Best Practices: Caching, Rate Limiting, Testcontainers — Elite Dev News](https://www.youtube.com/watch?v=GIC7kFTrbek) — Practical Redis caching patterns and integration tests in Go.
+  - [Golang SingleFlight Tutorial — Satyajit Das](https://www.youtube.com/watch?v=wiub04843E4) — How `singleflight.Group` collapses duplicate cache misses to prevent stampedes.
+  - [Go (Golang) Circuit Breaker Example Implementation Tutorial — Satyajit Das](https://www.youtube.com/watch?v=hyasWpxP32c) — Walks through Closed/Open/Half-Open circuit breakers in Go.
+  - Docs & repos: [`x/sync/singleflight`](https://pkg.go.dev/golang.org/x/sync/singleflight) · [Redis Go Client Docs](https://redis.io/docs/latest/develop/clients/go/) · [`sony/gobreaker`](https://github.com/sony/gobreaker)
+</Aside>
+
+When a product goes viral on social media, 95% of your traffic hits `GET /v1/products/viral-hoodie`. Without caching, PostgreSQL executes the same read query thousands of times per second. And when that cache key expires for 50ms, 5,000 concurrent requests slam Postgres simultaneously—the dreaded **thundering herd (cache stampede)**.
+
+In this lesson, you will add three production shields to ShopStack:
+1. **Redis cache-aside** with TTL jitter + explicit invalidation on admin updates.
+2. **`singleflight.Group`** stampede protection (coalesce 5,000 identical misses into **1** DB query!).
+3. **Resilient outbound `http.Client`** (timeouts, jittered retries, circuit breaker) + safe **multipart / S3 presigned image uploads**.
+
+## Cache-Aside + `singleflight` Flow
+
+```mermaid
+flowchart TD
+  R["1,000 concurrent GET /v1/products/hoodie"]
+  Redis{"Redis GET product:hoodie"}
+  Hit["Cache HIT (return JSON in <1ms)"]
+  SF["singleflight.Do('product:hoodie')"]
+  DB[("Postgres (ONLY 1 query runs!)")]
+  Set["Redis SET with TTL + jitter"]
+
+  R --> Redis
+  Redis -- "hit" --> Hit
+  Redis -- "miss" --> SF
+  SF -- "1 leader goroutine" --> DB --> Set
+  SF -- "999 followers share result" --> Hit
+```
+
+## Step 1: Redis Cache-Aside Helper (Generics + `singleflight`)
+
+Install Redis client and `singleflight`:
+
+```bash
+go get github.com/redis/go-redis/v9 golang.org/x/sync
+```
+
+Start local Redis:
+
+```bash
+docker run --name shopstack-redis -d -p 6379:6379 redis:7-alpine
+```
+
+Using Go generics from [Generics and type constraints](../../basic/06-interfaces-and-generics/#generics-and-type-constraints), we write a reusable cache-aside wrapper that fails **open** (if Redis blips, fall back to Postgres instead of taking the whole store down!):
+
+```go
+// internal/platform/cache/cache.go
+package cache
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math/rand/v2"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
+)
+
+type Store struct {
+	rdb *redis.Client
+	sf  singleflight.Group
+	log *slog.Logger
+}
+
+func New(rdb *redis.Client, log *slog.Logger) *Store {
+	return &Store{rdb: rdb, log: log}
+}
+
+func GetOrLoad[T any](
+	ctx context.Context,
+	s *Store,
+	key string,
+	baseTTL time.Duration,
+	loader func(context.Context) (T, error),
+) (T, error) {
+	var zero T
+
+	// 1. Fast path: Redis GET (fail open on transient Redis errors)
+	raw, err := s.rdb.Get(ctx, key).Bytes()
+	if err == nil {
+		var val T
+		if uErr := json.Unmarshal(raw, &val); uErr == nil {
+			return val, nil
+		}
+	} else if !errors.Is(err, redis.Nil) {
+		s.log.Warn("redis get failed, falling back to loader", "key", key, "err", err)
+	}
+
+	// 2. Stampede shield: coalesce concurrent misses per key
+	res, err, _ := s.sf.Do(key, func() (any, error) {
+		// Use a detached bounded context so 1 canceled caller doesn't fail 999 followers!
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+
+		val, loadErr := loader(loadCtx)
+		if loadErr != nil {
+			return zero, loadErr
+		}
+		// Add up to 20% TTL jitter so keys don't all expire at the exact same second
+		jitter := time.Duration(rand.Int64N(int64(baseTTL / 5)))
+		if b, mErr := json.Marshal(val); mErr == nil {
+			if setErr := s.rdb.Set(loadCtx, key, b, baseTTL+jitter).Err(); setErr != nil {
+				s.log.Warn("redis set failed", "key", key, "err", setErr)
+			}
+		}
+		return val, nil
+	})
+	if err != nil {
+		return zero, err
+	}
+	return res.(T), nil
+}
+
+func (s *Store) Delete(ctx context.Context, keys ...string) {
+	if err := s.rdb.Del(ctx, keys...).Err(); err != nil {
+		s.log.Warn("redis del failed", "keys", keys, "err", err)
+	}
+}
+```
+
+**Always cache-invalidate on write:** when an admin updates a product price (`PATCH /v1/admin/products/{id}`), commit Postgres **first**, then call `cache.Delete(ctx, "product:"+slug)`. Never update Redis before Postgres commits, or a rolled-back transaction leaves stale fake prices in Redis!
+
+<Aside type="note" title="Never use Redis as source of truth for inventory!">
+Cache product **metadata** (name, description, display price) in Redis with a 2–5 minute TTL. Keep authoritative **checkout stock decrements** strictly inside PostgreSQL transactions (Lesson 4)!
+</Aside>
+
+## Step 2: Resilient Outbound `http.Client`
+
+The #1 hidden bug in Go microservices is using **`http.DefaultClient`** or **`http.Get(url)`**: by default, Go's `http.Client` has **`Timeout: 0` (wait forever!)**. One hung shipping API freezes all your goroutines!
+
+<Tabs>
+  <TabItem label="v1 · Dangerous default">
+```go
+// NEVER in production: infinite timeout!
+resp, err := http.Get("https://shipping.example.com/quote")
+```
+  </TabItem>
+  <TabItem label="v2 · Hardened client + transport">
+```go
+func NewResilientClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 100
+	tr.MaxIdleConnsPerHost = 20
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.ResponseHeaderTimeout = 5 * time.Second
+
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+}
+```
+  </TabItem>
+  <TabItem label="v3 · Retries with jitter + backoff">
+```go
+// Only retry IDEMPOTENT requests (GET, PUT, or POST with Idempotency-Key) on 429/5xx!
+func DoWithRetry(ctx context.Context, client *http.Client, req *http.Request, maxAttempts int) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		cloned := req.Clone(ctx)
+		if req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			cloned.Body = body
+		}
+		resp, err := client.Do(cloned)
+		if err == nil && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return resp, nil
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			_, _ = io.Copy(io.Discard, resp.Body) // drain so TCP conn can be reused!
+			resp.Body.Close()
+			lastErr = fmt.Errorf("upstream status %d", resp.StatusCode)
+		}
+		if attempt == maxAttempts-1 {
+			break
+		}
+		// Exponential backoff + full jitter (avoids synchronized retry storms)
+		base := 100 * time.Millisecond * (1 << attempt)
+		wait := time.Duration(rand.Int64N(int64(base)))
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+```
+  </TabItem>
+</Tabs>
+
+Notice that crucial `io.Copy(io.Discard, resp.Body)` before `resp.Body.Close()`! Reusing [Standard library interfaces](../../basic/06-interfaces-and-generics/#standard-library-interfaces), draining unread bytes lets Go's HTTP transport **reuse the keep-alive TCP connection** instead of dialing a brand new TLS handshake every call.
+
+### Circuit Breakers in One Paragraph
+If an upstream shipping API fails 5 times in a row, retrying every request makes things worse (cascading failure). A **circuit breaker** (e.g., `sony/gobreaker/v2`) transitions **Closed → Open** (fail fast with fallback quote for 30s) → **Half-Open** (allow 1 probe request; close again on success).
+
+## Step 3: Safe Product Image Uploads (Multipart vs Presigned S3)
+
+Two rules when accepting uploads on `POST /v1/admin/products/{id}/image`:
+1. **Cap bytes & sniff magic bytes**, never trust `Content-Type` header or filename extension! (An attacker can rename `shell.html` to `shoe.jpg`.)
+2. **At scale, prefer S3/R2 presigned PUT URLs** so browsers upload 10 MB images directly to object storage instead of tying up your Go API RAM and bandwidth!
+
+When handling direct multipart uploads (small images), reuse [Working with files and io](../../basic/07-testing-files-and-json/#working-with-files-and-io):
+
+```go
+func ValidateImageUpload(w http.ResponseWriter, r *http.Request) ([]byte, string, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, 5<<20) // 5 MiB max
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		return nil, "", fmt.Errorf("parse multipart: %w", err)
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll() // clean up temp files!
+		}
+	}()
+
+	file, _, err := r.FormFile("image")
+	if err != nil {
+		return nil, "", fmt.Errorf("missing image field: %w", err)
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, (5<<20)+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(data) > 5<<20 {
+		return nil, "", errors.New("image exceeds 5 MiB limit")
+	}
+
+	// Sniff actual file bytes, NOT client-supplied Content-Type header!
+	mimeType := http.DetectContentType(data)
+	switch mimeType {
+	case "image/jpeg", "image/png", "image/webp":
+		return data, mimeType, nil
+	default:
+		return nil, "", fmt.Errorf("unsupported file type %q", mimeType)
+	}
+}
+```
+
+And always store uploaded files under a **server-generated UUID filename** (`products/<uuid>.webp`)—never use `header.Filename` directly, which invites path traversal (`../../etc/passwd`)!
+
+## Troubleshooting / Production Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---|---|---|
+| Using `http.DefaultClient` | API pods hang permanently when a third-party service stalls | Always construct explicit `http.Client` with `Timeout` and transport limits |
+| Forgetting `io.Copy(io.Discard, resp.Body)` on retry/error paths | High TLS handshake latency, `TIME_WAIT` socket exhaustion | Drain and close `resp.Body` on every non-nil response |
+| Retrying non-idempotent `POST` without `Idempotency-Key` | Duplicate charges or double shipments during network blips | Only retry safe methods (`GET`) or calls carrying an idempotency key |
+| Caching without TTL jitter | Synchronized cache expiration spikes DB CPU every N minutes | Add random 10–20% jitter to every Redis TTL |
+| Saving `header.Filename` from multipart uploads | Path traversal or XSS via uploaded `.html`/`.svg` files | Generate UUID key + verify magic bytes via `http.DetectContentType` |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Verify `singleflight` Coalescing
+Write a unit test calling `GetOrLoad` from 50 goroutines simultaneously for `"product:gopher-tee"` with a loader that sleeps 30ms and increments an `atomic.Int32`. Assert the loader ran **exactly once**!
+
+<details>
+<summary>Hint</summary>
+
+Use `miniredis` (or pass a Redis client pointing to your local Docker Redis) and a `sync.WaitGroup` with a `start` barrier channel.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+var dbCalls atomic.Int32
+var wg sync.WaitGroup
+start := make(chan struct{})
+for range 50 {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, _ = GetOrLoad(ctx, store, "product:test-sf", time.Minute, func(context.Context) (string, error) {
+			dbCalls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+			return "Gopher Tee", nil
+		})
+	}()
+}
+close(start)
+wg.Wait()
+// Assert dbCalls.Load() == 1
+```
+
+</details>
+
+### 2. Core: Wire `CachedCatalogRepo` Decorator
+Create a small decorator around `catalog.Repository` that caches `GetBySlug` in Redis for 2 minutes using `cache.GetOrLoad` and deletes `"product:"+slug` whenever an admin updates the product.
+
+<details>
+<summary>Hint</summary>
+
+Because `catalog.Service` depends only on the `Repository` interface, you don't even have to edit `service.go`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+type CachedRepo struct {
+	next  Repository
+	cache *cache.Store
+}
+
+func NewCachedRepo(next Repository, c *cache.Store) *CachedRepo {
+	return &CachedRepo{next: next, cache: c}
+}
+
+func (r *CachedRepo) GetBySlug(ctx context.Context, slug string) (Product, error) {
+	return cache.GetOrLoad(ctx, r.cache, "product:"+slug, 2*time.Minute, func(ctx context.Context) (Product, error) {
+		return r.next.GetBySlug(ctx, slug)
+	})
+}
+```
+
+</details>
+
+### 3. Stretch: Reject Fake `.jpg` Uploads
+Write a test passing an `<h1>evil</h1>` payload disguised with `Content-Type: image/jpeg` and filename `shoe.jpg` to `ValidateImageUpload`, asserting it rejects `"text/html; charset=utf-8"`.
+
+<details>
+<summary>Hint</summary>
+
+Build the request body with `multipart.NewWriter(&buf)` and set a fake `MIMEHeader` `Content-Type: image/jpeg` to prove `http.DetectContentType` catches the lie!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+// http.DetectContentType([]byte("<h1>evil</h1>")) returns "text/html; charset=utf-8",
+// which hits the default branch and returns: unsupported file type "text/html; charset=utf-8".
+```
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="Inside singleflight.Do, why did ShopStack pass context.WithoutCancel(ctx) (with its own 3s timeout) to loader?"
+  options={[
+    "Because Redis ignores contexts.",
+    "So that if the single leader client disconnects early, it doesn't cancel the shared database load for the other 999 waiting clients.",
+    "To disable timeouts completely.",
+    "To bypass Go's garbage collector."
+  ]}
+  answer={1}
+>
+  All concurrent callers waiting on the same <code>singleflight</code> key share the single leader's result. If the leader's HTTP context cancels mid-query, <code>WithoutCancel</code> plus an explicit 3-second budget prevents one impatient client from failing everyone else.
+</Quiz>
+
+<Quiz
+  question="Why should DoWithRetry call io.Copy(io.Discard, resp.Body) before closing a 503 response body?"
+  options={[
+    "To print the error message to stdout.",
+    "To satisfy Go's garbage collector.",
+    "So net/http can reuse the underlying TCP/TLS keep-alive connection instead of opening a new socket on the retry.",
+    "To decode JSON automatically."
+  ]}
+  answer={2}
+>
+  Go's <code>http.Transport</code> only returns a connection to the idle pool after its response body has been completely read to <code>io.EOF</code> and closed.
+</Quiz>
+
+<Think
+  id="go-inter-07-cache-invalidation"
+  prompt="Suppose your API sets Redis BEFORE committing the Postgres transaction on an admin price update, and the commit fails. What bug hits customers, and how does 'commit DB first, invalidate Redis second' fix it?"
+>
+  Updating Redis before commit puts a **ghost price** in cache that never existed in Postgres—customers see `$9.99` on the product page while checkout charges `$99.99`! Committing Postgres first and calling `DEL product:<slug>` second ensures Redis only ever refills from committed truth (and the TTL acts as a final safety net if the `DEL` itself ever drops on a network blip).
+</Think>
+
+## Official References
+
+- [Go `x/sync/singleflight` Package](https://pkg.go.dev/golang.org/x/sync/singleflight)
+- [go-redis/v9 Documentation](https://redis.uptrace.dev/)
+- [AWS Builders' Library: Timeouts, Retries, and Backoff with Jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)
+- [Go Stdlib: `http.DetectContentType`](https://pkg.go.dev/net/http#DetectContentType)

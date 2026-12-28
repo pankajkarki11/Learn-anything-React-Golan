@@ -1,0 +1,291 @@
+---
+title: "01 · Runtime & G-M-P Scheduler Internals"
+description: "Staff-level deep dive into Go's G-M-P scheduler: goroutine stacks, local and global run queues, work stealing, the network poller, sysmon, asynchronous preemption, and Go 1.25+ container-aware GOMAXPROCS."
+sidebar:
+  label: "01 · G-M-P Scheduler Internals"
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of Go's runtime scheduler like a **busy restaurant kitchen**. **Goroutines (`G`)** are order tickets waiting to be cooked—tiny, cheap, and easy to stack up by the thousands. **OS threads (`M`)** are the actual chefs standing at the stove. **Processors (`P`)** are the cooking stations (cutting board + burner + local ticket rail); a chef can only cook when holding a station, so the number of stations (`GOMAXPROCS`) limits how many tickets truly cook in parallel. If one station's ticket rail runs dry, its chef steals half the tickets from a neighbor's rail rather than standing idle. And if an order just waits for the oven timer (network I/O), the ticket gets clipped to the wall (**netpoller**) so the chef immediately grabs the next order. For a refresher on writing goroutines before going under the hood, revisit [Goroutines, Channels & Worker Pools](../../intermediate/06-goroutines-channels-and-worker-pools/) and the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+Most engineers know that goroutines are "lightweight green threads" and that `GOMAXPROCS` controls parallelism. At the **Google / Cloudflare / Uber / Kubernetes Staff** level, that summary breaks down the moment a service suffers inexplicable p99 tail-latency spikes under cgroup throttling, stalls on a tight non-allocating CPU loop, or deadlocks inside `cgo` callbacks.
+
+This lesson unpacks Go's M:N scheduler (`src/runtime/proc.go`), why it beats naive OS threads and work-queue pools, and how Go 1.25+ natively eliminates the classic Kubernetes `GOMAXPROCS` footgun.
+
+---
+
+## The G-M-P Model
+
+Go multiplexes thousands or millions of goroutines onto a small pool of OS threads using three core runtime structs defined in `src/runtime/runtime2.go`:
+
+| Entity | Runtime Struct | Analogy | Key State & Cost |
+|---|---|---|---|
+| **G** (Goroutine) | `runtime.g` | Order ticket | Initial stack **2 KB** (dynamically grows/shrinks), instruction pointer (`sched.pc`), stack pointer (`sched.sp`), status (`_Grunnable`, `_Grunning`, `_Gwaiting`, `_Gsyscall`), `goid`, `preempt` flag |
+| **M** (Machine / OS Thread) | `runtime.m` | Chef | Real kernel thread (`clone`/`pthread`), pointer to attached `p` and running `g`, `g0` scheduling stack (OS-sized, ~8 MB virtual / non-growing Go runtime code stack), `spinning` flag |
+| **P** (Logical Processor) | `runtime.p` | Cooking station | Holds **local run queue** (`runq`, lock-free ring buffer of 256 `G`s), 1-slot fast-path `runnext`, per-P allocator cache (`mcache`), timer heap, GC assist state |
+
+```mermaid
+flowchart TD
+    GRQ["Global Run Queue (GRQ, mutex-protected)"]
+    subgraph P0["P0 (Station 0)"]
+        RN0["runnext (1 slot)"]
+        LRQ0["Local Run Queue (ring buffer, max 256 Gs)"]
+    end
+    subgraph P1["P1 (Station 1)"]
+        RN1["runnext (1 slot)"]
+        LRQ1["Local Run Queue (ring buffer, max 256 Gs)"]
+    end
+    M0["M0 (OS Thread) + g0"] --- P0
+    M1["M1 (OS Thread) + g0"] --- P1
+    G_RUN0["G running"] --- M0
+    G_RUN1["G running"] --- M1
+    NP["Netpoller (epoll / kqueue / IOCP)"]
+    SYSCALL["M2 parked in blocking syscall (detached P)"]
+
+    GRQ -. "every 61 ticks or empty LRQ" .-> P0
+    LRQ0 -. "work steal ~50%" .-> LRQ1
+    NP -. "ready Gs injected" .-> GRQ
+    SYSCALL -. "handoff P to M3" .-> P1
+```
+
+### Why Have `P` at All?
+
+Prior to Go 1.1 (the old G-M scheduler), there was no `P`: every OS thread pulled from one **global mutex-protected run queue** and shared a single memory allocator cache. On 16+ cores, lock contention and cache-line bouncing wrecked throughput.
+
+Introducing `P` gave the runtime three decisive wins:
+1. **Lock-free local scheduling**: Nearly every `go fn()` pushes into the current `P`'s `runnext` or `runq` without grabbing a global mutex.
+2. **Thread-local allocation**: Each `P` owns an `mcache` (see [02 · Memory Allocator, Escape Analysis & Green Tea GC](../02-memory-allocator-escape-analysis-and-gc/)). Because only one `M` holds a given `P` at a time, small allocations need zero locks.
+3. **Clean syscall handoff**: When `M` blocks in an arbitrary OS syscall (like disk I/O or a `cgo` call), it can **release its `P`** without abandoning its local run queue or `mcache`. Another `M` immediately adopts that `P` and keeps executing the remaining goroutines.
+
+---
+
+## Run Queues, `runnext`, and Work Stealing
+
+When a goroutine executes `go work()`, the runtime places the new `G` into the current `P`'s single-slot `runnext` field (evicting any previous `runnext` occupant into the tail of the 256-slot `runq` ring buffer). If `runq` is full, half of `runq` plus the overflowing `G` are flushed as a batch to the **Global Run Queue (GRQ)**.
+
+Why `runnext`? It acts as a **LIFO fast path** for producer-consumer pairs (e.g., goroutine A sends on an unbuffered channel to wake goroutine B). Running B immediately on the same `P` keeps shared cache lines hot inside L1/L2 CPU cache.
+
+### The Scheduling Lookup Order (`findRunnable`)
+
+Whenever an `M` needs a `G` to run on its `P`, `schedule()` follows a strict priority order:
+
+1. **Fairness check (every 61st tick)**: If `p.schedtick % 61 == 0` and the GRQ is non-empty, pop **1** `G` from the GRQ so a tight pair of goroutines ping-ponging via `runnext` cannot starve global work.
+2. **Local `runnext`**, then **local `runq`** (lock-free CAS pop).
+3. **Global Run Queue (GRQ)**: Pull up to `min(len(GRQ)/GOMAXPROCS + 1, 128)` `G`s into `runq` to amortize the global mutex.
+4. **Network poller (`netpoll`)**: Non-blocking poll for ready sockets; if any are ready, take one and put the rest into the GRQ.
+5. **Work stealing**: Pick a pseudo-random peer `P` (using a coprime stride to visit every `P` evenly) and attempt to steal **half** of its `runq` (plus its `runnext` on the final pass). To avoid burning CPU, at most `GOMAXPROCS/2` `M`s are allowed to spin searching for work simultaneously.
+6. **Park**: If nothing is found anywhere (and timers/GC mark workers don't need the `P`), release `P` to the idle list and sleep the OS thread `M` on a futex/semaphore.
+
+<Aside type="note" title="Why Coprime Stride Matters">
+If every idle `P` stole from `P0` first, `P0` would suffer severe cache-line contention on its `runqhead` atomic index. Choosing a random starting index and coprime step guarantees uniform load distribution with minimal lock-free CAS failures.
+</Aside>
+
+---
+
+## Network Poller vs Blocking Syscalls
+
+Not every "blocking" call stalls an OS thread:
+
+- **Network I/O (TCP, UDP, TLS, pipes, timers)**: Marked non-blocking and registered with the OS event multiplexer—`epoll` on Linux, `kqueue` on macOS/BSD, `IOCP` on Windows. The goroutine transitions to `_Gwaiting`, detaches from `M`, and `M` immediately runs another `G`. Thousands of idle HTTP keep-alive connections consume only a few KB per goroutine—no extra OS threads.
+- **Blocking syscalls & `cgo` (e.g., regular file I/O on Linux, DNS via glibc cgo resolver, arbitrary C functions)**: The kernel cannot report readiness via `epoll`. Go wraps the call in `entersyscall()` / `exitsyscall()`. If the call takes longer than ~20 µs–10 ms, **`sysmon`** detaches `P` from `M` (handoff) and spins up or wakes another `M` so the remaining goroutines keep running.
+
+<Aside type="caution" title="Thread Explosion Under cgo / Disk I/O">
+Each blocked `cgo` or disk-I/O goroutine ties up a real OS thread `M`. Spawning 10,000 concurrent `cgo` calls hits Go's default `debug.SetMaxThreads(10000)` limit and crashes the process with `runtime: program exceeds 10000-thread limit`. Always bound blocking `cgo` or synchronous disk I/O with a [worker pool](../../intermediate/06-goroutines-channels-and-worker-pools/).
+</Aside>
+
+---
+
+## `sysmon` and Asynchronous Preemption
+
+Go runs a single dedicated **system monitor thread (`sysmon`)** that has **no `P`**—it runs completely independently in the background, waking every 20 µs (backing off to 10 ms when idle). `sysmon` handles four critical duties:
+
+1. **Force `netpoll`**: If nobody has polled the network in >10 ms, inject ready network `G`s into the GRQ.
+2. **Retake `P` from long syscalls**: If an `M` has been stuck in a syscall for >10 ms (or >20 µs when other `P`s are busy and queues are non-empty), yank its `P` and hand it to another `M`.
+3. **Force GC**: If no GC cycle has started in 2 minutes (`forcegcperiod`), trigger one.
+4. **Preempt hogging goroutines**: If a `G` has been running on the same `P` for **>10 ms**, request preemption.
+
+### Cooperative vs Asynchronous Preemption (Go 1.14+)
+
+**Confused?** Watch [The Scheduler Saga — Kavya Joshi](https://www.youtube.com/watch?v=YHRO5WQGh0k) or [Go scheduler — Dmitry Vyukov](https://www.youtube.com/watch?v=-K11rY57K7k) for the visual walk-through of G-M-P preemption.
+
+Before Go 1.14, preemption was purely **cooperative**: the compiler inserted a stack-growth check at function prologues. A tight loop with zero function calls (`for { sum += x }`) could pin a `P` forever—and even **freeze Stop-The-World (STW) GC pauses**.
+
+Since Go 1.14, Unix platforms use **signal-based asynchronous preemption** (`SIGURG` on Linux/macOS):
+
+```mermaid
+sequenceDiagram
+    participant S as "sysmon (no P)"
+    participant K as "OS Kernel"
+    participant M as "M1 running hog G"
+    S->>M: "Detects G ran > 10 ms"
+    S->>K: "tgkill(M1, SIGURG)"
+    K->>M: "Deliver SIGURG (save registers)"
+    M->>M: "Signal handler checks safe point"
+    M->>M: "Injects asyncPreempt call into saved PC"
+    M->>M: "Saves G state, calls gopreempt_m -> GRQ"
+    M->>M: "schedule() picks next runnable G"
+```
+
+Asynchronous preemption is skipped only when the goroutine is in an **unsafe point** (e.g., holding runtime locks, running inside the garbage collector's write barrier, or executing non-Go assembly without stack maps).
+
+<Aside type="note" title="Why SIGURG Shows Up in strace / gdb">
+If you attach `gdb` or `strace` to a busy Go binary, seeing hundreds of `SIGURG` signals is completely normal—it is Go's scheduler preempting long-running goroutines every ~10 ms. Configure `gdb` with `handle SIGURG nostop noprint pass`.
+</Aside>
+
+---
+
+## Container-Aware `GOMAXPROCS` (Go 1.25+)
+
+**Confused?** Read the [Go 1.25 Release Blog](https://go.dev/blog/go1.25) for the cgroup-aware `GOMAXPROCS` rationale and rollout details.
+
+Historically, Go initialized `GOMAXPROCS` from the host's logical CPU count (`runtime.NumCPU()`). In Kubernetes, a pod with `limits.cpu: "2"` scheduled onto a 64-vCPU node defaulted to **`GOMAXPROCS=64`**:
+- 64 OS threads fought over 2 CPUs worth of Linux CFS quota (`cpu.max` / `cfs_quota_us`).
+- Every 100 ms CFS period, the pod burned its quota in ~3 ms and sat **throttled for 97 ms**, blowing up p99 latency and STW GC synchronization times.
+- Teams had to import `go.uber.org/automaxprocs` in every `main.go`.
+
+**Go 1.25 solved this natively in the runtime** (enabled automatically when `go.mod` specifies `go 1.25` or higher):
+
+- On Linux, the runtime reads cgroup v1/v2 CPU bandwidth limits and sets `GOMAXPROCS` to the **minimum** of the host logical CPU count and `ceil(cpu_quota / cpu_period)` (minimum 2).
+- The runtime periodically re-checks cgroup limits (about once per second) and **dynamically adjusts `GOMAXPROCS`** if Kubernetes vertically resizes the pod's CPU limit.
+
+### Precedence & Runtime Controls
+
+| Control | Scope | Behavior |
+|---|---|---|
+| `GOMAXPROCS=N` env var | Highest priority | Pins `GOMAXPROCS` to `N`; disables automatic container sizing |
+| `runtime.GOMAXPROCS(N)` | Code override | Explicitly sets `N`; disables automatic container sizing |
+| `runtime.SetDefaultGOMAXPROCS()` | Go 1.25+ reset | Ignores prior env/code overrides and **re-enables** automatic container-aware updates |
+| `GODEBUG=containermaxprocs=0` | Opt-out | Reverts to pre-1.25 host-core count default |
+| `GODEBUG=updatemaxprocs=0` | Opt-out | Computes cgroup limit once at startup, disables periodic re-checks |
+
+```go
+package main
+
+import (
+	"fmt"
+	"runtime"
+)
+
+func main() {
+	fmt.Println("Host logical CPUs:", runtime.NumCPU())
+	fmt.Println("Active GOMAXPROCS:", runtime.GOMAXPROCS(0))
+
+	// Simulate an override, then restore Go 1.25+ container-aware sizing.
+	runtime.GOMAXPROCS(1)
+	fmt.Println("After manual override:", runtime.GOMAXPROCS(0))
+
+	runtime.SetDefaultGOMAXPROCS()
+	fmt.Println("After SetDefaultGOMAXPROCS:", runtime.GOMAXPROCS(0))
+}
+```
+
+---
+
+## Diagnostic Tools & Scheduler Tracing
+
+Use Go's `GODEBUG=schedtrace=1000` (prints one summary line per second) and `scheddetail=1` to inspect scheduler health in staging or production without modifying code:
+
+```bash
+GODEBUG=schedtrace=1000 ./api-server
+# Example output:
+# SCHED 2012ms: gomaxprocs=4 idleprocs=0 threads=11 spinningthreads=1
+#   needspinning=0 idlethreads=4 runqueue=18 [3 0 2 5]
+```
+
+How to read that line like a Staff engineer:
+- **`gomaxprocs=4`, `idleprocs=0`**: All 4 `P`s are saturated (CPU-bound or spinning).
+- **`threads=11`, `idlethreads=4`**: 4 `M`s running Go code + 4 parked + ~3 in syscalls/runtime (`sysmon`, GC). If `threads` rockets into the hundreds while `runqueue` stays high, suspect blocking syscalls or `cgo`.
+- **`runqueue=18 [3 0 2 5]`**: 18 goroutines sitting in the global queue, and `[3 0 2 5]` in each `P`'s local queue. Persistent high `runqueue` means your service is CPU-starved (needs fewer allocations, faster hot paths, or higher CPU quota—not more goroutines).
+
+### Official References
+
+- [Go Runtime Scheduling & `GODEBUG` Docs](https://pkg.go.dev/runtime)
+- [Go 1.25 Release Notes: Container-aware `GOMAXPROCS`](https://go.dev/doc/go1.25)
+- [Go Diagnostics Guide](https://go.dev/doc/diagnostics)
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Watch:** [GopherCon 2018: The Scheduler Saga - Kavya Joshi — Gopher Academy](https://www.youtube.com/watch?v=YHRO5WQGh0k)
+- **Watch:** [Dmitry Vyukov — Go scheduler: Implementing language with lightweight concurrency — Hydra](https://www.youtube.com/watch?v=-K11rY57K7k)
+- **Read:** [Go 1.25 Release Blog](https://go.dev/blog/go1.25)
+</Aside>
+
+---
+
+## Hands-On Staff Practice Drills
+
+### Drill 1 · Spot the `GOMAXPROCS` Misconfiguration
+
+A Kubernetes service running Go 1.26 is deployed with `resources.limits.cpu: "2"` on a 64-core node. Its Dockerfile sets `ENV GOMAXPROCS=16`, and its `main.go` calls `runtime.SetDefaultGOMAXPROCS()` on startup. What value does `GOMAXPROCS` end up with, and why?
+
+<details>
+<summary>Hint</summary>
+
+Check the precedence table for `runtime.SetDefaultGOMAXPROCS()` versus the `GOMAXPROCS` environment variable.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Calling `runtime.SetDefaultGOMAXPROCS()` **overrides** the `GOMAXPROCS=16` environment variable and restores Go 1.25+'s automatic container-aware computation. Because `limits.cpu: "2"` yields a cgroup quota of 2 cores (less than the 64 host cores), `GOMAXPROCS` becomes **`2`**. In practice, you should remove the stale `ENV GOMAXPROCS=16` from the Dockerfile so intent is explicit and nothing briefly runs with 16 `P`s during package `init()`.
+
+</details>
+
+### Drill 2 · Diagnose a `cgo` Thread Explosion
+
+Write a quick design for preventing `runtime: program exceeds 10000-thread limit` when a Go HTTP server must invoke a slow third-party C library (`cgo`) taking ~150 ms per call during traffic bursts of 5,000 req/s.
+
+<details>
+<summary>Hint</summary>
+
+Think about decoupling the thousands of lightweight HTTP goroutines (waiting on `netpoll`) from the bounded pool of OS threads calling C.
+
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Place a **bounded semaphore or worker pool** (sized around `GOMAXPROCS` to `2–4 * GOMAXPROCS` depending on whether the C library blocks on I/O or burns CPU) in front of the `cgo` call. Request goroutines wait cheaply on a channel or `context.Context`-aware semaphore (`x/sync/semaphore`) instead of entering `entersyscall()` simultaneously. Add a fast fail / `503 Service Unavailable` when the queue depth or wait deadline is exceeded (load shedding — see [05 · Distributed Systems Patterns in Go](../05-distributed-systems-patterns-in-go/)).
+
+</details>
+
+---
+
+<Quiz
+  question="In Go's G-M-P scheduler, what happens when a goroutine executes a blocking disk read syscall or a slow cgo call?"
+  options={[
+    "It registers the call with epoll/kqueue just like a TCP socket so M stays completely free.",
+    "The OS thread M blocks, and after a short threshold sysmon hands off M's P (local run queue and mcache) to another M so remaining goroutines keep executing.",
+    "The runtime immediately terminates the goroutine after 10 ms via SIGURG.",
+    "All other P's pause until the syscall finishes to keep memory ordering consistent."
+  ]}
+  answer={1}
+>
+  Regular file I/O on Linux and arbitrary `cgo` calls cannot be multiplexed by `epoll`/`kqueue`. Go wraps them with `entersyscall`/`exitsyscall`; if they block, `sysmon` detaches the `P` and lets another `M` adopt it so Go work continues smoothly. `SIGURG` is used to preempt Go code executing on a CPU, not blocked kernel syscalls.
+</Quiz>
+
+<Quiz
+  question="Why does Go maintain a single-slot runnext field on each P in addition to the 256-slot local run queue?"
+  options={[
+    "To guarantee strict FIFO ordering across all goroutines in the process.",
+    "To provide a fast LIFO path so producer-consumer pairs woken via channels run immediately while shared CPU cache lines are still hot.",
+    "To reserve one slot exclusively for sysmon.",
+    "To prevent work stealing from ever taking the last goroutine."
+  ]}
+  answer={1}
+>
+  Running a freshly unblocked peer goroutine immediately from `runnext` maximizes L1/L2 cache locality for channel ping-pong patterns. The every-61-ticks GRQ check prevents `runnext` from starving the global queue.
+</Quiz>
+
+<Think
+  id="go-mastery-01-scheduler"
+  prompt="Suppose your Go microservice has 200 MB of heap, 4 vCPUs (cgroup limit), and spends 70% of CPU time waiting on JSON parsing and Postgres queries. An engineer proposes setting GOMAXPROCS=16 'so more goroutines can wait on Postgres at once.' Explain why that is wrong and what actually limits concurrent DB requests."
+>
+  Goroutines waiting on Postgres TCP sockets are parked in `_Gwaiting` inside the **netpoller** (`epoll`/`kqueue`)—they consume **zero `P`s and zero OS threads** while waiting. Raising `GOMAXPROCS` from 4 to 16 does not speed up network waits; it only lets 16 OS threads contend for 4 vCPUs worth of Linux CFS quota, increasing context switches, CFS throttling, cache thrashing, and STW GC synchronization overhead. Concurrent DB requests are governed by your connection pool size (`pgxpool.Config.MaxConns`) and request concurrency limits, not `GOMAXPROCS`.
+</Think>

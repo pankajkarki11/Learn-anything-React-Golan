@@ -1,0 +1,484 @@
+---
+title: "05 · Auth: Argon2id, Sessions, JWTs & RBAC"
+description: "Secure ShopStack with Argon2id password hashing, opaque database sessions vs short-lived JWT access tokens, refresh token rotation with reuse detection, and RBAC middleware."
+sidebar:
+  label: "05 · Auth, Sessions, JWT & RBAC"
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+Auth middleware leans heavily on Go structs, contexts, and HTTP handlers. Refresh these Pure Basic guides if needed:
+- [Strings, bytes, and runes](../../basic/04-slices-maps-and-strings/#strings-bytes-and-runes) (critical for comparing raw bytes vs strings safely)
+- [Handlers and middleware basics](../../basic/08-first-http-server-and-templates/#handlers-and-middleware-basics)
+- [Structs and embedding](../../basic/05-structs-methods-and-pointers/#structs-and-embedding)
+- [Lesson 2: REST Routing, Middleware & Validation](../02-rest-routing-middleware-and-validation/)
+</Aside>
+
+Authentication mistakes are rarely caught by happy-path demos—they show up in security audits and breach headlines. In this lesson, we add rock-solid identity and authorization to ShopStack:
+- **Argon2id** password hashing (memory-hard, OWASP-recommended).
+- **Opaque DB sessions vs JWTs**—and when to use each (plus hybrid short-lived JWT + rotating opaque refresh token!).
+- **Refresh token rotation with reuse detection** to catch stolen tokens.
+- **Role-Based Access Control (RBAC)** middleware (`customer` vs `admin`).
+
+## Step 1: Argon2id Password Hashing
+
+Never hash passwords with SHA-256, MD5, or unsalted hashes—GPUs crack billions of SHA-256 hashes per second. **`Argon2id`** (via `golang.org/x/crypto/argon2`) slows attackers down with **both CPU and RAM cost** (memory-hard).
+
+Install the package:
+
+```bash
+go get golang.org/x/crypto
+```
+
+Store parameters alongside the salt and hash using the standard PHC string format (`$argon2id$v=19$m=65536,t=3,p=2$<salt>$<hash>`) so you can safely increase memory/iterations in the future without breaking old user logins! Note how `VerifyPassword` converts strings to `[]byte` (see [Strings, bytes, and runes](../../basic/04-slices-maps-and-strings/#strings-bytes-and-runes)) before calling `subtle.ConstantTimeCompare`:
+
+```go
+// internal/platform/auth/password.go
+package auth
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+
+	"golang.org/x/crypto/argon2"
+)
+
+const (
+	argonMemory  = 64 * 1024 // 64 MiB (OWASP baseline)
+	argonTime    = 3         // iterations
+	argonThreads = 2
+	argonKeyLen  = 32
+	saltLen      = 16
+)
+
+var ErrInvalidHash = errors.New("invalid password hash format")
+
+func HashPassword(password string) (string, error) {
+	salt := make([]byte, saltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", fmt.Errorf("generate salt: %w", err)
+	}
+	hash := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version,
+		argonMemory, argonTime, argonThreads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(hash),
+	), nil
+}
+
+func VerifyPassword(password, encoded string) (bool, error) {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 6 || parts[1] != "argon2id" {
+		return false, ErrInvalidHash
+	}
+	var version int
+	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
+		return false, ErrInvalidHash
+	}
+	var memory, timeCost uint32
+	var threads uint8
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &timeCost, &threads); err != nil {
+		return false, ErrInvalidHash
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil {
+		return false, ErrInvalidHash
+	}
+	wantHash, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil {
+		return false, ErrInvalidHash
+	}
+
+	gotHash := argon2.IDKey([]byte(password), salt, timeCost, memory, threads, uint32(len(wantHash)))
+	// Constant-time comparison prevents timing side-channels
+	return subtle.ConstantTimeCompare(gotHash, wantHash) == 1, nil
+}
+```
+
+<Aside type="caution" title="Protect login endpoints from DoS & enumeration">
+Because Argon2id uses 64 MiB per login, cap concurrent verifications (or rate-limit `/v1/auth/login`) so an attacker sending 500 logins/sec can't OOM your pod! Also return the **same** `"Invalid email or password"` message whether the email doesn't exist or the password is wrong—don't leak account existence.
+</Aside>
+
+## Opaque DB Sessions vs JWTs
+
+Stop and compare honestly—JWTs are often overused where simpler opaque sessions are actually **safer**!
+
+| Property | Opaque Random Token (DB/Redis session) | Stateless JWT Access Token |
+|---|---|---|
+| Instant logout / ban | **Instant** (`DELETE FROM sessions`) | Hard until token expires (keep TTL 5–15 min!) |
+| DB lookup per request | 1 fast indexed lookup (or Redis hit) | Zero DB lookups (verify signature locally) |
+| Payload visibility | Completely opaque random bytes | Base64-decoded by anyone (NEVER put secrets inside!) |
+| Best for | Web apps on same domain, refresh tokens | Mobile apps, API gateways, multi-service auth |
+
+**ShopStack uses the best of both worlds:**
+- **Browser storefront option:** `HttpOnly`, `Secure`, `SameSite=Lax` cookie holding an opaque 256-bit session token (hash stored in DB with SHA-256—never store raw session tokens!).
+- **API / mobile option:** Short-lived **15-minute JWT access token** (`Authorization: Bearer ...`) + **30-day rotating opaque refresh token** stored hashed in PostgreSQL.
+
+## Step 2: Schema for Users & Rotating Sessions
+
+Create `db/migrations/00003_auth.sql`:
+
+```sql
+-- +goose Up
+CREATE TABLE users (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    email         TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('customer', 'admin')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE sessions (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    family_id     UUID NOT NULL,
+    token_hash    BYTEA NOT NULL UNIQUE, -- SHA-256(raw_token); never store raw token!
+    expires_at    TIMESTAMPTZ NOT NULL,
+    revoked_at    TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_sessions_family_id ON sessions (family_id);
+
+-- +goose Down
+DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS users;
+```
+
+## Refresh Token Rotation & Reuse Detection
+
+```mermaid
+sequenceDiagram
+  participant C as "Client"
+  participant API as "ShopStack /v1/auth/refresh"
+  participant DB as "PostgreSQL (sessions)"
+
+  C->>API: POST refresh (token R1)
+  API->>DB: Lookup SHA-256(R1)
+  alt R1 is active (revoked_at IS NULL)
+    API->>DB: Mark R1 revoked_at = NOW(); INSERT R2 (same family_id)
+    API-->>C: 200 OK (new JWT + R2)
+  else R1 was ALREADY revoked! (THEFT DETECTED)
+    API->>DB: UPDATE sessions SET revoked_at = NOW() WHERE family_id = R1.family_id
+    API-->>C: 401 Unauthorized (entire session family killed!)
+  end
+```
+
+That's real-world Google/Auth0-grade session security in 20 lines of SQL! If an attacker steals `R1` and replays it after the legitimate user rotated to `R2`, ShopStack revokes the **entire `family_id`**, forcing re-login on both sides.
+
+## Step 3: Short-Lived JWTs (`golang-jwt/jwt/v5`)
+
+```bash
+go get github.com/golang-jwt/jwt/v5
+```
+
+```go
+// internal/platform/auth/jwt.go
+package auth
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+)
+
+type Claims struct {
+	Role string `json:"role"`
+	jwt.RegisteredClaims
+}
+
+type TokenManager struct {
+	secret []byte
+	issuer string
+	ttl    time.Duration
+}
+
+func NewTokenManager(secret []byte, issuer string, ttl time.Duration) *TokenManager {
+	return &TokenManager{secret: secret, issuer: issuer, ttl: ttl}
+}
+
+func (m *TokenManager) IssueAccessToken(userID uuid.UUID, role string) (string, error) {
+	now := time.Now().UTC()
+	claims := Claims{
+		Role: role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    m.issuer,
+			Subject:   userID.String(),
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(m.ttl)),
+		},
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return tok.SignedString(m.secret)
+}
+
+func (m *TokenManager) ParseAccessToken(tokenStr string) (uuid.UUID, string, error) {
+	var claims Claims
+	tok, err := jwt.ParseWithClaims(
+		tokenStr,
+		&claims,
+		func(t *jwt.Token) (any, error) { return m.secret, nil },
+		// ALWAYS pin allowed algorithm + issuer + expiration!
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(m.issuer),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil || !tok.Valid {
+		return uuid.Nil, "", errors.New("invalid or expired token")
+	}
+	uid, err := uuid.Parse(claims.Subject)
+	if err != nil {
+		return uuid.Nil, "", fmt.Errorf("invalid token subject: %w", err)
+	}
+	return uid, claims.Role, nil
+}
+```
+
+Notice how `Claims` reuses struct embedding from [Structs and embedding](../../basic/05-structs-methods-and-pointers/#structs-and-embedding) to inherit standard `iss`, `sub`, `iat`, and `exp` JWT fields directly from `jwt.RegisteredClaims`. Always pass **`jwt.WithValidMethods(...)`**! Skipping algorithm pinning exposes the infamous `alg: "none"` / HMAC-vs-RSA confusion vulnerabilities.
+
+## Step 4: Auth & RBAC Middleware
+
+Building on [Handlers and middleware basics](../../basic/08-first-http-server-and-templates/#handlers-and-middleware-basics), store the authenticated `Principal` inside `r.Context()` using an unexported key struct (Lesson 0), then stack a clean `RequireRole` middleware on `/v1/admin/*`—and note how `set := make(map[string]struct{}, ...)` leverages [Maps and zero values](../../basic/04-slices-maps-and-strings/#maps-and-zero-values) for O(1) role lookups:
+
+```go
+// internal/platform/auth/middleware.go
+package auth
+
+import (
+	"context"
+	"net/http"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/yourname/shopstack/internal/platform/httpx"
+)
+
+type Principal struct {
+	UserID uuid.UUID
+	Role   string
+}
+
+type principalKey struct{}
+
+func PrincipalFrom(ctx context.Context) (Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(Principal)
+	return p, ok
+}
+
+func (m *TokenManager) RequireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := r.Header.Get("Authorization")
+		token, ok := strings.CutPrefix(hdr, "Bearer ")
+		if !ok || token == "" {
+			httpx.WriteProblem(w, r, httpx.Problem{
+				Status: http.StatusUnauthorized,
+				Title:  "Authentication Required",
+				Detail: "Provide a valid Bearer access token.",
+			})
+			return
+		}
+		uid, role, err := m.ParseAccessToken(token)
+		if err != nil {
+			httpx.WriteProblem(w, r, httpx.Problem{
+				Status: http.StatusUnauthorized,
+				Title:  "Invalid Token",
+				Detail: "Access token is invalid or expired.",
+			})
+			return
+		}
+		ctx := context.WithValue(r.Context(), principalKey{}, Principal{UserID: uid, Role: role})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func RequireRole(allowed ...string) httpx.Middleware {
+	set := make(map[string]struct{}, len(allowed))
+	for _, role := range allowed {
+		set[role] = struct{}{}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, ok := PrincipalFrom(r.Context())
+			if !ok {
+				httpx.WriteProblem(w, r, httpx.Problem{Status: http.StatusUnauthorized})
+				return
+			}
+			if _, allowed := set[p.Role]; !allowed {
+				httpx.WriteProblem(w, r, httpx.Problem{
+					Status: http.StatusForbidden,
+					Title:  "Forbidden",
+					Detail: "Insufficient permissions for this resource.",
+				})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+```
+
+**Authentication (`401 Unauthorized`)** answers *"Who are you?"*. **Authorization (`403 Forbidden`)** answers *"We know who you are, and you're not allowed to do this."* Never forget ownership checks too—when a customer hits `GET /v1/orders/{id}`, your SQL query **must** include `WHERE id = $1 AND user_id = $2` to block IDOR (Insecure Direct Object Reference) attacks!
+
+## Troubleshooting / Production Pitfalls
+
+| Pitfall | Symptom | Fix |
+|---|---|---|
+| Storing raw refresh/session tokens in Postgres | Database dump instantly hijacks every logged-in user | Store `sha256.Sum256([]byte(rawToken))` as `BYTEA`; compare hash on lookup |
+| Missing `jwt.WithValidMethods` | Accepts unexpected signing algorithms (`alg: none` / confusion) | Always pin allowed algorithms explicitly |
+| Missing `AND user_id = $2` on `GET /v1/orders/{id}` | Customer A guesses Customer B's UUID and reads their order (IDOR!) | Scope every user-owned SQL query by authenticated `p.UserID` |
+| Long-lived (30-day) JWTs with no revocation | Fired admin keeps admin access for a month | Use 15-min access JWTs + rotating revocable DB refresh tokens |
+| Logging `Authorization` headers or passwords | Secrets leaked permanently in CloudWatch/Datadog | Redact sensitive headers in logger middleware and never log request bodies on `/v1/auth/*` |
+
+## Graded Hands-On Practice
+
+### 1. Warm-up: Generate & Hash Opaque Refresh Tokens
+Write `NewOpaqueToken() (raw string, hash []byte, err error)` using 32 bytes from `crypto/rand`, base64url-encoded for the client, and SHA-256 hashed for Postgres storage.
+
+<details>
+<summary>Hint</summary>
+
+Import `crypto/rand`, `crypto/sha256`, and `encoding/base64`. Never use `math/rand` for tokens!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func NewOpaqueToken() (string, []byte, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", nil, err
+	}
+	raw := base64.RawURLEncoding.EncodeToString(b)
+	sum := sha256.Sum256([]byte(raw))
+	return raw, sum[:], nil
+}
+```
+
+</details>
+
+### 2. Core: Unit-Test Argon2id & JWT Edge Cases
+Write table-driven tests verifying: (a) right password passes, wrong password fails, (b) expired JWT is rejected, (c) JWT signed with a different secret is rejected, and (d) `RequireRole("admin")` returns `403` for a `"customer"` principal.
+
+<details>
+<summary>Hint</summary>
+
+Construct a `TokenManager` with `ttl: -1 * time.Minute` to test expired tokens deterministically without `time.Sleep`!
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func TestJWT_RejectsExpiredAndWrongSecret(t *testing.T) {
+	uid := uuid.New()
+	expiredMgr := NewTokenManager([]byte("secret-1-at-least-32-bytes-long!"), "shopstack", -1*time.Minute)
+	tok, err := expiredMgr.IssueAccessToken(uid, "customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewTokenManager([]byte("secret-1-at-least-32-bytes-long!"), "shopstack", 15*time.Minute)
+	if _, _, err := mgr.ParseAccessToken(tok); err == nil {
+		t.Fatal("expected expired token to fail")
+	}
+
+	other := NewTokenManager([]byte("secret-2-completely-different!!"), "shopstack", 15*time.Minute)
+	goodTok, _ := mgr.IssueAccessToken(uid, "customer")
+	if _, _, err := other.ParseAccessToken(goodTok); err == nil {
+		t.Fatal("expected wrong-secret token to fail")
+	}
+}
+```
+
+</details>
+
+### 3. Stretch: Browser Cookie Mode with Go 1.25 Cross-Origin Protection
+Add a helper writing the refresh token into an `HttpOnly; Secure; SameSite=Lax; Path=/v1/auth` cookie instead of exposing it to `localStorage` (which XSS scripts can read), and wrap cookie routes with Go 1.25's `http.NewCrossOriginProtection()`.
+
+<details>
+<summary>Hint</summary>
+
+Set `http.SetCookie(w, &http.Cookie{Name: "refresh_token", Value: raw, Path: "/v1/auth", HttpOnly: true, Secure: cfg.AppEnv == "production", SameSite: http.SameSiteLaxMode})`.
+
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```go
+func SetRefreshCookie(w http.ResponseWriter, raw string, secure bool, maxAgeSec int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "refresh_token",
+		Value:    raw,
+		Path:     "/v1/auth",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   maxAgeSec,
+	})
+}
+```
+
+</details>
+
+## Quick Check
+
+<Quiz
+  question="Why does ShopStack store the SHA-256 hash of a refresh token in the sessions table instead of the raw token?"
+  options={[
+    "PostgreSQL cannot index base64 strings.",
+    "If an attacker gains read access to the database or a backup dump, they cannot impersonate users because they don't have the raw tokens.",
+    "SHA-256 makes tokens expire automatically.",
+    "Argon2id is only for emails."
+  ]}
+  answer={1}
+>
+  Because high-entropy 256-bit random tokens cannot be brute-forced, a fast hash like SHA-256 is ideal for DB storage: a leaked backup reveals hashes that cannot be replayed in an HTTP request. (Low-entropy user passwords still require slow, memory-hard Argon2id!)
+</Quiz>
+
+<Quiz
+  question="A valid, logged-in customer sends a request to POST /v1/admin/products. Which HTTP status code should ShopStack return?"
+  options={[
+    "401 Unauthorized",
+    "403 Forbidden",
+    "404 Not Found",
+    "422 Unprocessable Content"
+  ]}
+  answer={1}
+>
+  The user is authenticated (we know who they are), so <code>401</code> is wrong. They lack the <code>admin</code> role, so return <code>403 Forbidden</code>.
+</Quiz>
+
+<Think
+  id="go-inter-05-jwt-vs-session"
+  prompt="An engineer puts a user's role='admin' inside a 15-minute JWT access token. You demote that user to role='customer' in Postgres at 10:00 AM. When does the demotion take effect, and how do you handle instant revocation for high-risk actions?"
+>
+  With pure stateless JWTs, the demotion takes effect only when the access token expires (at most 15 minutes later—by 10:15 AM) and their refresh attempt issues a new token with `role='customer'`. That's fine for normal browsing, **and** for high-risk endpoints (refunds, role changes, deleting accounts, payout changes), you re-check the live user record/role in Postgres or check a tiny Redis denylist (`revoked:user:<id>`) before executing.
+</Think>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- [Complete REST API in Go – Build an Event App (GIn, JWT, SQL, Swagger) — Coding with Patrik](https://www.youtube.com/watch?v=ERZadn9artM)
+- [The standard library now has all you need for advanced routing in Go. — Dreams of Code](https://www.youtube.com/watch?v=H7tbjKFSg58)
+- [Routing Enhancements for Go 1.22 (Official Go Blog)](https://go.dev/blog/routing-enhancements)
+</Aside>
+
+## Official References
+
+- [OWASP Password Storage Cheat Sheet (Argon2id)](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
+- [OWASP JSON Web Token Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/JSON_Web_Token_for_Java_Cheat_Sheet.html)
+- [Go `x/crypto/argon2` Package](https://pkg.go.dev/golang.org/x/crypto/argon2)
+- [golang-jwt/jwt/v5 Docs](https://pkg.go.dev/github.com/golang-jwt/jwt/v5)
