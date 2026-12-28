@@ -1,0 +1,683 @@
+---
+title: '8 · Forms, Validation, and CRUD'
+description: Accept input safely in Laravel. Build a contact form with @csrf, validation rules, old input, and flash messages, then an admin area with a resource controller, a form request, method spoofing, and HTTP basic authentication.
+sidebar:
+  label: '8 · Forms, Validation & CRUD'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 8 · Letting people write to your database">
+Until now InkPost only shows data. Today it accepts data, first from visitors (a contact form) and then from you (an admin area for posts). The first rule never changes: **input from outside is wrong until you have checked it**. In Lesson 2 you did every check by hand. Now Laravel does the repetitive part.
+</Aside>
+
+## A Contact Form, Part 1: The Table
+
+A visitor writes a name, an email address, and a message. We store it.
+
+```bash
+php artisan make:model Message -mf
+php artisan make:controller ContactController
+```
+
+```php title="database/migrations/xxxx_xx_xx_xxxxxx_create_messages_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('messages', function (Blueprint $table) {
+            $table->id();
+            $table->string('name', 100);
+            $table->string('email');
+            $table->text('body');
+            $table->timestamp('read_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('messages');
+    }
+};
+```
+
+```php title="app/Models/Message.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['name', 'email', 'body'])]
+class Message extends Model
+{
+    use HasFactory;
+
+    protected function casts(): array
+    {
+        return ['read_at' => 'datetime'];
+    }
+}
+```
+
+`read_at` is not in the fillable list. A visitor should not be able to send a message that is already marked as read. Run `php artisan migrate`.
+
+## Part 2: Two Routes, One Page
+
+A form always needs two routes: one that **shows** it (GET) and one that **receives** it (POST).
+
+```php title="routes/web.php (add)"
+use App\Http\Controllers\ContactController;
+
+Route::get('/contact', [ContactController::class, 'create'])->name('contact.create');
+Route::post('/contact', [ContactController::class, 'store'])
+    ->middleware('throttle:5,1')
+    ->name('contact.store');
+```
+
+`throttle:5,1` is a middleware that comes with Laravel. It allows 5 requests per minute for each visitor and answers the sixth with `429 Too Many Requests`. It is a cheap protection against spam programs.
+
+```php title="app/Http/Controllers/ContactController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Message;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\View\View;
+
+class ContactController extends Controller
+{
+    public function create(): View
+    {
+        return view('contact');
+    }
+
+    public function store(Request $request): RedirectResponse
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:100'],
+            'email' => ['required', 'email', 'max:255'],
+            'body' => ['required', 'string', 'min:10', 'max:2000'],
+        ]);
+
+        Message::create($data);
+
+        return redirect()
+            ->route('contact.create')
+            ->with('status', 'Thank you. Your message has arrived.');
+    }
+}
+```
+
+`validate()` does a lot in one line:
+
+- If every rule passes, it returns **only the fields that have rules**. An extra field such as `is_admin=1` is dropped.
+- If a rule fails, the code after it **does not run**. Laravel sends the visitor back to the form with the error messages and everything they typed.
+
+The end is the [POST-redirect-GET](../02-arrays-functions-and-web-requests/#forms-and-post-redirect-get) pattern from Lesson 2. `->with('status', ...)` puts a **flash message** into the session, which lives for exactly one more request.
+
+### Rules you will use most
+
+| Rule | Meaning |
+|---|---|
+| `required` | Must be present and not empty |
+| `nullable` | May be empty. Without it, an empty field fails rules such as `email` |
+| `string`, `integer`, `boolean`, `date` | Must be of this kind |
+| `min:10`, `max:2000` | Characters for text, value for numbers, kilobytes for files |
+| `email`, `url` | Must have this format |
+| `in:draft,published` | One of these values |
+| `unique:posts,slug` | No row in `posts` has this `slug` yet |
+| `exists:categories,id` | A row in `categories` must have this `id` |
+
+`min` and `max` depend on the type. For a number, add `integer`. Otherwise Laravel counts characters.
+
+## Part 3: The Form
+
+Each field needs a label, the old value, and an error message. Make one component for that:
+
+```blade title="resources/views/components/field.blade.php"
+@props(['name', 'label', 'type' => 'text', 'value' => null, 'rows' => 6])
+
+@php($classes = 'mt-1 w-full rounded-md border border-stone-300 bg-white px-3 py-2 aria-invalid:border-red-500')
+
+<div>
+    <label for="{{ $name }}" class="block text-sm font-medium text-stone-700">{{ $label }}</label>
+
+    @if ($type === 'textarea')
+        <textarea
+            id="{{ $name }}"
+            name="{{ $name }}"
+            rows="{{ $rows }}"
+            @error($name) aria-invalid="true" aria-describedby="{{ $name }}-error" @enderror
+            class="{{ $classes }}"
+        >{{ old($name, $value) }}</textarea>
+    @else
+        <input
+            id="{{ $name }}"
+            name="{{ $name }}"
+            type="{{ $type }}"
+            value="{{ old($name, $value) }}"
+            @error($name) aria-invalid="true" aria-describedby="{{ $name }}-error" @enderror
+            class="{{ $classes }}"
+        >
+    @endif
+
+    @error($name)
+        <p id="{{ $name }}-error" class="mt-1 text-sm text-red-700">{{ $message }}</p>
+    @enderror
+</div>
+```
+
+- `old('email', $value)` returns what the visitor typed before the error. If there is nothing, it returns the second argument.
+- `@error('email') ... @enderror` shows its content only when this field has an error, and gives you the text as `$message`.
+- `aria-invalid` tells screen readers about the error, and Tailwind uses the same attribute to turn the border red.
+
+```blade title="resources/views/contact.blade.php"
+<x-layout title="Contact">
+    <h1 class="text-3xl font-semibold text-stone-900">Contact</h1>
+    <p class="mt-2 text-stone-600">Questions, corrections, or just a hello: write to me.</p>
+
+    <form method="POST" action="{{ route('contact.store') }}" class="mt-6 space-y-5">
+        @csrf
+
+        <x-field name="name" label="Your name" />
+        <x-field name="email" label="Your email" type="email" />
+        <x-field name="body" label="Message" type="textarea" />
+
+        <button class="rounded-md bg-teal-700 px-4 py-2 font-medium text-white hover:bg-teal-800">
+            Send message
+        </button>
+    </form>
+</x-layout>
+```
+
+Now show the flash message. It belongs in the layout, so that every page can have one. Add this directly above `{{ $slot }}`, and add a link to the menu:
+
+```blade title="resources/views/components/layout.blade.php (add)"
+{{-- in the <nav>, after About --}}
+<x-nav-link route="contact.create">Contact</x-nav-link>
+
+{{-- in <main>, above {{ $slot }} --}}
+@session('status')
+    <x-alert class="mb-8">{{ $value }}</x-alert>
+@endsession
+```
+
+`<x-alert>` is the component from the stretch exercise in [Lesson 6](../06-blade-templates-and-components/#hands-on-practice-try-it-yourself). If you skipped it, copy the solution now.
+
+Send an empty form first, then a correct one.
+
+<Stepper
+  caption="What happens when a field is wrong"
+  steps={[
+    {
+      title: 'POST with a bad email',
+      art: `Browser                              Laravel
+ name  = "Asha"
+ email = "asha"            POST ──>  validate()
+ body  = "Hello there..."              email rule fails
+                                       Message::create() does NOT run`,
+      note: 'validate() throws a ValidationException. Laravel catches it for you.'
+    },
+    {
+      title: 'Laravel stores two things and redirects',
+      art: `Session (for one request)
+  errors:  email -> "The email field must be
+                     a valid email address."
+  old:     name  = "Asha"
+           email = "asha"
+           body  = "Hello there..."
+
+Browser  <──  302 back to /contact`,
+      note: 'Passwords are never kept as old input.'
+    },
+    {
+      title: 'GET shows the form again',
+      art: `Name     [ Asha            ]   <- old('name')
+Email    [ asha            ]   <- old('email')
+         The email field must be a valid email address.
+                               <- @error('email')
+Message  [ Hello there...  ]   <- old('body')`,
+      note: 'The visitor corrects one field and does not have to type the rest again.'
+    }
+  ]}
+/>
+
+<Aside type="note" title="Is the browser's own check not enough?">
+`type="email"` and `required` in HTML help honest visitors, and they are friendly because the answer is immediate. But anyone can send a request without your form, for example with a script. **Checks in the browser are for comfort. Checks on the server are for safety.** You always need the second kind.
+</Aside>
+
+## @csrf: Is This Really My Form?
+
+Imagine this page on **another** website:
+
+```html
+<form action="https://inkpost.example/admin/posts/1" method="POST">
+    <input type="hidden" name="_method" value="DELETE">
+</form>
+<script>document.forms[0].submit()</script>
+```
+
+You are logged in to your blog in one tab and open that page in another. The browser sends the form to your blog, and it may add your login by itself, because it is a request to a site it knows. Your post is gone, and you never clicked anything. This is **cross-site request forgery (CSRF)**.
+
+```mermaid
+sequenceDiagram
+  participant E as Evil page in your browser
+  participant L as InkPost
+  E->>L: POST /admin/posts/1 with your login
+  L->>L: Does the request come from my own site?
+  L->>L: If unknown: is the secret _token correct?
+  L-->>E: 419 Page Expired, nothing was deleted
+```
+
+Laravel protects every POST, PUT, PATCH, and DELETE route in `web.php` with a middleware called `PreventRequestForgery`:
+
+1. On HTTPS and on `localhost`, modern browsers say where a request comes from, in the header `Sec-Fetch-Site`. If the request comes from your own site, it may pass.
+2. In all other cases, the request must contain a secret **token** that belongs to the visitor's session. `@csrf` puts it into your form as a hidden field. The other website cannot read it.
+
+So the rule is simple: **every form that is not GET contains `@csrf`**. If you forget it, the form may still work on your laptop, because check 1 is enough there. Then a visitor with an older browser gets the page **419 Page Expired**. The same page appears when a form stayed open so long that the session ended. Reload and send it again.
+
+<Quiz
+  question="A form shows '419 Page Expired' for a friend who tests your app with curl, sending the right fields. What is missing?"
+  options={[
+    "The right HTTP status",
+    "The CSRF token (and the session cookie it belongs to)",
+    "A validation rule",
+    "The route name"
+  ]}
+  answer={1}
+>
+  curl sends neither the header `Sec-Fetch-Site` nor a token, so Laravel cannot tell that the request comes from your own form. For programs you build an API with its own authentication, which is a topic of Part 2.
+</Quiz>
+
+## The Admin Area: Who May Enter?
+
+Now the part for you: create, edit, and delete posts in the browser. First, a door with a lock.
+
+Laravel includes the simplest possible login: **HTTP basic authentication**. The browser itself shows a small window that asks for a user name and a password. Laravel compares them with the `users` table, where the user name is the email address. You need no login page, only the middleware `auth.basic`:
+
+```php title="routes/web.php (add)"
+use App\Http\Controllers\Admin\PostController as AdminPostController;
+
+Route::middleware('auth.basic')
+    ->prefix('admin')
+    ->name('admin.')
+    ->group(function () {
+        Route::redirect('/', '/admin/posts');
+        Route::resource('posts', AdminPostController::class)->except('show');
+    });
+```
+
+A **group** gives several routes the same settings: the middleware, the beginning of the URL (`/admin`), and the beginning of the name (`admin.`). There are two classes with the name `PostController`, so we import the second with `as`.
+
+The [seeder in Lesson 7](../07-migrations-and-eloquent-basics/#factories-and-seeders) already created the user: `admin@inkpost.test` with the password `password`.
+
+<Aside type="caution" title="Good for one person, not for a product">
+Basic authentication has no logout button, no "forgot password", and it sends the password with each request, so it is safe **only over HTTPS**. Also, in this app every row in `users` may enter the admin area. That is fine as long as you are the only user and there is no registration. A real login with roles comes in [Part 2](../../intermediate/03-authentication-and-authorization/).
+</Aside>
+
+## Resource Controllers
+
+`Route::resource('posts', ...)` is one line for the seven actions that every CRUD area needs:
+
+| Method and URL | Controller method | Route name | Job |
+|---|---|---|---|
+| GET `/admin/posts` | `index` | `admin.posts.index` | List |
+| GET `/admin/posts/create` | `create` | `admin.posts.create` | Empty form |
+| POST `/admin/posts` | `store` | `admin.posts.store` | Save new |
+| GET `/admin/posts/{post}` | `show` | `admin.posts.show` | One item (we leave it out) |
+| GET `/admin/posts/{post}/edit` | `edit` | `admin.posts.edit` | Filled form |
+| PUT `/admin/posts/{post}` | `update` | `admin.posts.update` | Save changes |
+| DELETE `/admin/posts/{post}` | `destroy` | `admin.posts.destroy` | Delete |
+
+These names are a convention that every Laravel developer knows. Use them, and others can find their way in your project at once.
+
+### Method spoofing
+
+HTML forms can send only GET and POST. For PUT and DELETE, you send a POST with a hidden field, and Laravel treats it as the other method. `@method('DELETE')` writes that field for you. It is called **method spoofing**.
+
+## A Form Request for the Rules
+
+Creating and updating a post need nearly the same rules. If you write them in both methods, one day you will change only one. A **form request** is a class that holds the rules of one form:
+
+```bash
+php artisan make:request PostRequest
+php artisan make:controller Admin/PostController --resource --model=Post
+```
+
+```php title="app/Http/Requests/PostRequest.php"
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+
+class PostRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    protected function prepareForValidation(): void
+    {
+        $this->merge([
+            'slug' => Str::slug($this->input('slug') ?: $this->input('title', '')),
+        ]);
+    }
+
+    public function rules(): array
+    {
+        return [
+            'category_id' => ['required', 'integer', 'exists:categories,id'],
+            'title' => ['required', 'string', 'max:255'],
+            'slug' => ['required', 'string', 'max:255', Rule::unique('posts')->ignore($this->route('post'))],
+            'excerpt' => ['required', 'string', 'max:300'],
+            'body' => ['required', 'string'],
+            'is_published' => ['boolean'],
+        ];
+    }
+
+    /**
+     * The validated data, ready for the posts table.
+     */
+    public function postData(): array
+    {
+        $firstPublished = $this->route('post')?->published_at;
+
+        return [
+            ...$this->safe()->except('is_published'),
+            'published_at' => $this->boolean('is_published') ? ($firstPublished ?? now()) : null,
+        ];
+    }
+}
+```
+
+Step by step:
+
+- `authorize()` answers "may this user do this?". The `auth.basic` door was already checked, so we return `true`. With `false`, Laravel answers 403.
+- `prepareForValidation()` runs before the rules. If the slug is empty, we make one from the title. `Str::slug('Hello, PHP 8.5!')` gives `hello-php-85`.
+- `Rule::unique('posts')->ignore(...)`: no other post may have this slug. When you edit a post, its **own** row must not count, or you could never save it without changing the slug.
+- `postData()` turns the checkbox into a date. A post that was published before keeps its first date when you edit it.
+
+To use it, write the class as the type of the parameter. The rules run **before** your method starts:
+
+```php title="app/Http/Controllers/Admin/PostController.php"
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Http\Requests\PostRequest;
+use App\Models\Category;
+use App\Models\Post;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\View\View;
+
+class PostController extends Controller
+{
+    public function index(): View
+    {
+        return view('admin.posts.index', [
+            'posts' => Post::with('category')->latest()->paginate(15),
+        ]);
+    }
+
+    public function create(): View
+    {
+        return $this->form(new Post());
+    }
+
+    public function store(PostRequest $request): RedirectResponse
+    {
+        $post = Post::create($request->postData());
+
+        return redirect()->route('admin.posts.index')->with('status', "\"{$post->title}\" was created.");
+    }
+
+    public function edit(Post $post): View
+    {
+        return $this->form($post);
+    }
+
+    public function update(PostRequest $request, Post $post): RedirectResponse
+    {
+        $post->update($request->postData());
+
+        return redirect()->route('admin.posts.index')->with('status', "\"{$post->title}\" was saved.");
+    }
+
+    public function destroy(Post $post): RedirectResponse
+    {
+        $post->delete();
+
+        return redirect()->route('admin.posts.index')->with('status', "\"{$post->title}\" was deleted.");
+    }
+
+    private function form(Post $post): View
+    {
+        return view('admin.posts.form', [
+            'post' => $post,
+            'categories' => Category::orderBy('name')->get(),
+        ]);
+    }
+}
+```
+
+Each method is short, because each part has its own place: the route decides who may enter, the request checks the data, the model saves it, and the view shows it.
+
+`paginate(15)` loads one page of 15 posts and knows how many pages there are. The view prints the page links with `{{ $posts->links() }}`.
+
+<Think
+  id="laravel-basic-08-validated"
+  prompt="A teammate writes Post::create($request->all()) in store(), 'because the form request has validated everything anyway'. What can still go wrong?"
+>
+  `all()` returns **everything** that was sent, including fields without any rule. The rules only guarantee that the listed fields are correct. They do not remove the others. An extra field `published_at` or `user_id` would pass through, and only `#[Fillable]` would stand between it and the database. `validated()` and `safe()` return only the checked fields. Use both protections: they catch different mistakes.
+</Think>
+
+## The Admin Views
+
+The list, with a delete button for each row:
+
+```blade title="resources/views/admin/posts/index.blade.php"
+<x-layout title="Manage posts">
+    <div class="flex items-center justify-between">
+        <h1 class="text-3xl font-semibold text-stone-900">Posts</h1>
+        <a href="{{ route('admin.posts.create') }}" class="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">
+            New post
+        </a>
+    </div>
+
+    <ul class="mt-6 divide-y divide-stone-200 rounded-lg border border-stone-200 bg-white">
+        @forelse ($posts as $post)
+            <li class="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
+                <div class="mr-auto">
+                    <p class="font-medium text-stone-900">{{ $post->title }}</p>
+                    <p class="text-sm text-stone-500">
+                        {{ $post->category->name }} ·
+                        {{ $post->isPublished() ? $post->published_at->format('d M Y') : 'Draft' }}
+                    </p>
+                </div>
+
+                <a href="{{ route('admin.posts.edit', $post) }}" class="text-sm text-teal-700 hover:underline">Edit</a>
+
+                <form method="POST" action="{{ route('admin.posts.destroy', $post) }}" onsubmit="return confirm('Delete this post?')">
+                    @csrf
+                    @method('DELETE')
+                    <button class="text-sm text-red-700 hover:underline">Delete</button>
+                </form>
+            </li>
+        @empty
+            <li class="px-4 py-6 text-stone-600">No posts yet.</li>
+        @endforelse
+    </ul>
+
+    <div class="mt-6">{{ $posts->links() }}</div>
+</x-layout>
+```
+
+One form serves both "new" and "edit". `$post->exists` tells them apart: it is `false` for a `new Post()` that has never been saved.
+
+```blade title="resources/views/admin/posts/form.blade.php"
+<x-layout :title="$post->exists ? 'Edit post' : 'New post'">
+    <h1 class="text-3xl font-semibold text-stone-900">{{ $post->exists ? 'Edit post' : 'New post' }}</h1>
+
+    <form
+        method="POST"
+        action="{{ $post->exists ? route('admin.posts.update', $post) : route('admin.posts.store') }}"
+        class="mt-6 space-y-5"
+    >
+        @csrf
+        @if ($post->exists)
+            @method('PUT')
+        @endif
+
+        <x-field name="title" label="Title" :value="$post->title" />
+        <x-field name="slug" label="Slug (leave empty to use the title)" :value="$post->slug" />
+
+        <div>
+            <label for="category_id" class="block text-sm font-medium text-stone-700">Category</label>
+            <select id="category_id" name="category_id" class="mt-1 w-full rounded-md border border-stone-300 bg-white px-3 py-2">
+                @foreach ($categories as $category)
+                    <option value="{{ $category->id }}" @selected(old('category_id', $post->category_id) == $category->id)>
+                        {{ $category->name }}
+                    </option>
+                @endforeach
+            </select>
+            @error('category_id')
+                <p class="mt-1 text-sm text-red-700">{{ $message }}</p>
+            @enderror
+        </div>
+
+        <x-field name="excerpt" label="Excerpt" type="textarea" rows="2" :value="$post->excerpt" />
+        <x-field name="body" label="Text" type="textarea" rows="14" :value="$post->body" />
+
+        <label class="flex items-center gap-2 text-sm">
+            <input type="hidden" name="is_published" value="0">
+            <input type="checkbox" name="is_published" value="1" @checked(old('is_published', $post->isPublished()))>
+            Published
+        </label>
+
+        <div class="flex items-center gap-4">
+            <button class="rounded-md bg-teal-700 px-4 py-2 font-medium text-white hover:bg-teal-800">Save</button>
+            <a href="{{ route('admin.posts.index') }}" class="text-sm text-stone-600 hover:underline">Cancel</a>
+        </div>
+    </form>
+</x-layout>
+```
+
+Two details that surprise everybody once:
+
+- **An unticked checkbox sends nothing at all.** The hidden field with the value `0` in front of it makes sure that something arrives. If the box is ticked, its `1` comes later and wins.
+- `old('category_id', ...) == $category->id` uses `==` on purpose. Old input is text (`"2"`), and the id is a number (`2`). This is one of the few places where the conversion is what we want.
+
+Open `http://localhost:8000/admin`, log in, write a post, save it as a draft, and publish it.
+
+<Quiz
+  question="You edit a post, change only the text, and get the error 'The slug has already been taken.' What is wrong in the rules?"
+  options={[
+    "The slug field must not be in the form",
+    "The unique rule needs ->ignore($this->route('post')), because it finds the post's own row",
+    "unique works only for new rows, so it must be removed",
+    "The post must be deleted and created again"
+  ]}
+  answer={1}
+>
+  `unique` asks the database whether a row with this slug exists. The post you are editing is such a row. `ignore()` leaves it out of the search.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [30 Days to Learn Laravel, Ep 16 - Forms and CSRF Explained (with Examples)](https://www.youtube.com/watch?v=pcZEC_AkZeA) *(Laracasts)*: the forged request, explained with an example.
+- 🎥 [How to Use Form Requests in Laravel](https://www.youtube.com/watch?v=epMaClBOlw0) *(Code With Dary)*: recorded with Laravel 9. The idea and the class are the same today.
+- 📖 [Validation](https://laravel.com/docs/13.x/validation#available-validation-rules): the list of all rules. Worth a bookmark.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Better Messages
+
+The message "The body field must be at least 10 characters." sounds like a robot. In the contact form, show "Please write a little more, at least 10 characters." when the text is too short, and call the field "message" in all other errors.
+
+<details>
+<summary>Hint</summary>
+
+`validate()` takes two more arguments: an array of messages with keys such as `'body.min'`, and an array of nicer field names.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Http/Controllers/ContactController.php (change store)"
+$data = $request->validate(
+    [
+        'name' => ['required', 'string', 'max:100'],
+        'email' => ['required', 'email', 'max:255'],
+        'body' => ['required', 'string', 'min:10', 'max:2000'],
+    ],
+    ['body.min' => 'Please write a little more, at least 10 characters.'],
+    ['body' => 'message'],
+);
+```
+
+An empty form now says "The message field is required." In a form request, the methods `messages()` and `attributes()` do the same job.
+</details>
+
+### Stretch: A Trap for Spam Robots
+
+Many spam programs fill in **every** field they find. Add a field called `website` to the contact form that people cannot see. If it arrives with content, pretend that everything went well, but do not save the message. This trick is called a **honeypot**.
+
+<details>
+<summary>Hint</summary>
+
+Hide the field with a wrapper `<div class="hidden" aria-hidden="true">`. Set `tabindex="-1"` and `autocomplete="off"`. In the controller, `$request->filled('website')` is true when the field has content.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```blade title="resources/views/contact.blade.php (add inside the form)"
+<div class="hidden" aria-hidden="true">
+    <label for="website">Leave this empty</label>
+    <input id="website" name="website" tabindex="-1" autocomplete="off">
+</div>
+```
+
+```php title="app/Http/Controllers/ContactController.php (change store)"
+if (! $request->filled('website')) {
+    Message::create($data);
+}
+```
+
+`validate()` returns only fields with rules, so `website` never reaches `Message::create()`. We do not show an error, because that would tell the author of the robot what to change.
+</details>
+
+## Key Takeaways
+
+- A form needs a GET route that shows it and a POST route that receives it. After saving, redirect.
+- `validate()` stops bad input and sends the visitor back with errors and old input.
+- Save only validated data. Never pass `$request->all()` to `create()`.
+- Put `@csrf` in every form that is not GET. Use `@method('PUT')` or `@method('DELETE')` when you need them.
+- `Route::resource()` and a resource controller give CRUD a structure that everyone knows.
+- A form request keeps the rules in one place and runs before your controller method.
+- `auth.basic` is a quick lock for one person, and only over HTTPS.
+
+> 📖 **Primary sources:** [Validation](https://laravel.com/docs/13.x/validation) · [CSRF protection](https://laravel.com/docs/13.x/csrf) · [Resource controllers](https://laravel.com/docs/13.x/controllers#resource-controllers) · [HTTP basic authentication](https://laravel.com/docs/13.x/authentication#http-basic-authentication)
+
+**Next:** [Lesson 9 · Capstone: The Complete InkPost](../09-capstone-inkpost-blog/), where the pieces become one finished and tested application.

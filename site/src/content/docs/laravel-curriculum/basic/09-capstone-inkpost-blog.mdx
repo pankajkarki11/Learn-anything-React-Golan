@@ -1,0 +1,1344 @@
+---
+title: '9 · Capstone: The Complete InkPost'
+description: Finish InkPost, a Laravel 13 blog and portfolio with categories, pagination, a projects page, a contact inbox, and an admin area. Every new or changed file is complete and ready to copy, and an automated test suite proves that it works.
+sidebar:
+  label: '9 · Capstone InkPost'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, FileTree, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 9 · Everything comes together">
+You have most of InkPost already. In this capstone you add the missing half: category pages, pagination, a projects list, an inbox for messages, and tests. Every file on this page is **complete**. Change the name, the texts, and the projects, and it is your own website, ready for [Lesson 10](../10-deploy-to-production/).
+</Aside>
+
+### What You Are Building
+
+```text
+┌──────────────────────────────────────────────────────────────────┐
+│ InkPost              Posts   Projects   About   Contact   Admin  │  layout
+├──────────────────────────────────────────────────────────────────┤
+│ Hi, I am Asha Rai.                                               │  home
+│ Latest posts      [card] [card] [card]                           │
+│ Projects          [card] [card]                                  │
+├──────────────────────────────────────────────────────────────────┤
+│ Posts    ( All ) ( Laravel ) ( Notes ) ( PHP )                   │  /posts
+│ [card] [card] [card] [card] [card] [card]                        │  /categories/php
+│ < Previous   1  2   Next >                                       │
+├──────────────────────────────────────────────────────────────────┤
+│ Projects   title, summary, tech, links                           │  /projects
+├──────────────────────────────────────────────────────────────────┤
+│ Contact    name, email, message                                  │  /contact
+╞══════════════════════════════════════════════════════════════════╡
+│ Admin      Posts | Projects | Messages        (password needed)  │  /admin
+│            new, edit, publish, delete, mark as read              │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+```mermaid
+flowchart LR
+  V["Visitor"] --> W["routes/web.php"]
+  W --> PC["PageController"]
+  W --> PO["PostController"]
+  W --> PR["ProjectController"]
+  W --> CO["ContactController"]
+  A["You"] -->|"auth.basic"| AD["Admin controllers"]
+  PC --> DB[("SQLite")]
+  PO --> DB
+  PR --> DB
+  CO --> DB
+  AD --> DB
+```
+
+## The File Map
+
+If you followed Lessons 5 to 8, continue with [Step 1](#step-1-the-projects-table). If you start with a **fresh project**, first copy the unchanged files from these sections:
+
+| Files | Where the full code is |
+|---|---|
+| The project itself, `APP_NAME` in `.env` | [Lesson 5](../05-laravel-setup-routes-and-controllers/#create-the-project) |
+| `components/nav-link.blade.php`, `about.blade.php`, `errors/404.blade.php`, `components/alert.blade.php` (stretch exercise) | [Lesson 6](../06-blade-templates-and-components/#a-layout-for-every-page) |
+| Migrations and models for categories and posts, all factories, `CategorySeeder`, `AppServiceProvider`, `components/post-card.blade.php` | [Lesson 7](../07-migrations-and-eloquent-basics/#migrations-version-control-for-your-tables) |
+| `Message` with its migration, `ContactController`, `PostRequest`, `Admin/PostController`, `components/field.blade.php`, `contact.blade.php`, `admin/posts/*` | [Lesson 8](../08-forms-validation-and-crud/#a-contact-form-part-1-the-table) |
+
+This page adds or replaces the following files:
+
+<FileTree>
+- app/
+  - Http/
+    - Controllers/
+      - Admin/
+        - MessageController.php new
+        - ProjectController.php new
+      - PageController.php changed
+      - PostController.php changed
+      - ProjectController.php new
+    - Requests/
+      - ProjectRequest.php new
+  - Models/
+    - Project.php new
+- database/
+  - factories/
+    - MessageFactory.php filled in
+    - ProjectFactory.php new
+  - migrations/
+    - xxxx_create_projects_table.php new
+  - seeders/
+    - DatabaseSeeder.php changed
+    - ProjectSeeder.php new
+- resources/css/app.css one line added
+- resources/views/
+  - admin/
+    - messages/index.blade.php new
+    - projects/
+      - form.blade.php new
+      - index.blade.php new
+  - components/
+    - admin-nav.blade.php new
+    - layout.blade.php changed
+    - project-card.blade.php new
+  - home.blade.php changed
+  - posts/
+    - index.blade.php changed
+    - show.blade.php changed
+  - projects/index.blade.php new
+- routes/web.php changed
+- tests/
+  - TestCase.php changed
+  - Feature/
+    - AdminPostTest.php new
+    - AdminProjectTest.php new
+    - BlogTest.php new
+    - ContactTest.php new
+</FileTree>
+
+## Step 1: The Projects Table
+
+```bash
+php artisan make:model Project -mfs
+php artisan make:controller ProjectController
+php artisan make:controller Admin/ProjectController
+php artisan make:controller Admin/MessageController
+php artisan make:request ProjectRequest
+```
+
+The `s` in `-mfs` also makes a seeder.
+
+```php title="database/migrations/xxxx_xx_xx_xxxxxx_create_projects_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('projects', function (Blueprint $table) {
+            $table->id();
+            $table->string('title');
+            $table->string('summary', 300);
+            $table->json('tech');
+            $table->unsignedSmallInteger('year');
+            $table->string('url')->nullable();
+            $table->string('repo_url')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('projects');
+    }
+};
+```
+
+```php title="app/Models/Project.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['title', 'summary', 'tech', 'year', 'url', 'repo_url'])]
+class Project extends Model
+{
+    use HasFactory;
+
+    protected function casts(): array
+    {
+        return ['tech' => 'array'];
+    }
+}
+```
+
+`tech` is a short list such as `["Laravel", "SQLite"]`. The column stores it as JSON text, and the `array` cast converts it both ways, so in PHP `$project->tech` is a normal array. That is enough while we only *show* the list. To search by technology you would make a separate table (Part 2).
+
+```php title="database/factories/ProjectFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Project;
+use Illuminate\Database\Eloquent\Factories\Factory;
+
+/**
+ * @extends Factory<Project>
+ */
+class ProjectFactory extends Factory
+{
+    public function definition(): array
+    {
+        return [
+            'title' => ucwords(fake()->words(3, true)),
+            'summary' => fake()->sentence(14),
+            'tech' => fake()->randomElements(['PHP', 'Laravel', 'SQLite', 'React', 'Tailwind CSS'], 3),
+            'year' => fake()->numberBetween(2023, 2026),
+            'url' => null,
+            'repo_url' => 'https://github.com/your-username/example',
+        ];
+    }
+}
+```
+
+```php title="database/factories/MessageFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Message;
+use Illuminate\Database\Eloquent\Factories\Factory;
+
+/**
+ * @extends Factory<Message>
+ */
+class MessageFactory extends Factory
+{
+    public function definition(): array
+    {
+        return [
+            'name' => fake()->name(),
+            'email' => fake()->safeEmail(),
+            'body' => fake()->paragraph(),
+        ];
+    }
+}
+```
+
+```php title="database/seeders/ProjectSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Project;
+use Illuminate\Database\Seeder;
+
+class ProjectSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $projects = [
+            [
+                'title' => 'InkPost',
+                'summary' => 'The blog you are reading: posts, categories, a contact inbox, and an admin area.',
+                'tech' => ['Laravel', 'Blade', 'Tailwind CSS'],
+                'year' => 2026,
+                'repo_url' => 'https://github.com/your-username/inkpost',
+            ],
+            [
+                'title' => 'Campus Bus Tracker',
+                'summary' => 'Bus times for six campus stops, readable on a small phone with a slow connection.',
+                'tech' => ['React', 'Tailwind CSS'],
+                'year' => 2025,
+                'repo_url' => 'https://github.com/your-username/campus-bus-tracker',
+            ],
+            [
+                'title' => 'Mini Blog',
+                'summary' => 'A tiny blog without a framework, built to find out what a framework does.',
+                'tech' => ['PHP', 'PDO', 'SQLite'],
+                'year' => 2026,
+                'repo_url' => 'https://github.com/your-username/mini-blog',
+            ],
+        ];
+
+        foreach ($projects as $project) {
+            Project::updateOrCreate(['title' => $project['title']], $project);
+        }
+    }
+}
+```
+
+```php title="database/seeders/DatabaseSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Category;
+use App\Models\Message;
+use App\Models\Post;
+use App\Models\User;
+use Illuminate\Database\Seeder;
+
+class DatabaseSeeder extends Seeder
+{
+    public function run(): void
+    {
+        // Local development only: the password is "password".
+        User::factory()->create([
+            'name' => 'Asha Rai',
+            'email' => 'admin@inkpost.test',
+        ]);
+
+        $this->call([CategorySeeder::class, ProjectSeeder::class]);
+        $categories = Category::all();
+
+        Post::factory()->create([
+            'category_id' => $categories->firstWhere('slug', 'notes')->id,
+            'title' => 'Hello, InkPost',
+            'slug' => 'hello-inkpost',
+            'excerpt' => 'Why I started this blog and what you will find here.',
+            'body' => "Welcome.\n\nI am learning Laravel, and this blog is my first project.",
+            'published_at' => now()->subHour(),
+        ]);
+
+        Post::factory(14)->recycle($categories)->create();
+        Post::factory(2)->recycle($categories)->draft()->create();
+        Message::factory(3)->create();
+    }
+}
+```
+
+## Step 2: Routes
+
+The complete map of the site. Read it from top to bottom, and you know what InkPost can do:
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\Admin\MessageController;
+use App\Http\Controllers\Admin\PostController as AdminPostController;
+use App\Http\Controllers\Admin\ProjectController as AdminProjectController;
+use App\Http\Controllers\ContactController;
+use App\Http\Controllers\PageController;
+use App\Http\Controllers\PostController;
+use App\Http\Controllers\ProjectController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/', [PageController::class, 'home'])->name('home');
+Route::get('/about', [PageController::class, 'about'])->name('about');
+
+Route::get('/posts', [PostController::class, 'index'])->name('posts.index');
+Route::get('/posts/{post:slug}', [PostController::class, 'show'])->name('posts.show');
+Route::get('/categories/{category:slug}', [PostController::class, 'category'])->name('categories.show');
+
+Route::get('/projects', [ProjectController::class, 'index'])->name('projects.index');
+
+Route::get('/contact', [ContactController::class, 'create'])->name('contact.create');
+Route::post('/contact', [ContactController::class, 'store'])
+    ->middleware('throttle:5,1')
+    ->name('contact.store');
+
+Route::middleware('auth.basic')
+    ->prefix('admin')
+    ->name('admin.')
+    ->group(function () {
+        Route::redirect('/', '/admin/posts')->name('home');
+        Route::resource('posts', AdminPostController::class)->except('show');
+        Route::resource('projects', AdminProjectController::class)->except('show');
+        Route::resource('messages', MessageController::class)->only(['index', 'update', 'destroy']);
+    });
+```
+
+## Step 3: Public Controllers
+
+```php title="app/Http/Controllers/PageController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Post;
+use App\Models\Project;
+use Illuminate\View\View;
+
+class PageController extends Controller
+{
+    public function home(): View
+    {
+        return view('home', [
+            'author' => 'Asha Rai',
+            'posts' => Post::published()->with('category')->latest('published_at')->take(3)->get(),
+            'projects' => Project::latest('year')->orderBy('title')->take(2)->get(),
+        ]);
+    }
+
+    public function about(): View
+    {
+        return view('about', ['author' => 'Asha Rai']);
+    }
+}
+```
+
+The list of all posts and the page of one category differ only in the query they start from, so they share one private method:
+
+```php title="app/Http/Controllers/PostController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Category;
+use App\Models\Post;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\View\View;
+
+class PostController extends Controller
+{
+    public function index(): View
+    {
+        return $this->list(Post::query());
+    }
+
+    public function category(Category $category): View
+    {
+        return $this->list($category->posts(), $category);
+    }
+
+    public function show(Post $post): View
+    {
+        abort_unless($post->isPublished(), 404);
+
+        return view('posts.show', ['post' => $post]);
+    }
+
+    private function list(Builder|HasMany $query, ?Category $active = null): View
+    {
+        return view('posts.index', [
+            'posts' => $query->published()->with('category')->latest('published_at')->paginate(6),
+            'categories' => Category::orderBy('name')->get(),
+            'active' => $active,
+        ]);
+    }
+}
+```
+
+An unknown category, such as `/categories/cooking`, gives a 404 page without any extra code. That is route model binding at work.
+
+```php title="app/Http/Controllers/ProjectController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Project;
+use Illuminate\View\View;
+
+class ProjectController extends Controller
+{
+    public function index(): View
+    {
+        return view('projects.index', [
+            'projects' => Project::latest('year')->orderBy('title')->get(),
+        ]);
+    }
+}
+```
+
+## Step 4: Public Views
+
+The final layout has all menu links, the flash message, and a second menu that appears only in the admin area:
+
+```blade title="resources/views/components/layout.blade.php"
+@props(['title' => null])
+
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ $title ? $title . ' | ' : '' }}{{ config('app.name') }}</title>
+
+    @fonts
+    @vite(['resources/css/app.css', 'resources/js/app.js'])
+</head>
+<body class="flex min-h-screen flex-col bg-stone-50 text-stone-800 antialiased">
+    <header class="border-b border-stone-200 bg-white">
+        <nav class="mx-auto flex max-w-3xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-4">
+            <a href="{{ route('home') }}" class="mr-auto text-lg font-semibold text-stone-900">
+                {{ config('app.name') }}
+            </a>
+            <x-nav-link route="posts.index">Posts</x-nav-link>
+            <x-nav-link route="projects.index">Projects</x-nav-link>
+            <x-nav-link route="about">About</x-nav-link>
+            <x-nav-link route="contact.create">Contact</x-nav-link>
+            @auth
+                <x-nav-link route="admin.home">Admin</x-nav-link>
+            @endauth
+        </nav>
+    </header>
+
+    <main class="mx-auto w-full max-w-3xl flex-1 px-4 py-10">
+        @if (request()->routeIs('admin.*'))
+            <x-admin-nav />
+        @endif
+
+        @session('status')
+            <x-alert class="mb-8">{{ $value }}</x-alert>
+        @endsession
+
+        {{ $slot }}
+    </main>
+
+    <footer class="border-t border-stone-200 py-6 text-center text-sm text-stone-500">
+        &copy; {{ date('Y') }} {{ config('app.name') }}
+    </footer>
+</body>
+</html>
+```
+
+`@auth` shows its content only to a logged-in user. This is a convenience, not protection. The protection is the middleware on the routes.
+
+```blade title="resources/views/components/admin-nav.blade.php"
+<nav aria-label="Admin" class="mb-8 flex gap-6 border-b border-stone-200 pb-3">
+    <x-nav-link route="admin.posts.index">Posts</x-nav-link>
+    <x-nav-link route="admin.projects.index">Projects</x-nav-link>
+    <x-nav-link route="admin.messages.index">Messages</x-nav-link>
+</nav>
+```
+
+```blade title="resources/views/components/project-card.blade.php"
+@props(['project'])
+
+<article {{ $attributes->merge(['class' => 'rounded-lg border border-stone-200 bg-white p-6']) }}>
+    <p class="text-sm text-stone-500">{{ $project->year }}</p>
+    <h2 class="mt-1 text-xl font-semibold text-stone-900">{{ $project->title }}</h2>
+    <p class="mt-2 text-stone-600">{{ $project->summary }}</p>
+
+    <ul class="mt-4 flex flex-wrap gap-2">
+        @foreach ($project->tech as $item)
+            <li class="rounded-md bg-stone-100 px-2 py-1 text-xs text-stone-700">{{ $item }}</li>
+        @endforeach
+    </ul>
+
+    <p class="mt-4 flex gap-4 text-sm">
+        @if ($project->url)
+            <a href="{{ $project->url }}" class="text-teal-700 hover:underline">Open the site</a>
+        @endif
+        @if ($project->repo_url)
+            <a href="{{ $project->repo_url }}" class="text-teal-700 hover:underline">Source code</a>
+        @endif
+    </p>
+</article>
+```
+
+```blade title="resources/views/home.blade.php"
+<x-layout>
+    <section>
+        <h1 class="text-4xl font-semibold tracking-tight text-stone-900">Hi, I am {{ $author }}.</h1>
+        <p class="mt-4 max-w-xl text-lg text-stone-600">
+            I am learning to build things for the web, and I write down what I find out.
+        </p>
+    </section>
+
+    <section class="mt-12">
+        <div class="flex items-baseline justify-between">
+            <h2 class="text-xl font-semibold text-stone-900">Latest posts</h2>
+            <a href="{{ route('posts.index') }}" class="text-sm text-teal-700 hover:underline">All posts</a>
+        </div>
+        <div class="mt-4 space-y-4">
+            @foreach ($posts as $post)
+                <x-post-card :post="$post" />
+            @endforeach
+        </div>
+    </section>
+
+    <section class="mt-12">
+        <div class="flex items-baseline justify-between">
+            <h2 class="text-xl font-semibold text-stone-900">Projects</h2>
+            <a href="{{ route('projects.index') }}" class="text-sm text-teal-700 hover:underline">All projects</a>
+        </div>
+        <div class="mt-4 grid gap-4 sm:grid-cols-2">
+            @foreach ($projects as $project)
+                <x-project-card :project="$project" />
+            @endforeach
+        </div>
+    </section>
+</x-layout>
+```
+
+```blade title="resources/views/posts/index.blade.php"
+<x-layout :title="$active?->name ?? 'Posts'">
+    <h1 class="text-3xl font-semibold text-stone-900">{{ $active?->name ?? 'Posts' }}</h1>
+
+    <nav aria-label="Categories" class="mt-4 flex flex-wrap gap-2 text-sm">
+        @php($pill = 'rounded-md border px-3 py-1')
+        <a href="{{ route('posts.index') }}" @class([$pill, 'border-teal-700 bg-teal-700 text-white' => ! $active, 'border-stone-300 bg-white' => $active])>
+            All
+        </a>
+        @foreach ($categories as $category)
+            @php($isActive = $category->is($active))
+            <a href="{{ route('categories.show', $category) }}" @class([$pill, 'border-teal-700 bg-teal-700 text-white' => $isActive, 'border-stone-300 bg-white' => ! $isActive])>
+                {{ $category->name }}
+            </a>
+        @endforeach
+    </nav>
+
+    <div class="mt-6 space-y-4">
+        @forelse ($posts as $post)
+            <x-post-card :post="$post" />
+        @empty
+            <p class="text-stone-600">Nothing here yet. Please come back soon.</p>
+        @endforelse
+    </div>
+
+    <div class="mt-8">{{ $posts->links() }}</div>
+</x-layout>
+```
+
+`$category->is($active)` asks whether two models are the same row. It also works when `$active` is `null`.
+
+```blade title="resources/views/posts/show.blade.php"
+<x-layout :title="$post->title">
+    <article>
+        <p class="text-sm text-stone-500">
+            {{ $post->published_at->format('d M Y') }} ·
+            <a href="{{ route('categories.show', $post->category) }}" class="text-teal-700 hover:underline">{{ $post->category->name }}</a>
+            · {{ $post->readingMinutes() }} min read
+        </p>
+        <h1 class="mt-1 text-3xl font-semibold text-stone-900">{{ $post->title }}</h1>
+
+        <div class="mt-6 leading-relaxed whitespace-pre-line">{{ $post->body }}</div>
+    </article>
+
+    <p class="mt-10">
+        <a href="{{ route('posts.index') }}" class="text-teal-700 hover:underline">Back to all posts</a>
+    </p>
+</x-layout>
+```
+
+```blade title="resources/views/projects/index.blade.php"
+<x-layout title="Projects">
+    <h1 class="text-3xl font-semibold text-stone-900">Projects</h1>
+
+    <div class="mt-6 space-y-4">
+        @forelse ($projects as $project)
+            <x-project-card :project="$project" />
+        @empty
+            <p class="text-stone-600">The first project is on its way.</p>
+        @endforelse
+    </div>
+</x-layout>
+```
+
+The page links come from Laravel and have dark-mode colors too. InkPost has only a light design, so on a computer in dark mode the links would look wrong. One line below the `@source` lines turns the dark styles off, unless a page asks for them with the class `dark`:
+
+```css title="resources/css/app.css (add)"
+@custom-variant dark (&:where(.dark, .dark *));
+```
+
+<Quiz
+  question="The layout shows the Admin link only inside @auth. A visitor types /admin/posts directly into the address bar. What stops them?"
+  options={[
+    "@auth, because it hides the link",
+    "The auth.basic middleware on the admin routes",
+    "The browser, because it does not know the address",
+    "Nothing, the admin area is open"
+  ]}
+  answer={1}
+>
+  Hiding a link protects nothing, because anybody can type or guess an address. The middleware checks **every** request to these routes before a controller runs.
+</Quiz>
+
+**Checkpoint.** Run `php artisan migrate:fresh --seed` and click through the public pages. The admin area for posts works as well. The links to projects and messages in the admin menu need the next step.
+
+## Step 5: Admin for Projects and Messages
+
+```php title="app/Http/Requests/ProjectRequest.php"
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class ProjectRequest extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    public function rules(): array
+    {
+        return [
+            'title' => ['required', 'string', 'max:255'],
+            'summary' => ['required', 'string', 'max:300'],
+            'tech' => ['required', 'string', 'max:255'],
+            'year' => ['required', 'integer', 'between:2000,2100'],
+            'url' => ['nullable', 'url:http,https', 'max:255'],
+            'repo_url' => ['nullable', 'url:http,https', 'max:255'],
+        ];
+    }
+
+    /**
+     * The validated data, with "Laravel, SQLite" turned into a list.
+     */
+    public function projectData(): array
+    {
+        $tech = array_map(trim(...), explode(',', $this->validated('tech')));
+
+        return [
+            ...$this->validated(),
+            'tech' => array_values(array_filter($tech, fn (string $item) => $item !== '')),
+        ];
+    }
+}
+```
+
+<Aside type="caution" title="Why url:http,https and not just url?">
+A link can also start with `javascript:`. If such a value gets into an `href`, clicking the link runs code. Blade's `{{ }}` does **not** help here, because the text contains no special HTML characters. Allowing only `http` and `https` closes this hole.
+</Aside>
+
+```php title="app/Http/Controllers/Admin/ProjectController.php"
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Http\Requests\ProjectRequest;
+use App\Models\Project;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\View\View;
+
+class ProjectController extends Controller
+{
+    public function index(): View
+    {
+        return view('admin.projects.index', [
+            'projects' => Project::latest('year')->orderBy('title')->get(),
+        ]);
+    }
+
+    public function create(): View
+    {
+        return view('admin.projects.form', ['project' => new Project()]);
+    }
+
+    public function store(ProjectRequest $request): RedirectResponse
+    {
+        Project::create($request->projectData());
+
+        return redirect()->route('admin.projects.index')->with('status', 'Project created.');
+    }
+
+    public function edit(Project $project): View
+    {
+        return view('admin.projects.form', ['project' => $project]);
+    }
+
+    public function update(ProjectRequest $request, Project $project): RedirectResponse
+    {
+        $project->update($request->projectData());
+
+        return redirect()->route('admin.projects.index')->with('status', 'Project saved.');
+    }
+
+    public function destroy(Project $project): RedirectResponse
+    {
+        $project->delete();
+
+        return redirect()->route('admin.projects.index')->with('status', 'Project deleted.');
+    }
+}
+```
+
+```blade title="resources/views/admin/projects/index.blade.php"
+<x-layout title="Manage projects">
+    <div class="flex items-center justify-between">
+        <h1 class="text-3xl font-semibold text-stone-900">Projects</h1>
+        <a href="{{ route('admin.projects.create') }}" class="rounded-md bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">
+            New project
+        </a>
+    </div>
+
+    <ul class="mt-6 divide-y divide-stone-200 rounded-lg border border-stone-200 bg-white">
+        @forelse ($projects as $project)
+            <li class="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
+                <div class="mr-auto">
+                    <p class="font-medium text-stone-900">{{ $project->title }}</p>
+                    <p class="text-sm text-stone-500">{{ $project->year }} · {{ implode(', ', $project->tech) }}</p>
+                </div>
+
+                <a href="{{ route('admin.projects.edit', $project) }}" class="text-sm text-teal-700 hover:underline">Edit</a>
+
+                <form method="POST" action="{{ route('admin.projects.destroy', $project) }}" onsubmit="return confirm('Delete this project?')">
+                    @csrf
+                    @method('DELETE')
+                    <button class="text-sm text-red-700 hover:underline">Delete</button>
+                </form>
+            </li>
+        @empty
+            <li class="px-4 py-6 text-stone-600">No projects yet.</li>
+        @endforelse
+    </ul>
+</x-layout>
+```
+
+```blade title="resources/views/admin/projects/form.blade.php"
+<x-layout :title="$project->exists ? 'Edit project' : 'New project'">
+    <h1 class="text-3xl font-semibold text-stone-900">{{ $project->exists ? 'Edit project' : 'New project' }}</h1>
+
+    <form
+        method="POST"
+        action="{{ $project->exists ? route('admin.projects.update', $project) : route('admin.projects.store') }}"
+        class="mt-6 space-y-5"
+    >
+        @csrf
+        @if ($project->exists)
+            @method('PUT')
+        @endif
+
+        <x-field name="title" label="Title" :value="$project->title" />
+        <x-field name="summary" label="Summary" type="textarea" rows="3" :value="$project->summary" />
+        <x-field name="tech" label="Technologies, separated by commas" :value="implode(', ', $project->tech ?? [])" />
+        <x-field name="year" label="Year" type="number" :value="$project->year ?? date('Y')" />
+        <x-field name="url" label="Website (optional)" type="url" :value="$project->url" />
+        <x-field name="repo_url" label="Source code (optional)" type="url" :value="$project->repo_url" />
+
+        <div class="flex items-center gap-4">
+            <button class="rounded-md bg-teal-700 px-4 py-2 font-medium text-white hover:bg-teal-800">Save</button>
+            <a href="{{ route('admin.projects.index') }}" class="text-sm text-stone-600 hover:underline">Cancel</a>
+        </div>
+    </form>
+</x-layout>
+```
+
+The inbox shows new messages first. `update` switches a message between read and unread:
+
+```php title="app/Http/Controllers/Admin/MessageController.php"
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\Message;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\View\View;
+
+class MessageController extends Controller
+{
+    public function index(): View
+    {
+        return view('admin.messages.index', [
+            'messages' => Message::orderByRaw('read_at is not null')->latest()->paginate(20),
+        ]);
+    }
+
+    public function update(Message $message): RedirectResponse
+    {
+        $message->read_at = $message->read_at === null ? now() : null;
+        $message->save();
+
+        return back();
+    }
+
+    public function destroy(Message $message): RedirectResponse
+    {
+        $message->delete();
+
+        return back()->with('status', 'Message deleted.');
+    }
+}
+```
+
+`read_at` is not fillable, so we set it as a property. `orderByRaw()` passes a piece of SQL directly to the database. That is safe here because the text is fixed. Never build it from user input.
+
+```blade title="resources/views/admin/messages/index.blade.php"
+<x-layout title="Messages">
+    <h1 class="text-3xl font-semibold text-stone-900">Messages</h1>
+
+    <div class="mt-6 space-y-4">
+        @forelse ($messages as $message)
+            <article @class(['rounded-lg border bg-white p-5', 'border-teal-600' => ! $message->read_at, 'border-stone-200' => $message->read_at])>
+                <p class="text-sm text-stone-500">
+                    <span class="font-medium text-stone-900">{{ $message->name }}</span>
+                    · <a href="mailto:{{ $message->email }}" class="text-teal-700 hover:underline">{{ $message->email }}</a>
+                    · {{ $message->created_at->diffForHumans() }}
+                    @if (! $message->read_at) · <strong class="text-teal-700">New</strong> @endif
+                </p>
+
+                <p class="mt-2 whitespace-pre-line">{{ $message->body }}</p>
+
+                <div class="mt-3 flex gap-4 text-sm">
+                    <form method="POST" action="{{ route('admin.messages.update', $message) }}">
+                        @csrf
+                        @method('PATCH')
+                        <button class="text-teal-700 hover:underline">{{ $message->read_at ? 'Mark as unread' : 'Mark as read' }}</button>
+                    </form>
+                    <form method="POST" action="{{ route('admin.messages.destroy', $message) }}" onsubmit="return confirm('Delete this message?')">
+                        @csrf
+                        @method('DELETE')
+                        <button class="text-red-700 hover:underline">Delete</button>
+                    </form>
+                </div>
+            </article>
+        @empty
+            <p class="text-stone-600">No messages. Enjoy the silence.</p>
+        @endforelse
+    </div>
+
+    <div class="mt-6">{{ $messages->links() }}</div>
+</x-layout>
+```
+
+## Step 6: Tests
+
+How do you know that a draft is really hidden? You could click through everything after each change. Or you write the question down once and let the computer ask it every time. That is an **automated test**.
+
+A **feature test** in Laravel sends a pretend request to your app and checks the answer. No browser and no server are needed. The tests use a separate SQLite database in memory (see `phpunit.xml`), so your real data is safe. `RefreshDatabase` creates the tables and undoes all changes after each test.
+
+First, a base class. `withoutVite()` lets the tests run without built CSS files:
+
+```php title="tests/TestCase.php"
+<?php
+
+namespace Tests;
+
+use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
+
+abstract class TestCase extends BaseTestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->withoutVite();
+    }
+}
+```
+
+Delete `tests/Feature/ExampleTest.php`. It opens the home page without a database, and our home page needs one.
+
+```php title="tests/Feature/BlogTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Category;
+use App\Models\Post;
+use App\Models\Project;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class BlogTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_home_page_shows_the_latest_posts_and_projects(): void
+    {
+        Post::factory()->create(['title' => 'My newest post']);
+        Project::factory()->create(['title' => 'Bus Tracker']);
+
+        $this->get('/')
+            ->assertOk()
+            ->assertSee('My newest post')
+            ->assertSee('Bus Tracker');
+    }
+
+    public function test_drafts_and_future_posts_are_hidden(): void
+    {
+        $draft = Post::factory()->draft()->create(['title' => 'Secret draft']);
+        $future = Post::factory()->create(['title' => 'From the future', 'published_at' => now()->addDay()]);
+
+        $this->get('/posts')->assertOk()->assertDontSee('Secret draft')->assertDontSee('From the future');
+        $this->get("/posts/{$draft->slug}")->assertNotFound();
+        $this->get("/posts/{$future->slug}")->assertNotFound();
+    }
+
+    public function test_category_page_shows_only_its_own_posts(): void
+    {
+        $php = Category::factory()->create(['name' => 'PHP', 'slug' => 'php']);
+        Post::factory()->for($php)->create(['title' => 'About arrays']);
+        Post::factory()->create(['title' => 'About tea']);
+
+        $this->get('/categories/php')->assertOk()->assertSee('About arrays')->assertDontSee('About tea');
+        $this->get('/categories/cooking')->assertNotFound();
+    }
+
+    public function test_html_in_a_post_is_escaped(): void
+    {
+        $post = Post::factory()->create(['body' => '<script>alert(1)</script>']);
+
+        $this->get("/posts/{$post->slug}")
+            ->assertDontSee('<script>alert(1)</script>', false)
+            ->assertSee('&lt;script&gt;', false);
+    }
+}
+```
+
+A test has three parts: **prepare** the data, **do** one thing, **check** the result. The name says what must be true. In the last test, the `false` tells Laravel to compare the raw HTML instead of escaping our text first.
+
+```php title="tests/Feature/ContactTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Message;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class ContactTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private array $valid = [
+        'name' => 'Bikash',
+        'email' => 'bikash@example.com',
+        'body' => 'I like your blog. Keep writing.',
+    ];
+
+    public function test_a_visitor_can_send_a_message(): void
+    {
+        $this->post('/contact', $this->valid)
+            ->assertRedirect('/contact')
+            ->assertSessionHas('status');
+
+        $this->assertDatabaseHas('messages', $this->valid);
+    }
+
+    public function test_a_wrong_message_is_not_saved(): void
+    {
+        $this->post('/contact', ['name' => '', 'email' => 'nope', 'body' => 'Hi'])
+            ->assertSessionHasErrors(['name', 'email', 'body']);
+
+        $this->assertDatabaseCount('messages', 0);
+    }
+
+    public function test_a_visitor_cannot_mark_a_message_as_read(): void
+    {
+        $this->post('/contact', [...$this->valid, 'read_at' => '2026-01-01']);
+
+        $this->assertNull(Message::sole()->read_at);
+    }
+}
+```
+
+```php title="tests/Feature/AdminPostTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Category;
+use App\Models\Post;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class AdminPostTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_the_admin_area_needs_the_right_password(): void
+    {
+        User::factory()->create(['email' => 'admin@inkpost.test']);
+
+        $this->get('/admin/posts')->assertUnauthorized();
+        $this->withBasicAuth('admin@inkpost.test', 'wrong')->get('/admin/posts')->assertUnauthorized();
+        $this->withBasicAuth('admin@inkpost.test', 'password')->get('/admin/posts')->assertOk();
+    }
+
+    public function test_a_post_gets_its_slug_from_the_title(): void
+    {
+        $this->actingAs(User::factory()->create())
+            ->post('/admin/posts', $this->formData(['title' => 'Why I like PHP', 'is_published' => '1']))
+            ->assertRedirect('/admin/posts');
+
+        $post = Post::sole();
+        $this->assertSame('why-i-like-php', $post->slug);
+        $this->assertTrue($post->isPublished());
+    }
+
+    public function test_two_posts_cannot_share_a_slug(): void
+    {
+        Post::factory()->create(['slug' => 'hello']);
+
+        $this->actingAs(User::factory()->create())
+            ->post('/admin/posts', $this->formData(['title' => 'Hello']))
+            ->assertSessionHasErrors('slug');
+
+        $this->assertDatabaseCount('posts', 1);
+    }
+
+    public function test_editing_keeps_the_slug_and_the_first_publish_date(): void
+    {
+        $post = Post::factory()->create(['slug' => 'hello', 'published_at' => '2026-01-15 10:00:00']);
+
+        $this->actingAs(User::factory()->create())
+            ->put("/admin/posts/{$post->id}", $this->formData(['title' => 'New title', 'slug' => 'hello', 'is_published' => '1']))
+            ->assertSessionHasNoErrors();
+
+        $post->refresh();
+        $this->assertSame('New title', $post->title);
+        $this->assertSame('hello', $post->slug);
+        $this->assertSame('2026-01-15 10:00:00', $post->published_at->toDateTimeString());
+    }
+
+    public function test_a_post_can_be_deleted(): void
+    {
+        $post = Post::factory()->create();
+
+        $this->actingAs(User::factory()->create())
+            ->delete("/admin/posts/{$post->id}")
+            ->assertRedirect('/admin/posts');
+
+        $this->assertModelMissing($post);
+    }
+
+    private function formData(array $changes = []): array
+    {
+        return [
+            'category_id' => Category::factory()->create()->id,
+            'title' => 'A title',
+            'slug' => '',
+            'excerpt' => 'Short text.',
+            'body' => 'Long text.',
+            'is_published' => '0',
+            ...$changes,
+        ];
+    }
+}
+```
+
+`actingAs($user)` runs the request as a logged-in user, so only the first test has to deal with passwords.
+
+```php title="tests/Feature/AdminProjectTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Project;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class AdminProjectTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private array $form = [
+        'title' => 'InkPost',
+        'summary' => 'My blog.',
+        'tech' => 'Laravel, SQLite, ',
+        'year' => '2026',
+    ];
+
+    public function test_technologies_are_saved_as_a_list(): void
+    {
+        $this->actingAs(User::factory()->create())
+            ->post('/admin/projects', $this->form)
+            ->assertRedirect('/admin/projects');
+
+        $this->assertSame(['Laravel', 'SQLite'], Project::sole()->tech);
+    }
+
+    public function test_dangerous_links_are_rejected(): void
+    {
+        $this->actingAs(User::factory()->create())
+            ->post('/admin/projects', [...$this->form, 'url' => 'javascript:alert(1)'])
+            ->assertSessionHasErrors('url');
+
+        $this->assertDatabaseCount('projects', 0);
+    }
+}
+```
+
+Run them all:
+
+```bash
+php artisan test
+```
+
+```text
+   PASS  Tests\Unit\ExampleTest
+  ✓ that true is true  0.01s
+
+   PASS  Tests\Feature\AdminPostTest
+  ✓ the admin area needs the right password  2.97s
+  ✓ a post gets its slug from the title  0.15s
+  ✓ two posts cannot share a slug  0.23s
+  ✓ editing keeps the slug and the first publish date  0.11s
+  ✓ a post can be deleted  0.11s
+
+   PASS  Tests\Feature\AdminProjectTest
+  ✓ technologies are saved as a list  0.09s
+  ✓ dangerous links are rejected  0.08s
+
+   PASS  Tests\Feature\BlogTest
+  ✓ home page shows the latest posts and projects  0.11s
+  ✓ drafts and future posts are hidden  0.30s
+  ✓ category page shows only its own posts  0.17s
+  ✓ html in a post is escaped  0.12s
+
+   PASS  Tests\Feature\ContactTest
+  ✓ a visitor can send a message  0.19s
+  ✓ a wrong message is not saved  0.20s
+  ✓ a visitor cannot mark a message as read  0.59s
+
+  Tests:    15 passed (48 assertions)
+  Duration: 7.52s
+```
+
+Do you trust them? Test the tests: remove the line with `abort_unless` from `PostController::show()` and run them again. One test must fail. Then put the line back.
+
+<Think
+  id="laravel-basic-09-what-to-test"
+  prompt="These tests never check colors, texts of buttons, or the exact order of the HTML. Why is that a good decision? Which three things in InkPost would you test first if you had only ten minutes?"
+>
+  A test should fail when something is **broken**, not when something merely looks different. If every design change breaks ten tests, people stop reading the failures. Choose what would hurt most when it goes wrong: strangers in the admin area, drafts visible to the public, and lost or unchecked messages. These are rules of your app. They stay the same when the design changes.
+</Think>
+
+<Quiz
+  question="A test creates a post with a factory, and the next test expects an empty posts table. It passes. Why?"
+  options={[
+    "Factories never write to the database",
+    "RefreshDatabase undoes the changes of each test, so every test starts clean",
+    "Tests run in alphabetical order",
+    "The tests use the production database"
+  ]}
+  answer={1}
+>
+  `RefreshDatabase` builds the tables once and wraps each test in a database transaction, which is rolled back at the end. Tests must not depend on each other, and this trait makes that easy.
+</Quiz>
+
+## Final Checklist
+
+<Steps>
+1. **Start clean:** `php artisan migrate:fresh --seed`, then `composer run dev`.
+2. **As a visitor:** open the home page, page 2 of the posts, a category, a post, and the projects. Send a contact message with a wrong email, then with a correct one.
+3. **As the admin:** open `/admin` (`admin@inkpost.test`, `password`). Create a draft, check that the public cannot see it, publish it, edit it, delete it. Find your message in the inbox.
+4. **On a phone:** make the browser narrow, or use the device mode in DevTools.
+5. **Run `php artisan test` and `npm run build`.** Both must finish without errors.
+</Steps>
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `could not find driver` | The SQLite extension is off | [Lesson 0](../00-zero-to-ready-tools-and-debugging/#could-not-find-driver-switching-on-sqlite-in-windows) |
+| `no such table: projects` | The migration has not run | `php artisan migrate` |
+| `Vite manifest not found` | CSS is not built | `composer run dev` or `npm run build` |
+| The page has no colors | A new class is not in the built CSS | Keep Vite running, or build again |
+| `Route [admin.home] not defined` | An old `web.php` or a cached one | Copy Step 2, then `php artisan route:clear` |
+| `Attempted to lazy load [category]` | `with('category')` is missing | Add it in the controller |
+| `Add fillable property [...]` | The column is not in `#[Fillable]` | Add it, if visitors may set it |
+| `419 Page Expired` | `@csrf` is missing or the session ended | Add `@csrf`, reload the form |
+| `429 Too Many Requests` on contact | You tested more than 5 times in a minute | Wait a minute |
+| The browser does not ask for the password again | The browser and your session remember the login | Use a private window to test as a visitor |
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Laravel 13 Full Course for Beginners: Build a Complete App from Scratch (2026)](https://www.youtube.com/watch?v=D70yH0utUjE) *(code with SJM)*: another complete project with the same Laravel version, to see the steps a second time.
+- 📖 [HTTP tests](https://laravel.com/docs/13.x/http-tests): everything you can check about a response.
+- 📖 [Pagination](https://laravel.com/docs/13.x/pagination): page links and how to change their look.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Test the Inbox
+
+Write two tests: a guest cannot open `/admin/messages`, and the admin can mark a message as read.
+
+<details>
+<summary>Hint</summary>
+
+`Message::factory()->create()` makes an unread message. The button sends a PATCH request. After it, reload the model with `$message->refresh()` before you check it.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="tests/Feature/AdminMessageTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Message;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class AdminMessageTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_guests_cannot_read_messages(): void
+    {
+        $this->get('/admin/messages')->assertUnauthorized();
+    }
+
+    public function test_the_admin_can_mark_a_message_as_read(): void
+    {
+        $message = Message::factory()->create();
+
+        $this->actingAs(User::factory()->create())
+            ->patch("/admin/messages/{$message->id}")
+            ->assertRedirect();
+
+        $this->assertNotNull($message->refresh()->read_at);
+    }
+}
+```
+</details>
+
+### Stretch: Write Posts in Markdown
+
+Let the text of a post use Markdown: `**bold**`, headings, links, and code. Take care that raw HTML in a post stays harmless.
+
+<details>
+<summary>Hint</summary>
+
+Laravel has `Str::markdown($text, $options)`. The result is HTML, so you must print it with `{!! !!}`, and this makes the options important: `'html_input' => 'escape'` and `'allow_unsafe_links' => false`. Tailwind removes the default style of headings and lists. The plugin `@tailwindcss/typography` gives it back with the class `prose`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+npm install --save-dev @tailwindcss/typography
+```
+
+```css title="resources/css/app.css (add below the first line)"
+@plugin '@tailwindcss/typography';
+```
+
+```php title="app/Models/Post.php (add)"
+public function bodyHtml(): string
+{
+    return Str::markdown($this->body, [
+        'html_input' => 'escape',
+        'allow_unsafe_links' => false,
+    ]);
+}
+```
+
+Add `use Illuminate\Support\Str;` at the top. In `posts/show.blade.php`, replace the `<div>` with the text:
+
+```blade title="resources/views/posts/show.blade.php (change)"
+<div class="prose prose-stone mt-6">{!! $post->bodyHtml() !!}</div>
+```
+
+This is one of the rare correct uses of `{!! !!}`: the HTML comes from a converter that escapes raw tags. The test `test_html_in_a_post_is_escaped` protects you. Run the tests after the change.
+</details>
+
+## Key Takeaways
+
+- A Laravel app grows by repeating one pattern: migration, model, request, controller, views, test.
+- `routes/web.php` is the table of contents. Keep it easy to read.
+- Pages with nearly the same content should share a query method and a view.
+- Validate links with `url:http,https`. Escaping does not stop `javascript:`.
+- Test the rules of your app: who may enter, what is hidden, what is saved.
+
+> 📖 **Primary sources:** [Testing: Getting started](https://laravel.com/docs/13.x/testing) · [HTTP tests](https://laravel.com/docs/13.x/http-tests) · [Eloquent relationships](https://laravel.com/docs/13.x/eloquent-relationships) · [Pagination](https://laravel.com/docs/13.x/pagination)
+
+**Next:** [Lesson 10 · Deploy to Production](../10-deploy-to-production/), where InkPost leaves your laptop.

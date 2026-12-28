@@ -1,0 +1,511 @@
+---
+title: '0 · Preface: Why PHP & Laravel, and the 20/80 Rule'
+description: Why PHP still runs most of the web, why modern PHP work means Laravel, how much of each to learn, 50 comparisons, and the ten ideas behind 80% of real Laravel code.
+sidebar:
+  label: '0 · Preface: Why Laravel & the 20/80 Rule'
+  order: 0.5
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="New to PHP? Read two sections, then start coding">
+  Read **Why Laravel exists** and **How much PHP, how much Laravel?** (about 5 minutes). Then go to **[Part 1 · Lesson 0: Before Day 1](../basic/00-zero-to-ready-tools-and-debugging/)**. If you already know loops and functions in C, Java, Python, or JavaScript, go to **[Lesson 1](../basic/01-from-college-code-to-php/)**. The rest of this page will still be here when you need it.
+</Aside>
+
+PHP has thousands of built-in functions and Laravel has more than a hundred documentation pages. You do not need most of them. **Ten ideas cover about 80% of the code in a normal Laravel project**: a blog, a shop, a school portal, a wallet admin panel. This page shows you those ten, tells you what to ignore for now, and explains where Laravel is a good choice and where it is not.
+
+```mermaid
+flowchart LR
+  PHP["PHP basics (types, arrays, classes)"] --> Core["The ten core ideas"]
+  Core --> Web["Web layer: routes, controllers, Blade"]
+  Core --> Data["Data layer: migrations, Eloquent, relationships"]
+  Core --> Safe["Safety: validation, auth, tests"]
+  Web --> Apps["80% of real Laravel apps"]
+  Data --> Apps
+  Safe --> Apps
+  Apps --> Deep["Later: queues at scale, Octane, internals"]
+```
+
+---
+
+## Why Laravel Exists
+
+A web server has one job: receive a request, do some work, and send back a response. Plain PHP can do that in a single file. The trouble starts when the file grows. Compare the same feature, "save a post", in both styles:
+
+<Tabs>
+  <TabItem label="Plain PHP">
+
+```php title="save-post.php"
+<?php
+
+session_start();
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    http_response_code(405);
+    exit;
+}
+
+if (! hash_equals($_SESSION['token'] ?? '', $_POST['token'] ?? '')) {
+    http_response_code(419);
+    exit('Form expired');
+}
+
+$title = trim($_POST['title'] ?? '');
+
+if ($title === '' || mb_strlen($title) > 120) {
+    $_SESSION['error'] = 'Title is required (max 120 characters).';
+    header('Location: /new-post.php');
+    exit;
+}
+
+$pdo = new PDO('sqlite:blog.sqlite');
+$statement = $pdo->prepare('INSERT INTO posts (title) VALUES (?)');
+$statement->execute([$title]);
+
+header('Location: /posts.php');
+```
+
+  </TabItem>
+  <TabItem label="Laravel">
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Post;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/posts', function (Request $request) {
+    $data = $request->validate([
+        'title' => ['required', 'string', 'max:120'],
+    ]);
+
+    Post::create($data);
+
+    return redirect('/posts');
+});
+```
+
+  </TabItem>
+</Tabs>
+
+Both versions check the HTTP method, reject forged forms, validate the title, protect the database from SQL injection, and redirect. In plain PHP, you must remember every one of those steps in every file. In Laravel, the framework does the repeated ones, and your code only says what is special about *this* feature.
+
+That is what a **framework** is: the parts that every web application needs, already written and tested, plus an agreed place to put your own code.
+
+## How Much PHP, How Much Laravel?
+
+This is the most common question, so here is a direct answer. Most new PHP business applications are built with a framework, and Laravel is the most popular one. So this course spends most of its time on Laravel. But Laravel *is* PHP: every controller is a class, every collection callback is a closure, every error message is a PHP error message. People who skip PHP get stuck in Laravel and do not know why.
+
+| Part of your learning time | What to learn | Where in this course |
+|---|---|---|
+| **About 20%: PHP** | Types and comparison, arrays, functions and closures, classes, interfaces, enums, exceptions, namespaces, Composer, PDO | [Part 1, Lessons 0–4](../basic/00-zero-to-ready-tools-and-debugging/) |
+| **About 80%: Laravel** | Routes, Blade, Eloquent, validation, auth, APIs, queues, testing, deployment, scale | Part 1 from [Lesson 5](../basic/05-laravel-setup-routes-and-controllers/), and Parts 2–6 |
+| **Later: PHP internals** | Opcodes, OPcache, PHP-FPM, memory | [Part 3, Lesson 1](../mastery/01-php-engine-opcache-and-fpm/) |
+
+**What you can skip in PHP:** building your own full framework, old `mysql_*` functions, hand-written template engines, and the long list of string functions. Look those up when needed.
+
+**What you must not skip:** the difference between `==` and `===`, how arrays work as both lists and maps, how `$this` and constructors work, and what a namespace is. If those four are clear, Laravel code becomes readable.
+
+<Aside type="note" title="Which versions does this course use?">
+  Laravel **13** (released 17 March 2026) on PHP **8.5**. Laravel 13 needs PHP 8.3 or newer. PHP 8.6 came out on 19 November 2026 and Laravel 13 supports it too. Lessons mark anything that needs 8.6. Dates come from the [Laravel support policy](https://laravel.com/docs/13.x/releases) and [php.net](https://www.php.net/supported-versions.php).
+</Aside>
+
+---
+
+## The 20% of Laravel That Unlocks 80% of Everything
+
+| # | Core idea | The question it answers | Where you use it |
+|---|---|---|---|
+| **1** | PHP's request model, arrays & closures | What happens when a request arrives? | Everywhere |
+| **2** | Classes, types & enums | How do I model a thing safely? | Everywhere |
+| **3** | Routes & controllers | Which code runs for this URL? | Every page and endpoint |
+| **4** | Blade | How do I produce HTML safely? | Every page |
+| **5** | Migrations & Eloquent | How do I store and read data? | Every feature with data |
+| **6** | Relationships & eager loading | How do I load connected data without 100 queries? | Lists, dashboards, APIs |
+| **7** | Validation & mass assignment | How do I refuse bad input? | Every form and API write |
+| **8** | Middleware, login & policies | Who are you, and may you do this? | Every private page |
+| **9** | The container & action classes | Where does business logic live? | Apps with more than a few features |
+| **10** | Queues & tests | How do I stay fast, and stay correct? | Every production app |
+
+### 1. PHP's Request Model, Arrays & Closures
+
+- **Plain meaning:** With the usual setup (PHP-FPM), each request starts with fresh variables. PHP runs your code, sends the response, and forgets everything. Anything that must survive goes into a database, a cache, or a session.
+- **Everyday analogy:** A bank counter with a new form for each customer. Nothing on the old form carries over; only the ledger keeps history.
+
+```php
+<?php
+
+$prices = ['tea' => 40, 'momo' => 180, 'coffee' => 150];
+
+$cheap = array_filter($prices, fn (int $price): bool => $price < 160);
+
+print_r($cheap); // tea => 40, coffee => 150 (the keys are kept)
+```
+
+- **Common beginner mistake:** Storing something in a variable or a static property and expecting it to exist on the next request.
+- **Go deeper:** [Part 1 · Lesson 2](../basic/02-arrays-functions-and-web-requests/) · [Part 3 · Lesson 1](../mastery/01-php-engine-opcache-and-fpm/)
+
+### 2. Classes, Types & Enums
+
+- **Plain meaning:** Types let PHP refuse a wrong value at the door. An enum is a fixed list of allowed values.
+- **Everyday analogy:** A plug and socket. The wrong plug does not fit, so you cannot make the mistake.
+
+```php
+<?php
+
+enum OrderStatus: string
+{
+    case Pending = 'pending';
+    case Paid = 'paid';
+}
+
+final readonly class Order
+{
+    public function __construct(
+        public int $id,
+        public OrderStatus $status,
+    ) {}
+}
+
+$order = new Order(id: 7, status: OrderStatus::from('paid'));
+
+echo $order->status->name; // Paid
+```
+
+- **Common beginner mistake:** Passing statuses around as plain strings, so `'piad'` is accepted silently.
+- **Go deeper:** [Part 1 · Lesson 3](../basic/03-modern-oop-in-php/)
+
+### 3. Routes & Controllers
+
+- **Plain meaning:** A route connects a URL and an HTTP method to some code. A controller is a class that groups that code.
+- **Everyday analogy:** A receptionist who reads the request and sends you to the right desk.
+
+```php
+Route::get('/posts/{post:slug}', [PostController::class, 'show']);
+
+// PostController: Laravel finds the post by slug, or returns a 404 for you
+public function show(Post $post): View
+{
+    return view('posts.show', ['post' => $post]);
+}
+```
+
+- **Common beginner mistake:** Using a GET route for something that changes data. Browsers, crawlers, and link previews may call GET at any time.
+- **Go deeper:** [Part 1 · Lesson 5](../basic/05-laravel-setup-routes-and-controllers/)
+
+### 4. Blade
+
+- **Plain meaning:** Blade is HTML with a few extra commands. `{{ $value }}` prints a value and escapes it, so user text cannot become a script.
+- **Everyday analogy:** A printed letter template with blanks to fill in.
+
+```blade
+@forelse ($posts as $post)
+    <h2>{{ $post->title }}</h2>
+@empty
+    <p>No posts yet.</p>
+@endforelse
+```
+
+- **Common beginner mistake:** Using `{!! $value !!}` to "fix" visible HTML tags. That prints raw HTML and opens the door to cross-site scripting (XSS) if the value came from a user.
+- **Go deeper:** [Part 1 · Lesson 6](../basic/06-blade-templates-and-components/)
+
+### 5. Migrations & Eloquent
+
+- **Plain meaning:** A migration is a versioned change to your database structure, written in PHP. Eloquent maps each table to a class, called a model.
+- **Everyday analogy:** Migrations are Git for your tables. A model is a row you can talk to.
+
+```php
+Schema::create('posts', function (Blueprint $table) {
+    $table->id();
+    $table->string('title', 120);
+    $table->timestamp('published_at')->nullable();
+    $table->timestamps();
+});
+
+$latest = Post::whereNotNull('published_at')->latest('published_at')->take(5)->get();
+```
+
+- **Common beginner mistake:** Editing an old migration that already ran on another machine. Write a new one.
+- **Go deeper:** [Part 1 · Lesson 7](../basic/07-migrations-and-eloquent-basics/)
+
+### 6. Relationships & Eager Loading
+
+- **Plain meaning:** Relationships describe how rows connect ("a post belongs to a category"). Eager loading fetches the connected rows in one extra query instead of one per item.
+- **Everyday analogy:** Going to the shop once with a list, not once per item.
+
+```php
+// 1 query for posts + 1 for ALL their categories
+$posts = Post::with('category')->get();
+
+foreach ($posts as $post) {
+    echo $post->category->name; // no new query here
+}
+```
+
+- **Common beginner mistake:** Forgetting `with()`. With 100 posts, the page runs 101 queries. This is the **N+1 problem**.
+- **Go deeper:** [Part 2 · Lesson 2](../intermediate/02-eloquent-relationships-and-queries/)
+
+### 7. Validation & Mass Assignment
+
+- **Plain meaning:** Validation checks input before you use it. Mass assignment protection lists which columns a request may fill in one step.
+- **Everyday analogy:** The guard checks your bag (validation), and some doors have no public handle at all (fillable).
+
+```php
+#[Fillable(['title', 'body'])]
+class Post extends Model {}
+
+$post = Post::create($request->validate([
+    'title' => ['required', 'max:120'],
+    'body' => ['required'],
+]));
+```
+
+- **Common beginner mistake:** `Post::create($request->all())`. Use only validated data.
+- **Go deeper:** [Part 1 · Lesson 8](../basic/08-forms-validation-and-crud/)
+
+### 8. Middleware, Login & Policies
+
+- **Plain meaning:** *Authentication* asks "who are you?". *Authorization* asks "may you do this?". Middleware is code that runs before (or after) your controller, often to ask the first question. A policy answers the second.
+- **Everyday analogy:** Your ID card gets you into the building. It does not open every room.
+
+```php
+Route::put('/posts/{post}', [PostController::class, 'update'])
+    ->middleware('auth')           // must be logged in
+    ->can('update', 'post');       // PostPolicy::update() must say yes
+```
+
+- **Common beginner mistake:** Checking only that the user is logged in. Then any user can edit any post by changing the number in the URL.
+- **Go deeper:** [Part 2 · Lesson 3](../intermediate/03-authentication-and-authorization/) · [Part 5 · Roles and permissions](../../laravel/all-about-features/05-roles-and-permissions/)
+
+### 9. The Container & Action Classes
+
+- **Plain meaning:** You ask for what you need in a constructor or method, and Laravel's service container builds it. Business steps live in small classes with one job.
+- **Everyday analogy:** A kitchen where the ingredients are on the counter when you arrive.
+
+```php
+public function store(CheckoutRequest $request, PlaceOrder $placeOrder): RedirectResponse
+{
+    $order = $placeOrder->handle($request->user(), $request->validated());
+
+    return to_route('orders.show', $order);
+}
+```
+
+- **Common beginner mistake:** Putting everything in the controller, so the API, the web page, and the import command each get their own slightly different copy.
+- **Go deeper:** [Part 2 · Lesson 4](../intermediate/04-service-container-actions-and-cart/)
+
+### 10. Queues & Tests
+
+- **Plain meaning:** A queue runs slow work (email, images, reports) after the response is sent. Tests run your features automatically, so you find breakage before users do.
+- **Everyday analogy:** The restaurant takes your order now and cooks in the back. The health inspector visits every day, not once.
+
+```php
+it('queues the welcome email', function () {
+    Mail::fake();
+
+    $this->post('/register', [
+        'name' => 'Asha', 'email' => 'asha@example.com',
+        'password' => 'long-secret-1', 'password_confirmation' => 'long-secret-1',
+    ])->assertRedirect('/');
+
+    Mail::assertQueued(WelcomeMail::class);
+});
+```
+
+- **Common beginner mistake:** Writing a job that is only correct if it runs exactly once. Queues can run a job twice, so make jobs safe to repeat.
+- **Go deeper:** [Part 2 · Lesson 7](../intermediate/07-queues-events-mail-and-caching/) · [Part 2 · Lesson 8](../intermediate/08-testing-laravel-apps/)
+
+### What You Can Safely Skip in Week 1
+
+| Topic | Why it can wait | Where you meet it |
+|---|---|---|
+| Service providers, facades internals | You use them without noticing | [Part 3 · Lesson 2](../mastery/02-request-lifecycle-and-container-internals/) |
+| Octane, FrankenPHP, Swoole | Plain PHP-FPM is fast enough for most apps | [Part 3 · Lesson 4](../mastery/04-octane-and-long-running-php/) |
+| Horizon and Redis | The default database queue is fine to start | [Part 3 · Lesson 5](../mastery/05-queues-and-distributed-workflows/) |
+| WebSockets and Reverb | Most features do not need live updates | [Part 3 · Lesson 7](../mastery/07-realtime-with-reverb-and-broadcasting/) |
+| Modules, packages, multi-tenancy | Useful when several teams share one codebase | [Part 3 · Lesson 9](../mastery/09-modular-monoliths-packages-and-multi-tenancy/) |
+| Livewire and Inertia | Learn Blade first; both build on it or replace it later | [Part 2 · Lesson 3](../intermediate/03-authentication-and-authorization/) |
+
+---
+
+## Where PHP and Laravel Stand Today
+
+| Signal | Number (checked 28 December 2026) | How to read it |
+|---|---|---|
+| **Web share** | PHP runs **67.3%** of websites whose server language is known ([W3Techs](https://w3techs.com/technologies/overview/programming_language)); JavaScript is second at 9.6% | WordPress is a large part of this. It is not 67% of *new* projects |
+| **Laravel installs** | About **33.7 million** a month, **670 million** in total ([Packagist](https://packagist.org/packages/laravel/framework/stats)) | Includes automated builds, so it counts installs and not people |
+| **GitHub stars** | About **85,700** on [laravel/laravel](https://github.com/laravel/laravel) and **35,400** on [laravel/framework](https://github.com/laravel/framework) | Shows interest, not quality |
+| **Release rhythm** | One PHP release every November; one major Laravel release a year | Upgrades are small and predictable |
+| **Support** | Laravel 13 gets security fixes until 17 March 2028; PHP 8.5 until 31 December 2029 | You can plan upgrades |
+
+---
+
+## 50 Comparisons: Where Laravel Is Strong, and What It Costs
+
+Every tool is a trade-off. Each line below says what Laravel gives you and, where it matters, what you pay. Skip this on day 1.
+
+<details>
+<summary>Open the 50 comparisons (uses terms from Parts 2–4)</summary>
+
+### A. Getting Started (1–7)
+
+1. **Laravel vs. plain PHP:** Routing, sessions, validation, and database access are ready on day one. *Cost:* you must learn where things go.
+2. **vs. Express (Node):** Express gives you a router and lets you choose the rest. Laravel has already chosen. *Cost:* less freedom in small services.
+3. **vs. Django:** Both include an ORM, auth, and migrations. Django has a built-in admin panel; Laravel relies on packages such as [Filament](https://filamentphp.com/).
+4. **vs. Rails:** Very similar ideas. Laravel borrowed many of them, and PHP hosting is easier to find.
+5. **vs. Spring Boot:** Much less setup and a faster edit-and-refresh cycle. *Cost:* Java's compiler catches more mistakes before you run the code.
+6. **vs. Go's `net/http`:** Laravel gives you a full application; Go gives you small, fast parts. *Cost:* a Go binary uses far less memory.
+7. **vs. WordPress:** WordPress is quicker for a content site. Laravel is better when the application has its own rules.
+
+### B. Everyday Developer Work (8–14)
+
+8. **No compile step:** Save the PHP file and refresh the browser.
+9. **Artisan generators vs. copying files:** `php artisan make:model Post -mfc` creates a model, migration, factory, and controller.
+10. **Tinker vs. writing test scripts:** Try any line against your real application from the terminal.
+11. **Error pages vs. raw stack traces:** The debug page shows the failing line, the request, and the queries.
+12. **Collections vs. nested loops:** `->filter()->groupBy()->map()` reads top to bottom. *Cost:* on huge data, let the database do it.
+13. **Fluent strings and dates vs. PHP's older functions:** `Str` and Carbon hide PHP's inconsistent argument order.
+14. **One documentation site vs. many libraries:** Most answers are in one place and match your version.
+
+### C. Data (15–21)
+
+15. **Eloquent vs. raw SQL:** Less code for common work. *Cost:* you must still understand the SQL it writes.
+16. **Eloquent vs. Hibernate or Doctrine:** Active Record is simpler to learn. *Cost:* models are tied closely to tables.
+17. **Eloquent vs. Prisma:** Models can hold behaviour as well as data. *Cost:* weaker static types without Larastan.
+18. **Query builder vs. string-built SQL:** Values are bound, so ordinary use is safe from SQL injection. *Cost:* raw fragments are still your job.
+19. **Migrations vs. a shared SQL dump:** Every developer and server reaches the same structure in the same order.
+20. **Factories and seeders vs. hand-made test data:** Thousands of realistic rows with one command.
+21. **`preventLazyLoading()` vs. finding N+1 in production:** The mistake fails in development instead.
+
+### D. Security Defaults (22–27)
+
+22. **Escaped output by default:** `{{ }}` escapes; you must choose to turn that off.
+23. **CSRF protection by default:** Web forms are checked without extra setup.
+24. **Password hashing vs. choosing an algorithm yourself:** Bcrypt or Argon2 through one API.
+25. **Signed URLs vs. home-made tokens:** A link that cannot be edited and can expire.
+26. **Policies vs. scattered `if` checks:** One class answers "may this user do this?".
+27. **Encrypted casts vs. plain text columns:** One word on the model. *Cost:* you cannot search the column normally.
+
+### E. Beyond the Request (28–34)
+
+28. **Queues included vs. adding Celery or BullMQ:** Start with a database table, move to Redis without changing your jobs.
+29. **Scheduler vs. many cron lines:** One cron entry, and the schedule lives in Git.
+30. **Mail and notifications vs. one library per channel:** One class can send mail, SMS, and database messages.
+31. **Reverb vs. a hosted WebSocket service:** Run it yourself. *Cost:* it is one more process to operate.
+32. **Cache API vs. direct Redis calls:** The same code works on files, a database, or Redis.
+33. **HTTP client vs. raw cURL:** Timeouts, retries, and fakes for tests.
+34. **AI SDK vs. one SDK per provider:** One interface for text, embeddings, and images. *Cost:* it is young and still changing.
+
+### F. Performance (35–40)
+
+35. **PHP-FPM vs. a long-running Node process:** A crash or leak affects one request only. *Cost:* the framework boots on every request.
+36. **OPcache vs. "PHP is interpreted":** Compiled code is kept in memory between requests.
+37. **Octane vs. FPM:** Keeps the app in memory and skips the boot. *Cost:* state can leak between requests.
+38. **vs. Go or Rust on CPU-heavy work:** They win clearly. Most web requests, though, wait on the database.
+39. **vs. Node for thousands of open connections:** Node and Go suit this better than FPM. Reverb covers common Laravel cases.
+40. **Scaling out:** FPM servers hold no state, so adding a second server is simple once sessions and files are shared.
+
+### G. Tools, Testing & Frontend (41–45)
+
+41. **Pest and HTTP tests vs. manual clicking:** Test a full request in a few lines, without a browser.
+42. **Fakes vs. mocking libraries:** `Mail::fake()` and `Queue::fake()` are built in.
+43. **Larastan vs. TypeScript:** Close to static typing. *Cost:* it is an extra tool and not part of the language.
+44. **Livewire vs. a React SPA:** Interactive pages in PHP. *Cost:* every interaction is a server round trip.
+45. **Inertia + React vs. a separate API:** React pages with Laravel routing and no API to maintain. *Cost:* mobile apps still need an API.
+
+### H. Jobs, Hosting & the Long Term (46–50)
+
+46. **Hosting:** From cheap shared hosting to a VPS to managed platforms. Few stacks run in as many places.
+47. **Existing work:** A very large amount of PHP is already running and needs maintenance and upgrades.
+48. **Freelance and agency work:** Admin panels, shops, and booking systems are Laravel's natural ground.
+49. **Governance:** Laravel is led by one company, while PHP is an open project supported by the [PHP Foundation](https://thephp.foundation/). *Cost:* Laravel's direction depends on that company.
+50. **Longevity:** Laravel is from 2011 and PHP from 1995. Old code can usually be upgraded in steps.
+
+</details>
+
+<Aside type="note" title="When not to pick Laravel">
+  - **A static site or blog with no logic:** use a site generator. This site uses Astro.
+  - **CPU-heavy work** such as video processing or model training: use Go, Rust, or Python, and let Laravel queue the work.
+  - **A small service with very high traffic and one job:** Go is often simpler to run.
+  - **A team that already ships well in Django, Rails, or .NET:** the gain is too small to pay for the switch.
+  - **A simple content website:** WordPress may be finished before your first migration runs.
+</Aside>
+
+---
+
+## Watch & Read: Good Overviews
+
+| Resource | Creator | Why |
+|---|---|---|
+| **[Day 1]** [PHP in 100 Seconds](https://www.youtube.com/watch?v=a7_WFUlFS94) | Fireship | The big picture in under three minutes |
+| **[Day 1]** [Laravel in 100 Seconds](https://www.youtube.com/watch?v=rIfdg_Ot-LI) | Fireship | The same for Laravel |
+| **[Lessons 1–4]** [PHP For Beginners - Complete Laracasts Course](https://www.youtube.com/watch?v=fw5ObX8P6as) | Laracasts | A slower, longer path through PHP |
+| **[Lessons 5–9]** [30 Days to Learn Laravel - Complete 8 Hour Course](https://www.youtube.com/watch?v=SqTdHCTWqks) | Laracasts | A full video course (recorded on Laravel 11; the ideas are the same) |
+
+<CardGrid>
+  <Card title="Laravel documentation" icon="open-book">
+    Clear and complete. Always check that the version at the top matches yours: **[laravel.com/docs](https://laravel.com/docs/13.x)**
+  </Card>
+  <Card title="PHP manual" icon="document">
+    The reference for every function: **[php.net/manual](https://www.php.net/manual/en/)**
+  </Card>
+  <Card title="PHP: The Right Way" icon="approve-check">
+    A community guide to modern habits, useful when old tutorials disagree: **[phptherightway.com](https://phptherightway.com/)**
+  </Card>
+  <Card title="PHP.Watch" icon="rocket">
+    What changed in each PHP version, with examples: **[php.watch](https://php.watch/)**
+  </Card>
+</CardGrid>
+
+<Aside type="caution" title="Old tutorials are PHP's biggest trap">
+  PHP is thirty years old, and so are some of its tutorials. If you see `mysql_query()`, `md5($password)`, or SQL built by joining strings with `$_GET`, close the page. For Laravel, check the version: `app/Http/Kernel.php` means the tutorial was written for Laravel 10 or older.
+</Aside>
+
+---
+
+## Quick Check
+
+<Quiz
+  question="With PHP-FPM, you store a counter in a static property and add 1 on every request. What does each visitor see?"
+  options={[
+    "A counter that grows across all visitors",
+    "1 every time, because each request starts with fresh memory",
+    "A counter that grows per visitor",
+    "An error, because static properties are not allowed in web requests"
+  ]}
+  answer={1}
+>
+  Each request starts clean, so the counter begins at its default value again. Use a database, a cache, or a session to remember something. Under Octane this is different, and that difference causes real bugs (Part 3, Lesson 4).
+</Quiz>
+
+<Quiz
+  question="A page lists 50 posts with their category names and runs 51 queries. What is the usual fix?"
+  options={[
+    "Add an index to every column",
+    "Move the loop into a queue job",
+    "Load the relationship up front with Post::with('category')",
+    "Replace Eloquent with raw SQL"
+  ]}
+  answer={2}
+>
+  One query loads the posts and each post then loads its own category: the N+1 problem. `with('category')` loads all needed categories in one extra query.
+</Quiz>
+
+<Think
+  id="laravel-preface-auth-vs-policy"
+  prompt="A route has the auth middleware. A logged-in user opens /orders/1041/edit, changes 1041 to 1042, and edits a stranger's order. Which question did the app ask, and which one did it forget?"
+>
+  It asked "who are you?" (authentication) and forgot "may you do this?" (authorization). The fix is a policy check on the order itself, for example `->can('update', 'order')`, or loading the order through the user: `$request->user()->orders()->findOrFail($id)`. Security people call this bug an **insecure direct object reference** (IDOR).
+</Think>
+
+---
+
+## Where to Go Next
+
+- **New to terminals or programming tools?** [Part 1 · Lesson 0: Before Day 1](../basic/00-zero-to-ready-tools-and-debugging/)
+- **You know another language:** [Part 1 · Lesson 1: From college code to PHP](../basic/01-from-college-code-to-php/)
+- **You know PHP already:** [Part 1 · Lesson 5: Laravel setup, routes and controllers](../basic/05-laravel-setup-routes-and-controllers/)
+- **Keep a tab open:** [Glossary & cheat sheet](../glossary/)

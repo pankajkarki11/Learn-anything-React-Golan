@@ -1,0 +1,710 @@
+---
+title: '4 · Pagination & Large Lists'
+description: Show and process lists of any size — offset, simple and cursor pagination, tie-breakers, indexes, safe chunking, streaming, and what to do when counting is too slow.
+sidebar:
+  label: '4 · Pagination & Large Lists'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · Pagination from scratch">
+**`Order::all()`** → **`paginate()` and page links** → **cursor pagination with a tie-breaker and the right index** → **capped counts, safe chunking and streaming**. By the end you know which paginator to pick, and why page 40,000 is slow.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-04-recall-1" prompt="What do LIMIT 20 OFFSET 40 mean in SQL, and which page of a list is that?" revealLabel="Check">
+Skip the first 40 rows, then return the next 20. With 20 rows per page, that is page 3. The formula is `offset = (page - 1) × per_page`.
+</Think>
+
+<Think id="laravel-features-04-recall-2" prompt="Two orders have exactly the same placed_at. You sort by placed_at only. Which one comes first?" revealLabel="Check">
+Nobody knows. SQL makes no promise about the order of equal rows, and the answer may change between two queries. Add a second, unique column such as `id` to the sort. [Guide 3](../03-search-filter-and-sort/) calls this a tie-breaker.
+</Think>
+
+We use an `orders` table. It is small on purpose:
+
+```php title="database/migrations/2027_01_01_000001_create_orders_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('orders', function (Blueprint $table) {
+            $table->id();
+            $table->string('customer');
+            $table->string('status')->default('pending');
+            $table->unsignedInteger('total_cents');
+            $table->timestamp('placed_at');
+            $table->timestamps();
+
+            $table->index(['placed_at', 'id']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('orders');
+    }
+};
+```
+
+```php title="app/Models/Order.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['customer', 'status', 'total_cents', 'placed_at'])]
+class Order extends Model
+{
+    use HasFactory;
+
+    protected function casts(): array
+    {
+        return ['placed_at' => 'immutable_datetime'];
+    }
+}
+```
+
+```php title="database/factories/OrderFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use Illuminate\Database\Eloquent\Factories\Factory;
+
+class OrderFactory extends Factory
+{
+    public function definition(): array
+    {
+        return [
+            'customer' => fake()->name(),
+            'status' => 'pending',
+            'total_cents' => fake()->numberBetween(500, 50_000),
+            'placed_at' => fake()->dateTimeBetween('-1 year'),
+        ];
+    }
+}
+```
+
+---
+
+## Level 1 · Basic: load everything
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Order;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/orders', fn () => Order::all());
+```
+
+With 20 orders in the table this is perfect. The trouble is that it never gets *slightly* worse. One day it falls over.
+
+### Why Level 1 breaks in real apps
+
+We measured `Order::limit($n)->get()` on one laptop:
+
+| Orders loaded | Peak memory | Time |
+|---|---|---|
+| 10,000 | 41 MB | 0.5 s |
+| 100,000 | 212 MB | 2.4 s |
+
+PHP's default `memory_limit` is 128 MB, so the second one is not slow. It is a crash: *Allowed memory size of 134217728 bytes exhausted*.
+
+1. **Memory.** Every row becomes a PHP object, and all of them exist at the same time.
+2. **Time.** The database, PHP, the network and the browser each handle all rows, to show the 20 that fit on a screen.
+3. **It looks fine in development.** Your test data has ten rows. The customer has two years of orders.
+
+---
+
+## Level 2 · Intermediate: `paginate()`
+
+```php title="app/Http/Controllers/OrderController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Order;
+use Illuminate\Http\Request;
+use Illuminate\View\View;
+
+class OrderController
+{
+    public function index(Request $request): View
+    {
+        $request->validate(['page' => ['integer', 'min:1']]);
+
+        $orders = Order::query()
+            ->orderByDesc('placed_at')
+            ->orderByDesc('id')
+            ->paginate(20)
+            ->withQueryString();
+
+        return view('orders', ['orders' => $orders]);
+    }
+}
+```
+
+```blade title="resources/views/orders.blade.php"
+<h1>Orders ({{ number_format($orders->total()) }})</h1>
+
+<table>
+    <thead><tr><th scope="col">#</th><th scope="col">Customer</th><th scope="col">Total</th><th scope="col">Placed</th></tr></thead>
+    <tbody>
+        @forelse ($orders as $order)
+            <tr>
+                <td>{{ $order->id }}</td>
+                <td>{{ $order->customer }}</td>
+                <td>${{ number_format($order->total_cents / 100, 2) }}</td>
+                <td>{{ $order->placed_at->diffForHumans() }}</td>
+            </tr>
+        @empty
+            <tr><td colspan="4">No orders yet.</td></tr>
+        @endforelse
+    </tbody>
+</table>
+
+{{ $orders->links() }}
+```
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\OrderController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/orders', [OrderController::class, 'index'])->name('orders.index');
+```
+
+`paginate(20)` reads `?page=` from the URL by itself and runs two queries: one `count(*)` for the total, and one with `limit 20 offset …`. `links()` prints the page buttons.
+
+If you do not show the total or the page numbers, do not pay for them. **`simplePaginate(20)`** skips the count. It asks for 21 rows, shows 20, and if row 21 exists there is a "Next" button.
+
+| | `paginate` | `simplePaginate` | `cursorPaginate` |
+|---|---|---|---|
+| Links | 1 2 3 … 98 | Previous / Next | Previous / Next |
+| Runs `count(*)` | Yes | No | No |
+| Deep pages | Slow | Slow | Fast, if the index fits (Level 3) |
+| New rows arrive while reading | Rows repeat or vanish | Rows repeat or vanish | Correct |
+| Jump to page 57 | Yes | By URL only | No |
+| Good for | Admin tables, search results | Small blogs | Feeds, APIs, infinite scroll, sync |
+
+> 📖 **Primary source:** [Laravel docs: Pagination](https://laravel.com/docs/13.x/pagination).
+
+---
+
+## Level 3 · Production: cursor pagination
+
+Offset pagination has two problems that no index can solve.
+
+**It counts from the start every time.** `OFFSET 800000` does not jump. The database walks past 800,000 entries and throws them away.
+
+**It counts from a start that moves.** This one is a correctness bug, not a speed problem:
+
+<Stepper
+  caption="An order arrives while you are reading page 1"
+  steps={[
+    {
+      title: '1. You read page 1 (newest first, 3 per page)',
+      art: 'list:    [ F  E  D ] C  B  A\n          page 1      page 2\n\nyou see:  F E D',
+      note: 'Page 2 will be "skip 3, take 3".',
+    },
+    {
+      title: '2. A new order G is placed',
+      art: 'list:    G  F  E  D  C  B  A\n\nevery row moved one place to the right',
+      note: 'You did nothing. The list changed under you.',
+    },
+    {
+      title: '3. Offset: you open page 2',
+      art: 'skip 3, take 3\n\n[ G  F  E ] D  C  B  A\n            ▲▲▲▲▲▲▲\nyou see:  D C B      ← D again',
+      note: 'D appears twice. If a row had been deleted instead, you would have missed one.',
+    },
+    {
+      title: '4. Cursor: you ask for "the 3 after D"',
+      art: 'WHERE (placed_at, id) comes after D\n\nG  F  E  D │ C  B  A\n            └────────▶\nyou see:  C B A      ← correct',
+      note: 'A cursor remembers a row, not a number of rows. New rows above it do not matter.',
+    },
+  ]}
+/>
+
+In Laravel the change is one word, plus a complete sort order:
+
+```php
+Order::query()->orderByDesc('placed_at')->orderByDesc('id')->cursorPaginate(20);
+```
+
+### Measure before you believe
+
+Every article says that cursors are fast on deep pages. We tested that on SQLite with one million orders and the index `(placed_at, id)`:
+
+| Page | `offset` | plain `cursorPaginate` | cursor + the extra line below |
+|---|---|---|---|
+| 1 | 0.7 ms | 0.8 ms | 0.7 ms |
+| 5,000 | 14 ms | 42 ms | 0.9 ms |
+| 40,000 | 91 ms | **460 ms** | 1.5 ms |
+
+The plain cursor is *slower* than the offset. The query plan explains it. For two sort columns, Laravel writes this condition:
+
+```sql
+where (placed_at < ? or (placed_at = ? and id < ?))
+```
+
+It is correct, but the planner could not turn that `or` into a starting point. It read the index from the newest order and tested every entry on the way (`SCAN`). One extra condition, which removes no correct row, gives it the starting point (`SEARCH … placed_at<?`):
+
+```sql
+where placed_at <= ? and (placed_at < ? or (placed_at = ? and id < ?))
+```
+
+If you sort by `id` alone, the condition is a plain `id < ?`, and you do not need this. For many feeds `id` order is good enough, so prefer it. For two columns, check the plan on *your* database, and add the bound. Markus Winand explains why databases do not do this for you in [Fetching the next page](https://use-the-index-luke.com/sql/partial-results/fetch-next-page). Here is the complete endpoint:
+
+```php title="app/Http/Controllers/OrderFeedController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Order;
+use Illuminate\Http\Request;
+use Illuminate\Pagination\Cursor;
+use Illuminate\Pagination\CursorPaginator;
+use Illuminate\Validation\ValidationException;
+use UnexpectedValueException;
+
+class OrderFeedController
+{
+    public function __invoke(Request $request): CursorPaginator
+    {
+        $request->validate([
+            'per_page' => ['integer', 'between:1,100'],
+            'cursor' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $cursor = Cursor::fromEncoded($request->input('cursor')); // null when missing or unreadable
+
+        try {
+            return Order::query()
+                ->select(['id', 'customer', 'status', 'total_cents', 'placed_at'])
+                ->when($cursor, fn ($query) => $query->where(
+                    'placed_at',
+                    $cursor->pointsToNextItems() ? '<=' : '>=', // ">=" when the user goes back
+                    $cursor->parameter('placed_at'),
+                ))
+                ->orderByDesc('placed_at')
+                ->orderByDesc('id')
+                ->cursorPaginate($request->integer('per_page', 20))
+                ->withQueryString();
+        } catch (UnexpectedValueException) {
+            throw ValidationException::withMessages(['cursor' => 'This cursor is not valid. Start again without it.']);
+        }
+    }
+}
+```
+
+```php title="routes/web.php (add)"
+use App\Http\Controllers\OrderFeedController;
+
+Route::get('/orders/feed', OrderFeedController::class);
+```
+
+With five orders and `?per_page=2`, the answer is:
+
+```json
+{
+  "data": [
+    { "id": 5, "customer": "Customer 5", "status": "pending", "total_cents": 5000, "placed_at": "2027-01-05T10:00:00.000000Z" },
+    { "id": 4, "customer": "Customer 4", "status": "pending", "total_cents": 4000, "placed_at": "2027-01-04T10:00:00.000000Z" }
+  ],
+  "path": "http://localhost:8000/orders/feed",
+  "per_page": 2,
+  "next_cursor": "eyJwbGFjZWRfYXQiOiIyMDI3LTAxLTA0IDEwOjAwOjAwIiwiaWQiOjQsIl9wb2ludHNUb05leHRJdGVtcyI6dHJ1ZX0",
+  "next_page_url": "http://localhost:8000/orders/feed?per_page=2&cursor=eyJwbGFj…",
+  "prev_cursor": null,
+  "prev_page_url": null
+}
+```
+
+There is no total and no last page. The client follows `next_page_url` until it is `null`.
+
+`next_cursor` is not encrypted and not signed. It is Base64 text that contains the sort values of the last row. Decoded, the one above says:
+
+```json
+{"placed_at":"2027-01-04 10:00:00","id":4,"_pointsToNextItems":true}
+```
+
+So never sort by a column that the visitor must not see, and expect people to send you broken ones. Complete nonsense, like `?cursor=garbage`, simply gives the first page. A well-formed cursor with the wrong columns throws an exception, which would be a 500 error. That is why the controller catches it.
+
+### Rules for a correct cursor
+
+1. **The last sort column must be unique.** Without `id`, rows that share a `placed_at` with the last row of a page are skipped for ever. The test below proves it.
+2. **No sort column may contain `NULL`.** In SQL, `placed_at < NULL` is never true, so those rows disappear.
+3. **The index must match the sort**: columns in the same order, and in the same or fully opposite direction. We have `index(['placed_at', 'id'])`. The database reads it backwards for "newest first".
+4. **When a filter is always present, it goes first in the index**: `index(['customer_id', 'placed_at', 'id'])` for "my orders".
+
+### Tests
+
+```php title="tests/Feature/OrderFeedTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Order;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class OrderFeedTest extends TestCase
+{
+    use RefreshDatabase;
+
+    /** Follow next_cursor until the end and collect every id. */
+    private function readAll(): array
+    {
+        $ids = [];
+        $cursor = null;
+
+        do {
+            $page = $this->getJson('/orders/feed?per_page=10&cursor='.$cursor)->assertOk()->json();
+            $ids = [...$ids, ...array_column($page['data'], 'id')];
+            $cursor = $page['next_cursor'];
+        } while ($cursor);
+
+        return $ids;
+    }
+
+    public function test_orders_with_the_same_time_are_all_delivered_once(): void
+    {
+        Order::factory()->count(35)->create(['placed_at' => '2027-01-01 10:00:00']);
+
+        $ids = $this->readAll();
+
+        $this->assertCount(35, $ids);
+        $this->assertSame($ids, array_values(array_unique($ids)));
+    }
+
+    public function test_a_new_order_does_not_shift_the_next_page(): void
+    {
+        foreach (range(1, 6) as $day) {
+            Order::factory()->create(['customer' => "c{$day}", 'placed_at' => "2027-01-0{$day}"]);
+        }
+        $first = $this->getJson('/orders/feed?per_page=3')->json();
+
+        Order::factory()->create(['customer' => 'new', 'placed_at' => '2027-02-01']);
+        $second = $this->getJson('/orders/feed?per_page=3&cursor='.$first['next_cursor'])->json();
+
+        $this->assertSame(['c6', 'c5', 'c4'], array_column($first['data'], 'customer'));
+        $this->assertSame(['c3', 'c2', 'c1'], array_column($second['data'], 'customer'));
+    }
+
+    public function test_bad_input_is_a_422_and_not_a_500(): void
+    {
+        $wrongColumns = base64_encode(json_encode(['price' => 1, '_pointsToNextItems' => true]));
+
+        $this->getJson('/orders/feed?cursor='.$wrongColumns)->assertUnprocessable();
+        $this->getJson('/orders/feed?per_page=1000000')->assertUnprocessable();
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\OrderFeedTest
+  ✓ orders with the same time are all delivered once
+  ✓ a new order does not shift the next page
+  ✓ bad input is a 422 and not a 500
+```
+
+Remove `->orderByDesc('id')` and run the first test again: *Failed asserting that actual size 10 matches expected size 35.* 25 orders are lost, and no error message tells you.
+
+---
+
+## Level 4 · Expert / Staff: when even the count is too slow
+
+### 1. Count less
+
+`count(*)` has no shortcut in PostgreSQL or in MySQL's InnoDB. The database must visit the matching index entries, every time. On our million rows it took 83 ms, against 1 ms for the page itself. Ask what the number is *for*:
+
+- **"Is there more?"** `simplePaginate` or a cursor. No count.
+- **"About how many?"** Count up to a limit and stop: "10,000+ results".
+- **"The exact total, on a dashboard."** Count in the background and cache it for some minutes.
+
+```php title="app/Support/CappedCount.php"
+<?php
+
+namespace App\Support;
+
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
+
+final class CappedCount
+{
+    /** @return array{count: int, more: bool} */
+    public static function of(Builder $query, int $cap = 10_000): array
+    {
+        // The limit must be inside a subquery. count() ignores it otherwise.
+        $rows = $query->toBase()->reorder()->select('id')->limit($cap + 1);
+        $count = DB::query()->fromSub($rows, 'capped')->count();
+
+        return ['count' => min($count, $cap), 'more' => $count > $cap];
+    }
+}
+```
+
+The same table, with the cap at 10,000: 1.4 ms.
+
+### 2. Process a large table without loading it
+
+Exports, clean-ups and nightly jobs also need "pages", but no human turns them. The three tools:
+
+| Tool | Queries | Memory | Notes |
+|---|---|---|---|
+| `chunk(1000, fn)` / `lazy()` | Many, with offset | Small | Slower and slower. **Skips rows if you change what you filter on.** |
+| `chunkById(1000, fn)` / `lazyById()` | Many, `where id > ?` | Small | The safe default |
+| `cursor()` | One | One model at a time | The MySQL driver may still buffer all raw rows in PHP memory. Cannot eager load relations. |
+
+The bold warning is a famous bug. "Mark all pending orders as expired, 100 at a time":
+
+```php
+Order::where('status', 'pending')->chunk(100, function ($orders) {
+    foreach ($orders as $order) {
+        $order->update(['status' => 'expired']);
+    }
+});
+```
+
+The first chunk changes 100 rows, so they are no longer `pending`. The second query skips the first 100 rows *of what is left*. Every second block is never touched, and there is no error. `chunkById` asks for `id > last id` and does not have this problem.
+
+```php title="tests/Feature/LargeListTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Order;
+use App\Support\CappedCount;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class LargeListTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_chunk_skips_rows_when_you_change_the_filter_column(): void
+    {
+        Order::factory()->count(40)->create();
+        $expire = fn ($orders) => $orders->each->update(['status' => 'expired']);
+
+        Order::where('status', 'pending')->orderBy('id')->chunk(10, $expire);
+        $this->assertSame(20, Order::where('status', 'pending')->count()); // half were skipped
+
+        Order::where('status', 'pending')->chunkById(10, $expire);
+        $this->assertSame(0, Order::where('status', 'pending')->count());
+    }
+
+    public function test_the_count_stops_at_the_cap(): void
+    {
+        Order::factory()->count(12)->create();
+
+        $this->assertSame(['count' => 10, 'more' => true], CappedCount::of(Order::query(), 10));
+        $this->assertSame(['count' => 12, 'more' => false], CappedCount::of(Order::query(), 50));
+    }
+
+    public function test_the_stream_contains_every_order(): void
+    {
+        Order::factory()->count(25)->create();
+
+        $lines = explode("\n", trim($this->get('/orders/export')->assertOk()->streamedContent()));
+
+        $this->assertCount(25, $lines);
+        $this->assertArrayHasKey('total_cents', json_decode($lines[24], true));
+    }
+}
+```
+
+### 3. Stream the answer
+
+If another system needs *all* orders, do not build one giant JSON string. Send one JSON object per line (the format is called **NDJSON**), while you read:
+
+```php title="routes/web.php (add)"
+use App\Models\Order;
+
+Route::get('/orders/export', fn () => response()->stream(function () {
+    foreach (Order::query()->lazyById(1000) as $order) {
+        echo json_encode($order->only(['id', 'customer', 'total_cents'])), "\n";
+    }
+}, 200, ['Content-Type' => 'application/x-ndjson', 'X-Accel-Buffering' => 'no']));
+```
+
+Memory stays flat, whatever the size of the table: reading 100,000 orders this way peaked at 24 MB, against 212 MB in Level 1. `X-Accel-Buffering: no` tells nginx to pass the data on at once and not collect it first. [Guide 8](../08-imports-exports-and-reports/) builds a full CSV export this way, and explains when to move it to a queue.
+
+### 4. When you must keep page numbers
+
+Some admin screens really need "page 1 … 9,000". You can still soften it:
+
+- **Limit the depth.** Answer 422 above page 500 and tell the user to add a filter. Almost nobody reads that far on purpose.
+- **Deferred join.** Let the narrow index do the walking, and read the full rows only for the 20 winners:
+
+```php
+$ids = Order::query()->select('id')->orderByDesc('placed_at')->orderByDesc('id')->offset(800_000)->limit(20);
+
+Order::query()
+    ->joinSub($ids, 'page', 'page.id', '=', 'orders.id')
+    ->select('orders.*')
+    ->orderByDesc('placed_at')->orderByDesc('orders.id')
+    ->get();
+```
+
+The idea is that the database reads 800,000 small index entries and not 800,000 full rows. It helps most on MySQL with wide rows. In our SQLite test it made no real difference (104 ms against 131 ms), because our rows are narrow. Measure it on your own table before you add the complexity.
+
+### What a staff review asks
+
+- **Is a cursor enough to keep two systems in sync?** Not quite. A transaction that started earlier can commit *later*, with an older `placed_at`. A reader who has passed that point never sees the row. Sync jobs re-read an overlap of some minutes and ignore duplicates by id.
+- **Who can ask for `per_page=100000`?** Nobody, if the validation rule exists on *every* list endpoint. Attackers and tired teammates both try it.
+- **Can the client treat the cursor as opaque?** Write it in your API docs: "do not build or read cursors". Then you may change the sort columns later.
+
+---
+
+## Hands-on: feel the difference
+
+<Steps>
+
+1. **Create the files** above and fill the table. 100,000 rows take a moment with a factory, so insert plain arrays:
+
+   ```php title="database/seeders/DatabaseSeeder.php"
+   <?php
+
+   namespace Database\Seeders;
+
+   use App\Models\Order;
+   use Illuminate\Database\Seeder;
+
+   class DatabaseSeeder extends Seeder
+   {
+       public function run(): void
+       {
+           foreach (range(1, 100) as $_) {
+               Order::insert(array_map(fn () => [
+                   'customer' => 'Customer '.random_int(1, 5000),
+                   'total_cents' => random_int(500, 50_000),
+                   'placed_at' => now()->subSeconds(random_int(0, 31_536_000)),
+               ], range(1, 1000)));
+           }
+       }
+   }
+   ```
+
+   ```bash
+   php artisan migrate --seed
+   php artisan serve
+   ```
+
+2. **Open `/orders?page=1` and `/orders?page=5000`** with the Network tab open. Compare the times.
+
+3. **Follow `next_page_url`** in `/orders/feed` a few times. The time does not grow.
+
+4. **Warm-up:** log how much memory `Order::all()` uses.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   Route::get('/memory', function () {
+       $orders = Order::all();
+
+       return count($orders).' orders, '.round(memory_get_peak_usage() / 1048576).' MB';
+   });
+   ```
+
+   With the default `memory_limit` of 128 MB you will probably see an error and not a number. That is the point of this guide.
+   </details>
+
+5. **Stretch:** add "load more" to a page with plain JavaScript.
+
+   <details>
+   <summary>Hint</summary>
+
+   Keep `next_page_url` in a variable. When it is `null`, hide the button.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```html
+   <ul id="feed"></ul>
+   <button id="more">Load more</button>
+   <script>
+     let next = '/orders/feed';
+     const more = document.querySelector('#more');
+
+     more.addEventListener('click', async () => {
+       more.disabled = true; // a double click must not load the page twice
+       const page = await (await fetch(next, { headers: { Accept: 'application/json' } })).json();
+
+       for (const order of page.data) {
+         const li = document.createElement('li');
+         li.textContent = `#${order.id} ${order.customer}`; // textContent, never innerHTML
+         document.querySelector('#feed').append(li);
+       }
+
+       next = page.next_page_url;
+       more.disabled = false;
+       more.hidden = next === null;
+     });
+
+     more.click();
+   </script>
+   ```
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Your phone app shows an activity feed with infinite scroll. New items arrive every second. Which paginator fits?"
+  options={['paginate()', 'simplePaginate()', 'cursorPaginate()']}
+  answer={2}
+>
+New rows shift every offset, so items repeat. A cursor starts after a known row. Nobody needs page numbers in a feed.
+</Quiz>
+
+<Quiz
+  question="A cursor feed is sorted only by placed_at. An import created 500 orders with the same second. What happens?"
+  options={[
+    'Nothing, cursors handle that',
+    'Most of those orders never appear after the first page that contains one',
+    'The query becomes slow but correct',
+  ]}
+  answer={1}
+>
+The next page asks for `placed_at < last value`. All the other rows with an equal value are skipped. Add `id` as the last sort column.
+</Quiz>
+
+<Quiz
+  question="You loop over unpaid orders and set each to cancelled. Which method is safe?"
+  options={['chunk()', 'chunkById()', 'Both are the same']}
+  answer={1}
+>
+`chunk()` uses an offset over a filtered list that shrinks while you work, so it jumps over rows.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-04-teachback" prompt="In 3–4 sentences, explain to a classmate how a cursor finds page 40,000 as fast as page 1, and what you give up for that." revealLabel="Compare with a model answer">
+*Model answer:* An offset tells the database how many rows to skip, so it must walk past all of them. A cursor carries the sort values of the last row you saw, so the query becomes "rows after this one", and an index with the same columns can take the database straight there. I check the query plan, because with two sort columns the database may need an extra `placed_at <= ?` to find that starting point. The sort must end with a unique column, or equal rows get lost. In exchange you lose page numbers, the total, and jumping to a page. That is fine for feeds and APIs, and less fine for an admin table.
+</Think>
+
+**Next:** [5 · Roles & Permissions](../05-roles-and-permissions/): the list is fast; now decide who may see it.

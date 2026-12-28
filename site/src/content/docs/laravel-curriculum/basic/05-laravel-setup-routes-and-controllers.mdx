@@ -1,0 +1,565 @@
+---
+title: '5 · Laravel Setup, Routes, and Controllers'
+description: Create the InkPost project with Laravel 13, find your way around its folders, understand .env, artisan, and tinker, then answer URLs with routes and controllers and follow one request through the whole framework.
+sidebar:
+  label: '5 · Laravel Setup, Routes & Controllers'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, FileTree, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 5 · InkPost begins">
+From here to Lesson 9 you build one project: **InkPost**, a personal blog and portfolio with posts, categories, projects, a contact form, and an admin area. Today it gets its first URLs. It will look plain, because today is about the path from a URL to your code. The next lesson makes it look good.
+</Aside>
+
+## Create the Project
+
+You need PHP, Composer, and the SQLite extension from [Lesson 0](../00-zero-to-ready-tools-and-debugging/#installing-php-85-and-composer). Go to the folder where you keep projects and choose one of two ways. The result is the same.
+
+<Tabs>
+  <TabItem label="Composer (works everywhere)">
+```bash
+composer create-project laravel/laravel inkpost
+cd inkpost
+```
+  </TabItem>
+  <TabItem label="Laravel installer">
+```bash
+laravel new inkpost
+cd inkpost
+```
+
+It may ask a few questions. For this course, answer **PHP** for the language, **no starter kit**, **PHPUnit** for tests, and **SQLite** for the database.
+  </TabItem>
+</Tabs>
+
+Composer downloads about 80 packages, which can take several minutes on a slow connection. Near the end you see lines like these:
+
+```text
+> @php artisan key:generate --ansi
+   INFO  Application key set successfully.
+
+> @php artisan migrate --graceful --ansi
+   INFO  Running migrations.
+
+  0001_01_01_000000_create_users_table ................ DONE
+  0001_01_01_000001_create_cache_table ................ DONE
+  0001_01_01_000002_create_jobs_table ................. DONE
+```
+
+If you see `could not find driver` here, the project was still created. [Switch on SQLite](../00-zero-to-ready-tools-and-debugging/#could-not-find-driver-switching-on-sqlite-in-windows), then run `php artisan migrate` inside the folder.
+
+Start the development server and open `http://localhost:8000`:
+
+```bash
+php artisan serve
+```
+
+You should see Laravel's welcome page. Leave the server running and open a second terminal for the other commands.
+
+## A Tour of the Folders
+
+There are many files, but in Part 1 you work in only a few places:
+
+<FileTree>
+- inkpost/
+  - **app/** your PHP classes
+    - Http/Controllers/ code that answers requests
+    - Models/ classes for database tables
+    - Providers/ code that runs when the app starts
+  - bootstrap/
+    - app.php the app is put together here (routes, middleware, errors)
+  - config/ settings, one file per topic
+  - **database/** migrations, factories, seeders, and the SQLite file
+  - **public/** the only folder that visitors can reach
+    - index.php the front controller
+  - **resources/** Blade views, CSS, JavaScript
+  - **routes/**
+    - web.php the list of your URLs
+  - storage/ logs and generated files
+  - tests/
+  - vendor/ Composer packages, do not edit
+  - .env settings of this computer, never commit
+  - artisan the command-line tool
+  - composer.json
+</FileTree>
+
+If you built the mini blog in Lesson 4, you know most of this already:
+
+| Mini blog | InkPost |
+|---|---|
+| `public/index.php` with all routes inside | `public/index.php` only starts Laravel. The routes are in `routes/web.php` |
+| Closures in the router | Controllers in `app/Http/Controllers/` |
+| `PostRepository` | The model `app/Models/Post.php` (Lesson 7) |
+| `views/` | `resources/views/` |
+| `setup.php` | `database/migrations/` |
+| `data/blog.sqlite` | `database/database.sqlite` |
+
+A new project also has the files `AGENTS.md` and `CLAUDE.md`. They are notes for AI coding tools. You can ignore or delete them.
+
+## Settings: .env and config
+
+Settings that **differ between computers**, such as passwords and debug mode, are in the file `.env`. Open it and change the first line:
+
+```ini title=".env (change this line)"
+APP_NAME=InkPost
+```
+
+Some other lines worth knowing:
+
+| Setting | Meaning |
+|---|---|
+| `APP_ENV=local` | This is a development computer |
+| `APP_KEY=base64:...` | The secret key that encrypts cookies. Created for you |
+| `APP_DEBUG=true` | Show detailed error pages. **Never** `true` on a public server |
+| `DB_CONNECTION=sqlite` | Which database to use |
+
+The files in `config/` read these values, for example `'name' => env('APP_NAME', 'Laravel')`. In your own code always ask the config: `config('app.name')`. Do not call `env()` outside the `config/` folder. In production, Laravel caches the config and then `env()` returns `null`, as you will see in [Lesson 10](../10-deploy-to-production/).
+
+<Think
+  id="laravel-basic-05-env"
+  prompt="The .env file is listed in .gitignore, but .env.example is committed. Why do we need both files?"
+>
+  `.env` contains real secrets: the app key, database passwords, mail passwords. In a Git repository, everyone with access could read them, and they would stay in the history even after you delete them. But a teammate who clones the project must know **which** settings exist. `.env.example` has the same names with safe or empty values. The teammate copies it to `.env` and fills in their own. The rule: when you add a new setting to `.env`, add its name to `.env.example` too.
+</Think>
+
+## artisan and tinker
+
+`artisan` is Laravel's command-line tool. It creates files, updates the database, runs tests, and more. You will use these a lot:
+
+| Command | What it does |
+|---|---|
+| `php artisan serve` | Starts the development server |
+| `php artisan route:list` | Shows every URL and what handles it |
+| `php artisan make:controller PostController` | Creates a class file in the right folder |
+| `php artisan migrate` | Updates the database tables (Lesson 7) |
+| `php artisan test` | Runs the tests (Lesson 9) |
+| `php artisan tinker` | Opens a console inside your app |
+| `php artisan help make:controller` | Explains a command and its options |
+
+**Tinker** is a place to try PHP code with your whole app loaded. Start it, type a line, press Enter, and see the result:
+
+```text
+$ php artisan tinker
+
+> config('app.name')
+= "InkPost"
+
+> now()->addDays(3)->format('l')
+= "Thursday"
+
+> App\Models\User::count()
+= 0
+```
+
+Type `exit` to leave. When you wonder "what does this return?", ask tinker. It is faster than editing a page and reloading.
+
+## Your First Routes
+
+Open `routes/web.php`. A **route** connects an HTTP method and a URL to some code. Add these lines below the existing one:
+
+```php title="routes/web.php (try this)"
+Route::get('/hello', function () {
+    return 'Hello from InkPost';
+});
+
+Route::get('/hello/{name}', function (string $name) {
+    return "Hello, $name";
+});
+
+Route::get('/time', function () {
+    return ['now' => now()->toDateTimeString(), 'zone' => config('app.timezone')];
+});
+```
+
+Visit `/hello`, `/hello/Asha`, and `/time`. Three things to see:
+
+1. Whatever you **return** becomes the response. You do not use `echo`.
+2. `{name}` is a **route parameter**. Laravel passes it to the function.
+3. When you return an array, Laravel sends **JSON**, the text format that programs use to exchange data.
+
+Now try the danger from [Lesson 2](../02-arrays-functions-and-web-requests/#escaping-never-trust-text-from-outside): `/hello/<b>x</b>`. The browser asks for a different URL because of the `/`, and you get a 404. But `/hello/<b>x` shows a bold x. A plain string is sent as HTML **without escaping**. For this reason, real pages use Blade (Lesson 6), not strings.
+
+### The order matters
+
+Laravel checks routes from top to bottom and uses the first one that fits:
+
+```php title="routes/web.php (example)"
+Route::get('/posts/{slug}', fn (string $slug) => "Post: $slug");
+Route::get('/posts/archive', fn () => 'All old posts');
+```
+
+Here `/posts/archive` shows `Post: archive`. The first route also fits, so the second is never reached. Put fixed URLs above URLs with parameters.
+
+## Controllers
+
+Closures are fine for trying things. In a real project, `web.php` would grow to thousands of lines. A **controller** is a class that groups the code for related URLs. Create two:
+
+```bash
+php artisan make:controller PageController
+php artisan make:controller PostController
+```
+
+```php title="app/Http/Controllers/PageController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+class PageController extends Controller
+{
+    public function home()
+    {
+        return 'Welcome to ' . config('app.name');
+    }
+
+    public function about()
+    {
+        return 'I write about code and life in Kathmandu.';
+    }
+}
+```
+
+We have no database table for posts yet, so the second controller keeps three posts in a private method. In Lesson 7 only that part changes:
+
+```php title="app/Http/Controllers/PostController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
+
+class PostController extends Controller
+{
+    public function index()
+    {
+        return $this->posts()->map(fn (object $post) => [
+            'title' => $post->title,
+            'url' => route('posts.show', $post->slug),
+        ]);
+    }
+
+    public function show(string $slug)
+    {
+        $post = $this->posts()->firstWhere('slug', $slug);
+
+        abort_if($post === null, 404);
+
+        return $post;
+    }
+
+    private function posts(): Collection
+    {
+        return collect([
+            (object) [
+                'slug' => 'hello-inkpost',
+                'title' => 'Hello, InkPost',
+                'excerpt' => 'Why I started this blog and what you will find here.',
+                'body' => "Welcome.\n\nI am learning Laravel, and this blog is my first project.",
+                'published_at' => Carbon::parse('2026-12-01'),
+            ],
+            (object) [
+                'slug' => 'what-is-a-route',
+                'title' => 'What is a route?',
+                'excerpt' => 'A route connects a URL to a piece of code.',
+                'body' => "A route is a promise.\n\nWhen somebody asks for this URL, run that code.",
+                'published_at' => Carbon::parse('2026-12-10'),
+            ],
+            (object) [
+                'slug' => 'tea-and-debugging',
+                'title' => 'Tea and debugging',
+                'excerpt' => 'Three habits that help when nothing works.',
+                'body' => "Read the first error.\n\nChange one thing.\n\nMake tea.",
+                'published_at' => Carbon::parse('2026-12-20'),
+            ],
+        ]);
+    }
+}
+```
+
+And the routes. Replace the whole file:
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\PageController;
+use App\Http\Controllers\PostController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/', [PageController::class, 'home'])->name('home');
+Route::get('/about', [PageController::class, 'about'])->name('about');
+
+Route::get('/posts', [PostController::class, 'index'])->name('posts.index');
+Route::get('/posts/{slug}', [PostController::class, 'show'])->name('posts.show');
+```
+
+New pieces:
+
+- `[PostController::class, 'show']` means "create a `PostController` and call its method `show`".
+- `collect([...])` makes a **collection**: Laravel's array with useful methods. `firstWhere()` finds one item, and `map()` changes every item.
+- `abort_if($post === null, 404)` stops here and shows a "404 Not Found" page.
+- `->name('posts.show')` names the route. `route('posts.show', 'hello-inkpost')` then builds the URL. If you change `/posts` to `/articles` one day, every link follows by itself. **Always link by name.**
+
+Visit `/posts`, then `/posts/tea-and-debugging`, then `/posts/nothing`. Now ask artisan for the list:
+
+```bash
+php artisan route:list --except-vendor
+```
+
+```text
+  GET|HEAD  / ........................ home › PageController@home
+  GET|HEAD  about .................. about › PageController@about
+  GET|HEAD  posts ............ posts.index › PostController@index
+  GET|HEAD  posts/{slug} ....... posts.show › PostController@show
+```
+
+`GET|HEAD` means that the route also answers HEAD requests, which ask only for the headers of a page.
+
+<Quiz
+  question="You rename the URL /posts/{slug} to /articles/{slug} in web.php but keep ->name('posts.show'). Which links on your site break?"
+  options={[
+    "All of them",
+    "Links written as route('posts.show', ...) break, links written as /posts/... still work",
+    "Links written by hand as /posts/... break, links made with route('posts.show', ...) keep working",
+    "None, Laravel redirects old URLs automatically"
+  ]}
+  answer={2}
+>
+  `route()` looks up the current URL for the name, so it is always right. A hand-written `/posts/...` is only text, and Laravel cannot know that it should change.
+</Quiz>
+
+## Request and Response
+
+You met `$_GET` and `$_POST` in Lesson 2. In Laravel you ask a **Request object** instead. Add it as a parameter, and Laravel passes it in:
+
+```php title="routes/web.php (try this)"
+use Illuminate\Http\Request;
+
+Route::get('/search', function (Request $request) {
+    return [
+        'q' => $request->query('q', ''),
+        'page' => $request->integer('page', 1),
+        'method' => $request->method(),
+        'path' => $request->path(),
+    ];
+});
+```
+
+`/search?q=momo&page=2` returns:
+
+```json
+{"q":"momo","page":2,"method":"GET","path":"search"}
+```
+
+Look at the parameter `Request $request`. You never create this object. Laravel reads the type, sees that you want a `Request`, and hands it to you. The part that does this is the **service container**. It works for your own classes too, and Part 2 covers it in detail.
+
+What you can return from a route or a controller:
+
+| Return | The browser gets |
+|---|---|
+| A string | An HTML page with that text |
+| An array or a collection | JSON |
+| `view('about')` | A Blade page (Lesson 6) |
+| `redirect()->route('home')` | A redirect to another page |
+| `response('Created', 201)` | Your own text and status code |
+
+## The Life of a Request
+
+What happens between the browser and your controller? The names below come back all through the course, so it is worth going slowly here.
+
+<Stepper
+  caption="GET /posts/tea-and-debugging travels through Laravel"
+  steps={[
+    {
+      title: '1. public/index.php',
+      art: `Browser ──> public/index.php
+              ├─ load vendor/autoload.php
+              ├─ run  bootstrap/app.php   -> $app
+              └─ $app handles the Request`,
+      note: 'The same front controller idea as in the mini blog. Every request enters here.'
+    },
+    {
+      title: '2. Laravel starts up',
+      art: `$app
+  ├─ read .env and config/
+  ├─ switch on error handling
+  └─ run the service providers
+       database, routing, views, sessions, ...`,
+      note: 'A service provider is a class that prepares one part of the framework. Yours is AppServiceProvider.'
+    },
+    {
+      title: '3. The router finds the route',
+      art: `GET /posts/tea-and-debugging
+
+  /                 no
+  /about            no
+  /posts            no
+  /posts/{slug}     YES   slug = "tea-and-debugging"`,
+      note: 'If nothing fits, the answer is a 404 page.'
+    },
+    {
+      title: '4. Middleware: the security gates on the way in',
+      art: `Request ─> [cookies] ─> [session] ─> [CSRF check] ─> ...
+
+  Each gate may let the request pass
+  or send an answer back immediately`,
+      note: 'Routes in web.php pass the "web" group of middleware. In Lesson 8 you add a gate for administrators.'
+    },
+    {
+      title: '5. Your controller',
+      art: `PostController->show("tea-and-debugging")
+  │
+  └─ return $post   (or a view, or a redirect)`,
+      note: 'This is the part you write. Everything before it was done for you.'
+    },
+    {
+      title: '6. The way back',
+      art: `Browser <── send <── [session] <── [cookies] <── Response`,
+      note: 'The response passes the same middleware in reverse order, then goes to the browser. All variables disappear.'
+    }
+  ]}
+/>
+
+```mermaid
+flowchart LR
+  B["Browser"] --> I["public/index.php"]
+  I --> R["Router"]
+  R --> M["Middleware"]
+  M --> C["Controller"]
+  C --> D["Model and database (Lesson 7)"]
+  C --> V["Blade view (Lesson 6)"]
+  V --> M2["Middleware, on the way back"]
+  M2 --> B
+```
+
+## Route Model Binding
+
+`show()` receives a text and searches for the post by hand. When data is in a database, Laravel can do the search for you. You have one table already, `users`, so try it there. First create a user in tinker:
+
+```text
+> App\Models\User::factory()->create(['name' => 'Asha Rai'])
+```
+
+Then add a route for a moment:
+
+```php title="routes/web.php (try this)"
+use App\Models\User;
+
+Route::get('/users/{user}', function (User $user) {
+    return "User {$user->id} is {$user->name}";
+});
+```
+
+`/users/1` shows `User 1 is Asha Rai`, and `/users/999` shows a 404 page. You wrote no query and no `if`.
+
+The rule: when the parameter in the URL (`{user}`) and the variable (`$user`) have **the same name**, and the variable's type is a model, Laravel finds the row by its `id` or answers 404. This is called **route model binding**. In Lesson 7, InkPost uses it for posts, with the slug instead of the `id`.
+
+Remove the route again. A public list of users is not something a blog should have.
+
+## When Something Breaks
+
+While `APP_DEBUG=true`, Laravel shows a detailed error page. Cause an error on purpose: in `PostController`, change `firstWhere` to `firstWher` and reload `/posts/hello-inkpost`.
+
+The page shows the message, `Method Illuminate\Support\Collection::firstWher does not exist.`, and your code with the line marked. Read it as you learned in [Lesson 0](../00-zero-to-ready-tools-and-debugging/#how-to-read-php-error-messages): message first, then the first line in **your** `app/` folder.
+
+Two tools for looking inside a value:
+
+- `dump($value)` prints it nicely and continues.
+- `dd($value)` prints it and stops (*dump and die*).
+
+Undo your change before you continue.
+
+<Quiz
+  question="A route has {post}, but the controller method is written show(Post $article). The page shows an empty post instead of the right one. Why?"
+  options={[
+    "Route model binding works only with id columns",
+    "The names do not match, so Laravel passes a new, empty Post object",
+    "The Post class is missing a namespace",
+    "Controllers cannot receive models"
+  ]}
+  answer={1}
+>
+  Binding depends on the names: `{post}` needs `$post`. With a different name, the container sees only "this method wants a Post" and creates an empty one. If a model arrives with every field `null`, compare these two names first.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [30 Days to Learn Laravel - Complete 8 Hour Course](https://www.youtube.com/watch?v=SqTdHCTWqks) *(Laracasts)*: the first chapters cover a first route and view. Recorded with an earlier Laravel version, but the ideas are the same.
+- 🎥 [30 Days to Learn Laravel, Ep 19 - Routes Reloaded - 6 Essential Tips](https://www.youtube.com/watch?v=0edxA7D_RvQ) *(Laracasts)*: route model binding and controllers.
+- 📖 [Request Lifecycle](https://laravel.com/docs/13.x/lifecycle): the official version of the journey above.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: A Contact Page
+
+Add the page `/contact` to `PageController`. It returns the text `Write to me at asha@example.com`. Give the route the name `contact` and check it with `route:list`.
+
+<details>
+<summary>Hint</summary>
+
+One new method in the controller and one new line in `web.php`. Copy the pattern of `about`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Http/Controllers/PageController.php (add)"
+public function contact()
+{
+    return 'Write to me at asha@example.com';
+}
+```
+
+```php title="routes/web.php (add)"
+Route::get('/contact', [PageController::class, 'contact'])->name('contact');
+```
+
+In Lesson 8 this page becomes a real form with its own controller, so you can remove the method again then.
+</details>
+
+### Stretch: Search in the Posts
+
+Let `/posts?q=tea` return only the posts whose title contains the word, ignoring upper and lower case. Without `q`, all posts are returned.
+
+<details>
+<summary>Hint</summary>
+
+Add `Request $request` to `index()`. Collections have `filter()`, which works like `array_filter()` and also **keeps the keys**. Add `->values()` so that the JSON stays a list. `str_contains()` and `mb_strtolower()` are the same as in Lesson 2.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Http/Controllers/PostController.php (change index)"
+public function index(Request $request)
+{
+    $q = mb_strtolower($request->string('q')->trim()->toString());
+
+    return $this->posts()
+        ->filter(fn (object $post) => str_contains(mb_strtolower($post->title), $q))
+        ->values()
+        ->map(fn (object $post) => [
+            'title' => $post->title,
+            'url' => route('posts.show', $post->slug),
+        ]);
+}
+```
+
+Add `use Illuminate\Http\Request;` at the top. Without `->values()`, a search that removes the first post would give the keys 1 and 2, and JSON would turn the list into an object: `{"2": {...}}`. You can keep this version or go back to the simple one. In Lesson 7 the database takes over.
+</details>
+
+## Key Takeaways
+
+- `composer create-project laravel/laravel inkpost` creates the app, and `php artisan serve` runs it.
+- `routes/web.php` is the map of your site. Start reading any Laravel project there.
+- A route points to a controller method. What you return becomes the response: text, JSON, a view, or a redirect.
+- Name your routes and build links with `route()`.
+- Settings of one computer go in `.env`. Your code reads them with `config()`.
+- A request goes through `index.php`, the router, middleware, and your controller, and then back.
+
+> 📖 **Primary sources:** [Installation](https://laravel.com/docs/13.x/installation) · [Directory structure](https://laravel.com/docs/13.x/structure) · [Routing](https://laravel.com/docs/13.x/routing) · [Controllers](https://laravel.com/docs/13.x/controllers) · [Requests](https://laravel.com/docs/13.x/requests)
+
+**Next:** [Lesson 6 · Blade Templates & Components](../06-blade-templates-and-components/), where InkPost gets a real face.

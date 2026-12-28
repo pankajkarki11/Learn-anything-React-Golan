@@ -1,0 +1,1023 @@
+---
+title: '5 · Roles & Permissions'
+description: Decide who may do what — from an is_admin column to a role enum, policies, many-to-many permissions per team, tenant scopes that fail closed, and the Spatie package.
+sidebar:
+  label: '5 · Roles & Permissions'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈50 min · Authorization from scratch">
+**`is_admin`** → **a role enum and a policy** → **permissions in the database, a role per team, and a scope that hides other teams** → **no self-promotion, tests that find forgotten routes, the Spatie package**. By the end "who may do this?" has one answer in one place.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-05-recall-1" prompt="A page hides the Delete button from normal users. Why is that not security?" revealLabel="Check">
+The button only builds a request. Anyone can send the same request with `curl` or the browser's DevTools. Hiding the button is good manners. The check on the server is the security.
+</Think>
+
+<Think id="laravel-features-05-recall-2" prompt="What is the difference between a 401, a 403 and a 404 answer when somebody may not see something?" revealLabel="Check">
+**401**: I do not know who you are, please log in. **403**: I know you, and you may not do this. **404**: no such thing here. Use 404 when even the *existence* is a secret, for example another company's document.
+</Think>
+
+The example is a small publishing app: people write articles, editors publish them.
+
+---
+
+## Level 1 · Basic: an `is_admin` column
+
+```php title="database/migrations/2027_01_01_000001_create_articles_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('users', fn (Blueprint $table) => $table->boolean('is_admin')->default(false));
+
+        Schema::create('articles', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained();
+            $table->string('title');
+            $table->string('status')->default('draft'); // draft, published
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('articles');
+        Schema::table('users', fn (Blueprint $table) => $table->dropColumn('is_admin'));
+    }
+};
+```
+
+```php title="app/Models/Article.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['title', 'status'])]
+class Article extends Model {}
+```
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Article;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->group(function () {
+    Route::delete('/articles/{article}', function (Request $request, Article $article) {
+        abort_unless($request->user()->is_admin, 403);
+        $article->delete();
+
+        return response()->noContent();
+    });
+});
+```
+
+For a personal blog with one admin, this is honest and enough. Do not build Level 3 for it.
+
+### Why Level 1 breaks in real apps
+
+1. **Two groups are not enough.** Next week someone says "Bina may publish, but not delete". You add `can_publish`. Then `is_editor`. After a year the table has nine boolean columns that contradict each other.
+2. **The rule is copied.** The same `is_admin` test is in twenty controllers. One copy is forgotten.
+3. **It cannot express ownership.** "Authors may edit *their own* drafts" is about the user **and** the article.
+4. **One careless line gives it away.** If `is_admin` is in the model's `Fillable` list and a profile form calls `$user->update($request->all())`, then anyone can add `is_admin=1` to the form. This is called a **mass assignment** attack. Never make role columns fillable.
+
+---
+
+## Level 2 · Intermediate: a role enum and a policy
+
+### One column, a closed list of values
+
+```php title="app/Enums/Role.php"
+<?php
+
+namespace App\Enums;
+
+enum Role: string
+{
+    case Viewer = 'viewer';
+    case Author = 'author';
+    case Editor = 'editor';
+    case Admin = 'admin';
+}
+```
+
+The migration keeps today's admins as admins:
+
+```php title="database/migrations/2027_01_01_000002_replace_is_admin_with_role.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('users', fn (Blueprint $table) => $table->string('role')->default('viewer'));
+        DB::table('users')->where('is_admin', true)->update(['role' => 'admin']);
+        Schema::table('users', fn (Blueprint $table) => $table->dropColumn('is_admin'));
+    }
+
+    public function down(): void
+    {
+        Schema::table('users', fn (Blueprint $table) => $table->boolean('is_admin')->default(false));
+        DB::table('users')->where('role', 'admin')->update(['is_admin' => true]);
+        Schema::table('users', fn (Blueprint $table) => $table->dropColumn('role'));
+    }
+};
+```
+
+```php title="app/Models/User.php"
+<?php
+
+namespace App\Models;
+
+use App\Enums\Role;
+use Database\Factories\UserFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+
+#[Fillable(['name', 'email', 'password'])] // "role" is not here, on purpose
+#[Hidden(['password', 'remember_token'])]
+class User extends Authenticatable
+{
+    /** @use HasFactory<UserFactory> */
+    use HasFactory, Notifiable;
+
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+            'role' => Role::class,
+        ];
+    }
+}
+```
+
+### One class per model, one method per action
+
+A **policy** is a class that answers "may this user do this to this thing?". Laravel finds `ArticlePolicy` for `Article` by its name.
+
+```php title="app/Policies/ArticlePolicy.php"
+<?php
+
+namespace App\Policies;
+
+use App\Enums\Role;
+use App\Models\Article;
+use App\Models\User;
+
+class ArticlePolicy
+{
+    public function create(User $user): bool
+    {
+        return $user->role !== Role::Viewer;
+    }
+
+    public function update(User $user, Article $article): bool
+    {
+        return in_array($user->role, [Role::Editor, Role::Admin], true)
+            || ($user->role === Role::Author && $article->user_id === $user->id);
+    }
+
+    public function publish(User $user, Article $article): bool
+    {
+        return in_array($user->role, [Role::Editor, Role::Admin], true);
+    }
+
+    public function delete(User $user, Article $article): bool
+    {
+        return $user->role === Role::Admin;
+    }
+}
+```
+
+Now each place asks a question and does not know the rule:
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Article;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->group(function () {
+    Route::put('/articles/{article}', function (Request $request, Article $article) {
+        $article->update($request->validate(['title' => ['required', 'string', 'max:255']]));
+
+        return $article;
+    })->can('update', 'article');
+
+    Route::post('/articles/{article}/publish', function (Article $article) {
+        $article->update(['status' => 'published']);
+
+        return $article;
+    })->can('publish', 'article');
+
+    Route::delete('/articles/{article}', function (Article $article) {
+        $article->delete();
+
+        return response()->noContent();
+    })->can('delete', 'article');
+});
+```
+
+```blade
+@can('publish', $article)
+    <button>Publish</button>
+@endcan
+```
+
+| Where | How you ask |
+|---|---|
+| Route | `->can('update', 'article')` |
+| Controller | `Gate::authorize('update', $article);` or the attribute `#[Authorize('update', 'article')]` |
+| Anywhere in PHP | `$user->can('update', $article)` returns `true` or `false` |
+| Blade | `@can('update', $article)` |
+
+If no policy method exists for an action, the answer is **no**. That is the right default.
+
+> 📖 **Primary source:** [Laravel docs: Authorization](https://laravel.com/docs/13.x/authorization).
+
+---
+
+## Level 3 · Production: permissions, and a role per team
+
+The app succeeds, and companies pay for it. Two new facts break the role column:
+
+- Bina is an **admin in her own company** and only an **author in another**. A role does not belong to a user. It belongs to a user *inside a team*.
+- Customers want their own roles: "Freelancer: may write, may not see drafts of others".
+
+So the code should stop asking *which role is this?* and ask *which permission do they have here?* A **permission** is one small ability. A **role** is only a named bundle of permissions.
+
+```mermaid
+erDiagram
+    USERS ||--o{ MEMBERSHIPS : has
+    TEAMS ||--o{ MEMBERSHIPS : has
+    ROLES ||--o{ MEMBERSHIPS : "is given in"
+    ROLES ||--o{ PERMISSION_ROLE : bundles
+    PERMISSIONS ||--o{ PERMISSION_ROLE : "is in"
+    TEAMS ||--o{ ARTICLES : owns
+```
+
+```php title="database/migrations/2027_01_01_000003_create_teams_and_permissions.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('teams', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('slug')->unique();
+            $table->timestamps();
+        });
+        Schema::create('roles', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->unique();
+        });
+        Schema::create('permissions', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->unique();
+        });
+        Schema::create('permission_role', function (Blueprint $table) {
+            $table->foreignId('role_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('permission_id')->constrained()->cascadeOnDelete();
+            $table->primary(['role_id', 'permission_id']);
+        });
+        Schema::create('memberships', function (Blueprint $table) {
+            $table->foreignId('team_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('role_id')->constrained();
+            $table->primary(['team_id', 'user_id']);
+        });
+        Schema::table('articles', fn (Blueprint $table) => $table->foreignId('team_id')->nullable()->index()->constrained());
+        Schema::table('users', fn (Blueprint $table) => $table->dropColumn('role'));
+    }
+
+    public function down(): void
+    {
+        Schema::table('users', fn (Blueprint $table) => $table->string('role')->default('viewer'));
+        Schema::table('articles', fn (Blueprint $table) => $table->dropConstrainedForeignId('team_id'));
+        foreach (['memberships', 'permission_role', 'permissions', 'roles', 'teams'] as $table) {
+            Schema::dropIfExists($table);
+        }
+    }
+};
+```
+
+(On a live system you would copy the old `users.role` values into `memberships` before dropping the column, in a separate release.)
+
+### Permissions are names your code knows
+
+Roles live in the database, because customers change them. The *list* of permissions lives in code, because each one matters only where some line of code asks for it:
+
+```php title="app/Enums/Permission.php"
+<?php
+
+namespace App\Enums;
+
+enum Permission: string
+{
+    case WriteArticles = 'articles.write';
+    case EditAnyArticle = 'articles.edit-any';
+    case PublishArticles = 'articles.publish';
+    case DeleteArticles = 'articles.delete';
+    case ManageMembers = 'members.manage';
+}
+```
+
+```php title="app/Models/User.php"
+<?php
+
+namespace App\Models;
+
+use App\Enums\Permission;
+use App\Support\CurrentTeam;
+use Database\Factories\UserFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Illuminate\Support\Facades\DB;
+
+#[Fillable(['name', 'email', 'password'])]
+#[Hidden(['password', 'remember_token'])]
+class User extends Authenticatable
+{
+    /** @use HasFactory<UserFactory> */
+    use HasFactory, Notifiable;
+
+    public function teams(): BelongsToMany
+    {
+        return $this->belongsToMany(Team::class, 'memberships')->withPivot('role_id');
+    }
+
+    public function hasPermission(Permission $permission): bool
+    {
+        return in_array($permission->value, $this->permissionsIn(app(CurrentTeam::class)->id()), true);
+    }
+
+    /** @return list<string> one query per user, team and request */
+    public function permissionsIn(int $teamId): array
+    {
+        return once(fn () => DB::table('memberships')
+            ->join('permission_role', 'permission_role.role_id', '=', 'memberships.role_id')
+            ->join('permissions', 'permissions.id', '=', 'permission_role.permission_id')
+            ->where('memberships.user_id', $this->id)
+            ->where('memberships.team_id', $teamId)
+            ->pluck('permissions.name')
+            ->all());
+    }
+
+    protected function casts(): array
+    {
+        return ['email_verified_at' => 'datetime', 'password' => 'hashed'];
+    }
+}
+```
+
+`once()` runs the closure the first time and remembers the result for this user object. A page that shows 50 articles, with a `@can` on each, then runs one permission query and not 50.
+
+### Which team are we in?
+
+One small object answers that for the whole request:
+
+```php title="app/Support/CurrentTeam.php"
+<?php
+
+namespace App\Support;
+
+use App\Models\Team;
+use Illuminate\Container\Attributes\Scoped;
+use LogicException;
+
+#[Scoped] // one instance per request or queued job
+class CurrentTeam
+{
+    private ?Team $team = null;
+
+    public function set(Team $team): void
+    {
+        $this->team = $team;
+    }
+
+    public function id(): int
+    {
+        return $this->team->id ?? throw new LogicException('No current team. Refusing to continue.');
+    }
+}
+```
+
+```php title="app/Models/Team.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\RouteKey;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['name', 'slug'])]
+#[RouteKey('slug')]
+class Team extends Model {}
+```
+
+```php title="app/Models/Scopes/TeamScope.php"
+<?php
+
+namespace App\Models\Scopes;
+
+use App\Support\CurrentTeam;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Scope;
+
+class TeamScope implements Scope
+{
+    public function apply(Builder $builder, Model $model): void
+    {
+        $builder->where($model->qualifyColumn('team_id'), app(CurrentTeam::class)->id());
+    }
+}
+```
+
+```php title="app/Models/Article.php"
+<?php
+
+namespace App\Models;
+
+use App\Models\Scopes\TeamScope;
+use App\Support\CurrentTeam;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\ScopedBy;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['title', 'status'])]
+#[ScopedBy(TeamScope::class)]
+class Article extends Model
+{
+    protected static function booted(): void
+    {
+        static::creating(function (Article $article) {
+            $article->team_id ??= app(CurrentTeam::class)->id();
+        });
+    }
+}
+```
+
+A **global scope** adds a condition to *every* query of that model. `Article::all()` now means "all articles of this team". Look at the exception in `CurrentTeam::id()`: when no team is set, the scope does not quietly return everything. It stops. Security code should **fail closed**.
+
+### Entering a team
+
+A user reaches a team through its URL, `/teams/acme/articles/7`. The route binding is the door, so the membership check goes there:
+
+```php title="app/Providers/AppServiceProvider.php (in boot)"
+use App\Models\Team;
+use App\Support\CurrentTeam;
+use Illuminate\Support\Facades\Route;
+
+        Route::bind('team', function (string $slug): Team {
+            $team = request()->user()->teams()->where('slug', $slug)->firstOrFail();
+            app(CurrentTeam::class)->set($team);
+
+            return $team;
+        });
+```
+
+A stranger gets 404 for the team, so they cannot even learn that `acme` is a customer. Because `{team}` is bound first, the scope is ready when Laravel loads `{article}`. An article of another team is simply not found.
+
+<Stepper
+  caption="PUT /teams/acme/articles/7, sent by Bina"
+  steps={[
+    {
+      title: '1. auth: who is it?',
+      art: 'session ──▶ user 12 (Bina)\n\nnobody logged in?  → redirect to /login',
+      note: 'Authentication comes first. Everything after it needs a user.',
+    },
+    {
+      title: '2. {team}: is she a member?',
+      art: "memberships WHERE user_id = 12 AND team.slug = 'acme'\n\nfound  → CurrentTeam = acme (id 3)\nnone   → 404",
+      note: 'Passing the door sets the current team for the rest of the request.',
+    },
+    {
+      title: '3. {article}: is it in this team?',
+      art: 'articles WHERE id = 7 AND team_id = 3      ← added by TeamScope\n\nnone → 404, even if article 7 exists in another team',
+      note: 'Changing the number in the URL does not help an attacker.',
+    },
+    {
+      title: '4. can:update: may she do this?',
+      art: 'ArticlePolicy::update(Bina, article 7)\n  has articles.edit-any in acme?            no\n  has articles.write AND wrote it herself?  yes → allowed',
+      note: 'Only now does the controller run.',
+    },
+  ]}
+/>
+
+### The policy asks for permissions
+
+```php title="app/Policies/ArticlePolicy.php"
+<?php
+
+namespace App\Policies;
+
+use App\Enums\Permission;
+use App\Models\Article;
+use App\Models\User;
+
+class ArticlePolicy
+{
+    public function create(User $user): bool
+    {
+        return $user->hasPermission(Permission::WriteArticles);
+    }
+
+    public function update(User $user, Article $article): bool
+    {
+        return $user->hasPermission(Permission::EditAnyArticle)
+            || ($user->hasPermission(Permission::WriteArticles) && $article->user_id === $user->id);
+    }
+
+    public function publish(User $user, Article $article): bool
+    {
+        return $user->hasPermission(Permission::PublishArticles);
+    }
+
+    public function delete(User $user, Article $article): bool
+    {
+        return $user->hasPermission(Permission::DeleteArticles);
+    }
+}
+```
+
+The policy did not disappear. Permissions answer "what may this role do?", and the policy adds the facts of the moment: who wrote it, is it published, is the invoice already paid.
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\MemberController;
+use App\Models\Article;
+use App\Models\Team;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->prefix('/teams/{team}')->group(function () {
+    Route::get('/articles', fn (Team $team) => Article::latest('id')->paginate(20));
+
+    Route::post('/articles', function (Request $request, Team $team) {
+        $article = new Article($request->validate(['title' => ['required', 'string', 'max:255']]));
+        $article->user_id = $request->user()->id;
+        $article->save();
+
+        return response()->json($article, 201);
+    })->can('create', Article::class);
+
+    Route::put('/articles/{article}', function (Request $request, Team $team, Article $article) {
+        $article->update($request->validate(['title' => ['required', 'string', 'max:255']]));
+
+        return $article;
+    })->can('update', 'article');
+
+    Route::post('/articles/{article}/publish', function (Team $team, Article $article) {
+        $article->update(['status' => 'published']);
+
+        return $article;
+    })->can('publish', 'article');
+
+    Route::put('/members/{user}', [MemberController::class, 'update']);
+});
+```
+
+The starting roles come from a seeder. It uses `updateOrInsert` and can run on every deploy:
+
+```php title="database/seeders/RoleSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Enums\Permission;
+use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+
+class RoleSeeder extends Seeder
+{
+    public function run(): void
+    {
+        foreach (Permission::cases() as $permission) {
+            DB::table('permissions')->updateOrInsert(['name' => $permission->value]);
+        }
+
+        $this->role('viewer', []);
+        $this->role('author', [Permission::WriteArticles]);
+        $this->role('editor', [Permission::WriteArticles, Permission::EditAnyArticle, Permission::PublishArticles]);
+        $this->role('manager', [Permission::WriteArticles, Permission::ManageMembers]);
+        $this->role('admin', Permission::cases());
+    }
+
+    private function role(string $name, array $permissions): void
+    {
+        DB::table('roles')->updateOrInsert(['name' => $name]);
+        $roleId = DB::table('roles')->where('name', $name)->value('id');
+        $ids = DB::table('permissions')->whereIn('name', array_column($permissions, 'value'))->pluck('id');
+
+        foreach ($ids as $id) {
+            DB::table('permission_role')->updateOrInsert(['role_id' => $roleId, 'permission_id' => $id]);
+        }
+    }
+}
+```
+
+---
+
+## Level 4 · Expert / Staff: nobody promotes themselves
+
+### Handing out roles is the most dangerous permission
+
+"Managers may manage members" sounds harmless. But if a manager can give *any* role, a manager can make themselves admin. The rule is: **you cannot give what you do not have**, and you cannot touch someone who is stronger than you.
+
+```php title="app/Http/Controllers/MemberController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Enums\Permission;
+use App\Models\Team;
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
+
+class MemberController
+{
+    public function update(Request $request, Team $team, User $user): Response
+    {
+        $actor = $request->user();
+        abort_unless($actor->hasPermission(Permission::ManageMembers), 403);
+
+        $data = $request->validate(['role' => ['required', 'string', 'exists:roles,name']]);
+
+        DB::transaction(function () use ($actor, $team, $user, $data) {
+            // Lock the team's rows, so two admins cannot demote each other at the same moment.
+            $members = DB::table('memberships')->where('team_id', $team->id)->lockForUpdate()->get()->keyBy('user_id');
+            abort_unless($members->has($user->id), 404);
+
+            $mine = $this->permissionsOf($members[$actor->id]->role_id);
+            $newRole = DB::table('roles')->where('name', $data['role'])->value('id');
+
+            foreach ([$members[$user->id]->role_id, $newRole] as $roleId) {
+                abort_if(array_diff($this->permissionsOf($roleId), $mine) !== [], 403, 'That role is stronger than yours.');
+            }
+
+            DB::table('memberships')
+                ->where(['team_id' => $team->id, 'user_id' => $user->id])
+                ->update(['role_id' => $newRole]);
+
+            abort_unless($this->someoneCanManage($team), 422, 'A team needs at least one admin.');
+        });
+
+        return response()->noContent();
+    }
+
+    /** @return list<string> */
+    private function permissionsOf(int $roleId): array
+    {
+        return DB::table('permission_role')
+            ->join('permissions', 'permissions.id', '=', 'permission_role.permission_id')
+            ->where('role_id', $roleId)
+            ->pluck('name')
+            ->all();
+    }
+
+    private function someoneCanManage(Team $team): bool
+    {
+        return DB::table('memberships')
+            ->join('roles', 'roles.id', '=', 'memberships.role_id')
+            ->where('team_id', $team->id)
+            ->where('roles.name', 'admin')
+            ->exists();
+    }
+}
+```
+
+The last check runs *after* the update and *inside* the transaction. If the team has no admin left, `abort` throws, and the transaction rolls the change back.
+
+### Tests: a table of who may do what
+
+Permission bugs are silent. Nobody reports "I can see too much". So test the **no** answers, and test every route:
+
+```php title="tests/Feature/PermissionTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Article;
+use App\Models\Team;
+use App\Models\User;
+use App\Support\CurrentTeam;
+use Database\Seeders\RoleSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
+use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\TestCase;
+
+class PermissionTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->seed(RoleSeeder::class);
+    }
+
+    private function member(Team $team, string $role): User
+    {
+        $user = User::factory()->create();
+        $user->teams()->attach($team, ['role_id' => DB::table('roles')->where('name', $role)->value('id')]);
+
+        return $user;
+    }
+
+    private function article(Team $team, User $author): Article
+    {
+        $article = new Article(['title' => 'Hello']);
+        $article->forceFill(['team_id' => $team->id, 'user_id' => $author->id])->save();
+
+        return $article;
+    }
+
+    #[DataProvider('matrix')]
+    public function test_roles(string $role, int $editOther, int $publish, int $create): void
+    {
+        $team = Team::create(['name' => 'Acme', 'slug' => 'acme']);
+        $article = $this->article($team, $this->member($team, 'author'));
+        $this->actingAs($this->member($team, $role));
+
+        $this->putJson("/teams/acme/articles/{$article->id}", ['title' => 'New'])->assertStatus($editOther);
+        $this->postJson("/teams/acme/articles/{$article->id}/publish")->assertStatus($publish);
+        $this->postJson('/teams/acme/articles', ['title' => 'Mine'])->assertStatus($create);
+    }
+
+    public static function matrix(): array
+    {
+        return [
+            // role            edit another's  publish  create
+            'viewer' => ['viewer', 403, 403, 403],
+            'author' => ['author', 403, 403, 201],
+            'editor' => ['editor', 200, 200, 201],
+            'admin' => ['admin', 200, 200, 201],
+        ];
+    }
+
+    public function test_other_teams_are_invisible(): void
+    {
+        $acme = Team::create(['name' => 'Acme', 'slug' => 'acme']);
+        $rival = Team::create(['name' => 'Rival', 'slug' => 'rival']);
+        $secret = $this->article($rival, $this->member($rival, 'admin'));
+
+        $this->actingAs($this->member($acme, 'admin'));
+        $this->getJson('/teams/rival/articles')->assertNotFound();
+        $this->putJson("/teams/acme/articles/{$secret->id}", ['title' => 'x'])->assertNotFound();
+        $this->getJson('/teams/acme/articles')->assertOk()->assertJsonCount(0, 'data');
+    }
+
+    public function test_without_a_team_the_query_stops(): void
+    {
+        $this->app->forgetInstance(CurrentTeam::class);
+        $this->expectException(LogicException::class);
+
+        Article::count();
+    }
+
+    public function test_a_manager_cannot_promote_anyone_above_themselves(): void
+    {
+        $team = Team::create(['name' => 'Acme', 'slug' => 'acme']);
+        $manager = $this->member($team, 'manager');
+        $viewer = $this->member($team, 'viewer');
+        $admin = $this->member($team, 'admin');
+
+        $this->actingAs($manager);
+        $this->putJson("/teams/acme/members/{$manager->id}", ['role' => 'admin'])->assertForbidden();
+        $this->putJson("/teams/acme/members/{$admin->id}", ['role' => 'viewer'])->assertForbidden();
+        $this->putJson("/teams/acme/members/{$viewer->id}", ['role' => 'author'])->assertNoContent();
+
+        $this->actingAs($admin);
+        $this->putJson("/teams/acme/members/{$admin->id}", ['role' => 'viewer'])->assertUnprocessable();
+        $this->assertTrue($admin->teams()->wherePivot('role_id', DB::table('roles')->where('name', 'admin')->value('id'))->exists());
+    }
+
+    public function test_every_team_route_requires_a_login(): void
+    {
+        $unprotected = collect(Route::getRoutes())
+            ->filter(fn ($route) => str_starts_with($route->uri(), 'teams/'))
+            ->reject(fn ($route) => in_array('auth', $route->gatherMiddleware(), true))
+            ->map(fn ($route) => $route->uri());
+
+        $this->assertSame([], $unprotected->values()->all());
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\PermissionTest
+  ✓ roles with data set "viewer"
+  ✓ roles with data set "author"
+  ✓ roles with data set "editor"
+  ✓ roles with data set "admin"
+  ✓ other teams are invisible
+  ✓ without a team the query stops
+  ✓ a manager cannot promote anyone above themselves
+  ✓ every team route requires a login
+
+  Tests:    8 passed (24 assertions)
+```
+
+The last test looks at the route list itself. When a teammate adds a route next month and forgets the middleware, this test tells them, even if they wrote no test.
+
+### Use a package: Spatie laravel-permission
+
+The tables above are close to the ones in [spatie/laravel-permission](https://spatie.be/docs/laravel-permission), the package most Laravel teams use. Now that you know what is inside, use it when you need roles that customers edit:
+
+```bash
+composer require spatie/laravel-permission
+php artisan vendor:publish --provider="Spatie\Permission\PermissionServiceProvider"
+php artisan migrate
+```
+
+```php title="app/Models/User.php (package)"
+use Spatie\Permission\Traits\HasRoles;
+
+class User extends Authenticatable
+{
+    use HasFactory, HasRoles, Notifiable;
+}
+```
+
+```php
+$editor = Role::create(['name' => 'editor']);
+$editor->givePermissionTo(Permission::create(['name' => 'articles.publish']));
+$user->assignRole('editor');
+
+$user->can('articles.publish'); // true: it plugs into Laravel's Gate
+```
+
+It caches permissions and clears that cache when you change them through its models. It also has a `teams` option for roles per team. Turn that on **before** you run its migration. Your policies stay as they are. Only `hasPermission()` changes its inside.
+
+| Your situation | Use |
+|---|---|
+| One admin | A boolean, or even a config value |
+| Fixed roles that developers define | Enum + policies (Level 2) |
+| Roles per team, or edited by customers | Permissions in the database (Level 3) or the Spatie package |
+| "Everyone who can see the folder can see the files inside, unless…" | Relationship-based access: [Google's Zanzibar paper](https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/), or OpenFGA, which follows its ideas |
+
+### What a staff review asks
+
+- **Who sees drafts in the list?** Here, every member. A policy answers a question about *one* article, so it cannot filter a list. Put the same rule in the query (`where status = published or user_id = me`), and test both.
+- **Where does the global scope not apply?** `DB::table('articles')`, raw SQL, and unique validation rules. `Rule::unique('articles')` can tell team A that team B already uses a title. Add `->where('team_id', …)`.
+- **What do queued jobs do?** A job has no URL. Put the team id in the job and call `CurrentTeam::set()` first. Because the class is `#[Scoped]`, the team does not leak into the next job of the same worker.
+- **How fast is a role taken away?** Here: on the next request. If you cache permissions for an hour, a person you fired has one more hour.
+- **Who can do everything?** `Gate::before()` can let support staff pass every check. Write each use to an [audit log](../09-audit-logs-and-soft-deletes/), and require two-factor for those accounts.
+
+---
+
+## Hands-on: build it and attack it
+
+<Steps>
+
+1. **Copy the files.** Levels 1 and 2 are replaced by Level 3, except their migrations, which run in order. Then:
+
+   ```bash
+   php artisan migrate --seed --seeder=RoleSeeder
+   php artisan test --filter=PermissionTest
+   ```
+
+2. **Break the scope.** Remove `#[ScopedBy(TeamScope::class)]` from `Article`. Which tests fail? Read the names: they tell you what an attacker could do.
+
+3. **Break the route.** Remove `->can('publish', 'article')`. Exactly the viewer and author rows of the matrix fail.
+
+4. **Warm-up:** authors may no longer edit an article after it is published.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   public function update(User $user, Article $article): bool
+   {
+       return $user->hasPermission(Permission::EditAnyArticle)
+           || ($user->hasPermission(Permission::WriteArticles)
+               && $article->user_id === $user->id
+               && $article->status === 'draft');
+   }
+   ```
+
+   No route, controller or Blade file changes. That is the reward for asking questions and not checking roles.
+   </details>
+
+5. **Stretch:** give a clear reason with a denial.
+
+   <details>
+   <summary>Hint</summary>
+
+   A policy method may return an `Illuminate\Auth\Access\Response` and not only a boolean.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   use Illuminate\Auth\Access\Response;
+
+   public function publish(User $user, Article $article): Response
+   {
+       return $user->hasPermission(Permission::PublishArticles)
+           ? Response::allow()
+           : Response::deny('Ask an editor to publish this article.');
+   }
+   ```
+
+   The JSON answer is still 403, and its `message` is your sentence. `Response::denyAsNotFound()` turns the denial into a 404.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why should controllers check a permission and not a role name?"
+  options={[
+    'Permission checks are faster',
+    'Roles are bundles that change; if the code asks for the ability itself, a new role needs no code change',
+    'Laravel does not support roles',
+  ]}
+  answer={1}
+>
+`if ($role === 'editor')` breaks on the day a customer invents "Senior editor". `articles.publish` keeps its meaning.
+</Quiz>
+
+<Quiz
+  question="TeamScope throws an exception when no team is set. Why not simply skip the condition?"
+  options={[
+    'Exceptions are easier to write',
+    'Skipping it would return the articles of every team, and nobody would notice',
+    'Laravel requires every scope to throw',
+  ]}
+  answer={1}
+>
+Failing closed turns a data leak into a visible error in your logs.
+</Quiz>
+
+<Quiz
+  question="A manager may manage members but has fewer permissions than an admin. Which rule prevents self-promotion?"
+  options={[
+    'You may only give roles whose permissions you all have yourself',
+    'Only the first user may change roles',
+    'Hide the admin role in the dropdown',
+  ]}
+  answer={0}
+>
+The dropdown is only decoration. The server compares the two sets of permissions.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-05-teachback" prompt="In 3–4 sentences, explain the path of a request to edit an article in another company's team. At which step does it stop, and which two later steps would also have stopped it?" revealLabel="Compare with a model answer">
+*Model answer:* After login, the `{team}` binding looks for the team among the user's own memberships. A stranger has none, so the answer is 404 and nothing else runs. If the attacker uses their own team in the URL with a foreign article id, the global scope adds `team_id` to the query and the article is not found. If both failed, the policy would still find no permission in that team and answer 403. Three independent checks mean that one mistake is not yet a leak.
+</Think>
+
+**Next:** [6 · Notifications & Email](../06-notifications-and-email/): tell people that something happened, once, on the channel they chose.

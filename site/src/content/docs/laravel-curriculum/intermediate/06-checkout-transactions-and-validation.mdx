@@ -1,0 +1,1040 @@
+---
+title: Checkout, Transactions & Validation
+description: Build a checkout that survives real life. Form Requests, server-side price recomputation, database transactions, row locks against overselling, idempotency keys against double clicks, order snapshots, and a fake payment gateway behind an interface.
+sidebar:
+  label: '6 · Checkout & Transactions'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+- [CartService and PriceCalculator](../04-service-container-actions-and-cart/#prices-totals-and-coupons): all totals come from here
+- [Why order_items copies the price](../01-shopstack-architecture-and-setup/#why-does-order_items-copy-the-name-and-the-price)
+- [OrderStatus and canBecome()](../01-shopstack-architecture-and-setup/#the-orders-life-a-backed-enum)
+- [Form Requests](../../basic/08-forms-validation-and-crud/)
+- From the React course: [Never trust client-computed totals](../../../react-curriculum/intermediate/06-forms-checkout-and-validation/#security-rule-1-never-trust-client-computed-totals)
+</Aside>
+
+Everything until now could go wrong without much damage. Checkout is different. Three things happen in a few hundred milliseconds: stock goes down, an order is written, and money moves. If the server stops halfway, or two people press the button together, or one person presses it twice, the shop must still be correct.
+
+This lesson handles four enemies, one after the other:
+
+| Enemy | Example | Weapon |
+| --- | --- | --- |
+| The dishonest client | "Sure, the total is $0.01" | Compute everything on the server |
+| The half-finished operation | Stock reduced, then a crash before the order is saved | Database transaction |
+| The other customer | Two people buy the last monitor | Row lock and a guarded update |
+| The impatient customer | Double click, or a retry after a lost response | Idempotency key |
+
+## The Shape of the Flow
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant P as PlaceOrder
+  participant DB as Database
+  participant G as Payment gateway
+  C->>P: ids, quantities, coupon, address, payment token, idempotency key
+  P->>DB: transaction 1: lock products, check stock, reserve, save order (pending)
+  DB-->>P: committed
+  P->>G: charge(total, token, order number)
+  alt accepted
+    G-->>P: reference
+    P->>DB: mark as paid
+    P-->>C: 201 order
+  else declined
+    P->>DB: transaction 2: cancel order, return stock
+    P-->>C: 402 payment declined
+  end
+```
+
+The most important decision in this picture is where the payment call stands: **outside** the transaction. A payment provider answers in half a second on a good day and in thirty on a bad one. If you keep a transaction open during that time, you also keep the rows locked, and every other customer who wants the same product waits in line. So we *reserve* first (fast, local), then pay (slow, remote), then confirm.
+
+## Step 1: Validate the Shape
+
+Validation answers "is this input well-formed?". It does not answer "is it in stock?". That second question can only be answered safely while holding a lock, inside the transaction.
+
+Both doors (the Blade form and the API) send an address and a payment token, so they share a Form Request:
+
+```php title="app/Support/CheckoutData.php"
+<?php
+
+namespace App\Support;
+
+/** Everything PlaceOrder needs. No prices, on purpose. */
+final readonly class CheckoutData
+{
+    /**
+     * @param  array<int, int>  $quantities  product id => quantity
+     * @param  array<string, string>  $shippingAddress
+     */
+    public function __construct(
+        public array $quantities,
+        public array $shippingAddress,
+        public string $paymentToken,
+        public string $idempotencyKey,
+        public ?string $couponCode = null,
+    ) {}
+}
+```
+
+```php title="app/Http/Requests/CheckoutRequest.php"
+<?php
+
+namespace App\Http\Requests;
+
+use App\Support\CheckoutData;
+use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
+
+class CheckoutRequest extends FormRequest
+{
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public function rules(): array
+    {
+        return [
+            'shipping' => ['required', 'array:name,email,street,city,postal_code,country'],
+            'shipping.name' => ['required', 'string', 'min:2', 'max:120'],
+            'shipping.email' => ['required', 'string', 'email', 'max:255'],
+            'shipping.street' => ['required', 'string', 'min:5', 'max:200'],
+            'shipping.city' => ['required', 'string', 'min:2', 'max:100'],
+            'shipping.postal_code' => ['required', 'string', 'regex:/^[A-Za-z0-9\s-]{3,10}$/'],
+            'shipping.country' => ['required', Rule::in(['US', 'CA', 'GB', 'IN', 'DE', 'NP'])],
+            'payment_token' => ['required', 'string', 'max:255'],
+            'idempotency_key' => ['required', 'uuid'],
+        ];
+    }
+
+    /**
+     * @param  array<int, int>  $quantities
+     */
+    public function checkoutData(array $quantities, ?string $couponCode): CheckoutData
+    {
+        return new CheckoutData(
+            quantities: $quantities,
+            shippingAddress: $this->validated('shipping'),
+            paymentToken: $this->string('payment_token')->value(),
+            idempotencyKey: $this->string('idempotency_key')->value(),
+            couponCode: $couponCode,
+        );
+    }
+}
+```
+
+`array:name,email,…` lists the allowed keys. Anything extra is rejected, so nobody can hide additional data in the JSON column.
+
+The API version adds the items, and takes the idempotency key from a header, as most payment APIs do:
+
+```php title="app/Http/Requests/Api/StoreOrderRequest.php"
+<?php
+
+namespace App\Http\Requests\Api;
+
+use App\Http\Requests\CheckoutRequest;
+use App\Support\CheckoutData;
+
+class StoreOrderRequest extends CheckoutRequest
+{
+    protected function prepareForValidation(): void
+    {
+        $this->merge(['idempotency_key' => $this->header('Idempotency-Key')]);
+    }
+
+    /**
+     * @return array<string, list<mixed>>
+     */
+    public function rules(): array
+    {
+        return [
+            ...parent::rules(),
+            'items' => ['required', 'array', 'list', 'max:50'],
+            'items.*.product_id' => ['required', 'integer', 'distinct'],
+            'items.*.quantity' => ['required', 'integer', 'between:1,20'],
+            'coupon_code' => ['nullable', 'string', 'max:40'],
+        ];
+    }
+
+    public function toCheckoutData(): CheckoutData
+    {
+        /** @var list<array{product_id: int, quantity: int}> $items */
+        $items = $this->validated('items');
+
+        return $this->checkoutData(
+            array_map(intval(...), array_column($items, 'quantity', 'product_id')),
+            $this->validated('coupon_code'),
+        );
+    }
+}
+```
+
+Look for a price in these rules. There is none. If the client sends `total_cents: 1`, it is ignored, because `validated()` only returns fields that have a rule.
+
+<Aside type="danger" title="Card numbers never touch your server">
+`payment_token` is not a card number. In a real shop, the payment company's own form (Stripe Elements, or a redirect to eSewa or Khalti) receives the card or wallet details and gives your page a short one-time token. Your server only sees the token. If card numbers pass through your application, you fall under the full PCI DSS security rules, which you do not want.
+</Aside>
+
+## Step 2: A Payment Gateway Behind an Interface
+
+We do not have a payment company yet, and tests must never charge real cards. So `PlaceOrder` will depend on a promise:
+
+```php title="app/Contracts/PaymentGateway.php"
+<?php
+
+namespace App\Contracts;
+
+use App\Exceptions\ShopException;
+use App\Support\Money;
+
+interface PaymentGateway
+{
+    /**
+     * Take the money and return the provider's reference.
+     * Calling it twice with the same key must charge only once.
+     *
+     * @throws ShopException when the payment is declined
+     */
+    public function charge(Money $amount, string $token, string $idempotencyKey): string;
+
+    public function refund(string $reference): void;
+}
+```
+
+```php title="app/Services/FakePaymentGateway.php"
+<?php
+
+namespace App\Services;
+
+use App\Contracts\PaymentGateway;
+use App\Exceptions\ShopException;
+use App\Support\Money;
+use Illuminate\Support\Facades\Log;
+
+/** For development and tests. "tok_declined" is refused, everything else succeeds. */
+class FakePaymentGateway implements PaymentGateway
+{
+    public function charge(Money $amount, string $token, string $idempotencyKey): string
+    {
+        if ($token === 'tok_declined') {
+            throw ShopException::paymentDeclined();
+        }
+
+        Log::info('Fake payment accepted.', ['amount' => (string) $amount, 'key' => $idempotencyKey]);
+
+        // The same key always gives the same reference, like a real provider.
+        return 'fake_'.substr(hash('sha256', $idempotencyKey), 0, 20);
+    }
+
+    public function refund(string $reference): void
+    {
+        Log::info('Fake refund.', ['reference' => $reference]);
+    }
+}
+```
+
+Bind it in `ShopServiceProvider::register()`, with both classes imported at the top:
+
+```php title="app/Providers/ShopServiceProvider.php (excerpt)"
+$this->app->bind(PaymentGateway::class, FakePaymentGateway::class);
+```
+
+Going live means writing one new class that talks to the real provider and changing this line. Webhooks, the messages a provider sends *you*, are covered in [Payments and webhooks](../../../laravel/all-about-features/07-payments-and-webhooks/).
+
+<Aside type="note" title="The same binding as an attribute">
+You can also write `#[Bind(FakePaymentGateway::class, environments: ['local', 'testing'])]` directly above the interface. It saves the provider line. We keep all shop bindings in one provider so that there is one place to look.
+</Aside>
+
+Add the new kinds of "no" to `ShopException`:
+
+```php title="app/Exceptions/ShopException.php (add these methods)"
+public static function cartEmpty(): self
+{
+    return new self('Your cart is empty.', 'CART_EMPTY');
+}
+
+public static function productUnavailable(): self
+{
+    return new self('A product in your order is no longer available.', 'PRODUCT_UNAVAILABLE', 409);
+}
+
+public static function paymentDeclined(): self
+{
+    return new self('The payment was declined. No money was taken.', 'PAYMENT_DECLINED', 402);
+}
+
+public static function checkoutEnded(): self
+{
+    return new self('This checkout attempt has ended. Please start a new one.', 'CHECKOUT_ENDED', 409);
+}
+
+public static function wrongStatus(string $from, string $to): self
+{
+    return new self("An order that is {$from} cannot become {$to}.", 'WRONG_STATUS', 409);
+}
+```
+
+## Step 3: Transactions, All or Nothing
+
+A **transaction** groups several SQL statements into one unit. Either all of them become permanent (**commit**), or none of them happened (**rollback**).
+
+```php
+DB::transaction(function () {
+    $product->decrement('stock', 2);
+    $order = $user->orders()->create([...]);   // suppose this line throws
+});
+// The stock is back to what it was.
+```
+
+If the closure throws, Laravel rolls back and rethrows the exception. If it finishes, Laravel commits. The rule of thumb: **if two writes only make sense together, they belong in one transaction.**
+
+What must *not* be inside: HTTP calls, emails, anything slow, and anything that cannot be undone. A rollback removes rows. It does not un-send an email.
+
+## Step 4: The Overselling Race
+
+One monitor left. Ana and Bikash click "Place order" in the same second. This is the code almost everyone writes first:
+
+```php
+$product = Product::find($id);
+
+if ($product->stock < $quantity) {
+    throw ShopException::outOfStock($product->name, $product->stock);
+}
+
+$product->update(['stock' => $product->stock - $quantity]);
+```
+
+It passes every test you run by hand, because you are only one person.
+
+<Stepper
+  caption="Two customers, one monitor, no lock"
+  steps={[
+    {
+      title: '1. Both read',
+      art: `time   Ana's request             Bikash's request        stock in DB\n 1     select → stock = 1                                  1\n 2                               select → stock = 1        1`,
+      note: 'Both requests now hold an old copy in memory.',
+    },
+    {
+      title: '2. Both decide',
+      art: ` 3     1 >= 1? yes, sell it\n 4                               1 >= 1? yes, sell it      1`,
+      note: 'Each decision is correct for what that request knows.',
+    },
+    {
+      title: '3. Both write',
+      art: ` 5     update stock = 0                                    0\n 6                               update stock = 0          0\n\n two orders, one monitor, stock looks perfectly healthy`,
+      note: 'The dangerous part: the database shows no trace of the problem. You find out in the warehouse.',
+    },
+    {
+      title: '4. With lockForUpdate()',
+      art: ` 1     select … for update → 1   (row locked)\n 2                               select … for update → waits\n 3     stock = 0, commit         (still waiting)            0\n 4                               → reads 0, sold out         0`,
+      note: 'Bikash waits a few milliseconds and gets an honest answer.',
+    },
+  ]}
+/>
+
+This is a **race condition**: the result depends on who is faster. It is real. In the [Stretch exercise](#stretch-see-the-race-with-your-own-eyes) you start five buyers at once against a stock of 1. This is what it printed on my machine:
+
+```text
+$ php artisan shop:race
+Buyer 1: bought
+Buyer 2: bought
+Buyer 3: bought
+Buyer 4: bought
+Buyer 5: bought
+Sold 5 of 1. Stock now: 0
+```
+
+There are two good weapons, and ShopStack uses both:
+
+**A row lock.** `lockForUpdate()` adds `for update` to the select. The database gives the row to one transaction, and all others that ask for it wait until the first one commits. It only makes sense inside a transaction, because the lock is released at the end of it.
+
+**A guarded update.** Put the condition into the write itself, and look at how many rows changed:
+
+```sql
+update products set stock = stock - 1 where id = 7 and stock >= 1
+-- 1 row changed: you got it.   0 rows changed: too late.
+```
+
+The database evaluates condition and change as one step, so no lock in PHP is needed.
+
+Why both? The lock lets us check several products calmly and give good messages ("Only 2 left"). The guard protects the stock even if someone later forgets the lock, and it also works on SQLite, which has no row locks: `lockForUpdate()` is silently ignored there, because SQLite allows only one writer at a time for the whole file.
+
+<Aside type="tip" title="Make SQLite wait instead of failing">
+With the default settings, a second writer on SQLite does not wait. It gets `database is locked`, and the customer sees an error 500. Two values in `config/database.php` turn this into polite queueing:
+
+```php title="config/database.php (excerpt)"
+'sqlite' => [
+    // …
+    'busy_timeout' => 5000,              // wait up to 5 seconds for the lock
+    'transaction_mode' => 'IMMEDIATE',   // take the write lock at the start
+],
+```
+
+I tested it with six separate PHP processes that ordered the last two headphones at the same moment. Before the change: two orders and four times `database is locked`. After it: two orders and four times "Studio ANC Headphones is sold out." Neither version sold too much.
+</Aside>
+
+<Aside type="caution" title="Deadlocks: always lock in the same order">
+Ana's order contains products 3 and 7, Bikash's 7 and 3. Ana locks 3, Bikash locks 7, and now each waits for the other forever. This is a **deadlock**. The database notices and kills one of them with an error. Two habits help: lock rows in a fixed order (`orderBy('id')`), and let Laravel retry with `DB::transaction($callback, attempts: 3)`.
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Pessimistic Locking in Laravel Explained](https://www.youtube.com/watch?v=6-O5EB4EJG0) (*Code With Dary*). `lockForUpdate` and `sharedLock` in a small demo.
+- **Video:** [Why Database Transactions Don't Stop Race Conditions?](https://www.youtube.com/watch?v=XNTw13wJoXM) (*LearnThatStack*). The point most tutorials miss: a transaction alone is not a lock.
+- **Article:** [Laravel: Pessimistic locking](https://laravel.com/docs/13.x/queries#pessimistic-locking).
+- **Next level:** [Mastery: database performance and locking](../../mastery/03-database-performance-and-locking/).
+</Aside>
+
+## Step 5: Idempotency Against Double Clicks
+
+Maya presses "Place order" on a train. The server creates the order, but the connection drops before the answer arrives. Her phone shows an error, so she presses again. Two orders, two charges, one angry email.
+
+An operation is **idempotent** if doing it twice has the same effect as doing it once. A lift button is idempotent. "Place order" is not, so we make it so. The client creates a random id (a UUID) **per attempt** and sends it along. The server remembers it with the order. If the same id comes again, it returns the order that already exists.
+
+```bash
+php artisan make:migration add_payment_columns_to_orders_table
+```
+
+```php title="database/migrations/xxxx_add_payment_columns_to_orders_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('orders', function (Blueprint $table) {
+            $table->uuid('idempotency_key')->nullable();
+            $table->string('payment_reference')->nullable();
+            $table->timestamp('paid_at')->nullable();
+
+            $table->unique(['user_id', 'idempotency_key']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('orders', function (Blueprint $table) {
+            $table->dropUnique(['user_id', 'idempotency_key']);
+            $table->dropColumn(['idempotency_key', 'payment_reference', 'paid_at']);
+        });
+    }
+};
+```
+
+The **unique index** is the real protection. "Look first, then insert" has the same race as the stock check: two requests can both look, both find nothing, and both insert. The database allows only one of them.
+
+In the `Order` model, add `'idempotency_key', 'payment_reference', 'paid_at'` to the `#[Fillable]` list, and a cast:
+
+```php title="app/Models/Order.php (replace the casts method)"
+/**
+ * @return array<string, string>
+ */
+protected function casts(): array
+{
+    return [
+        'status' => OrderStatus::class,
+        'shipping_address' => 'array',
+        'paid_at' => 'datetime',
+    ];
+}
+```
+
+## Step 6: PlaceOrder
+
+Now all the weapons in one class. Read `handle()` first. It is the table of contents.
+
+```php title="app/Actions/PlaceOrder.php"
+<?php
+
+namespace App\Actions;
+
+use App\Contracts\PaymentGateway;
+use App\Enums\OrderStatus;
+use App\Exceptions\ShopException;
+use App\Models\Coupon;
+use App\Models\Order;
+use App\Models\Product;
+use App\Models\User;
+use App\Services\PriceCalculator;
+use App\Support\CheckoutData;
+use App\Support\Money;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Support\Facades\DB;
+
+class PlaceOrder
+{
+    public function __construct(
+        private PriceCalculator $prices,
+        private PaymentGateway $payments,
+        private CancelOrder $cancelOrder,
+    ) {}
+
+    public function handle(User $user, CheckoutData $checkout): Order
+    {
+        $order = $this->previousAttempt($user, $checkout) ?? $this->reserve($user, $checkout);
+
+        return match ($order->status) {
+            OrderStatus::Pending => $this->pay($order, $checkout->paymentToken),
+            OrderStatus::Cancelled => throw ShopException::checkoutEnded(),
+            default => $order, // a repeated request for an order that is already paid
+        };
+    }
+
+    private function previousAttempt(User $user, CheckoutData $checkout): ?Order
+    {
+        return $user->orders()->where('idempotency_key', $checkout->idempotencyKey)->first();
+    }
+
+    private function reserve(User $user, CheckoutData $checkout): Order
+    {
+        if ($checkout->quantities === []) {
+            throw ShopException::cartEmpty();
+        }
+
+        try {
+            return DB::transaction(fn () => $this->createPendingOrder($user, $checkout), attempts: 3);
+        } catch (UniqueConstraintViolationException $e) {
+            // The same request arrived twice at the same moment and the other one won.
+            return $this->previousAttempt($user, $checkout) ?? throw $e;
+        }
+    }
+
+    private function createPendingOrder(User $user, CheckoutData $checkout): Order
+    {
+        $products = Product::query()
+            ->active()
+            ->whereKey(array_keys($checkout->quantities))
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get()
+            ->keyBy('id');
+
+        $subtotal = Money::fromCents(0);
+
+        foreach ($checkout->quantities as $productId => $quantity) {
+            $product = $products->get($productId) ?? throw ShopException::productUnavailable();
+
+            if ($product->stock < $quantity) {
+                throw ShopException::outOfStock($product->name, $product->stock);
+            }
+
+            $subtotal = $subtotal->plus($product->price()->times($quantity));
+        }
+
+        $coupon = $this->redeemCoupon($checkout->couponCode, $subtotal);
+        $totals = $this->prices->totals($subtotal, $coupon);
+
+        $order = $user->orders()->create([
+            'number' => Order::newNumber(),
+            'status' => OrderStatus::Pending,
+            'subtotal_cents' => $totals->subtotal->cents,
+            'discount_cents' => $totals->discount->cents,
+            'shipping_cents' => $totals->shipping->cents,
+            'tax_cents' => $totals->tax->cents,
+            'total_cents' => $totals->total->cents,
+            'coupon_code' => $coupon?->code,
+            'shipping_address' => $checkout->shippingAddress,
+            'idempotency_key' => $checkout->idempotencyKey,
+        ]);
+
+        foreach ($products as $product) {
+            $quantity = $checkout->quantities[$product->id];
+
+            $changed = Product::whereKey($product->id)
+                ->where('stock', '>=', $quantity)
+                ->decrement('stock', $quantity);
+
+            if ($changed === 0) {
+                throw ShopException::outOfStock($product->name, $product->refresh()->stock);
+            }
+
+            $order->items()->create([
+                'product_id' => $product->id,
+                'product_name' => $product->name,         // snapshot
+                'unit_price_cents' => $product->price_cents, // snapshot
+                'quantity' => $quantity,
+            ]);
+        }
+
+        return $order;
+    }
+
+    private function redeemCoupon(?string $code, Money $subtotal): ?Coupon
+    {
+        if ($code === null) {
+            return null;
+        }
+
+        $coupon = Coupon::query()->where('code', Coupon::normalize($code))->lockForUpdate()->first();
+
+        if ($coupon === null) {
+            throw ShopException::couponRejected('This coupon code does not exist.');
+        }
+
+        if ($problem = $coupon->problemFor($subtotal)) {
+            throw ShopException::couponRejected($problem);
+        }
+
+        $coupon->increment('used_count');
+
+        return $coupon;
+    }
+
+    private function pay(Order $order, string $token): Order
+    {
+        try {
+            $reference = $this->payments->charge($order->total(), $token, $order->number);
+        } catch (ShopException $declined) {
+            $this->cancelOrder->handle($order);
+
+            throw $declined;
+        }
+
+        $changed = Order::whereKey($order->id)
+            ->where('status', OrderStatus::Pending)
+            ->update([
+                'status' => OrderStatus::Paid,
+                'payment_reference' => $reference,
+                'paid_at' => now(),
+            ]);
+
+        $order->refresh();
+
+        if ($changed === 0 && $order->status === OrderStatus::Cancelled) {
+            // It was cancelled while we were waiting for the bank. Give the money back.
+            $this->payments->refund($reference);
+
+            throw ShopException::checkoutEnded();
+        }
+
+        return $order;
+    }
+}
+```
+
+Walk through the unusual parts:
+
+- **`previousAttempt() ?? reserve()`**: a repeated request finds its order and does not reserve stock again.
+- **A repeated request for a *pending* order pays again, on purpose.** If the server crashed between reserving and paying, the retry finishes the job. It cannot charge twice, because the gateway receives the same `$idempotencyKey` (our order number) and answers with the same reference.
+- **Only `ShopException` means "declined".** If the payment company times out, you get a different exception, and the order stays `pending`. That is correct: you do not know if the money was taken. Never cancel on "I don't know". The customer can retry safely, and Lesson 7 cleans up orders that nobody finishes.
+- **The status change is a guarded update** too: `where('status', Pending)`. It is the same idea as with stock.
+
+Cancelling is its own action, because staff and the scheduler will need it as well:
+
+```php title="app/Actions/CancelOrder.php"
+<?php
+
+namespace App\Actions;
+
+use App\Contracts\PaymentGateway;
+use App\Enums\OrderStatus;
+use App\Exceptions\ShopException;
+use App\Models\Coupon;
+use App\Models\Order;
+use App\Models\Product;
+use Illuminate\Support\Facades\DB;
+
+/** Cancel an order, put its stock back, and refund it if it was paid. */
+class CancelOrder
+{
+    public function __construct(private PaymentGateway $payments) {}
+
+    public function handle(Order $order): Order
+    {
+        DB::transaction(function () use ($order) {
+            $current = Order::query()->lockForUpdate()->findOrFail($order->id);
+
+            if (! $current->status->canBecome(OrderStatus::Cancelled)) {
+                throw ShopException::wrongStatus($current->status->value, OrderStatus::Cancelled->value);
+            }
+
+            $current->update(['status' => OrderStatus::Cancelled]);
+
+            foreach ($current->items()->orderBy('product_id')->get() as $item) {
+                Product::whereKey($item->product_id)->increment('stock', $item->quantity);
+            }
+
+            Coupon::where('code', $current->coupon_code)->decrement('used_count');
+        }, attempts: 3);
+
+        $order->refresh();
+
+        if ($order->payment_reference !== null) {
+            $this->payments->refund($order->payment_reference);
+        }
+
+        return $order;
+    }
+}
+```
+
+It reads the order again *with a lock* before deciding. The `$order` that was passed in may be minutes old.
+
+## Step 7: Two Doors Into the Same Action
+
+The web cart needs a small helper that returns only quantities:
+
+```php title="app/Services/CartService.php (add this method)"
+/** @return array<int, int> product id => quantity */
+public function quantities(): array
+{
+    return $this->lines()
+        ->mapWithKeys(fn (CartLine $line) => [$line->product->id => $line->quantity])
+        ->all();
+}
+```
+
+```php title="app/Http/Controllers/CheckoutController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Actions\PlaceOrder;
+use App\Http\Requests\CheckoutRequest;
+use App\Models\User;
+use App\Services\CartService;
+use Illuminate\Container\Attributes\CurrentUser;
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Support\Str;
+
+class CheckoutController extends Controller
+{
+    public function __construct(private CartService $cart) {}
+
+    public function create(): View|RedirectResponse
+    {
+        if ($this->cart->count() === 0) {
+            return redirect()->route('cart.index');
+        }
+
+        return view('checkout.create', [
+            'lines' => $this->cart->lines(),
+            'totals' => $this->cart->totals(),
+            'idempotencyKey' => (string) Str::uuid(),
+        ]);
+    }
+
+    public function store(CheckoutRequest $request, PlaceOrder $placeOrder, #[CurrentUser] User $user): RedirectResponse
+    {
+        $order = $placeOrder->handle($user, $request->checkoutData(
+            $this->cart->quantities(),
+            $this->cart->coupon()?->code,
+        ));
+
+        $this->cart->clear();
+
+        return redirect()->route('orders.show', $order)->with('status', 'Thank you. Your order is confirmed.');
+    }
+}
+```
+
+The key is created when the *form* is shown. A double click sends the same form twice, so the same key. After a declined card, the customer is sent back to the form, which has a fresh key: a new attempt.
+
+```blade title="resources/views/checkout/create.blade.php"
+<x-layout title="Checkout">
+    <form method="POST" action="{{ route('checkout.store') }}" class="grid gap-8 md:grid-cols-2">
+        @csrf
+        <input type="hidden" name="idempotency_key" value="{{ $idempotencyKey }}">
+
+        <div class="space-y-4">
+            <h1 class="text-2xl font-bold">Checkout</h1>
+
+            @error('shop')
+                <p class="rounded-lg bg-red-100 px-4 py-3 text-red-900">{{ $message }}</p>
+            @enderror
+
+            <x-field name="shipping[name]" label="Full name" :value="auth()->user()->name" autocomplete="name" required />
+            <x-field name="shipping[email]" label="Email" type="email" :value="auth()->user()->email" autocomplete="email" required />
+            <x-field name="shipping[street]" label="Street" autocomplete="street-address" required />
+            <x-field name="shipping[city]" label="City" autocomplete="address-level2" required />
+            <x-field name="shipping[postal_code]" label="Postal code" autocomplete="postal-code" required />
+            <x-field name="shipping[country]" label="Country code (US, CA, GB, IN, DE, NP)" value="US" maxlength="2" required />
+
+            <label class="block text-sm font-medium">Test card
+                <select name="payment_token" class="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2">
+                    <option value="tok_visa">Card that works</option>
+                    <option value="tok_declined">Card that is declined</option>
+                </select>
+            </label>
+        </div>
+
+        <div class="space-y-4">
+            <ul>
+                @foreach ($lines as $line)
+                    <li>{{ $line->quantity }} × {{ $line->product->name }}</li>
+                @endforeach
+            </ul>
+            <x-totals :totals="$totals" />
+            <x-button>Place order</x-button>
+        </div>
+    </form>
+</x-layout>
+```
+
+Add the routes. In `routes/web.php`, inside the `auth` group (import `CheckoutController` at the top):
+
+```php title="routes/web.php (excerpt)"
+Route::get('/checkout', [CheckoutController::class, 'create'])->name('checkout.create');
+Route::post('/checkout', [CheckoutController::class, 'store'])->name('checkout.store');
+```
+
+And a link below the totals in `cart/index.blade.php`:
+
+```blade title="resources/views/cart/index.blade.php (excerpt)"
+<a href="{{ route('checkout.create') }}" class="mt-6 inline-block rounded-lg bg-slate-900 px-4 py-2 font-medium text-white">Go to checkout</a>
+```
+
+A guest who clicks it is sent to login by the `auth` middleware, her cart is merged, and `redirect()->intended()` brings her straight back to checkout. Three lessons, one click.
+
+The API door is five lines:
+
+```php title="app/Http/Controllers/Api/V1/OrderController.php (add this method)"
+use App\Actions\PlaceOrder;
+use App\Http\Requests\Api\StoreOrderRequest;
+
+public function store(StoreOrderRequest $request, PlaceOrder $placeOrder, #[CurrentUser] User $user): OrderResource
+{
+    $order = $placeOrder->handle($user, $request->toCheckoutData());
+
+    return OrderResource::make($order->load('items'));
+}
+```
+
+```php title="routes/api.php (excerpt)"
+Route::post('/orders', [OrderController::class, 'store'])->name('orders.store');
+```
+
+### Try it with curl
+
+Get a token as in [Lesson 5](../05-rest-apis-resources-and-sanctum/#tokens), then send the same request twice:
+
+```bash
+curl -si http://localhost:8000/api/v1/orders \
+  -H "Authorization: Bearer <your token>" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 9f1c2b1e-6d52-4a53-9b0e-1f6b1f0c7a11" \
+  -d '{
+    "items": [{ "product_id": 1, "quantity": 1 }],
+    "coupon_code": "SAVE10",
+    "shipping": {
+      "name": "Maya Customer", "email": "maya@example.com", "street": "12 Lake Road",
+      "city": "Pokhara", "postal_code": "33700", "country": "NP"
+    },
+    "payment_token": "tok_visa"
+  }'
+```
+
+```json
+{
+  "data": {
+    "number": "SS-7NQS8PHA2P",
+    "status": "paid",
+    "subtotal_cents": 14900,
+    "discount_cents": 1490,
+    "shipping_cents": 999,
+    "tax_cents": 1073,
+    "total_cents": 15482,
+    "coupon_code": "SAVE10",
+    "…": "address, created_at and items"
+  }
+}
+```
+
+That is the same $154.82 as in the cart. The first answer is `201 Created`, the second `200 OK` with the same order number. A resource answers 201 by itself when its model was just created.
+
+Now try to cheat. Add `"total_cents": 1` to the body with a new key: the total does not change. Ask for 20 monitors:
+
+```json
+{ "message": "Only 7 of UltraWide 34\" IPS Monitor left.", "code": "OUT_OF_STOCK" }
+```
+
+with status `409 Conflict`. And with `"payment_token": "tok_declined"` you get a 402:
+
+```json
+{ "message": "The payment was declined. No money was taken.", "code": "PAYMENT_DECLINED" }
+```
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| Calling the payment API inside `DB::transaction()` | Rows stay locked while a remote server thinks | Reserve, commit, pay, confirm |
+| `lockForUpdate()` outside a transaction | The lock is released at once and protects nothing | Inside `DB::transaction()` |
+| Checking for a duplicate only with `exists()` | Two parallel requests both see "no" | A unique index, and catch the violation |
+| Cancelling the order when the payment call times out | Money taken, order gone | Keep it `pending`, retry with the same key |
+| `catch (Exception $e)` inside the closure, without rethrowing | Laravel sees success and commits half the work | Let it bubble up |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Express Delivery Needs a Note
+
+Add an optional `delivery` choice to checkout: `standard` or `express`. If it is `express`, a `delivery_note` between 5 and 200 characters is required. The rules must work for the web form and the API.
+
+<details>
+<summary>Hint</summary>
+
+Add the rules to `CheckoutRequest`, because the API request inherits them through `parent::rules()`. Look for `required_if` and `exclude_unless` in the validation docs.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php
+'delivery' => ['sometimes', Rule::in(['standard', 'express'])],
+'delivery_note' => ['exclude_unless:delivery,express', 'required', 'string', 'min:5', 'max:200'],
+```
+
+`exclude_unless` removes the field from the validated data if the customer switched back to standard after typing a note. With `required_if` alone, an old note could still be saved. This is the same exercise as in the React checkout. There it makes the form friendly, here it makes it true.
+</details>
+
+### Stretch: See the Race With Your Own Eyes
+
+Prove that the naive code oversells. Write a command `shop:race` that sets the stock of one product to 1 and starts five buyers **in separate processes**. Add an option `--safe` that uses the guarded update.
+
+<details>
+<summary>Hint</summary>
+
+One PHP process does one thing at a time, so a loop cannot show the problem. `Process::pool()` starts several `php artisan …` processes at once. A short `usleep()` between reading and writing makes the unlucky moment easy to hit.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Console/Commands/RaceCommand.php"
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Product;
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
+use Illuminate\Console\Command;
+use Illuminate\Process\Pool;
+use Illuminate\Support\Facades\Process;
+
+#[Signature('shop:race {--safe : Use the guarded update} {--buyer : Internal, act as one buyer}')]
+#[Description('Five buyers, one item: does the shop oversell?')]
+class RaceCommand extends Command
+{
+    private const string SLUG = 'ultrawide-34-ips-monitor';
+
+    public function handle(): int
+    {
+        if ($this->option('buyer')) {
+            $this->line($this->buy() ? 'bought' : 'sold out');
+
+            return self::SUCCESS;
+        }
+
+        Product::where('slug', self::SLUG)->update(['stock' => 1]);
+
+        $command = [PHP_BINARY, 'artisan', 'shop:race', '--buyer', ...($this->option('safe') ? ['--safe'] : [])];
+
+        $results = Process::pool(function (Pool $pool) use ($command) {
+            foreach (range(1, 5) as $i) {
+                $pool->path(base_path())->command($command);
+            }
+        })->start()->wait();
+
+        $sold = 0;
+
+        foreach (range(0, 4) as $i) {
+            $answer = trim($results[$i]->output());
+            $sold += $answer === 'bought' ? 1 : 0;
+            $this->line('Buyer '.($i + 1).": {$answer}");
+        }
+
+        $this->info("Sold {$sold} of 1. Stock now: ".Product::firstWhere('slug', self::SLUG)->stock);
+
+        return self::SUCCESS;
+    }
+
+    private function buy(): bool
+    {
+        $product = Product::where('slug', self::SLUG)->sole();
+
+        // Everybody waits for the same moment, then the "slow" part begins.
+        time_sleep_until(ceil(microtime(true) / 3) * 3);
+        $product->refresh();
+        usleep(200_000);
+
+        if ($this->option('safe')) {
+            return Product::whereKey($product->id)->where('stock', '>=', 1)->decrement('stock') === 1;
+        }
+
+        if ($product->stock < 1) {
+            return false;
+        }
+
+        return $product->update(['stock' => $product->stock - 1]);
+    }
+}
+```
+
+```text
+$ php artisan shop:race
+Sold 5 of 1. Stock now: 0
+
+$ php artisan shop:race --safe
+Buyer 1: sold out
+Buyer 2: sold out
+Buyer 3: sold out
+Buyer 4: bought
+Buyer 5: sold out
+Sold 1 of 1. Stock now: 0
+```
+
+Run it a few times. The number of oversold items may change from run to run. That is what makes race conditions so unpleasant: they do not fail every time.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Why does PlaceOrder call the payment gateway after the first transaction has committed, not inside it?"
+  options={[
+    "Because HTTP requests are not allowed inside DB::transaction()",
+    "Because a slow gateway would keep the product rows locked, and a rollback could not undo the charge anyway",
+    "Because the order number is only known after the commit",
+    "Because SQLite does not support it",
+  ]}
+  answer={1}
+>
+  It would run, and that is the trap. Every other customer who wants the same product would wait for the bank's server. And if a later statement failed, the rollback would remove the order but not give the money back.
+</Quiz>
+
+<Quiz
+  question="The idempotency key is already checked with previousAttempt(). Why do we also need the unique index?"
+  options={[
+    "To make the lookup faster, nothing else",
+    "Because two identical requests at the same moment can both find nothing, and only the database can stop the second insert",
+    "Because UUIDs are not really unique",
+    "Because Laravel requires an index on uuid columns",
+  ]}
+  answer={1}
+>
+  "Check, then insert" is the same race as "check stock, then update". The lookup handles the common case nicely. The index handles the simultaneous case for certain.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-06-timeout"
+  prompt="The payment provider does not answer for 30 seconds and the HTTP client throws a timeout exception. Trace through PlaceOrder: what state are the order, the stock and the money in? What happens when the customer presses the button again?"
+>
+  The timeout is not a `ShopException`, so the `catch` block does not run. The order stays **pending**, the stock stays **reserved**, and the money is in an **unknown** state: maybe the provider charged the card and only the answer got lost. The customer sees an error page. If she reloads and the same form is sent again (same idempotency key), `previousAttempt()` finds the pending order and `pay()` calls the provider with the same order number. If the first charge went through, the provider returns its reference and does not charge again. If nobody ever retries, Lesson 7's clean-up command cancels the order after 30 minutes. In a real integration it would first ask the provider whether the payment exists.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Database transactions](https://laravel.com/docs/13.x/database#database-transactions)
+- [Laravel: Form request validation](https://laravel.com/docs/13.x/validation#form-request-validation)
+- [Stripe: Idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+- [SQLite: Isolation and locking](https://www.sqlite.org/lockingv3.html)
+
+**Next: [Lesson 7 · Queues, events, mail and caching](../07-queues-events-mail-and-caching/)**

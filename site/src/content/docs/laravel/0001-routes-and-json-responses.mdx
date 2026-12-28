@@ -1,0 +1,410 @@
+---
+title: '1 · Routes and JSON responses'
+description: Create the Laravel project for the Maths Duel, answer curl with JSON and the right status code, give every error one shape, and see why PHP forgets everything between two requests.
+sidebar:
+  label: '1 · Routes & JSON'
+  order: 1
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈30 min">
+**route** → **JSON response** → **reading a request** → **one error shape** → **PHP forgets**. Win: `curl` talks to your own API, every error looks the same, and you know why the next lesson needs a database.
+</Aside>
+
+<Aside type="note" title="Know Laravel already?">
+If you finished Part 1, read only [Brick 4](#brick-4--one-error-shape) and [Brick 5](#brick-5--php-forgets), create the project below, and go on to lesson 2.
+</Aside>
+
+## The problem: a page is the wrong answer
+
+Most PHP you saw in college prints a page: `echo '<h1>Score: 4</h1>'`. The Maths Duel can't use that. The score is shown by a React app, or by a test script, and both need **data**, not HTML. So this server never sends a page. It speaks **JSON** over HTTP: a request comes in, a small piece of data goes out. A set of such URLs is called an **API**.
+
+## Create the project
+
+You need PHP 8.5 with SQLite switched on, and Composer. If `php -m` does not list `pdo_sqlite`, fix that first: [Part 1 · "could not find driver"](../../laravel-curriculum/basic/00-zero-to-ready-tools-and-debugging/#could-not-find-driver-switching-on-sqlite-in-windows).
+
+```bash
+composer create-project laravel/laravel maths-laravel
+cd maths-laravel
+php artisan serve
+```
+
+Composer downloads Laravel, creates the settings file `.env`, and makes an empty SQLite database in `database/database.sqlite`. `artisan` is Laravel's command-line tool; `serve` starts a small web server on `http://localhost:8000`. Leave it running and open a second terminal in the same folder.
+
+<Aside type="caution" title="Windows: run the curl commands in Git Bash">
+In PowerShell, `curl` can mean a different command, and it changes the quotes inside JSON. Git Bash comes with Git for Windows and runs every command on these pages as written.
+</Aside>
+
+## Brick 1 · A route
+
+A **route** connects a method and a path (`GET /api/health`) to the function that answers. Laravel keeps API routes in `routes/api.php`. That file does not exist yet. Create it:
+
+```php title="routes/api.php (first version)"
+<?php
+
+use Illuminate\Support\Facades\Route;
+
+// GET /api/health: is the server alive?
+Route::get('/health', fn () => ['status' => 'ok']);
+```
+
+A new file is not enough: Laravel has to be told to load it. That happens in `bootstrap/app.php`, the file where the application is put together. Add the `api:` line:
+
+```diff lang="php" title="bootstrap/app.php (edit)"
+     ->withRouting(
+         web: __DIR__.'/../routes/web.php',
++        api: __DIR__.'/../routes/api.php',
+         commands: __DIR__.'/../routes/console.php',
+         health: '/up',
+     )
+```
+
+Everything in `routes/api.php` now gets the prefix `/api`, and none of the browser extras such as cookies and sessions.
+
+```bash
+curl http://localhost:8000/api/health
+```
+
+```text
+{"status":"ok"}
+```
+
+*(Laravel also has `php artisan install:api`. It adds the same line, plus Sanctum, a package for users who log in. Our players have no accounts, so we don't need it.)*
+
+> 📖 **Primary source:** [Laravel docs: Routing](https://laravel.com/docs/13.x/routing).
+
+## Brick 2 · A JSON response with a status code
+
+Return an array from a route and Laravel turns it into JSON with status `200`. When the status should be different, use `response()->json($data, $status)`.
+
+The **status code** is the first thing a client looks at. These are the ones the duel uses:
+
+| Code | Meaning | In the duel |
+|---|---|---|
+| `200` | fine, here it is | join, answer, state |
+| `201` | fine, and something new exists | a duel was created |
+| `400` | I can't use what you sent | the name is missing |
+| `401` / `403` | I don't know you / you may not do this | no token / somebody else's duel |
+| `404` | no such thing | a wrong code |
+| `409` | understood, but not possible **right now** | joining a duel that is full |
+
+In Go you would fill a struct and call `json.NewEncoder(w).Encode(...)`. In Laravel you return an array. The bytes that reach the client are the same.
+
+> 📖 **Primary source:** [Laravel docs: JSON responses](https://laravel.com/docs/13.x/responses#json-responses).
+
+## Brick 3 · Reading a request
+
+Input reaches a route in two ways:
+
+- **In the path**: `Route::get('/duels/{code}', fn (string $code) => ...)`. The part in curly braces arrives as an argument.
+- **In the body**: type-hint `Request $request` and call `$request->input('playerName')`. It reads JSON when the client sends `Content-Type: application/json`, and form fields otherwise.
+
+Replace `routes/api.php` with this. The duel is a pretend one for now:
+
+```php title="routes/api.php"
+<?php
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+// GET /api/health: is the server alive?
+Route::get('/health', fn () => ['status' => 'ok']);
+
+// POST /api/duels: a pretend duel, nothing is saved yet
+Route::post('/duels', function (Request $request) {
+    $name = $request->input('playerName');
+
+    return response()->json([
+        'code' => 'JHVE',
+        'playerName' => $name,
+        'status' => 'WAITING',
+        'opponentName' => null,
+        'winner' => null,
+        'scores' => [$name => 0],
+        'secondsLeft' => null,
+        'version' => 1,
+    ], 201);
+});
+
+// GET /api/duels/{code}: {code} is a path parameter
+Route::get('/duels/{code}', function (string $code) {
+    abort(404, "No duel with code {$code}");
+});
+```
+
+```bash
+curl -i -X POST http://localhost:8000/api/duels -H 'Content-Type: application/json' -d '{"playerName":"Hari"}'
+```
+
+```text
+HTTP/1.1 201 Created
+Host: localhost:8000
+Connection: close
+X-Powered-By: PHP/8.5.12
+Cache-Control: no-cache, private
+Content-Type: application/json
+Access-Control-Allow-Origin: *
+
+{"code":"JHVE","playerName":"Hari","status":"WAITING","opponentName":null,"winner":null,"scores":{"Hari":0},"secondsLeft":null,"version":1}
+```
+
+That is exactly the shape of a duel in the [Go server's contract](../../maths/0028-api-contract/). From now on this shape does not change; we only make it true.
+
+<Aside type="caution" title="Input is never what you expect">
+Send broken JSON, `-d '{"playerName":'`, and you still get `201`, with `"playerName":null` and `"scores":{"":0}`. Laravel could not read the body, so `input()` returned `null`, and we used it without checking. Lesson 4 fixes this with validation. Until then, remember: `input()` gives you whatever a stranger typed.
+</Aside>
+
+> 📖 **Primary source:** [Laravel docs: Retrieving input](https://laravel.com/docs/13.x/requests#retrieving-input).
+
+## Brick 4 · One error shape
+
+Now ask for a duel that does not exist. `abort(404, ...)` throws an exception, and Laravel turns it into a response:
+
+```bash
+curl http://localhost:8000/api/duels/NOPE
+```
+
+```text
+{
+    "message": "No duel with code NOPE",
+    "exception": "Symfony\\Component\\HttpKernel\\Exception\\NotFoundHttpException",
+    "file": "C:\\...\\vendor\\laravel\\framework\\src\\Illuminate\\Foundation\\Application.php",
+    "line": 1438,
+    "trace": [
+        ...
+```
+
+Helpful for you, useless for a client. (With `APP_DEBUG=false` in `.env`, as in production, only `message` is left.) A React app needs a short, fixed **name** it can compare, such as `NOT_FOUND`, plus a sentence for humans. So every error of our API gets one shape:
+
+```json
+{"error": "NOT_FOUND", "message": "No duel with code NOPE"}
+```
+
+You could build that JSON by hand in every route, and forget it in one. Better: let every problem be an **exception**, and translate exceptions in **one place**. That place is `withExceptions` in `bootstrap/app.php`. Here is the whole file:
+
+```php title="bootstrap/app.php"
+<?php
+
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Configuration\Exceptions;
+use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(
+        web: __DIR__.'/../routes/web.php',
+        api: __DIR__.'/../routes/api.php',
+        commands: __DIR__.'/../routes/console.php',
+        health: '/up',
+    )
+    ->withMiddleware(function (Middleware $middleware): void {
+        //
+    })
+    ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->shouldRenderJsonWhen(
+            fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
+        );
+
+        // One error shape for the whole API: {"error": NAME, "message": text}
+        $exceptions->render(function (HttpExceptionInterface $e, Request $request) {
+            if (! $request->is('api/*')) {
+                return null; // web pages keep Laravel's normal error pages
+            }
+
+            $status = $e->getStatusCode();
+
+            return response()->json([
+                'error' => match ($status) {
+                    403 => 'FORBIDDEN',
+                    404 => 'NOT_FOUND',
+                    405 => 'METHOD_NOT_ALLOWED',
+                    429 => 'TOO_MANY_REQUESTS',
+                    default => 'HTTP_'.$status,
+                },
+                'message' => $e->getMessage() ?: 'The request was refused',
+            ], $status, $e->getHeaders());
+        });
+    })->create();
+```
+
+`render()` takes a function whose first parameter type says which exceptions it handles. `HttpExceptionInterface` covers everything that already has a status code: wrong URLs, wrong methods, and your own `abort()` calls. Returning `null` means "not mine, carry on".
+
+```bash
+curl http://localhost:8000/api/duels/NOPE
+curl http://localhost:8000/api/nothing
+curl -X POST http://localhost:8000/api/health
+```
+
+```text
+{"error":"NOT_FOUND","message":"No duel with code NOPE"}
+{"error":"NOT_FOUND","message":"The route api\/nothing could not be found."}
+{"error":"METHOD_NOT_ALLOWED","message":"The POST method is not supported for route api\/health. Supported methods: GET, HEAD."}
+```
+
+Three different problems, one shape. (`\/` is an ordinary `/`; PHP's JSON encoder likes to escape it, and every JSON reader turns it back.)
+
+One kind of error stays outside: a **bug** in your own code. It has no status code, so Laravel answers `500` in its own way, with only `{"message": "Server Error"}` when `APP_DEBUG=false`. That is fine. A client can't do anything clever about a bug, and the details belong in your log, not on a stranger's screen.
+
+```mermaid
+flowchart LR
+    R["request"] --> M{"route found?"}
+    M -- no --> X["exception 404 / 405"]
+    M -- yes --> F["your function"]
+    F -- "return array" --> J["200 + JSON"]
+    F -- "abort / throw" --> X
+    X --> H["withExceptions<br/>one place"]
+    H --> E["status + error + message"]
+```
+
+> 📖 **Primary source:** [Laravel docs: Rendering exceptions](https://laravel.com/docs/13.x/errors#rendering-exceptions).
+
+## Brick 5 · PHP forgets
+
+The Go server keeps its duels in a map in memory. Could we use an array? Try it with something smaller, a counter. Add this route at the end of `routes/api.php` for a minute:
+
+```php
+Route::get('/count', function () {
+    static $visits = 0; // keeps its value between calls... we hope
+    $visits++;
+
+    return ['visits' => $visits, 'process' => getmypid()];
+});
+```
+
+<Think id="laravel-duel-01-count" prompt="You call /api/count three times. The process id is the same each time. What are the three values of visits?" revealLabel="Check">
+```text
+{"visits":1,"process":37428}
+{"visits":1,"process":37428}
+{"visits":1,"process":37428}
+```
+Always 1. The **program** (process 37428) stays alive, but PHP throws away every variable at the end of each request and runs your code again from the top for the next one.
+</Think>
+
+(If the new route gives a 404 at first, wait two seconds and try again. PHP keeps compiled files in memory and looks for changes only every couple of seconds.)
+
+<Stepper
+  caption="Two requests to a PHP server: nothing is carried over"
+  steps={[
+    {
+      title: '1. First request arrives',
+      art: `PHP starts with empty memory\n  load bootstrap/app.php, routes, your function\n  $visits = 0`,
+      note: 'Laravel itself is built again for this one request.',
+    },
+    {
+      title: '2. Your function runs',
+      art: `  $visits++        ->  1\n  response         ->  {"visits":1}`,
+      note: 'Inside one request, variables work as you expect.',
+    },
+    {
+      title: '3. The response is sent',
+      art: `PHP frees everything\n  $visits, the app object, open files: gone`,
+      note: 'This is why a PHP bug rarely damages the next request.',
+    },
+    {
+      title: '4. Second request arrives',
+      art: `PHP starts with empty memory\n  $visits = 0\n  $visits++        ->  1   (again)`,
+      note: 'Anything that must survive has to live outside PHP: a file, a cache, a database.',
+    },
+  ]}
+/>
+
+This is called a **shared-nothing** design. It costs something: every request must load what it needs. It also gives something back: a request can't damage the memory of another one, nothing leaks for weeks, and you can add ten more PHP processes without changing the code, because none of them holds anything.
+
+| | Go server | PHP server |
+|---|---|---|
+| Between requests | the process keeps its variables | everything is thrown away |
+| Where a duel lives | a `map`, guarded by a mutex | a database, guarded by a lock in the database |
+| Server restarts in the middle of a duel | all duels are gone | nothing is lost |
+| Two players at the same instant | two goroutines, one memory | two PHP processes, one database |
+
+Remove the `/count` route again.
+
+> 📖 **Primary source:** [Laravel docs: Request lifecycle](https://laravel.com/docs/13.x/lifecycle). The exception to the rule, PHP that stays in memory, is [Part 3 · Octane](../../laravel-curriculum/mastery/04-octane-and-long-running-php/).
+
+## Hands-on
+
+<Steps>
+
+1. **List your routes.** This command is your map whenever a URL does not answer:
+
+   ```bash
+   php artisan route:list --path=api
+   ```
+
+   ```text
+   POST       api/duels ................ routes/api.php:10
+   GET|HEAD   api/duels/{code} ......... routes/api.php:26
+   GET|HEAD   api/health ............... routes/api.php:7
+   ```
+
+2. **Send a form instead of JSON.** Run `curl -X POST http://localhost:8000/api/duels -d 'playerName=Sita'`.
+
+   <Think id="laravel-duel-01-form" prompt="Without the Content-Type header, curl sends playerName=Sita as form data. Does the route still find the name? Why?" revealLabel="Check">
+   Yes: the answer contains `"playerName":"Sita"`. `$request->input()` looks at the content type and reads the body the right way, so the same line works for JSON and for forms. The Go server is stricter: it answers `415` when the body is not JSON.
+   </Think>
+
+3. **Add a route yourself.** `GET /api/time` should answer `{"now": "2026-12-28T10:00:00+00:00"}` with the server's current time.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   Route::get('/time', fn () => ['now' => now()->toIso8601String()]);
+   ```
+
+   `now()` is Laravel's helper for the current moment. Delete the route when it works; the game does not need it.
+
+   </details>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="A second player tries to join a duel that already has two players. Which status code fits best?"
+  options={[
+    '400, because the request is wrong',
+    '409, because the request is fine but the duel is not in a state that allows it',
+    '500, because the server could not do it',
+  ]}
+  answer={1}
+>
+The same request would have worked a minute earlier. That is what `409 Conflict` means. `400` says the request itself is unusable, and `5xx` says the server has a bug or is broken.
+</Quiz>
+
+<Quiz
+  question="Why do we translate exceptions in bootstrap/app.php instead of in each route?"
+  options={[
+    'Routes are not allowed to return error responses',
+    'It is faster for the client',
+    'Every error, including wrong URLs that never reach a route, gets the same shape',
+  ]}
+  answer={2}
+>
+A wrong URL has no route, so no code in a route could shape its error. One central place covers them all.
+</Quiz>
+
+<Quiz
+  question="Your PHP code stores the scores in a static array. What does the next request see?"
+  options={[
+    'The scores, if the same process answers',
+    'An empty array, always',
+    'The scores, for about 60 seconds',
+  ]}
+  answer={1}
+>
+With a normal PHP server all variables are freed after each response, even when the same process answers the next request. State that must survive belongs in a database or a cache.
+</Quiz>
+
+## Your turn
+
+<Think id="laravel-duel-01-teachback" prompt="In 3-4 sentences, explain to a friend what happens between 'curl POST /api/duels' and the JSON that comes back, and what PHP remembers of it afterwards." revealLabel="Compare with a model answer">
+*Model answer:* PHP starts Laravel, which looks for a route that matches the method and the path. The route's function reads the player's name from the request and returns an array, which Laravel sends as JSON with status 201. If something goes wrong, an exception is thrown and one function in `bootstrap/app.php` turns it into `{"error", "message"}`. After the response PHP frees all memory, so nothing about this duel exists any more unless we saved it outside PHP.
+</Think>
+
+**Next:** [Lesson 2 · Modelling the duel](../0002-modelling-the-duel/). PHP forgets, so we give the duel a place to live.

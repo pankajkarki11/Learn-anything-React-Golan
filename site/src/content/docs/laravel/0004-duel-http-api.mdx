@@ -1,0 +1,1158 @@
+---
+title: '4 · The duel HTTP API'
+description: Connect the rules to the database and to HTTP. A token guard, validation, one error table, actions with transactions and row locks, a version guard, and safe retries, with a real experiment in which two players break an unprotected duel.
+sidebar:
+  label: '4 · The duel HTTP API'
+  order: 4
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈60 min · the longest lesson">
+**token guard** → **validation & error table** → **transaction & row lock** → **version guard** → **safe retries**. Win: a whole duel played over HTTP, and an experiment in which you break the game with two requests at the same instant, then fix it.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-duel-04-recall-1" prompt="Lesson 3: a rule returns a new DuelState, or the very same object. What does 'the same object' tell the caller?" revealLabel="Check">
+Nothing changed. It was a repeated answer, or the time is not up yet. There is nothing to save.
+</Think>
+
+<Think id="laravel-duel-04-recall-2" prompt="Lesson 2: the server stores only a hash of the player token. How can it still find the player when a request arrives?" revealLabel="Check">
+It hashes the token from the request again. The same input gives the same hash, so it can search for that value in `players.token_hash`.
+</Think>
+
+## The path of one request
+
+Everything we built so far gets connected today. Each step has one job:
+
+```mermaid
+flowchart LR
+    B["request"] --> G["guard<br/>who is it?"]
+    G --> V["form request<br/>is the body usable?"]
+    V --> C["controller<br/>translate"]
+    C --> A["action<br/>lock · read · save"]
+    A <--> S["DuelState<br/>decide"]
+    A <--> D[("database")]
+    C --> J["JSON"]
+```
+
+The five endpoints:
+
+| Method and path | Token? | Does |
+|---|---|---|
+| `POST /api/duels` | no | create a duel, get a token |
+| `POST /api/duels/{code}/join` | no | sit down as player 2, get a token |
+| `GET /api/duels/{code}` | yes | the duel now |
+| `GET /api/duels/{code}/questions` | yes | the five questions, without answers |
+| `POST /api/duels/{code}/answers` | yes | answer one question |
+
+## Brick 1 · A guard: who is asking?
+
+In Laravel, a **guard** answers the question "who sent this request?". The built-in one looks for a login session. Ours looks for a player token. We describe it in two places.
+
+First, how it works. `bearerToken()` reads the header `Authorization: Bearer …`:
+
+```php title="app/Providers/AppServiceProvider.php"
+<?php
+
+namespace App\Providers;
+
+use App\Models\Player;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\ServiceProvider;
+
+class AppServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        //
+    }
+
+    public function boot(): void
+    {
+        // "Who is this request from?" = the player whose token is in the Authorization header
+        Auth::viaRequest('player-token', fn (Request $request) => Player::findByToken($request->bearerToken()));
+    }
+}
+```
+
+Second, its name. Add it to the list of guards:
+
+```diff lang="php" title="config/auth.php (edit)"
+     'guards' => [
+         'web' => [
+             'driver' => 'session',
+             'provider' => 'users',
+         ],
++
++        // Who is playing? Decided by the closure in AppServiceProvider.
++        'player' => ['driver' => 'player-token'],
+     ],
+```
+
+Laravel expects "the current user" to follow a small interface called `Authenticatable`. A trait supplies its methods, so `Player` needs only these lines:
+
+```diff lang="php" title="app/Models/Player.php (edit)"
++use Illuminate\Auth\Authenticatable as BehavesAsUser;
++use Illuminate\Contracts\Auth\Authenticatable;
+ use Illuminate\Database\Eloquent\Attributes\Fillable;
+```
+
+```diff lang="php" title="app/Models/Player.php (edit)"
+-class Player extends Model
++class Player extends Model implements Authenticatable
+ {
++    use BehavesAsUser;
++
+     protected function casts(): array
+```
+
+Now `auth:player` in front of a route means: no valid token, no entry.
+
+> 📖 **Primary source:** [Laravel docs: Closure request guards](https://laravel.com/docs/13.x/authentication#closure-request-guards).
+
+## Brick 2 · Check the input, name the errors
+
+A **form request** is a class that checks the body *before* the controller runs. If a rule fails, the controller is never called.
+
+```php title="app/Http/Requests/PlayerNameRequest.php"
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class PlayerNameRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return ['playerName' => ['required', 'string', 'max:30']];
+    }
+}
+```
+
+```php title="app/Http/Requests/AnswerRequest.php"
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class AnswerRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return [
+            'questionIndex' => ['required', 'integer:strict', 'min:0'],
+            'answer' => ['required', 'integer:strict', 'between:-9999,9999'],
+        ];
+    }
+}
+```
+
+`integer:strict` accepts `7` but not `"7"`. The rules of lesson 3 compare with `===`, so a text that looks like a number must not get through.
+
+Now the errors. Four new kinds of exception can reach our central place: the game said no, the duel changed under our feet (Brick 4), there is no valid token, the body is unusable. Three edits in `bootstrap/app.php`:
+
+```diff lang="php" title="bootstrap/app.php (edit)"
++use App\Duel\DuelRefused;
++use App\Duel\Refusal;
++use App\Models\StaleDuel;
++use Illuminate\Auth\AuthenticationException;
+ use Illuminate\Foundation\Application;
+ use Illuminate\Foundation\Configuration\Exceptions;
+ use Illuminate\Foundation\Configuration\Middleware;
+ use Illuminate\Http\Request;
++use Illuminate\Validation\ValidationException;
+ use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+```
+
+```diff lang="php" title="bootstrap/app.php (edit)"
+     ->withMiddleware(function (Middleware $middleware): void {
+-        //
++        // Guests of the API get a 401, not a redirect to a login page we don't have
++        $middleware->redirectGuestsTo(
++            fn (Request $request) => $request->is('api/*') ? null : '/',
++        );
+     })
+```
+
+```diff lang="php" title="bootstrap/app.php (edit)"
+             ], $status, $e->getHeaders());
+         });
++
++        // The game said no. That is normal play, so it does not go in the error log.
++        $exceptions->dontReport([DuelRefused::class, StaleDuel::class]);
++
++        $exceptions->render(fn (DuelRefused $e) => response()->json(
++            ['error' => $e->refusal->value, 'message' => $e->getMessage()],
++            match ($e->refusal) {
++                Refusal::DuelNotFound => 404,
++                Refusal::NotInDuel => 403,
++                default => 409,
++            },
++        ));
++
++        $exceptions->render(fn (StaleDuel $e) => response()->json(
++            ['error' => 'STALE_DUEL', 'message' => $e->getMessage()], 409,
++        ));
++
++        $exceptions->render(fn (AuthenticationException $e, Request $request) => $request->is('api/*')
++            ? response()->json(['error' => 'UNAUTHENTICATED', 'message' => 'Send your player token as a Bearer token'], 401)
++            : null);
++
++        $exceptions->render(fn (ValidationException $e, Request $request) => $request->is('api/*')
++            ? response()->json(['error' => 'BAD_BODY', 'message' => $e->getMessage(), 'errors' => $e->errors()], 400)
++            : null);
+     })->create();
+```
+
+The `match` is the table that lesson 3 refused to contain: from a game refusal to an HTTP status.
+
+<Aside type="note" title="Two choices you may question">
+**`400`, not `422`.** Laravel normally answers a failed validation with `422`. Our contract says `400 BAD_BODY`, and the contract wins, because clients are written against it.
+
+**`redirectGuestsTo`.** Without it, `curl` with no token gets a `500` with `Route [login] not defined`: Laravel wants to send guests to a login page, and we have none.
+</Aside>
+
+> 📖 **Primary source:** [Laravel docs: Form request validation](https://laravel.com/docs/13.x/validation#form-request-validation).
+
+## Brick 3 · Read, decide, write as one step
+
+First the bridge between rows and rules. `Duel` gets three methods: find by code, turn the rows into a `DuelState`, save the next state. The whole file:
+
+```php title="app/Models/Duel.php"
+<?php
+
+namespace App\Models;
+
+use App\Duel\DuelRefused;
+use App\Duel\DuelState;
+use App\Duel\DuelStatus;
+use App\Duel\PlayerState;
+use App\Duel\Refusal;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+#[Fillable(['code', 'seed', 'status', 'ends_at', 'version'])]
+#[Hidden(['seed'])] // whoever has the seed can compute the answers
+class Duel extends Model
+{
+    /** Defaults for a new object, before the database has seen it. */
+    protected $attributes = [
+        'status' => 'WAITING',
+        'version' => 1,
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'seed' => 'integer',
+            'version' => 'integer',
+            'status' => DuelStatus::class,
+            'ends_at' => 'immutable_datetime',
+        ];
+    }
+
+    /** @return HasMany<Player, $this> */
+    public function players(): HasMany
+    {
+        return $this->hasMany(Player::class)->orderBy('seat');
+    }
+
+    public static function byCode(string $code): self
+    {
+        return self::where('code', $code)->first()
+            ?? throw new DuelRefused(Refusal::DuelNotFound, "No duel with code {$code}");
+    }
+
+    /** The rows as one plain value that the game rules understand. */
+    public function toState(): DuelState
+    {
+        $this->load('players.answers');
+
+        return new DuelState(
+            code: $this->code,
+            seed: $this->seed,
+            status: $this->status,
+            players: $this->players->mapWithKeys(fn (Player $player) => [
+                $player->seat => new PlayerState($player->name, $player->answers->pluck('value')->all()),
+            ])->all(),
+            endsAt: $this->ends_at,
+            version: $this->version,
+        );
+    }
+
+    /** Save the next state, but only if nobody changed the duel since we read it. */
+    public function store(DuelState $next): void
+    {
+        $changedRows = self::whereKey($this->id)
+            ->where('version', $this->version)
+            ->update([
+                'status' => $next->status,
+                'ends_at' => $next->endsAt,
+                'version' => $next->version,
+            ]);
+
+        if ($changedRows === 0) {
+            throw new StaleDuel("Duel {$this->code} changed while you were changing it, send the request again");
+        }
+    }
+
+    /** Four random capital letters that no existing duel uses. */
+    public static function newCode(): string
+    {
+        do {
+            $code = '';
+            for ($i = 0; $i < 4; $i++) {
+                $code .= chr(random_int(ord('A'), ord('Z')));
+            }
+        } while (self::where('code', $code)->exists());
+
+        return $code;
+    }
+}
+```
+
+And the exception for Brick 4:
+
+```php title="app/Models/StaleDuel.php"
+<?php
+
+namespace App\Models;
+
+use RuntimeException;
+
+/** Somebody else saved this duel between our read and our write. */
+final class StaleDuel extends RuntimeException {}
+```
+
+### Break it first
+
+Here is an answer handled in the obvious way: read, ask the rules, write. The pause stands for a slow moment on a busy server.
+
+```php title="app/Actions/AnswerQuestion.php (broken on purpose, don't keep it)"
+$duel = $player->duel;
+$result = $duel->toState()->answer($player->seat, $questionIndex, $value); // read, then decide
+
+usleep(300_000); // DEMO ONLY: 0.3 s, so that we can hit the gap
+
+$player->answers()->create(['question_index' => $questionIndex, 'value' => $value]); // write
+$duel->update(['status' => $result->duel->status, 'version' => $result->duel->version]);
+```
+
+Hari and Sita have each answered four questions. Now both send their last answer at the same instant, to two PHP processes:
+
+<Think id="laravel-duel-04-predict" prompt="Two different players, two different rows in the answers table, so nothing collides there. What can still go wrong? Think about who decides that the duel is finished." revealLabel="Check">
+Each request reads the duel **before** the other one has written. Hari's request sees Sita with four answers, so the duel isn't finished. Sita's request sees Hari with four answers, so the duel isn't finished. Both save `PLAYING`. Nobody ends the duel.
+</Think>
+
+This is what really happened:
+
+```text
+Hari got 200 PLAYING version 11
+Sita got 200 PLAYING version 11
+GET says PLAYING version 11
+```
+
+All ten answers are stored, both players were told "fine", and the duel hangs until its time runs out. There is no error in any log. Look at the versions too: two different changes were both called version 11, so a client that saw one will ignore the other.
+
+This is a **race condition**: the result depends on timing. The unique constraints did not help, because no single row was wrong.
+
+### The fix: a transaction and a lock
+
+A **transaction** makes several writes all-or-nothing: if anything fails before the end, the database undoes the rest. That is half of the cure. The other half is a **row lock**: `lockForUpdate()` says "I am going to change this duel; anyone else who wants to do that must wait until I'm done".
+
+<Stepper
+  caption="The same two answers, with a row lock"
+  steps={[
+    {
+      title: '1. Hari\'s request takes the lock',
+      art: `Hari:  BEGIN, lock duel 7\nSita:  BEGIN, lock duel 7 ... waits`,
+      note: 'Only requests for the same duel wait. (On SQLite: every writer waits, see below.)',
+    },
+    {
+      title: '2. Hari reads, decides, writes',
+      art: `Hari:  reads  Hari 4, Sita 4\n       rules  -> PLAYING, version 11\n       writes, COMMIT\nSita:  ... still waiting`,
+      note: 'The lock is released by the commit.',
+    },
+    {
+      title: '3. Sita\'s request reads now, not earlier',
+      art: `Sita:  gets the lock\n       reads  Hari 5, Sita 4      <- fresh data`,
+      note: 'This is the whole trick: read AFTER you have the lock.',
+    },
+    {
+      title: '4. Sita\'s request finishes the duel',
+      art: `Sita:  rules  -> FINISHED, version 12\n       writes, COMMIT`,
+      note: 'One after the other, so the second one sees the first.',
+    },
+  ]}
+/>
+
+An **action** is a class for one thing the application does. Each of ours has the same shape: lock, read, ask the rules, write.
+
+```php title="app/Actions/CreateDuel.php"
+<?php
+
+namespace App\Actions;
+
+use App\Duel\DuelState;
+use App\Models\Duel;
+use App\Models\Player;
+use Illuminate\Support\Facades\DB;
+
+final class CreateDuel
+{
+    /** @return array{DuelState, string} the duel and player 1's token */
+    public function __invoke(string $playerName): array
+    {
+        return DB::transaction(function () use ($playerName) {
+            $duel = Duel::create([
+                'code' => Duel::newCode(),
+                'seed' => random_int(1, PHP_INT_MAX),
+            ]);
+            [, $token] = Player::seatIn($duel, 1, $playerName);
+
+            return [$duel->toState(), $token];
+        });
+    }
+}
+```
+
+A new duel needs no lock, because nobody else knows it yet. The transaction is there so that no duel exists without a player 1.
+
+```php title="app/Actions/JoinDuel.php"
+<?php
+
+namespace App\Actions;
+
+use App\Duel\DuelState;
+use App\Models\Duel;
+use App\Models\Player;
+use Illuminate\Support\Facades\DB;
+
+final class JoinDuel
+{
+    /** @return array{DuelState, string} the duel and player 2's token */
+    public function __invoke(string $code, string $playerName): array
+    {
+        $id = Duel::byCode($code)->id;
+
+        return DB::transaction(function () use ($id, $playerName) {
+            $duel = Duel::lockForUpdate()->findOrFail($id);          // wait for our turn
+            $next = $duel->toState()->join(                          // ask the rules
+                $playerName,
+                now()->toImmutable(),
+                config('duel.seconds'),
+            );
+
+            [, $token] = Player::seatIn($duel, 2, $playerName);      // write
+            $duel->store($next);
+
+            return [$next, $token];
+        });
+    }
+}
+```
+
+```php title="app/Actions/FinishIfTimeUp.php"
+<?php
+
+namespace App\Actions;
+
+use App\Duel\DuelState;
+use App\Models\Duel;
+use DateTimeImmutable;
+use Illuminate\Support\Facades\DB;
+
+final class FinishIfTimeUp
+{
+    public function __invoke(Duel $duel, DateTimeImmutable $now): DuelState
+    {
+        $state = $duel->toState();
+
+        if (! $state->isTimeUp($now)) {
+            return $state; // nearly always: a read, and no lock
+        }
+
+        return DB::transaction(function () use ($duel, $now) {
+            $locked = Duel::lockForUpdate()->findOrFail($duel->id);
+            $before = $locked->toState();
+            $after = $before->finishIfTimeUp($now);
+
+            if ($after !== $before) {
+                $locked->store($after);
+            }
+
+            return $after;
+        });
+    }
+}
+```
+
+Nothing in a PHP server happens "after 60 seconds" by itself. So whoever looks at the duel next ends it. That is a read that sometimes writes; most of the time it costs one normal read and no lock. (Lesson 5 adds something that looks at the right moment.)
+
+```php title="app/Actions/AnswerQuestion.php"
+<?php
+
+namespace App\Actions;
+
+use App\Duel\AnswerResult;
+use App\Models\Duel;
+use App\Models\Player;
+use Illuminate\Support\Facades\DB;
+
+final class AnswerQuestion
+{
+    public function __construct(private FinishIfTimeUp $finishIfTimeUp) {}
+
+    public function __invoke(Player $player, int $questionIndex, int $value): AnswerResult
+    {
+        ($this->finishIfTimeUp)($player->duel, now()->toImmutable());
+
+        return DB::transaction(function () use ($player, $questionIndex, $value) {
+            $duel = Duel::lockForUpdate()->findOrFail($player->duel_id);
+            $before = $duel->toState();
+            $result = $before->answer($player->seat, $questionIndex, $value);
+
+            // A repeated answer hands back the very same object: nothing to save.
+            if ($result->duel !== $before) {
+                $player->answers()->create(['question_index' => $questionIndex, 'value' => $value]);
+                $duel->store($result->duel);
+            }
+
+            return $result;
+        });
+    }
+}
+```
+
+The late check runs in its own transaction, *before* the answer. If it ran inside, the refusal "no answers after the end" would throw, the transaction would be undone, and the finish would be lost with it.
+
+One setting file for the length of a duel:
+
+```php title="config/duel.php"
+<?php
+
+return [
+    'seconds' => (int) env('DUEL_SECONDS', 60),
+];
+```
+
+### SQLite needs one more line
+
+`lockForUpdate()` becomes `SELECT … FOR UPDATE` on MySQL and PostgreSQL. SQLite has no row locks, so there Laravel leaves the words out, and the lock does nothing. SQLite can lock only the whole database, and it normally does so at the first *write*, which is too late for us: we have already read.
+
+`BEGIN IMMEDIATE` takes the lock at the start. Laravel has a setting for it:
+
+```diff lang="php" title="config/database.php (edit)"
+             'synchronous' => null,
+-            'transaction_mode' => 'DEFERRED',
++            'transaction_mode' => 'IMMEDIATE',
+         ],
+```
+
+I ran the same race three ways, always with the 0.3 second pause between reading and writing:
+
+| Version | Hari | Sita | The duel afterwards |
+|---|---|---|---|
+| no transaction | `200 PLAYING` v11 | `200 PLAYING` v11 | **stuck** in `PLAYING` |
+| transaction, `DEFERRED` | `200 PLAYING` v11 | `500` database is locked | consistent, but one player got an error |
+| transaction, `IMMEDIATE` | `200 PLAYING` v11 | `200 FINISHED` v12 | **correct** |
+
+Which player comes second changes from run to run. What matters is that the second one sees the first.
+
+> 📖 **Primary source:** [Laravel docs: Pessimistic locking](https://laravel.com/docs/13.x/queries#pessimistic-locking), [SQLite: Transactions](https://www.sqlite.org/lang_transaction.html). Locks in depth: [Part 3 · Database performance and locking](../../laravel-curriculum/mastery/03-database-performance-and-locking/).
+
+## Brick 4 · The version guard
+
+Look at `store()` again:
+
+```php
+$changedRows = self::whereKey($this->id)
+    ->where('version', $this->version) // the version we read
+    ->update([...]);
+```
+
+In words: "save this, **but only if the duel is still at the version I based my decision on**". If somebody saved in between, no row matches, `$changedRows` is `0`, and we throw `StaleDuel` instead of overwriting newer data. The transaction then undoes the answer we had already inserted. The client gets `409 STALE_DUEL` and may simply send the same request again.
+
+With the lock in place this should never fire. Keep it anyway. It costs nothing, and it catches the day somebody writes a new action and forgets the lock.
+
+| | Row lock (pessimistic) | Version guard (optimistic) |
+|---|---|---|
+| Idea | nobody else may start until I'm done | everybody may start, a late writer is refused |
+| The other request | waits, then works | fails and must try again |
+| Good when | clashes are common, work is short | clashes are rare, or a person thinks for minutes in between |
+| Needs | support in the database | one integer column |
+
+In Go, a [mutex per duel](../../maths/0020-locks/) does the job of the row lock. A mutex lives in the memory of one process, so it can't help here: our two requests run in two processes, perhaps on two servers. The database is the one thing they share.
+
+## Brick 5 · Retries that do no harm
+
+A phone in a tunnel sends an answer and hears nothing. Did the server get it? The phone can't know, so it sends the answer again. An operation that may be repeated without extra effect is called **idempotent**.
+
+Answers already are, because of the first check in `DuelState::answer()`: same question, same value, same result, and `$result->duel === $before`, so nothing is saved. No extra code is needed here. The stretch exercise below does the same for `POST /api/duels`.
+
+## The controller
+
+What is left is translation. One class builds the JSON of a duel:
+
+```php title="app/Http/DuelJson.php"
+<?php
+
+namespace App\Http;
+
+use App\Duel\DuelState;
+use App\Duel\DuelStatus;
+use DateTimeImmutable;
+
+/** The one JSON shape of a duel. HTTP uses it today, the live channel in Lesson 5. */
+final class DuelJson
+{
+    public static function from(DuelState $duel, DateTimeImmutable $now): array
+    {
+        $scores = [];
+        foreach ($duel->players as $seat => $player) {
+            $scores[$player->name] = $duel->score($seat);
+        }
+
+        return [
+            'code' => $duel->code,
+            'playerName' => $duel->players[1]->name,
+            'status' => $duel->status->value,
+            'opponentName' => isset($duel->players[2]) ? $duel->players[2]->name : null,
+            'winner' => $duel->winner(),
+            'scores' => (object) $scores, // always a JSON object, even for a player called "0"
+            'secondsLeft' => $duel->status === DuelStatus::Playing
+                ? max(0, $duel->endsAt->getTimestamp() - $now->getTimestamp())
+                : null,
+            'version' => $duel->version,
+        ];
+    }
+}
+```
+
+The client gets `secondsLeft`, not the deadline, because the clock of a phone may be minutes off. And look at `(object) $scores`. PHP turns the array key `"0"` into the number 0, and an array with keys 0, 1, 2… becomes a JSON *list*. Two players called "0" and "1" would get `"scores":[5,3]`, and the client would break. The cast keeps it an object. There is a test for it.
+
+```php title="app/Http/Controllers/DuelController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Actions\AnswerQuestion;
+use App\Actions\CreateDuel;
+use App\Actions\FinishIfTimeUp;
+use App\Actions\JoinDuel;
+use App\Duel\DuelRefused;
+use App\Duel\Refusal;
+use App\Http\DuelJson;
+use App\Http\Requests\AnswerRequest;
+use App\Http\Requests\PlayerNameRequest;
+use App\Models\Duel;
+use App\Models\Player;
+use Illuminate\Container\Attributes\CurrentUser;
+use Illuminate\Http\JsonResponse;
+
+class DuelController extends Controller
+{
+    public function store(PlayerNameRequest $request, CreateDuel $createDuel): JsonResponse
+    {
+        [$duel, $token] = $createDuel($request->validated('playerName'));
+
+        return response()->json([...DuelJson::from($duel, now()->toImmutable()), 'token' => $token], 201);
+    }
+
+    public function join(string $code, PlayerNameRequest $request, JoinDuel $joinDuel): JsonResponse
+    {
+        [$duel, $token] = $joinDuel($code, $request->validated('playerName'));
+
+        return response()->json([...DuelJson::from($duel, now()->toImmutable()), 'token' => $token]);
+    }
+
+    public function show(string $code, #[CurrentUser('player')] Player $player, FinishIfTimeUp $finishIfTimeUp): JsonResponse
+    {
+        $now = now()->toImmutable();
+        $duel = $finishIfTimeUp($this->duelOf($player, $code), $now);
+
+        return response()->json(DuelJson::from($duel, $now));
+    }
+
+    public function questions(string $code, #[CurrentUser('player')] Player $player): JsonResponse
+    {
+        $duel = $this->duelOf($player, $code)->toState();
+
+        if (count($duel->players) < 2) {
+            throw new DuelRefused(Refusal::NotPlaying, "Duel {$code} has not started, so its questions are secret");
+        }
+
+        $questions = [];
+        foreach ($duel->questions() as $index => $question) {
+            $questions[] = ['index' => $index, 'text' => $question->text()]; // never the answer
+        }
+
+        return response()->json($questions);
+    }
+
+    public function answer(
+        string $code,
+        AnswerRequest $request,
+        #[CurrentUser('player')] Player $player,
+        AnswerQuestion $answerQuestion,
+    ): JsonResponse {
+        $this->duelOf($player, $code);
+
+        $questionIndex = $request->integer('questionIndex');
+        $value = $request->integer('answer');
+        $result = $answerQuestion($player, $questionIndex, $value);
+
+        return response()->json([
+            'code' => $code,
+            'answer' => $value,
+            'correct' => $result->correct,
+            'status' => $result->duel->status->value,
+            'winner' => $result->duel->winner(),
+            'questionIndex' => $questionIndex,
+            'score' => $result->duel->score($player->seat),
+            'version' => $result->duel->version,
+        ]);
+    }
+
+    /** The duel with this code, if this player sits in it. */
+    private function duelOf(Player $player, string $code): Duel
+    {
+        $duel = Duel::byCode($code);
+
+        if ($player->duel_id !== $duel->id) {
+            throw new DuelRefused(Refusal::NotInDuel, "{$player->name} is not in duel {$code}");
+        }
+
+        return $duel;
+    }
+}
+```
+
+`#[CurrentUser('player')]` hands the method the player that the guard found. `duelOf()` checks that this player sits in *this* duel. A valid token is not enough: it could be a valid token for somebody else's game.
+
+<Aside type="note" title="One rule more than the Go server">
+Our server gives out the questions only when both players are there. Otherwise Hari could create a duel, solve the five questions in peace, and then invite Sita.
+</Aside>
+
+And the routes. Replace the pretend ones:
+
+```php title="routes/api.php"
+<?php
+
+use App\Http\Controllers\DuelController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/health', fn () => ['status' => 'ok']);
+
+Route::post('/duels', [DuelController::class, 'store']);
+Route::post('/duels/{code}/join', [DuelController::class, 'join']);
+
+// From here on you need a player token
+Route::middleware('auth:player')->group(function () {
+    Route::get('/duels/{code}', [DuelController::class, 'show']);
+    Route::get('/duels/{code}/questions', [DuelController::class, 'questions']);
+    Route::post('/duels/{code}/answers', [DuelController::class, 'answer']);
+});
+```
+
+## Hands-on
+
+<Steps>
+
+1. **Write the feature test.** A feature test sends requests through the whole application, without a network. Copy it into your project and read it: it is the contract, in PHP.
+
+   ```php title="tests/Feature/DuelApiTest.php"
+   <?php
+
+   namespace Tests\Feature;
+
+   use App\Models\Duel;
+   use App\Models\StaleDuel;
+   use Illuminate\Foundation\Testing\RefreshDatabase;
+   use Illuminate\Support\Facades\Auth;
+   use Illuminate\Testing\TestResponse;
+   use Tests\TestCase;
+
+   class DuelApiTest extends TestCase
+   {
+       use RefreshDatabase;
+
+       /** Send a request as the player who owns this token. */
+       private function as(string $token): static
+       {
+           Auth::forgetGuards(); // the app object lives for the whole test, so forget the last player
+
+           return $this->withToken($token);
+       }
+
+       /** @return array{string, string, string} code, Hari's token, Sita's token */
+       private function startDuel(string $first = 'Hari', string $second = 'Sita'): array
+       {
+           $created = $this->postJson('/api/duels', ['playerName' => $first])->assertCreated();
+           $code = $created->json('code');
+           $joined = $this->postJson("/api/duels/{$code}/join", ['playerName' => $second])->assertOk();
+
+           return [$code, $created->json('token'), $joined->json('token')];
+       }
+
+       private function answer(string $code, string $token, int $index, ?int $value = null): TestResponse
+       {
+           $value ??= Duel::byCode($code)->toState()->questions()[$index]->answer();
+
+           return $this->as($token)->postJson("/api/duels/{$code}/answers", [
+               'questionIndex' => $index,
+               'answer' => $value,
+           ]);
+       }
+
+       public function test_two_players_play_a_whole_duel(): void
+       {
+           [$code, $hari, $sita] = $this->startDuel();
+
+           $this->as($sita)->getJson("/api/duels/{$code}/questions")
+               ->assertOk()->assertJsonCount(5)->assertJsonMissingPath('0.answer');
+
+           foreach (range(0, 4) as $index) {
+               $this->answer($code, $hari, $index)->assertOk()->assertJson(['correct' => true]);
+               $this->answer($code, $sita, $index, -1)->assertOk()->assertJson(['correct' => false]);
+           }
+
+           $this->as($sita)->getJson("/api/duels/{$code}")->assertExactJson([
+               'code' => $code,
+               'playerName' => 'Hari',
+               'status' => 'FINISHED',
+               'opponentName' => 'Sita',
+               'winner' => 'Hari',
+               'scores' => ['Hari' => 5, 'Sita' => 0],
+               'secondsLeft' => null,
+               'version' => 12,
+           ]);
+       }
+
+       public function test_the_ways_it_refuses(): void
+       {
+           [$code, $hari] = $this->startDuel();
+           [, $zen] = $this->startDuel('Zen', 'Kiran');
+           $this->answer($code, $hari, 0, 1);
+
+           $this->answer($code, $hari, 0, 2)->assertConflict()->assertJson(['error' => 'ALREADY_ANSWERED']);
+           $this->answer($code, $hari, 3, 2)->assertConflict()->assertJson(['error' => 'WRONG_QUESTION']);
+           $this->answer($code, $zen, 0, 2)->assertForbidden()->assertJson(['error' => 'NOT_IN_DUEL']);
+           $this->answer($code, 'made-up', 0, 2)->assertUnauthorized()->assertJson(['error' => 'UNAUTHENTICATED']);
+           $this->as($hari)->getJson('/api/duels/NOPE')->assertNotFound()->assertJson(['error' => 'DUEL_NOT_FOUND']);
+           $this->postJson("/api/duels/{$code}/join", ['playerName' => 'Zen'])
+               ->assertConflict()->assertJson(['error' => 'DUEL_NOT_WAITING']);
+           $this->postJson('/api/duels', ['name' => 'x'])
+               ->assertBadRequest()->assertJson(['error' => 'BAD_BODY'])->assertJsonValidationErrorFor('playerName');
+       }
+
+       public function test_questions_stay_secret_until_somebody_joins(): void
+       {
+           $created = $this->postJson('/api/duels', ['playerName' => 'Hari']);
+
+           $this->as($created->json('token'))->getJson("/api/duels/{$created['code']}/questions")
+               ->assertConflict()->assertJson(['error' => 'DUEL_NOT_PLAYING']);
+       }
+
+       public function test_a_retry_gets_the_same_result_and_counts_once(): void
+       {
+           [$code, $hari] = $this->startDuel();
+
+           $first = $this->answer($code, $hari, 0)->assertOk();
+           $retry = $this->answer($code, $hari, 0)->assertOk();
+
+           $this->assertSame($first->json(), $retry->json());
+           $this->assertDatabaseCount('answers', 1);
+       }
+
+       public function test_an_answer_after_the_deadline_is_refused_and_the_finish_is_saved(): void
+       {
+           [$code, $hari] = $this->startDuel();
+           $this->answer($code, $hari, 0);
+
+           $this->travel(61)->seconds();
+
+           $this->answer($code, $hari, 1)->assertConflict()->assertJson(['error' => 'DUEL_NOT_PLAYING']);
+           $this->assertDatabaseHas('duels', ['code' => $code, 'status' => 'FINISHED', 'version' => 4]);
+       }
+
+       public function test_a_stale_copy_cannot_overwrite_a_newer_one(): void
+       {
+           [$code] = $this->startDuel();
+           $mine = Duel::byCode($code);
+           $yours = Duel::byCode($code); // both read version 2
+
+           $mine->store($mine->toState()->answer(1, 0, 1)->duel);
+
+           $this->expectException(StaleDuel::class);
+           $yours->store($yours->toState()->answer(2, 0, 1)->duel);
+       }
+
+       public function test_players_called_0_and_1_still_get_a_scores_object(): void
+       {
+           [$code, $zero] = $this->startDuel('0', '1');
+
+           $this->assertStringContainsString(
+               '"scores":{"0":0,"1":0}',
+               $this->as($zero)->getJson("/api/duels/{$code}")->content(),
+           );
+       }
+   }
+   ```
+
+   ```bash
+   php artisan test --filter=DuelApiTest
+   ```
+
+   ```text
+   PASS  Tests\Feature\DuelApiTest
+   ✓ two players play a whole duel
+   ✓ the ways it refuses
+   ✓ questions stay secret until somebody joins
+   ✓ a retry gets the same result and counts once
+   ✓ an answer after the deadline is refused and the finish is saved
+   ✓ a stale copy cannot overwrite a newer one
+   ✓ players called 0 and 1 still get a scores object
+   ```
+
+   Note `$this->travel(61)->seconds()`. It moves Laravel's clock, so `now()` in the controller is a minute later, and nobody waits.
+
+2. **Play with `curl`.** Start `php artisan serve`. Create a duel, then use your own code and tokens:
+
+   ```bash
+   curl -X POST http://localhost:8000/api/duels -H 'Content-Type: application/json' -d '{"playerName":"Hari"}'
+   ```
+
+   ```text
+   {"code":"CHUI","playerName":"Hari","status":"WAITING",…,"version":1,"token":"0ACoVmjKs4eaE7VxksUsJvuB3E1HyhqKL87JFRyc"}
+   ```
+
+   ```bash
+   HARI=0ACoVmjKs4eaE7VxksUsJvuB3E1HyhqKL87JFRyc
+   DUEL=http://localhost:8000/api/duels/CHUI
+   curl -X POST $DUEL/join -H 'Content-Type: application/json' -d '{"playerName":"Sita"}'
+   curl $DUEL/questions -H "Authorization: Bearer $HARI"
+   curl -X POST $DUEL/answers -H 'Content-Type: application/json' -H "Authorization: Bearer $HARI" -d '{"questionIndex":0,"answer":1}'
+   ```
+
+   ```text
+   {"code":"CHUI","playerName":"Hari","status":"PLAYING","opponentName":"Sita","winner":null,"scores":{"Hari":0,"Sita":0},"secondsLeft":60,"version":2,"token":"qlpLG8Z…"}
+   [{"index":0,"text":"8 x 3"},{"index":1,"text":"8 x 4"},{"index":2,"text":"3 x 3"},{"index":3,"text":"9 x 3"},{"index":4,"text":"6 x 8"}]
+   {"code":"CHUI","answer":1,"correct":false,"status":"PLAYING","winner":null,"questionIndex":0,"score":0,"version":3}
+   ```
+
+   Send the same answer again: the same reply, still version 3. Then try to misbehave:
+
+   ```text
+   answer 0 again, with 2    409 {"error":"ALREADY_ANSWERED","message":"Hari already answered question 0 with 1"}
+   answer question 3         409 {"error":"WRONG_QUESTION","message":"Hari is on question 1, not 3"}
+   no token                  401 {"error":"UNAUTHENTICATED","message":"Send your player token as a Bearer token"}
+   Zen joins                 409 {"error":"DUEL_NOT_WAITING","message":"Duel CHUI is PLAYING, so nobody can join it"}
+   {"name":"x"} as the body  400 {"error":"BAD_BODY","message":"The player name field is required.","errors":{…}}
+   ```
+
+3. **Run the race yourself.** On Windows, `php artisan serve` answers one request at a time, so one server can't race with itself. Start a second one on the same database: `php artisan serve --port=8001`. Save this script (Node 22 or newer):
+
+   ```js title="scripts/race.mjs"
+   // Both players send their LAST answer at the same instant, to two PHP processes.
+   // node scripts/race.mjs http://localhost:8000 http://localhost:8001
+   const [one, two] = process.argv.slice(2);
+
+   async function call(api, method, path, token, body) {
+     const res = await fetch(api + path, {
+       method,
+       headers: {
+         Accept: 'application/json',
+         'Content-Type': 'application/json',
+         ...(token && { Authorization: `Bearer ${token}` }),
+       },
+       body: body && JSON.stringify(body),
+     });
+     return { http: res.status, ...(await res.json()) };
+   }
+
+   const hari = await call(one, 'POST', '/api/duels', null, { playerName: 'Hari' });
+   const path = `/api/duels/${hari.code}`;
+   const sita = await call(one, 'POST', `${path}/join`, null, { playerName: 'Sita' });
+
+   for (const questionIndex of [0, 1, 2, 3]) {
+     await call(one, 'POST', `${path}/answers`, hari.token, { questionIndex, answer: 1 });
+     await call(one, 'POST', `${path}/answers`, sita.token, { questionIndex, answer: 1 });
+   }
+
+   const last = { questionIndex: 4, answer: 1 };
+   const both = await Promise.all([
+     call(one, 'POST', `${path}/answers`, hari.token, last),
+     call(two, 'POST', `${path}/answers`, sita.token, last),
+   ]);
+
+   both.forEach((r, i) => console.log(i ? 'Sita got' : 'Hari got', r.http, r.error ?? (r.version ? `${r.status} version ${r.version}` : r.message)));
+   const { status, version } = await call(one, 'GET', path, hari.token);
+   console.log('GET says', status, 'version', version);
+   ```
+
+   In `AnswerQuestion`, add `usleep(300_000);` right after the line `$result = $before->answer(...)`. Run the script:
+
+   ```bash
+   node scripts/race.mjs http://localhost:8000 http://localhost:8001
+   ```
+
+   ```text
+   Hari got 200 PLAYING version 11
+   Sita got 200 FINISHED version 12
+   GET says FINISHED version 12
+   ```
+
+   Then set `transaction_mode` back to `DEFERRED`, wait two seconds, and run it again. One player gets the `500` from the table, with `database is locked` in the message. **Undo both changes afterwards.**
+
+   <Think id="laravel-duel-04-both" prompt="With IMMEDIATE and the 0.3 s pause, roughly how long does the slower of the two requests take, and why is that acceptable?" revealLabel="Check">
+   About 0.6 seconds: it waits for the first one to finish, then does its own 0.3. Without the artificial pause, the locked part is only a few small queries, so the wait is tiny. The rule is: inside a transaction do database work only, never a call to another server.
+   </Think>
+
+4. **Stretch: a create that can be repeated.** Hari taps "Create", the response is lost, his phone tries again. Now there are two duels. The server can't tell a retry from a second tap, but the phone can. It sends a header `Idempotency-Key` with a random value per tap, and the same value on a retry ([the Go version](../../maths/0021-retries/) does this too). Write a middleware that remembers the response for 10 minutes and plays it back.
+
+   <details>
+   <summary>Hint</summary>
+
+   A middleware gets `$request` and `$next`. Look in the cache under a key made from the path and the header. If something is there, return it. If not, call `$next($request)` and store the result. `Cache::lock()` keeps two copies from both being first. The body contains a token, so encrypt it.
+
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php title="app/Http/Middleware/ReplaySameRequest.php"
+   <?php
+
+   namespace App\Http\Middleware;
+
+   use Closure;
+   use Illuminate\Http\Request;
+   use Illuminate\Support\Facades\Cache;
+   use Symfony\Component\HttpFoundation\Response;
+
+   final class ReplaySameRequest
+   {
+       public function handle(Request $request, Closure $next): Response
+       {
+           $key = $request->header('Idempotency-Key');
+           if ($key === null) {
+               return $next($request);
+           }
+
+           $slot = 'replay:'.hash('sha256', $request->path().'|'.$key);
+
+           // One request per key at a time, so two copies cannot both be "the first"
+           return Cache::lock("{$slot}:lock", 10)->block(5, function () use ($slot, $request, $next) {
+               if ($saved = Cache::get($slot)) {
+                   [$status, $body] = decrypt($saved);
+
+                   return response($body, $status, ['Content-Type' => 'application/json']);
+               }
+
+               $response = $next($request);
+
+               if ($response->isSuccessful()) {
+                   // encrypted, because the body contains the player token
+                   Cache::put($slot, encrypt([$response->getStatusCode(), $response->getContent()]), now()->addMinutes(10));
+               }
+
+               return $response;
+           });
+       }
+   }
+   ```
+
+   In `routes/api.php`, add `use App\Http\Middleware\ReplaySameRequest;` and then:
+
+   ```php
+   Route::post('/duels', [DuelController::class, 'store'])->middleware(ReplaySameRequest::class);
+   ```
+
+   The test:
+
+   ```php title="tests/Feature/ReplayTest.php"
+   <?php
+
+   namespace Tests\Feature;
+
+   use Illuminate\Foundation\Testing\RefreshDatabase;
+   use Tests\TestCase;
+
+   class ReplayTest extends TestCase
+   {
+       use RefreshDatabase;
+
+       public function test_the_same_key_creates_one_duel(): void
+       {
+           $body = ['playerName' => 'Hari'];
+
+           $first = $this->postJson('/api/duels', $body, ['Idempotency-Key' => 'click-1'])->assertCreated();
+           $retry = $this->postJson('/api/duels', $body, ['Idempotency-Key' => 'click-1'])->assertCreated();
+           $this->postJson('/api/duels', $body, ['Idempotency-Key' => 'click-2'])->assertCreated();
+
+           $this->assertSame($first->json(), $retry->json());
+           $this->assertDatabaseCount('duels', 2);
+       }
+   }
+   ```
+
+   </details>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why must the action read the duel after taking the lock, and not before?"
+  options={[
+    'Because Eloquent caches the row otherwise',
+    'Because data read before the lock can be out of date by the time the lock arrives',
+    'Because locks work only on fresh models',
+  ]}
+  answer={1}
+>
+While you wait for the lock, the other request is changing the very row you are waiting for. A decision based on the earlier read would be a decision about the past.
+</Quiz>
+
+<Quiz
+  question="A transaction without a lock protects against which problem?"
+  options={[
+    'Half-finished writes: the answer is saved but the duel row is not',
+    'Two requests that read the same old state',
+    'Slow queries',
+  ]}
+  answer={0}
+>
+A transaction makes writes all-or-nothing. That two requests decide on the same old data is a different problem, and it needs a lock or a version guard.
+</Quiz>
+
+<Quiz
+  question="Zen has a valid token for another duel and sends an answer to duel CHUI. What should happen?"
+  options={[
+    '401, the token is unknown',
+    '200, the token is valid',
+    '403, we know who he is, but he does not sit in this duel',
+  ]}
+  answer={2}
+>
+Knowing who somebody is (*authentication*) and deciding what they may do (*authorization*) are two checks. The guard does the first, `duelOf()` the second.
+</Quiz>
+
+## Your turn
+
+<Think id="laravel-duel-04-teachback" prompt="Explain to a teammate in 4-5 sentences how two last answers at the same instant could leave a duel unfinished, and which three things in our code prevent it or limit the damage." revealLabel="Compare with a model answer">
+*Model answer:* Each request read the duel before the other had saved, so each saw an opponent with only four answers and decided that the duel was not finished; both saved PLAYING. Now each action takes a lock on the duel row first and reads after that, so the second request waits and sees the first one's answer. Both writes happen in one transaction, so an answer is never saved without the new state of the duel. And the update runs only if the version is still the one we read, so even code that forgets the lock can't overwrite newer data; it gets a 409 and can try again.
+</Think>
+
+**Next:** [Lesson 5 · Live updates with Reverb](../0005-live-updates-with-reverb/). The server knows that Hari scored. Sita's screen doesn't, yet.

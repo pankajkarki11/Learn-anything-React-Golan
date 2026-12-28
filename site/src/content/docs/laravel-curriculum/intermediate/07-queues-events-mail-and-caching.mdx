@@ -1,0 +1,810 @@
+---
+title: Queues, Events, Mail & Caching
+description: Move slow work out of ShopStack's requests with queued jobs, events and listeners, send order mail and notifications, survive failures with retries and backoff, clean up with the scheduler, and cache safely with remember and flexible.
+sidebar:
+  label: '7 · Queues, Mail & Caching'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+- [PlaceOrder](../06-checkout-transactions-and-validation/#step-6-placeorder): we extend its `pay()` method
+- [Transactions](../06-checkout-transactions-and-validation/#step-3-transactions-all-or-nothing) and [Idempotency](../06-checkout-transactions-and-validation/#step-5-idempotency-against-double-clicks)
+- [Service providers](../04-service-container-actions-and-cart/#service-providers-where-you-answer-the-containers-questions)
+</Aside>
+
+After a payment, ShopStack should send a confirmation email and tell the warehouse. Suppose the mail server needs two seconds and the warehouse API three. If you do both inside the request, the customer looks at a spinner for five more seconds. Worse: if the warehouse is down, she sees an error page for an order that was paid and is fine.
+
+In a good restaurant the waiter does not stand beside the stove until your food is ready. The waiter writes a ticket, hangs it in the kitchen, and serves the next table. That is a **queue**.
+
+## How a Queue Works
+
+- A **job** is an object that describes a piece of work: "send the confirmation for order 57".
+- **Dispatching** a job writes it into a store. Here that is the `jobs` table, because `QUEUE_CONNECTION=database`.
+- A **worker** is a separate PHP process that takes jobs from the store and runs them, one after the other, for as long as it lives.
+
+```mermaid
+flowchart LR
+  R["Web request: order paid"] -->|"dispatch, a few ms"| J[("jobs table")]
+  R -->|"answer at once"| C["Customer"]
+  J --> W["Worker: php artisan queue:work"]
+  W -->|"send mail"| M["Mail server"]
+  W -->|"HTTP call"| H["Warehouse API"]
+  W -->|"all attempts failed"| F[("failed_jobs table")]
+```
+
+`composer run dev` already starts a worker for you. In production you run `queue:work` under a process manager that restarts it if it dies.
+
+## Events: Announce It, Do Not Micromanage
+
+`PlaceOrder` could dispatch the mail job and the warehouse job itself. But next month marketing wants loyalty points, then accounting wants an invoice, and the most sensitive class in the shop changes every time.
+
+An **event** turns this around. `PlaceOrder` announces one fact, "this order was paid", and does not care who listens. **Listeners** react.
+
+| | Job | Event + listener |
+| --- | --- | --- |
+| Says | "Do this!" | "This happened." |
+| Name | An order: `SyncOrderToWarehouse` | Past tense: `OrderPaid` |
+| How many react | Exactly one | Zero, one or many |
+| Use it when | You need this work done | Others may care, and you should not know them |
+
+```bash
+php artisan make:event OrderPaid
+```
+
+```php title="app/Events/OrderPaid.php"
+<?php
+
+namespace App\Events;
+
+use App\Models\Order;
+use Illuminate\Contracts\Events\ShouldDispatchAfterCommit;
+use Illuminate\Foundation\Events\Dispatchable;
+use Illuminate\Queue\SerializesModels;
+
+class OrderPaid implements ShouldDispatchAfterCommit
+{
+    use Dispatchable, SerializesModels;
+
+    public function __construct(public Order $order) {}
+}
+```
+
+**`SerializesModels`** writes only the class name and id of the order into the queue, not the whole object. The worker loads a fresh copy when it runs the job, so it sees the order as it is *then*.
+
+Announce it at the end of `PlaceOrder::pay()`. Because of the guarded update, `$changed` is 1 for exactly one request, so the event fires once, even if two retries race each other:
+
+```php title="app/Actions/PlaceOrder.php (replace the pay method)"
+use App\Events\OrderPaid;
+
+private function pay(Order $order, string $token): Order
+{
+    try {
+        $reference = $this->payments->charge($order->total(), $token, $order->number);
+    } catch (ShopException $declined) {
+        $this->cancelOrder->handle($order);
+
+        throw $declined;
+    }
+
+    $changed = Order::whereKey($order->id)
+        ->where('status', OrderStatus::Pending)
+        ->update([
+            'status' => OrderStatus::Paid,
+            'payment_reference' => $reference,
+            'paid_at' => now(),
+        ]);
+
+    $order->refresh();
+
+    if ($changed === 0 && $order->status === OrderStatus::Cancelled) {
+        // It was cancelled while we were waiting for the bank. Give the money back.
+        $this->payments->refund($reference);
+
+        throw ShopException::checkoutEnded();
+    }
+
+    if ($changed === 1) {
+        OrderPaid::dispatch($order);
+    }
+
+    return $order;
+}
+```
+
+## Sending Mail
+
+A **Mailable** is one kind of email as a class. Its body is a Blade view, and Laravel's `<x-mail::…>` components produce HTML that survives old mail programs.
+
+```bash
+php artisan make:mail OrderConfirmation --markdown=mail.orders.confirmation
+```
+
+```php title="app/Mail/OrderConfirmation.php"
+<?php
+
+namespace App\Mail;
+
+use App\Models\Order;
+use Illuminate\Bus\Queueable;
+use Illuminate\Mail\Mailable;
+use Illuminate\Mail\Mailables\Content;
+use Illuminate\Mail\Mailables\Envelope;
+use Illuminate\Queue\SerializesModels;
+
+class OrderConfirmation extends Mailable
+{
+    use Queueable, SerializesModels;
+
+    public function __construct(public Order $order) {}
+
+    public function envelope(): Envelope
+    {
+        return new Envelope(subject: "Your ShopStack order {$this->order->number}");
+    }
+
+    public function content(): Content
+    {
+        return new Content(markdown: 'mail.orders.confirmation');
+    }
+}
+```
+
+```blade title="resources/views/mail/orders/confirmation.blade.php"
+<x-mail::message>
+# Thank you for your order
+
+We received your payment for order **{{ $order->number }}**.
+
+<x-mail::table>
+| Product | Quantity | Price |
+| :------ | :------: | ----: |
+@foreach ($order->items as $item)
+| {{ $item->product_name }} | {{ $item->quantity }} | {{ $item->lineTotal() }} |
+@endforeach
+</x-mail::table>
+
+Total: **{{ $order->total() }}**, including tax and shipping.
+
+<x-mail::button :url="route('orders.show', $order)">
+View your order
+</x-mail::button>
+
+{{ config('app.name') }}
+</x-mail::message>
+```
+
+Do not indent the text in a Markdown mail. Four spaces mean "code block" in Markdown, and your customer would see raw HTML.
+
+Now the listener. It lives in `app/Listeners`, and Laravel connects it to the event by itself, because `handle()` type-hints `OrderPaid`:
+
+```bash
+php artisan make:listener SendOrderConfirmation --event=OrderPaid --queued
+```
+
+```php title="app/Listeners/SendOrderConfirmation.php"
+<?php
+
+namespace App\Listeners;
+
+use App\Events\OrderPaid;
+use App\Mail\OrderConfirmation;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Facades\Mail;
+
+#[Tries(3)]
+#[Backoff([10, 60])]
+class SendOrderConfirmation implements ShouldQueue
+{
+    public function handle(OrderPaid $event): void
+    {
+        $order = $event->order->loadMissing('user', 'items');
+
+        Mail::to($order->user)->send(new OrderConfirmation($order));
+    }
+}
+```
+
+`implements ShouldQueue` is the switch. With it, the listener becomes a job. Without it, it runs inside the customer's request.
+
+In development `MAIL_MAILER=log` writes mails into `storage/logs/laravel.log`. To see the design, visit a route that returns the mailable, or install a local catcher such as [Mailpit](https://mailpit.axllent.org/).
+
+### Notifications: One Message, Several Channels
+
+A Mailable is an email. A **Notification** is a message to a user that may travel as email, SMS, Slack message, or a row in the database behind a "bell" icon. Shipping is a good case:
+
+```bash
+php artisan make:notification OrderShipped
+```
+
+```php title="app/Notifications/OrderShipped.php"
+<?php
+
+namespace App\Notifications;
+
+use App\Models\Order;
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Notifications\Notification;
+
+class OrderShipped extends Notification implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Order $order) {}
+
+    /**
+     * @return list<string>
+     */
+    public function via(object $notifiable): array
+    {
+        return ['mail'];
+    }
+
+    public function toMail(object $notifiable): MailMessage
+    {
+        return (new MailMessage)
+            ->subject("Order {$this->order->number} is on its way")
+            ->line('Good news: your order has left our warehouse.')
+            ->action('View your order', route('orders.show', $this->order));
+    }
+}
+```
+
+Send it with `$order->user->notify(new OrderShipped($order))`. The admin area does this in Lesson 9. Adding a bell icon later means adding `'database'` to `via()` and a `toArray()` method. See [Notifications and email](../../../laravel/all-about-features/06-notifications-and-email/).
+
+## Jobs That Talk to Unreliable Neighbours
+
+The warehouse has an HTTP API that is down now and then. The job must expect that:
+
+```bash
+php artisan make:job SyncOrderToWarehouse
+```
+
+```php title="app/Jobs/SyncOrderToWarehouse.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Models\Order;
+use App\Models\OrderItem;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+#[Tries(5)]
+#[Backoff([10, 60, 300, 900])]
+class SyncOrderToWarehouse implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Order $order) {}
+
+    public function handle(): void
+    {
+        $url = config('services.warehouse.url');
+
+        if ($url === null) {
+            Log::info('No warehouse configured, sync skipped.', ['order' => $this->order->number]);
+
+            return;
+        }
+
+        Http::withToken(config('services.warehouse.key'))
+            ->timeout(10)
+            ->put("{$url}/orders/{$this->order->number}", [
+                'items' => $this->order->items()->get()->map(fn (OrderItem $item) => [
+                    'product_id' => $item->product_id,
+                    'quantity' => $item->quantity,
+                ]),
+            ])
+            ->throw();
+    }
+
+    /** Runs once, after the last attempt has failed. */
+    public function failed(?Throwable $e): void
+    {
+        Log::critical('The warehouse never received an order.', [
+            'order' => $this->order->number,
+            'reason' => $e?->getMessage(),
+        ]);
+    }
+}
+```
+
+The settings go where all credentials of outside services live, in `config/services.php`:
+
+```php title="config/services.php (excerpt)"
+'warehouse' => [
+    'url' => env('WAREHOUSE_URL'),
+    'key' => env('WAREHOUSE_KEY'),
+],
+```
+
+Connect it to the event. For a one-line reaction you do not need a listener class. Add this to `ShopServiceProvider::boot()` (and import `App\Events\OrderPaid`, `App\Jobs\SyncOrderToWarehouse` and the `Event` facade):
+
+```php title="app/Providers/ShopServiceProvider.php (excerpt)"
+Event::listen(fn (OrderPaid $event) => SyncOrderToWarehouse::dispatch($event->order));
+```
+
+### What happens when a job throws
+
+By default, Laravel tries a job **once**. `#[Tries(5)]` allows five attempts, and `#[Backoff([10, 60, 300, 900])]` says how many seconds to wait after each failure. The growing pause is called **exponential backoff**. A server that is struggling needs rest, not five more requests in the same second.
+
+<Stepper
+  caption="An order meets a warehouse that is down for three minutes"
+  steps={[
+    {
+      title: 'Attempt 1, at 0 s',
+      art: `worker:    PUT /orders/SS-4KQ2…\nwarehouse: 503 Service Unavailable\n→ throw() raises an exception\n→ job goes back to the queue, available in 10 s`,
+      note: 'The customer noticed nothing. Her request ended long ago.',
+    },
+    {
+      title: 'Attempts 2 and 3, at 10 s and 70 s',
+      art: `503 again → wait 60 s\n503 again → wait 300 s\n\nmeanwhile the worker runs other jobs`,
+      note: 'Waiting does not block the worker. The job sits in the table with a later available_at time.',
+    },
+    {
+      title: 'Attempt 4, at 370 s',
+      art: `warehouse: 200 OK\n→ job deleted from the queue`,
+      note: 'Healed without a human.',
+    },
+    {
+      title: 'If attempt 5 had failed too',
+      art: `→ failed() runs: Log::critical(…)\n→ row in failed_jobs, with the full exception\n\nphp artisan queue:failed\nphp artisan queue:retry all`,
+      note: 'Nothing is lost. Fix the cause, then retry.',
+    },
+  ]}
+/>
+
+Here is a real failure. `WAREHOUSE_URL` points to a port where nothing listens. The worker reports the first attempt:
+
+```text
+  2026-12-28 07:18:56 App\Jobs\SyncOrderToWarehouse .................... RUNNING
+  2026-12-28 07:18:59 App\Jobs\SyncOrderToWarehouse .................... 2s FAIL
+```
+
+After the fifth one, `failed()` has written to the log, and the job is kept for you:
+
+```text
+local.CRITICAL: The warehouse never received an order. {"order":"SS-YGPEEF65PF","reason":"cURL error 7: Failed to connect to 127.0.0.1:9 …"}
+
+$ php artisan queue:failed
+  2026-12-28 07:19:18 ebc0e95c-8849-4ecf-ab3f-70503290995a .... database@default App\Jobs\SyncOrderToWarehouse
+```
+
+### Every job can run twice
+
+A worker may finish the HTTP call and be killed before it deletes the job. Then another worker runs the same job again. Queues promise **at least once**, never "exactly once". So a job must be **idempotent**, just like checkout.
+
+Ours is: it uses `PUT /orders/{number}`, which means "make it so", instead of `POST`, which means "add one more". Sending the same `PUT` twice changes nothing.
+
+## Dispatching Inside a Transaction
+
+This one catches experienced developers:
+
+```php
+DB::transaction(function () use ($user) {
+    $order = $user->orders()->create([...]);
+    SyncOrderToWarehouse::dispatch($order);     // danger
+    // … 200 ms of more work …
+});
+```
+
+With Redis as the queue, the job is visible to workers immediately, but the order is not: the transaction has not committed. A fast worker looks for the order and gets a `ModelNotFoundException`. And if the transaction rolls back, the job tells the warehouse about an order that never existed.
+
+Three ways to say "only after the commit":
+
+| Where | How |
+| --- | --- |
+| One dispatch | `SyncOrderToWarehouse::dispatch($order)->afterCommit()` |
+| An event class | `implements ShouldDispatchAfterCommit`, as in `OrderPaid` |
+| Everything | `'after_commit' => true` for the connection in `config/queue.php` |
+
+Our `pay()` method dispatches outside any transaction, so it would be safe anyway. The interface on the event protects us from the colleague who one day wraps `PlaceOrder` in a bigger transaction.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [How To Use Queues In Laravel](https://www.youtube.com/watch?v=y2NiXD7nSUQ) (*Code With Dary*). Jobs table, worker and first job, step by step.
+- **Video:** [Get started with Laravel events and listeners](https://www.youtube.com/watch?v=vewcmfCnYLY) (*Andrew Schmelyun*). Moving side effects out of a controller.
+- **Article:** [Laravel: Queues](https://laravel.com/docs/13.x/queues). Read "Jobs & Database Transactions" and "Dealing With Failed Jobs".
+- **Next level:** [Mastery: queues and distributed workflows](../../mastery/05-queues-and-distributed-workflows/).
+</Aside>
+
+### Workers remember old code
+
+`queue:work` boots Laravel once and keeps it in memory. After you change a job class, the running worker still executes the **old** version. In production, every deploy ends with `php artisan queue:restart`, which lets workers finish their current job and exit, so that the process manager starts fresh ones. In development, stop and start `composer run dev`. "I fixed the bug but it still happens" is very often this.
+
+## The Scheduler: Work That Nobody Clicked
+
+From Lesson 6 we have pending orders that nobody finished, and they hold stock hostage. A command can clean them up:
+
+```php title="app/Console/Commands/CancelAbandonedOrders.php"
+<?php
+
+namespace App\Console\Commands;
+
+use App\Actions\CancelOrder;
+use App\Enums\OrderStatus;
+use App\Exceptions\ShopException;
+use App\Models\Order;
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
+use Illuminate\Console\Command;
+
+#[Signature('orders:cancel-abandoned')]
+#[Description('Cancel pending orders that were never paid and return their stock')]
+class CancelAbandonedOrders extends Command
+{
+    public function handle(CancelOrder $cancelOrder): int
+    {
+        $cancelled = 0;
+
+        Order::query()
+            ->where('status', OrderStatus::Pending)
+            ->where('created_at', '<', now()->subMinutes(config('shop.abandoned_after_minutes')))
+            ->eachById(function (Order $order) use ($cancelOrder, &$cancelled) {
+                try {
+                    $cancelOrder->handle($order);
+                    $cancelled++;
+                } catch (ShopException) {
+                    // It was paid a moment ago. Good for everybody.
+                }
+            });
+
+        $this->info("Cancelled {$cancelled} abandoned orders.");
+
+        return self::SUCCESS;
+    }
+}
+```
+
+`CancelOrder` was written in Lesson 6 for a declined card. Here it is reused without one changed line, because it knows nothing about HTTP.
+
+Schedule it:
+
+```php title="routes/console.php"
+<?php
+
+use App\Console\Commands\CancelAbandonedOrders;
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::command(CancelAbandonedOrders::class)->everyTenMinutes()->withoutOverlapping();
+Schedule::command('sanctum:prune-expired --hours=24')->daily();
+```
+
+```bash
+php artisan schedule:list
+```
+
+```text
+  */10 * * * *  php artisan orders:cancel-abandoned ............. Next Due: 1 minute from now
+  0    0 * * *  php artisan sanctum:prune-expired --hours=24 .... Next Due: 16 hours from now
+```
+
+The server needs only **one** cron entry for the whole application. It asks Laravel every minute whether something is due:
+
+```text
+* * * * * cd /srv/shopstack && php artisan schedule:run >> /dev/null 2>&1
+```
+
+On your laptop, `php artisan schedule:work` does the same without cron. `withoutOverlapping()` skips a run if the previous one is still busy.
+
+## Caching: Remember the Answer
+
+The category menu appears on every catalog page and changes perhaps once a month. Counting products per category for every visitor is wasted work. A **cache** stores a finished answer under a key for a while.
+
+```php
+$menu = Cache::remember('shop.categories', now()->addMinutes(10), function () {
+    // runs only if the key is missing or expired
+});
+```
+
+`remember()` has one weakness. When the key expires on a busy page, fifty visitors arrive in the same moment, all find nothing, and all run the slow query together. `Cache::flexible()` solves this with two times:
+
+```php
+Cache::flexible('shop.categories', [300, 3600], fn () => …);
+//                                  fresh stale
+```
+
+- Younger than 300 seconds: **fresh**, returned as it is.
+- Between 300 and 3600 seconds: **stale**. The visitor gets the old value *immediately*, and one of them refreshes it after the response is sent.
+- Older than 3600 seconds: gone, computed while the visitor waits.
+
+For a menu, a five-minute-old number is fine. For stock at checkout it is not, and `PlaceOrder` never reads from a cache.
+
+```php title="app/Services/CategoryMenu.php"
+<?php
+
+namespace App\Services;
+
+use App\Models\Category;
+use Illuminate\Support\Facades\Cache;
+
+class CategoryMenu
+{
+    private const string KEY = 'shop.categories';
+
+    /**
+     * @return list<array{name: string, slug: string, count: int}>
+     */
+    public function all(): array
+    {
+        return Cache::flexible(self::KEY, [300, 3600], fn () => Category::query()
+            ->withCount(['products' => fn ($query) => $query->where('is_active', true)])
+            ->orderBy('name')
+            ->get()
+            ->map(fn (Category $category) => [
+                'name' => $category->name,
+                'slug' => $category->slug,
+                'count' => (int) $category->products_count,
+            ])
+            ->all());
+    }
+
+    public function forget(): void
+    {
+        Cache::forget(self::KEY);
+    }
+}
+```
+
+<Aside type="caution" title="Cache arrays, not models">
+We convert each category to a plain array first. In a new Laravel 13 app, `config/cache.php` contains `'serializable_classes' => false`: for security, PHP objects are not restored from the cache. If you put Eloquent models in, you get back a useless `__PHP_Incomplete_Class`. Plain arrays are also smaller, and they do not break when you change a model class.
+</Aside>
+
+### Invalidation: the hard half
+
+There is an old joke that only two things in computing are hard: cache invalidation and naming things. The question is always "who tells the cache that the truth has changed?". Here: any code that saves or deletes a category or a product. Model events cover all of it. This is the complete `boot()` method of `ShopServiceProvider` now:
+
+```php title="app/Providers/ShopServiceProvider.php (replace the boot method)"
+use App\Events\OrderPaid;
+use App\Jobs\SyncOrderToWarehouse;
+use App\Models\Category;
+use App\Models\Product;
+use App\Services\CategoryMenu;
+use Illuminate\Support\Facades\Event;
+
+public function boot(): void
+{
+    // The header shows the number of items in the cart on every page.
+    View::composer('components.layout', function (ViewContract $view): void {
+        $view->with('cartCount', $this->app->make(CartService::class)->count());
+    });
+
+    Event::listen(fn (OrderPaid $event) => SyncOrderToWarehouse::dispatch($event->order));
+
+    foreach ([Category::class, Product::class] as $model) {
+        $model::saved(fn () => $this->app->make(CategoryMenu::class)->forget());
+        $model::deleted(fn () => $this->app->make(CategoryMenu::class)->forget());
+    }
+}
+```
+
+<Aside type="note" title="Mass updates are silent">
+Model events fire for `$product->update()` and `$product->save()`. They do **not** fire for `Product::where(…)->update(…)` or `decrement()` on a query, which is one SQL statement without any model. So a sale does not clear the menu cache. That is fine, because the menu does not show stock. But remember it on the day a cache "sometimes" does not refresh.
+</Aside>
+
+Use it in the web controller. Replace the `'categories'` line and ask for `CategoryMenu` in the method:
+
+```php title="app/Http/Controllers/ProductController.php (replace the index method)"
+use App\Services\CategoryMenu;
+
+public function index(Request $request, CategoryMenu $menu): View
+{
+    $filters = CatalogFilters::fromRequest($request);
+
+    return view('products.index', [
+        'filters' => $filters,
+        'categories' => $menu->all(),
+        'products' => Product::query()
+            ->active()
+            ->matching($filters)
+            ->with('category')
+            ->paginate(12)
+            ->withQueryString(),
+    ]);
+}
+```
+
+In `products/index.blade.php` the categories are arrays now, and we can show the count:
+
+```blade title="resources/views/products/index.blade.php (excerpt)"
+<option value="{{ $category['slug'] }}" @selected($filters->category === $category['slug'])>{{ $category['name'] }} ({{ $category['count'] }})</option>
+```
+
+Remove the unused `use App\Models\Category;` line from the controller, or let [Pint](../00-debugging-and-typed-php-bridge/#pint-end-of-every-style-debate) do it.
+
+**When should you cache?** After you have measured that something is slow *and* asked too often. A cache is a second copy of the truth, and every copy can be wrong. A missing index or an N+1 query should be fixed, not hidden behind a cache.
+
+## Watch It Work
+
+Start the worker in one terminal:
+
+```bash
+php artisan queue:work
+```
+
+Place an order in the browser and look at the worker's window:
+
+```text
+  2026-12-28 07:18:56 App\Listeners\SendOrderConfirmation .............. RUNNING
+  2026-12-28 07:18:56 App\Listeners\SendOrderConfirmation ........ 252.56ms DONE
+  2026-12-28 07:18:56 App\Jobs\SyncOrderToWarehouse .................... RUNNING
+```
+
+The page came back before these lines appeared. Then open `storage/logs/laravel.log` and read your first order confirmation. Look at the `request_id` at the end of the log lines: it is the id of the web request that placed the order. The `Context` from [Lesson 3](../03-authentication-and-authorization/) travels with the job, so one search shows the whole story.
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| No worker is running | Jobs pile up in the `jobs` table, no mail is sent | `php artisan queue:work`, or `composer run dev` |
+| Changed job code, old behaviour | The worker still has the old class in memory | `php artisan queue:restart` |
+| Passing `Request` or a closure into a job | It cannot be serialized | Pass ids, models or plain values |
+| Reading `auth()->user()` inside a job | It is `null`: a worker has no logged-in user | Pass the user to the constructor |
+| Caching a page that contains personal data under one key | One customer sees another's data | Put the user id in the key, or do not cache |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Low Stock Alert
+
+When an order is paid, write a warning to the log for every product in it that now has `config('shop.low_stock')` pieces or fewer. Do not touch `PlaceOrder`.
+
+<details>
+<summary>Hint</summary>
+
+A second listener for the same event: `php artisan make:listener WarnAboutLowStock --event=OrderPaid --queued`. Get the product ids from `$event->order->items()`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Listeners/WarnAboutLowStock.php"
+<?php
+
+namespace App\Listeners;
+
+use App\Events\OrderPaid;
+use App\Models\Product;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Support\Facades\Log;
+
+class WarnAboutLowStock implements ShouldQueue
+{
+    public function handle(OrderPaid $event): void
+    {
+        Product::query()
+            ->whereKey($event->order->items()->pluck('product_id'))
+            ->where('stock', '<=', config('shop.low_stock'))
+            ->each(fn (Product $product) => Log::warning('Low stock.', [
+                'product' => $product->slug,
+                'left' => $product->stock,
+            ]));
+    }
+}
+```
+
+No registration, no change to checkout. This is why the event was worth it.
+</details>
+
+### Stretch: Never Send Two Confirmations
+
+The listener can run twice: the mail is sent, and then the worker is killed before the job is deleted. Make `SendOrderConfirmation` idempotent, so that the customer gets one email at most.
+
+<details>
+<summary>Hint</summary>
+
+You need a mark in the database, and "check, then set" would be a race again. Use a guarded update: `whereNull('confirmation_sent_at')->update([…])` returns 1 for exactly one worker.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+A migration adds the column:
+
+```php title="database/migrations/xxxx_add_confirmation_sent_at_to_orders_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('orders', fn (Blueprint $table) => $table->timestamp('confirmation_sent_at')->nullable());
+    }
+
+    public function down(): void
+    {
+        Schema::table('orders', fn (Blueprint $table) => $table->dropColumn('confirmation_sent_at'));
+    }
+};
+```
+
+```php title="app/Listeners/SendOrderConfirmation.php (replace the handle method)"
+use App\Models\Order;
+use Throwable;
+
+public function handle(OrderPaid $event): void
+{
+    $order = $event->order->loadMissing('user', 'items');
+
+    $claimed = Order::whereKey($order->id)
+        ->whereNull('confirmation_sent_at')
+        ->update(['confirmation_sent_at' => now()]);
+
+    if ($claimed === 0) {
+        return; // another attempt has already sent it
+    }
+
+    try {
+        Mail::to($order->user)->send(new OrderConfirmation($order));
+    } catch (Throwable $e) {
+        // Release the claim, so that the retry may send it.
+        Order::whereKey($order->id)->update(['confirmation_sent_at' => null]);
+
+        throw $e;
+    }
+}
+```
+
+There is one honest gap left: if the process dies between the claim and the mail, nobody gets an email. You cannot have "exactly once" with a mail server that knows nothing about your database. You choose between "maybe twice" and "maybe never". For a confirmation, many shops prefer "maybe twice", the version without this change. For charging a card, the choice is different, and there the provider's idempotency key closes the gap.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="You changed the text in a queued Mailable, but customers still receive the old text. What is the most likely reason?"
+  options={[
+    "The mail server caches emails",
+    "The queue worker is a long-running process and still has the old class in memory",
+    "Markdown mails must be compiled with npm run build",
+    "SerializesModels stored the old text",
+  ]}
+  answer={1}
+>
+  `queue:work` loads your code once. Run `php artisan queue:restart` after each deploy, and restart `composer run dev` locally.
+</Quiz>
+
+<Quiz
+  question="Which data is a bad candidate for Cache::flexible()?"
+  options={[
+    "The category menu",
+    "The list of best sellers of this week",
+    "The remaining stock that checkout uses to decide whether to sell",
+    "The number of products per category",
+  ]}
+  answer={2}
+>
+  Flexible caching deliberately serves slightly old answers. That is fine for menus and rankings. A sale must be decided on the current row, under a lock.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-07-event-or-direct"
+  prompt="Decreasing the stock could also be done by a listener on OrderPaid. Why is it a direct call inside PlaceOrder instead? What is your rule for 'inside the action' versus 'in a listener'?"
+>
+  Stock is part of what "placing an order" *means*. If it fails, the order must not exist, so it has to be in the same transaction and run immediately. A queued listener runs later and may fail, and during that time others could buy the same item. The confirmation email is a *consequence*: if it fails, the order is still valid. A good rule: if the operation would be **wrong** without it, put it inside the action. If it would only be **incomplete for a moment**, a listener is the better place.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Queues](https://laravel.com/docs/13.x/queues)
+- [Laravel: Events](https://laravel.com/docs/13.x/events)
+- [Laravel: Mail](https://laravel.com/docs/13.x/mail) and [Notifications](https://laravel.com/docs/13.x/notifications)
+- [Laravel: Task scheduling](https://laravel.com/docs/13.x/scheduling)
+- [Laravel: Cache, stale while revalidate](https://laravel.com/docs/13.x/cache#swr)
+
+**Next: [Lesson 8 · Testing Laravel apps](../08-testing-laravel-apps/)**

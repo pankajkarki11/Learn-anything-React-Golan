@@ -1,0 +1,842 @@
+---
+title: 'Capstone: Build & Deploy ShopStack'
+description: Finish ShopStack. Add the home page and the admin order desk, review the complete file tree, let GitHub Actions run Pint, Larastan and Pest on every push, deploy to production safely, and use the troubleshooting table when something breaks.
+sidebar:
+  label: '9 · ShopStack Capstone'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This capstone joins all eight lessons. Keep these close:
+- [Folders by responsibility](../01-shopstack-architecture-and-setup/#folders-by-responsibility)
+- [The admin area](../03-authentication-and-authorization/#the-admin-area) and [CancelOrder](../06-checkout-transactions-and-validation/#step-6-placeorder)
+- [Notifications](../07-queues-events-mail-and-caching/#notifications-one-message-several-channels)
+- [Run everything](../08-testing-laravel-apps/#run-everything)
+- [Deploying a Laravel app for the first time](../../basic/10-deploy-to-production/)
+</Aside>
+
+You have a catalog, accounts, a cart, an API, a checkout that survives double clicks, background jobs and a test suite. Three things are missing before you can show it to someone:
+
+1. A **home page**, and a place where **staff handle orders**.
+2. A robot that **checks every push**, so that quality does not depend on discipline.
+3. A **server** where it runs when your laptop is closed.
+
+## The Complete Picture
+
+```mermaid
+flowchart TD
+  subgraph Doors
+    Web["Blade storefront + admin"]
+    Api["/api/v1 for React and mobile"]
+    Cli["Artisan: scheduler, commands"]
+  end
+  subgraph Core
+    Act["Actions: PlaceOrder, CancelOrder, ChangeOrderStatus, MergeGuestCart"]
+    Svc["Services: CartService, PriceCalculator, CategoryMenu"]
+    Mod["Models, Enums, Money"]
+  end
+  subgraph Outside
+    DB[("Database")]
+    Pay["PaymentGateway"]
+    Q["Queue: mail, warehouse"]
+  end
+  Web --> Act
+  Web --> Svc
+  Api --> Act
+  Cli --> Act
+  Act --> Svc
+  Act --> Mod
+  Svc --> Mod
+  Mod --> DB
+  Act --> Pay
+  Act --> Q
+```
+
+Arrows point inward and down. No action knows which door called it. This is what made Lesson 5 (a second door) and Lesson 7 (a third one) cheap.
+
+<FileTree>
+- shopstack/
+  - .github/workflows/ci.yml this lesson
+  - app/
+    - Actions/ CancelOrder, ChangeOrderStatus, MergeGuestCart, PlaceOrder
+    - Console/Commands/CancelAbandonedOrders.php
+    - Contracts/ CartStore, PaymentGateway
+    - Enums/ CouponType, OrderStatus, ProductSort
+    - Events/OrderPaid.php
+    - Exceptions/ShopException.php
+    - Http/
+      - Controllers/
+        - Admin/ OrderController, ProductController
+        - Api/V1/ CategoryController, OrderController, ProductController, TokenController
+        - Auth/ RegisterController, SessionController
+        - CartController.php
+        - CheckoutController.php
+        - CouponController.php
+        - HomeController.php
+        - OrderController.php
+        - ProductController.php
+      - Middleware/AddRequestId.php
+      - Requests/ Admin/, Api/, CheckoutRequest
+      - Resources/ Category, Order, OrderItem, Product
+    - Jobs/SyncOrderToWarehouse.php
+    - Listeners/SendOrderConfirmation.php
+    - Mail/OrderConfirmation.php
+    - Models/ Cart, CartItem, Category, Coupon, Order, OrderItem, Product, Tag, User
+    - Notifications/OrderShipped.php
+    - Policies/OrderPolicy.php
+    - Providers/ AppServiceProvider, ShopServiceProvider
+    - Services/ CartService, CategoryMenu, DatabaseCartStore, FakePaymentGateway, PriceCalculator, SessionCartStore
+    - Support/ CartLine, CatalogFilters, CheckoutData, Money, OrderTotals
+  - config/shop.php
+  - database/ factories, migrations, seeders
+  - resources/views/ admin, auth, cart, checkout, components, mail, orders, products, home
+  - routes/ api.php, console.php, web.php
+  - tests/ Feature, Unit
+  - phpstan.neon
+</FileTree>
+
+## 1. The Home Page
+
+```php title="app/Http/Controllers/HomeController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Product;
+use App\Services\CategoryMenu;
+use Illuminate\Contracts\View\View;
+
+class HomeController extends Controller
+{
+    public function __invoke(CategoryMenu $menu): View
+    {
+        return view('home', [
+            'categories' => $menu->all(),
+            'featured' => Product::query()
+                ->active()
+                ->inStock()
+                ->where('is_featured', true)
+                ->with('category')
+                ->orderBy('name')
+                ->limit(4)
+                ->get(),
+        ]);
+    }
+}
+```
+
+```blade title="resources/views/home.blade.php"
+<x-layout>
+    <section class="mb-10">
+        <h1 class="text-4xl font-bold">Gear for people who build things.</h1>
+        <p class="mt-3 text-slate-600">
+            Free shipping from {{ App\Support\Money::fromCents(config('shop.free_shipping_from_cents')) }}.
+        </p>
+        <ul class="mt-6 flex flex-wrap gap-3">
+            @foreach ($categories as $category)
+                <li>
+                    <a href="{{ route('products.index', ['category' => $category['slug']]) }}" class="rounded-full bg-slate-900 px-4 py-2 text-white">
+                        {{ $category['name'] }}
+                    </a>
+                </li>
+            @endforeach
+        </ul>
+    </section>
+
+    <h2 class="mb-4 text-xl font-bold">Featured</h2>
+    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        @foreach ($featured as $product)
+            <x-product-card :product="$product" />
+        @endforeach
+    </div>
+</x-layout>
+```
+
+## 2. The Order Desk for Staff
+
+Staff see all orders, filter by status, and move an order forward: ship it, mark it delivered, or cancel it. The question "which step is allowed?" was answered in Lesson 1, by `OrderStatus::next()`. The operation is a new action:
+
+```php title="app/Actions/ChangeOrderStatus.php"
+<?php
+
+namespace App\Actions;
+
+use App\Enums\OrderStatus;
+use App\Exceptions\ShopException;
+use App\Models\Order;
+use App\Notifications\OrderShipped;
+use Illuminate\Support\Facades\DB;
+
+/** Move an order to its next status, with everything that belongs to that step. */
+class ChangeOrderStatus
+{
+    public function __construct(private CancelOrder $cancelOrder) {}
+
+    public function handle(Order $order, OrderStatus $next): Order
+    {
+        if ($next === OrderStatus::Cancelled) {
+            return $this->cancelOrder->handle($order);
+        }
+
+        DB::transaction(function () use ($order, $next) {
+            $current = Order::query()->lockForUpdate()->findOrFail($order->id);
+
+            if (! $current->status->canBecome($next)) {
+                throw ShopException::wrongStatus($current->status->value, $next->value);
+            }
+
+            $current->update(['status' => $next]);
+        });
+
+        $order->refresh();
+
+        if ($next === OrderStatus::Shipped) {
+            $order->user()->sole()->notify(new OrderShipped($order));
+        }
+
+        return $order;
+    }
+}
+```
+
+Cancelling is passed on to `CancelOrder`, because it must also return stock and money. If the admin code simply wrote `$order->update(['status' => 'cancelled'])`, the stock would be lost without an error. This is the kind of bug that action classes prevent.
+
+```php title="app/Http/Controllers/Admin/OrderController.php"
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Actions\ChangeOrderStatus;
+use App\Enums\OrderStatus;
+use App\Http\Controllers\Controller;
+use App\Models\Order;
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+
+class OrderController extends Controller
+{
+    public function index(Request $request): View
+    {
+        $status = $request->enum('status', OrderStatus::class);
+
+        return view('admin.orders.index', [
+            'status' => $status,
+            'orders' => Order::query()
+                ->with('user')
+                ->when($status, fn ($query) => $query->where('status', $status))
+                ->latest('id')
+                ->paginate(20)
+                ->withQueryString(),
+        ]);
+    }
+
+    public function show(Order $order): View
+    {
+        return view('admin.orders.show', ['order' => $order->load('items', 'user')]);
+    }
+
+    public function update(Request $request, Order $order, ChangeOrderStatus $changeStatus): RedirectResponse
+    {
+        // "paid" is missing on purpose. Only a real payment may set it.
+        $request->validate([
+            'status' => ['required', Rule::enum(OrderStatus::class)->only([
+                OrderStatus::Shipped, OrderStatus::Delivered, OrderStatus::Cancelled,
+            ])],
+        ]);
+
+        $changeStatus->handle($order, OrderStatus::from($request->string('status')->value()));
+
+        return redirect()->route('admin.orders.show', $order)
+            ->with('status', "Order {$order->number} is now {$order->status->value}.");
+    }
+}
+```
+
+```blade title="resources/views/admin/orders/index.blade.php"
+<x-layout title="Admin · Orders">
+    <h1 class="mb-6 text-2xl font-bold">Orders</h1>
+
+    <p class="mb-6 flex gap-4">
+        <a href="{{ route('admin.orders.index') }}" @class(['underline', 'font-bold' => $status === null])>All</a>
+        @foreach (App\Enums\OrderStatus::cases() as $case)
+            <a href="{{ route('admin.orders.index', ['status' => $case->value]) }}" @class(['underline', 'font-bold' => $status === $case])>{{ $case->label() }}</a>
+        @endforeach
+    </p>
+
+    <table class="w-full rounded-xl bg-white text-left">
+        @forelse ($orders as $order)
+            <tr class="border-b border-slate-200">
+                <td class="p-3"><a class="underline" href="{{ route('admin.orders.show', $order) }}">{{ $order->number }}</a></td>
+                <td class="p-3">{{ $order->user->name }}</td>
+                <td class="p-3">{{ $order->created_at->diffForHumans() }}</td>
+                <td class="p-3">{{ $order->status->label() }}</td>
+                <td class="p-3 text-right">{{ $order->total() }}</td>
+            </tr>
+        @empty
+            <tr><td class="p-3">No orders here.</td></tr>
+        @endforelse
+    </table>
+    <div class="mt-6">{{ $orders->links() }}</div>
+</x-layout>
+```
+
+```blade title="resources/views/admin/orders/show.blade.php"
+<x-layout :title="'Admin · '.$order->number">
+    @error('shop')
+        <p class="mb-6 rounded-lg bg-red-100 px-4 py-3 text-red-900">{{ $message }}</p>
+    @enderror
+
+    <h1 class="text-2xl font-bold">{{ $order->number }}</h1>
+    <p class="mb-6 text-slate-600">{{ $order->status->label() }} · {{ $order->user->name }} · {{ $order->total() }}</p>
+
+    <ul class="mb-6">
+        @foreach ($order->items as $item)
+            <li>{{ $item->quantity }} × {{ $item->product_name }}</li>
+        @endforeach
+    </ul>
+
+    <address class="mb-6 not-italic">
+        {{ $order->shipping_address['name'] }}<br>
+        {{ $order->shipping_address['street'] }}<br>
+        {{ $order->shipping_address['postal_code'] }} {{ $order->shipping_address['city'] }}, {{ $order->shipping_address['country'] }}
+    </address>
+
+    <div class="flex gap-3">
+        @foreach ($order->status->next() as $next)
+            @continue($next === App\Enums\OrderStatus::Paid)
+            <form method="POST" action="{{ route('admin.orders.update', $order) }}">
+                @csrf
+                @method('PATCH')
+                <input type="hidden" name="status" value="{{ $next->value }}">
+                <x-button>Mark as {{ $next->value }}</x-button>
+            </form>
+        @endforeach
+    </div>
+</x-layout>
+```
+
+The buttons are drawn from `next()`. An order that is delivered shows no buttons at all, and nobody had to write an `if` for it.
+
+Final routes:
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\Admin;
+use App\Http\Controllers\Auth\RegisterController;
+use App\Http\Controllers\Auth\SessionController;
+use App\Http\Controllers\CartController;
+use App\Http\Controllers\CheckoutController;
+use App\Http\Controllers\CouponController;
+use App\Http\Controllers\HomeController;
+use App\Http\Controllers\OrderController;
+use App\Http\Controllers\ProductController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/', HomeController::class)->name('home');
+
+Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+Route::get('/products/{product}', [ProductController::class, 'show'])->name('products.show');
+
+Route::get('/cart', [CartController::class, 'index'])->name('cart.index');
+Route::post('/cart/coupon', [CouponController::class, 'store'])->name('coupon.store');
+Route::delete('/cart/coupon', [CouponController::class, 'destroy'])->name('coupon.destroy');
+Route::post('/cart/{product}', [CartController::class, 'store'])->name('cart.store');
+Route::patch('/cart/{product}', [CartController::class, 'update'])->name('cart.update');
+
+Route::middleware('guest')->group(function () {
+    Route::get('/register', [RegisterController::class, 'create'])->name('register');
+    Route::post('/register', [RegisterController::class, 'store'])->middleware('throttle:login');
+    Route::get('/login', [SessionController::class, 'create'])->name('login');
+    Route::post('/login', [SessionController::class, 'store'])->middleware('throttle:login');
+});
+
+Route::middleware('auth')->group(function () {
+    Route::delete('/logout', [SessionController::class, 'destroy'])->name('logout');
+
+    Route::get('/checkout', [CheckoutController::class, 'create'])->name('checkout.create');
+    Route::post('/checkout', [CheckoutController::class, 'store'])->name('checkout.store');
+
+    Route::get('/orders', [OrderController::class, 'index'])->name('orders.index');
+    Route::get('/orders/{order}', [OrderController::class, 'show'])->name('orders.show');
+});
+
+Route::middleware(['auth', 'can:access-admin'])
+    ->prefix('admin')
+    ->name('admin.')
+    ->group(function () {
+        Route::resource('products', Admin\ProductController::class)->only(['index', 'edit', 'update']);
+        Route::resource('orders', Admin\OrderController::class)->only(['index', 'show', 'update']);
+    });
+```
+
+In the layout, change the one admin link into two:
+
+```blade title="resources/views/components/layout.blade.php (excerpt)"
+@can('access-admin')
+    <a href="{{ route('admin.orders.index') }}">Order desk</a>
+    <a href="{{ route('admin.products.index') }}">Products</a>
+@endcan
+```
+
+And the tests, before you forget:
+
+```php title="tests/Feature/AdminOrdersTest.php"
+<?php
+
+use App\Enums\OrderStatus;
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\Product;
+use App\Models\User;
+use App\Notifications\OrderShipped;
+use Illuminate\Support\Facades\Notification;
+
+beforeEach(fn () => $this->admin = User::factory()->admin()->create());
+
+it('ships a paid order and tells the customer', function () {
+    Notification::fake();
+    $order = Order::factory()->status(OrderStatus::Paid)->create();
+
+    $this->actingAs($this->admin)
+        ->patch(route('admin.orders.update', $order), ['status' => 'shipped'])
+        ->assertRedirect(route('admin.orders.show', $order));
+
+    expect($order->refresh()->status)->toBe(OrderStatus::Shipped);
+    Notification::assertSentTo($order->user, OrderShipped::class);
+});
+
+it('returns the stock when staff cancel an order', function () {
+    $product = Product::factory()->create(['stock' => 1]);
+    $order = Order::factory()->status(OrderStatus::Paid)->create();
+    OrderItem::factory()->for($order)->for($product)->create(['quantity' => 2]);
+
+    $this->actingAs($this->admin)->patch(route('admin.orders.update', $order), ['status' => 'cancelled']);
+
+    expect($product->refresh()->stock)->toBe(3);
+});
+
+it('refuses steps that make no sense', function (OrderStatus $from, string $to) {
+    $order = Order::factory()->status($from)->create();
+
+    $this->actingAs($this->admin)
+        ->patch(route('admin.orders.update', $order), ['status' => $to])
+        ->assertSessionHasErrors();
+
+    expect($order->refresh()->status)->toBe($from);
+})->with([
+    'back from shipped' => [OrderStatus::Shipped, 'cancelled'],
+    'skip shipping' => [OrderStatus::Paid, 'delivered'],
+    'pay by hand' => [OrderStatus::Pending, 'paid'],
+]);
+
+it('is closed to customers', function () {
+    $this->actingAs(User::factory()->create())->get('/admin/orders')->assertForbidden();
+});
+
+it('shows featured products on the home page', function () {
+    Product::factory()->create(['name' => 'Star Keyboard', 'is_featured' => true]);
+
+    $this->get('/')->assertOk()->assertSee('Star Keyboard');
+});
+```
+
+## 3. One Command That Checks Everything
+
+You have three tools, each with its own question:
+
+| Tool | Question | Command |
+| --- | --- | --- |
+| **Pint** | Is the code formatted the same everywhere? | `vendor/bin/pint --test` |
+| **Larastan** | Do the types fit together? | `vendor/bin/phpstan analyse` |
+| **Pest** | Does it do the right thing? | `php artisan test` |
+
+Join them in `composer.json`, inside `"scripts"`:
+
+```json title="composer.json (excerpt)"
+"check": [
+    "vendor/bin/pint --test",
+    "vendor/bin/phpstan analyse --memory-limit=1G",
+    "@php artisan test"
+]
+```
+
+```bash
+composer check
+```
+
+On the finished ShopStack, the last lines say:
+
+```text
+ [OK] No errors
+…
+  Tests:    71 passed (233 assertions)
+  Duration: 7.12s
+```
+
+### Continuous integration with GitHub Actions
+
+"It works on my machine" is not a proof. **Continuous integration** (CI) means that a fresh, empty computer runs your checks on every push. If it passes there, your project does not depend on something you installed two years ago and forgot.
+
+```yaml title=".github/workflows/ci.yml"
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+
+      - name: Install PHP packages
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Code style
+        run: vendor/bin/pint --test
+
+      - name: Static analysis
+        run: vendor/bin/phpstan analyse --no-progress --memory-limit=1G
+
+      - name: Prepare the environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+
+      - name: Tests
+        run: php artisan test
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Build assets
+        run: |
+          npm ci
+          npm run build
+```
+
+The cheap checks come first. If the style is wrong, you know it within a minute and do not wait for the tests. On GitHub, protect the `main` branch and require this job to be green before a merge.
+
+<Aside type="note" title="Testing against your real database">
+The suite runs on SQLite, production will run on MySQL or PostgreSQL. They differ in small ways: locks, `like` and upper case, JSON, strictness about lengths. Before going live, add a second job with a MySQL service container and set `DB_CONNECTION=mysql` for it. The same tests then check the real thing.
+</Aside>
+
+## 4. Going Live
+
+[Basic Lesson 10](../../basic/10-deploy-to-production/) showed a first deployment. ShopStack needs more than InkPost did, because it has more moving parts:
+
+| Part | Local | Production |
+| --- | --- | --- |
+| Web | `php artisan serve` | Nginx + PHP-FPM, or a managed platform. The web root is `public/`, never the project folder |
+| Database | SQLite | MySQL or PostgreSQL, with automatic backups that you have *restored once* as a test |
+| Queue worker | `composer run dev` | `php artisan queue:work --max-time=3600` under Supervisor or systemd |
+| Scheduler | `php artisan schedule:work` | One cron line, every minute |
+| Assets | Vite dev server | `npm run build` |
+| Mail | `log` | A mail provider, with SPF and DKIM set up for your domain |
+
+**Where?** [Laravel Cloud](https://cloud.laravel.com) runs all of these parts for you. [Laravel Forge](https://forge.laravel.com) sets them up on a server that you rent. A plain VPS costs the least money and the most evenings. For a portfolio project all three are fine.
+
+### The production .env
+
+```ini title="production .env"
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=https://shop.example.com
+
+LOG_LEVEL=warning
+SESSION_SECURE_COOKIE=true
+SANCTUM_STATEFUL_DOMAINS=shop.example.com
+
+DB_CONNECTION=mysql
+QUEUE_CONNECTION=database
+CACHE_STORE=database
+MAIL_MAILER=smtp
+```
+
+`APP_DEBUG=false` is the most important line. With `true`, every error page shows your visitors source code, SQL and parts of your configuration.
+
+### The deploy script
+
+```bash title="deploy.sh"
+#!/usr/bin/env bash
+set -euo pipefail          # stop at the first error
+
+git pull --ff-only
+composer install --no-dev --prefer-dist --optimize-autoloader --no-interaction
+npm ci && npm run build
+
+php artisan migrate --force   # --force: no "are you sure?" question
+php artisan optimize          # cache config, routes, views, events
+php artisan reload            # tell queue workers to restart with the new code
+```
+
+<Stepper
+  caption="Changing a column without downtime: expand, move, contract"
+  steps={[
+    {
+      title: 'The problem',
+      art: `For some seconds, OLD code runs against the NEW database.\n\nmigration: rename stock → stock_on_hand\nold code:  select stock …        → error 500 for customers`,
+      note: 'A rename in one step breaks every request between "migrate" and "new code active".',
+    },
+    {
+      title: 'Deploy 1: expand',
+      art: `migration: add stock_on_hand (nullable), copy the values\ncode:      write to both columns, read from stock`,
+      note: 'Old and new code both work.',
+    },
+    {
+      title: 'Deploy 2: move',
+      art: `code:      read from stock_on_hand, still write to both`,
+      note: 'If something is wrong, go back to deploy 1. No data is lost.',
+    },
+    {
+      title: 'Deploy 3: contract',
+      art: `code:      only stock_on_hand\nmigration: drop stock   (one deploy later)`,
+      note: 'Three small, boring deployments instead of one exciting one.',
+    },
+  ]}
+/>
+
+After the deploy, open `https://shop.example.com/up`. This route comes with Laravel and answers 200 if the application boots. Let a free uptime service ask it every minute, so that you hear about a failure before your customers tell you.
+
+<Aside type="danger" title="Never on production">
+`migrate:fresh`, `migrate:refresh` and `db:wipe` delete all tables. You can switch them off for good with one line in `AppServiceProvider::boot()`: `DB::prohibitDestructiveCommands($this->app->isProduction());`
+</Aside>
+
+## 5. Connect the React ShopStack
+
+If you built the frontend in the [React course](../../../react-curriculum/intermediate/09-capstone-ecommerce-build-and-deploy/), it is time for the two halves to meet:
+
+<Steps>
+
+1. Start Laravel with `composer run dev` on port 8000.
+2. In the React project add the Vite proxy and `laravelCatalog.ts` from [Lesson 5](../05-rest-apis-resources-and-sanctum/#connecting-the-react-shopstack), and switch the mock flag off in `.env.local`.
+3. Let `createOrder` send `items`, `coupon_code`, `shipping` and `payment_token` to `POST /api/v1/orders`, with a fresh `crypto.randomUUID()` in the `Idempotency-Key` header. Create the key when the checkout page opens, not when the button is clicked.
+4. Compare totals. The React cart computes a preview, Laravel computes the truth. With the same products and coupon, both must show the same cents.
+
+</Steps>
+
+## Troubleshooting ShopStack
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `could not find driver` | The PHP extension for SQLite or MySQL is not enabled | Enable `pdo_sqlite` / `pdo_mysql` in `php.ini`, then check with `php -m` |
+| `Vite manifest not found at: …/public/build/manifest.json` | Assets are not built, and the dev server is not running | `npm run build`, or `composer run dev` |
+| `Target [App\Contracts\CartStore] is not instantiable` | `ShopServiceProvider` is not registered | Check `bootstrap/providers.php`, then `php artisan optimize:clear` |
+| A change in `.env` has no effect | The config is cached | `php artisan optimize:clear` locally, `php artisan optimize` in production |
+| 419 on every form | Missing `@csrf`, or the cookie domain or HTTPS setting does not match | Check `SESSION_DOMAIN`, `SESSION_SECURE_COOKIE` and `APP_URL` |
+| React gets 401 after a successful login | The origin is not in `SANCTUM_STATEFUL_DOMAINS` (port!), or credentials are not sent | Add `localhost:5173`, send `credentials: 'include'` |
+| Orders are paid, but no email arrives | No queue worker is running, or the job failed | `php artisan queue:failed`, then read the exception |
+| The email still has the old text | The worker keeps old code in memory | `php artisan reload` after each deploy |
+| `LazyLoadingViolationException` | A relationship is used without `with()` | Add it to the query in the controller |
+| `database is locked` | SQLite with several writers at once | Set `busy_timeout` and `transaction_mode` as in Lesson 6. Use MySQL or PostgreSQL for a real shop |
+| A 500 page with no details | `APP_DEBUG=false`, as it should be | Read `storage/logs/laravel.log`, and search for the `X-Request-Id` of the response |
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Article:** [Laravel: Deployment](https://laravel.com/docs/13.x/deployment). Server requirements, Nginx configuration, optimisation.
+- **Article:** [setup-php](https://github.com/shivammathur/setup-php). The action that installs PHP in the workflow, with examples for Laravel.
+- **Article:** [Laravel: Supervisor configuration](https://laravel.com/docs/13.x/queues#supervisor-configuration). Keeps `queue:work` alive.
+</Aside>
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Customers Can Cancel Their Own Orders
+
+Add a "Cancel order" button to the customer's order page. It is visible only while cancelling is allowed, and the server checks the same rule. You should not need any new business logic.
+
+<details>
+<summary>Hint</summary>
+
+Three small parts: a `cancel()` method in `OrderPolicy` that uses `canBecome()`, a route such as `DELETE /orders/{order}`, and a controller method that calls the existing `CancelOrder` action. In Blade use `@can('cancel', $order)`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Policies/OrderPolicy.php (add this method)"
+use App\Enums\OrderStatus;
+
+public function cancel(User $user, Order $order): bool
+{
+    return $user->id === $order->user_id && $order->status->canBecome(OrderStatus::Cancelled);
+}
+```
+
+```php title="app/Http/Controllers/OrderController.php (add this method)"
+use App\Actions\CancelOrder;
+use Illuminate\Http\RedirectResponse;
+
+public function destroy(Order $order, CancelOrder $cancelOrder): RedirectResponse
+{
+    Gate::authorize('cancel', $order);
+
+    $cancelOrder->handle($order);
+
+    return redirect()->route('orders.show', $order)->with('status', 'Your order is cancelled.');
+}
+```
+
+Route, inside the `auth` group: `Route::delete('/orders/{order}', [OrderController::class, 'destroy'])->name('orders.destroy');`
+
+```blade
+@can('cancel', $order)
+    <form method="POST" action="{{ route('orders.destroy', $order) }}" class="mt-6">
+        @csrf
+        @method('DELETE')
+        <x-button>Cancel order</x-button>
+    </form>
+@endcan
+```
+
+If the order ships between loading the page and clicking, the policy may still say yes, because it looked a moment too early. `CancelOrder` checks again under a lock. The policy decides what to *show*, the action decides what *happens*.
+</details>
+
+### Stretch: A Daily Sales Report
+
+Every morning at 07:00, email all admins yesterday's numbers: how many orders were paid, the revenue, and the three best-selling products. Generate everything with aggregate queries, without loading orders into memory.
+
+<details>
+<summary>Hint</summary>
+
+A command `report:daily-sales`, a Mailable, and one line in `routes/console.php`. For the products, query `OrderItem` with `whereRelation('order', …)`, then `groupBy('product_name')` and `selectRaw('product_name, sum(quantity) as units')`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Console/Commands/DailySalesReport.php"
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\User;
+use App\Support\Money;
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
+use Illuminate\Console\Command;
+use Illuminate\Mail\Message;
+use Illuminate\Support\Facades\Mail;
+
+#[Signature('report:daily-sales')]
+#[Description("Email yesterday's sales to all admins")]
+class DailySalesReport extends Command
+{
+    public function handle(): int
+    {
+        $day = [today()->subDay(), today()->subSecond()];
+
+        $paid = Order::query()->whereBetween('paid_at', $day)->where('status', '!=', 'cancelled');
+        $revenue = Money::fromCents((int) $paid->sum('total_cents'));
+
+        $best = OrderItem::query()
+            ->whereHas('order', fn ($query) => $query->whereBetween('paid_at', $day)->where('status', '!=', 'cancelled'))
+            ->selectRaw('product_name, sum(quantity) as units')
+            ->groupBy('product_name')
+            ->orderByDesc('units')
+            ->limit(3)
+            ->get()
+            ->map(fn (OrderItem $row) => "- {$row->getAttribute('units')} × {$row->product_name}")
+            ->join("\n");
+
+        $text = "Orders: {$paid->count()}\nRevenue: {$revenue}\n\nBest sellers:\n{$best}";
+        $admins = User::query()->where('is_admin', true)->pluck('email')->all();
+
+        Mail::raw($text, fn (Message $message) => $message->to($admins)->subject('ShopStack: sales of yesterday'));
+
+        $this->line($text);
+
+        return self::SUCCESS;
+    }
+}
+```
+
+```php title="routes/console.php (add)"
+Schedule::command('report:daily-sales')->dailyAt('07:00')->timezone('Asia/Kathmandu');
+```
+
+`timezone()` matters: servers usually run in UTC, where 07:00 is 12:45 in Kathmandu. To be exact, "yesterday" should use the same timezone as well. Try it as a further step.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="An admin cancels a paid order through the order desk. Where is the code that puts the stock back?"
+  options={[
+    "In Admin\\OrderController::update()",
+    "In CancelOrder, the same action that a declined card and the clean-up command use",
+    "In a Blade form",
+    "In the OrderStatus enum",
+  ]}
+  answer={1}
+>
+  `ChangeOrderStatus` passes a cancellation on to `CancelOrder`. Four entry points (declined payment, clean-up command, staff, and the customer in the Warm-up) share one implementation, so the stock is right in all of them.
+</Quiz>
+
+<Quiz
+  question="Your deploy script runs migrate --force and optimize, but forgets reload. What goes wrong?"
+  options={[
+    "Nothing, workers notice changed files",
+    "Web requests use the new code, while queue workers keep running the old code, possibly against a changed database",
+    "The scheduler stops",
+    "The config cache is not written",
+  ]}
+  answer={1}
+>
+  A worker loads the application once and stays in memory. Until it restarts, it sends old mails and reads old columns. These bugs are confusing, because the website itself behaves correctly.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-09-what-breaks-first"
+  prompt="ShopStack is featured on TV and gets 200 times its normal traffic for one hour. Which part do you expect to struggle first, and what would you check or change? Think about reads (catalog) and writes (checkout) separately."
+>
+  **Reads** come in huge numbers: catalog pages, each with a few queries. First check that indexes are used and that no N+1 is left. Then cache the popular pages or their data for a minute, and add more PHP workers. Sessions and cache live in the database too, so every page view also writes a session row there. Moving both to Redis takes a lot of load off. **Writes** are far fewer, but many buyers want the *same* product, so they queue for one row lock. That is correct behaviour, and it is short because we call the payment provider outside the transaction. If it is still too slow, that is a topic for [Mastery: database performance and locking](../../mastery/03-database-performance-and-locking/). Mail and warehouse calls are on the queue, so they only arrive later. Measure before you change anything.
+</Think>
+
+## Capstone Checklist
+
+- [ ] `composer check` is green on your machine, and CI is green on GitHub.
+- [ ] A guest can fill a cart, register, and find the cart still full.
+- [ ] `SAVE10`, `WELCOME20` and `FREESHIP` give the same totals as the React cart.
+- [ ] A declined card leaves the stock unchanged.
+- [ ] A double click on "Place order" creates one order.
+- [ ] A second customer gets a 404 for the first customer's order, on the web and in the API.
+- [ ] Shipping an order in the admin area queues an email.
+- [ ] `APP_DEBUG=false` in production, `/up` is monitored, and a backup was restored once.
+- [ ] The README explains how to install and run the project in five commands.
+
+## Where to Go Next
+
+You have built what most Laravel developers are paid to build, and you know why each part is there. Two roads lead on:
+
+- **Deeper:** the [Mastery track](../../mastery/01-php-engine-opcache-and-fpm/) opens the engine: OPcache and PHP-FPM, container internals, locking, Octane, queues at scale.
+- **Wider:** [Ten everyday backend features](../../../laravel/all-about-features/), each from a simple version to a staff-level one. Many of them fit into ShopStack: image uploads, exports, audit logs.
+
+## Primary Sources & Further Reading
+
+- [Laravel: Deployment](https://laravel.com/docs/13.x/deployment)
+- [Larastan on GitHub](https://github.com/larastan/larastan)
+- [Laravel Pint](https://laravel.com/docs/13.x/pint)
+- [GitHub Actions: Workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
+
+**Next: [Mastery 1 · The PHP engine, OPcache and FPM](../../mastery/01-php-engine-opcache-and-fpm/)**

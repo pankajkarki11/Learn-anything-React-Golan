@@ -1,0 +1,305 @@
+---
+title: Laravel Open-Source Ecosystem Directory
+description: A checked directory of 34 PHP and Laravel repositories in six layers, with purpose, difficulty, the first folder to open and realistic first pull request ideas, plus six short file tours and a method for choosing the right project.
+sidebar:
+  label: '5 · Ecosystem Directory'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import { Aside, Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+`laravel/framework` is the most famous repository, and it is not the easiest place to begin. It is large, many people send changes at the same time, and the team says no often. Around it there are dozens of smaller projects that every Laravel app uses. In many of them you can read the whole code in one evening, and the maintainer will remember your name after two good pull requests.
+
+This page is a map of those projects. All repositories were checked with the GitHub API on **28 December 2026**: they exist, and none is archived (read-only and no longer developed).
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of a **big wedding in your neighbourhood**. The main cook (the framework) already has twenty helpers around the fire. But somebody must also carry water, arrange the chairs, check the lights and welcome the guests. These jobs are free, they are visible, and the family remembers who did them. Start there. Later the cook will call you by name.
+</Aside>
+
+```mermaid
+flowchart TB
+  PHP["Layer 1: PHP itself<br/>php-src, doc-en, Composer, PIE"]
+  CORE["Layer 2: Laravel core<br/>framework, docs, first-party packages"]
+  UI["Layer 3: Frontend stacks<br/>Livewire, Inertia, Filament"]
+  QA["Layer 4: Testing and quality<br/>Pest, Larastan, Pint, Rector"]
+  PKG["Layer 5: Data and app packages<br/>Spatie, Excel, Postgres tools"]
+  RUN["Layer 6: Runtimes and async<br/>FrankenPHP, Octane, Swoole, AMPHP"]
+  PHP --> CORE
+  PHP --> RUN
+  CORE --> UI
+  CORE --> PKG
+  RUN --> CORE
+  QA -.->|"checks"| CORE
+  QA -.->|"checks"| PKG
+  QA -.->|"checks"| UI
+```
+
+## Choose by the time you have
+
+| Time per week | Start here | Examples | Why |
+| --- | --- | --- | --- |
+| **2 to 3 hours** | Docs and small packages | `laravel/docs`, `spatie/laravel-package-tools`, `tighten/ziggy` | You can read everything and get quick answers |
+| **5 to 8 hours** | Focused libraries | `laravel/prompts`, `larastan/larastan`, `livewire/livewire`, `spatie/laravel-permission` | One feature per folder, good test suites |
+| **10 hours or more** | Core and engines | `laravel/framework`, `php/php-src`, `php/frankenphp` | Hard problems, high standards, large effect |
+
+**Difficulty** in the tables: *Starter* means you can help after the Basic part. *Intermediate* means you should be comfortable with Part 2. *Advanced* means internals, or another language such as C or Go.
+
+## Layer 1: PHP itself
+
+| Repository | Difficulty | What it is for | Open this first | First pull request ideas |
+| --- | --- | --- | --- | --- |
+| [`php/doc-en`](https://github.com/php/doc-en) | Starter | The English PHP manual | `reference/`, one folder per extension | Add a missing "Changelog" entry for 8.5 or 8.6; repair an example. Has a *good first issue* label |
+| [`composer/composer`](https://github.com/composer/composer) | Intermediate | The package manager | `src/Composer/Command/`, `doc/` | Make one error message clearer; improve a page in `doc/articles` |
+| [`php/pie`](https://github.com/php/pie) | Intermediate | The new installer for PHP extensions, replacing PECL | `src/Command/`, `docs/` | Test the installation of an extension on Windows and report exactly what happened |
+| [`php/php-src`](https://github.com/php/php-src) | Advanced (C) | The PHP engine | `ext/standard/`, `Zend/tests/` | A `.phpt` test for behaviour without a test; an issue labelled *Good first issue* |
+
+## Layer 2: Laravel core and first-party packages
+
+GitHub issues are switched off in most of these. Use Discussions or send a pull request, as explained in [Lesson 4](../04-contributing-to-laravel-step-by-step/).
+
+| Repository | Difficulty | What it is for | Open this first | First pull request ideas |
+| --- | --- | --- | --- | --- |
+| [`laravel/docs`](https://github.com/laravel/docs) | Starter | The documentation, one Markdown file per page | `validation.md`, `eloquent.md` | A missing `use` line, a wrong method name, an unclear sentence |
+| [`laravel/framework`](https://github.com/laravel/framework) | Advanced | The framework | `src/Illuminate/Support/`, `src/Illuminate/Collections/` | A wrong PHPDoc type; a bug with a failing test |
+| [`laravel/prompts`](https://github.com/laravel/prompts) | Intermediate | The nice questions in the terminal | `src/TextPrompt.php`, `playground/` | An edge case in one prompt: long labels, empty input |
+| [`laravel/sanctum`](https://github.com/laravel/sanctum) | Intermediate | API tokens and SPA login | `src/Guard.php` | Read it for learning; security code changes rarely |
+| [`laravel/ai`](https://github.com/laravel/ai) | Intermediate | The AI SDK | `src/Providers/`, `tests/Feature/` | A difference in how one provider reports errors. Issues are open |
+| [`laravel/mcp`](https://github.com/laravel/mcp) | Intermediate | MCP servers and clients | `src/Server/`, `tests/Conformance/` | A missing case from the MCP specification, with a test |
+| [`laravel/boost`](https://github.com/laravel/boost) | Starter to Intermediate | Context for AI coding assistants | `.ai/`, one folder of guidelines per package | A guideline that leads assistants to old code |
+| [`laravel/wayfinder`](https://github.com/laravel/wayfinder) | Intermediate | Typed TypeScript functions for your routes | `src/TypeScript.php`, `tests/` | An unusual route shape as a failing test |
+
+## Layer 3: Frontend stacks
+
+| Repository | Difficulty | What it is for | Open this first | First pull request ideas |
+| --- | --- | --- | --- | --- |
+| [`livewire/livewire`](https://github.com/livewire/livewire) | Intermediate | Interactive pages written in PHP and Blade | `src/Features/`, one folder per feature with its tests | A small failing test for a bug you met. Has a *Good First Issue* label |
+| [`inertiajs/inertia`](https://github.com/inertiajs/inertia) | Intermediate | Connects Laravel with React, Vue or Svelte | `packages/core/`, `packages/react/` | A TypeScript type that is too wide; the same fix for a second adapter |
+| [`inertiajs/inertia-laravel`](https://github.com/inertiajs/inertia-laravel) | Intermediate | The PHP side of Inertia | `src/`, `tests/` | A test for a combination of prop types |
+| [`filamentphp/filament`](https://github.com/filamentphp/filament) | Intermediate | Admin panels, forms and tables | `packages/forms/`, `packages/tables/`, `docs/` | A translation, or a clearer example in `docs/` |
+| [`alpinejs/alpine`](https://github.com/alpinejs/alpine) | Intermediate (JS) | Small interactions in HTML | `packages/alpinejs/`, `packages/docs/` | Documentation of an edge case in one plugin |
+| [`laravel/maestro`](https://github.com/laravel/maestro) | Intermediate | The source of all official starter kits | `kits/`, `browser_tests/` | An accessibility fix in one kit, for example a missing label |
+
+## Layer 4: Testing and quality tools
+
+| Repository | Difficulty | What it is for | Open this first | First pull request ideas |
+| --- | --- | --- | --- | --- |
+| [`pestphp/pest`](https://github.com/pestphp/pest) | Intermediate | The test framework of this course | `src/Mixins/Expectation.php` holds the `expect()` methods | A clearer failure message for one expectation |
+| [`larastan/larastan`](https://github.com/larastan/larastan) | Intermediate to Advanced | PHPStan with knowledge of Laravel | `src/Rules/`, `src/ReturnTypes/`, `tests/Type/` | A test that shows a wrong type for a query method. Has *good first issue* and *help wanted* labels |
+| [`laravel/pint`](https://github.com/laravel/pint) | Intermediate | Code formatter | `resources/presets/laravel.php` | Usually a report with a tiny input file is worth most |
+| [`driftingly/rector-laravel`](https://github.com/driftingly/rector-laravel) | Intermediate | Automatic upgrades of Laravel code | `src/Rector/`, `config/sets/` | A rule for one mechanical change in the next upgrade guide |
+| [`fruitcake/laravel-debugbar`](https://github.com/fruitcake/laravel-debugbar) | Intermediate | Queries, views and events in a bar in the browser | `src/DataCollector/` | One missing detail in a collector |
+| [`barryvdh/laravel-ide-helper`](https://github.com/barryvdh/laravel-ide-helper) | Intermediate | Better autocompletion for editors | `src/`, `tests/` | A wrong type for a cast or a relationship |
+
+## Layer 5: Data and application packages
+
+| Repository | Difficulty | What it is for | Open this first | First pull request ideas |
+| --- | --- | --- | --- | --- |
+| [`spatie/laravel-package-tools`](https://github.com/spatie/laravel-package-tools) | Starter | The base for your own packages | `src/Package.php`, `src/PackageServiceProvider.php` | A README example that no longer runs |
+| [`spatie/laravel-permission`](https://github.com/spatie/laravel-permission) | Intermediate | Roles and permissions | `src/Traits/`, `src/Middleware/` | A clearer exception message; documentation for teams |
+| [`spatie/laravel-query-builder`](https://github.com/spatie/laravel-query-builder) | Intermediate | Filters and sorting from the URL | `src/Filters/` | A test for unusual filter values |
+| [`spatie/laravel-medialibrary`](https://github.com/spatie/laravel-medialibrary) | Intermediate | Files attached to models | `src/Conversions/`, `docs/` | A documented recipe for one storage provider |
+| [`tighten/ziggy`](https://github.com/tighten/ziggy) | Starter to Intermediate | The `route()` function in JavaScript | `src/Ziggy.php`, `src/js/` | A route pattern that gives a wrong URL, as a test |
+| [`tpetry/laravel-postgresql-enhanced`](https://github.com/tpetry/laravel-postgresql-enhanced) | Advanced | PostgreSQL features for Laravel | `src/Schema/`, `src/Query/` | Support or documentation for one PostgreSQL feature you know well |
+
+## Layer 6: Runtimes and async
+
+| Repository | Difficulty | What it is for | Open this first | First pull request ideas |
+| --- | --- | --- | --- | --- |
+| [`laravel/octane`](https://github.com/laravel/octane) | Advanced | Keeps Laravel in memory between requests | `src/Listeners/`, the classes that clean up after a request | A leak of state between two requests, with a test |
+| [`laravel/reverb`](https://github.com/laravel/reverb) | Advanced | WebSocket server | `src/Protocols/Pusher/` | A difference from the Pusher protocol, with a test |
+| [`php/frankenphp`](https://github.com/php/frankenphp) | Advanced (Go, C) | Modern PHP application server | `docs/laravel.md`, `caddy/` | Documentation; it has several translations too |
+| [`revoltphp/event-loop`](https://github.com/revoltphp/event-loop) | Advanced | The event loop under AMPHP | `src/EventLoop.php`, `examples/` | Study material first: run all the examples |
+
+<Quiz
+  question="You know React and Laravel well, but no C and no Go. Which project is the best use of your knowledge?"
+  options={[
+    "php/php-src, because it has the most users",
+    "php/frankenphp, because it is modern",
+    "inertiajs/inertia, where the React adapter meets a Laravel backend",
+    "revoltphp/event-loop, because it is small"
+  ]}
+  answer={2}
+>
+  Maintainers on the PHP side often know less about React, and React developers often do not know Laravel. In <code>inertiajs/inertia</code> you understand both ends of a bug. Contribute where two of your skills meet, because fewer people stand there.
+</Quiz>
+
+## Six short file tours
+
+A table tells you **where** to go. These tours tell you which files to read, in which order, and what to learn from them. The line counts are from the default branches in December 2026.
+
+<CardGrid>
+  <Card title="1. laravel/sanctum (20 files, about 1,300 lines)">
+    - `src/HasApiTokens.php`: `createToken()` gives you the text only once.
+    - `src/PersonalAccessToken.php`: the database stores a hash, never the token itself.
+    - `src/Guard.php`: first the session, then the token.
+
+    **Learn:** how small good security code can be.
+  </Card>
+  <Card title="2. spatie/laravel-package-tools (34 files, about 1,200 lines)">
+    - `src/Package.php`: a fluent object that only collects settings.
+    - `src/PackageServiceProvider.php`: reads the settings and registers everything.
+    - `tests/PackageServiceProviderTests/`: one folder for each feature.
+
+    **Learn:** what a package needs. Useful for [Lesson 6](../06-build-a-mini-laravel-and-roadmap/).
+  </Card>
+  <Card title="3. tighten/ziggy (9 PHP files, about 560 lines)">
+    - `src/Ziggy.php`: collects the routes as data.
+    - `src/BladeRouteGenerator.php`: prints them into the page.
+    - `src/js/`: rebuilds the URL in the browser.
+
+    **Learn:** sharing one source of truth between PHP and JavaScript.
+  </Card>
+  <Card title="4. laravel/pail (15 files, about 1,200 lines)">
+    - `src/Handler.php`: receives each log message.
+    - `src/Files.php`: temporary files as a simple channel between two processes.
+    - `src/Printers/`: the coloured output.
+
+    **Learn:** two processes can talk without Redis.
+  </Card>
+  <Card title="5. laravel/prompts (95 files, about 10,200 lines)">
+    - `src/TextPrompt.php`: 37 lines, one complete prompt.
+    - `src/Prompt.php`: reads keys and redraws only what changed.
+    - `playground/`: scripts you can run and break.
+
+    **Learn:** state, events and rendering without a browser.
+  </Card>
+  <Card title="6. livewire/livewire">
+    - `src/Mechanisms/HandleComponents/`: the heart of the update cycle.
+    - `src/Features/`: open one folder; code and tests are next to each other.
+    - `js/`: the browser side.
+
+    **Learn:** how a large library stays readable with one folder per feature.
+  </Card>
+</CardGrid>
+
+## Is this project healthy?
+
+Check five things before you give a project your evenings. The same list works when you choose a package for work.
+
+| Signal | Good | Be careful |
+| --- | --- | --- |
+| Last release | Within a few months, or the project is small and finished | More than a year ago, and open bugs |
+| Outside pull requests | Merged or answered within weeks | Many are open without one comment |
+| Versions | CI runs with Laravel 13 and PHP 8.5 or 8.6 | `composer.json` stops at an old version |
+| Maintainers | Two or more people merge | One tired person |
+| Rules | A license and a `CONTRIBUTING` file or clear habits | No license: legally you may not use the code |
+
+A detail about names: projects move. The debug bar was `barryvdh/laravel-debugbar` for years and is now `fruitcake/laravel-debugbar`. FrankenPHP moved to the `php` organisation. GitHub forwards the old address, but in `composer.json` you should use the name from the current README.
+
+## Read before you write: twenty minutes
+
+<Steps>
+
+1. **Read the last 20 commits** with `git log -n 20 --oneline`. How big is a normal change? Which words do they use in titles?
+
+2. **Open three merged pull requests from outside contributors.** Do they contain tests? What did the maintainer ask for?
+
+3. **Open two closed pull requests that were not merged.** This is where the unwritten rules are.
+
+4. **Run the tests before you change anything.** If they fail on your machine now, you will later not know if it was you.
+
+5. **Run one single test** and look at the time. Under five seconds means you will enjoy working here.
+
+</Steps>
+
+<Think id="laravel-research-05-two-repos" prompt="You want to be known as a trustworthy contributor in six months, with about four hours per week. Choose one starter repository and one intermediate repository from this page, and explain why they fit together.">
+
+One good pair is `laravel/docs` and `larastan/larastan`. When you improve the documentation you must check every claim in the source code, so you learn the framework in a systematic way. Larastan needs exactly that knowledge: "what does this method really return?" Each page you study gives you ideas for type tests.
+
+Another pair is `spatie/laravel-package-tools` and a package of your own that is built on it. You find real problems because you are a real user.
+
+A weak plan is ten repositories with one typo fix each. Nobody gets to know you, and you never understand one project deeply.
+</Think>
+
+### From one pull request to trust
+
+- **The first one** shows that you follow the habits of the project. Small is good.
+- **The second and third** should be in the **same area**. You are now one of few people who know it.
+- **Between them, help others.** Reproduce a bug report and write down the exact steps and versions. For a maintainer this is often worth more than code.
+- **Review.** Test somebody else's open pull request on your machine and write what you saw. Nobody has to give you permission for this.
+
+<Quiz
+  question="You want to help a project, but you have no idea for a code change. What helps the maintainer most?"
+  options={[
+    "Open an issue: 'Hi, I want to contribute, please give me a task'",
+    "Reproduce an open bug report in a small example and post the exact steps and versions",
+    "Reformat all files with your favourite code style",
+    "Add your name to the list of contributors"
+  ]}
+  answer={1}
+>
+  A bug report without a reproduction costs the maintainer an hour. You can take that hour away. You also learn the code on the way, and quite often you find the line with the mistake, which is your first pull request.
+</Quiz>
+
+## Hands-On OSS Exercise
+
+### Warm-up: the twenty-minute drill
+
+Do the five steps from above with [`spatie/laravel-package-tools`](https://github.com/spatie/laravel-package-tools). Write down: the style of the commit titles, the size of two merged pull requests from outside contributors, and which checks run automatically.
+
+<details>
+<summary>Hint</summary>
+
+```bash
+git clone --depth 25 https://github.com/spatie/laravel-package-tools.git
+cd laravel-package-tools
+git log -n 20 --oneline
+```
+
+The automatic checks are YAML files in `.github/workflows/`. On GitHub, the "Files changed" tab of a pull request shows its size.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+This is what we found on 28 December 2026. Your list will be newer.
+
+- **Titles:** short, normal sentences that start with a verb: "Memoize migration directory scan", "Skip config file checks when configuration is cached". One contributor used the `fix:` prefix, and that was accepted too. So there is no strict rule.
+- **Sizes:** [#189](https://github.com/spatie/laravel-package-tools/pull/189) changed 6 lines of code and added a test with 39 lines. [#186](https://github.com/spatie/laravel-package-tools/pull/186) changed 2 lines in one file. A README correction from an outside contributor ([#192](https://github.com/spatie/laravel-package-tools/pull/192)) was merged in the same month.
+- **Checks:** the tests, a code style workflow, and two helper workflows for the changelog and for dependency updates.
+
+The conclusion: a careful change of two to ten lines is completely normal here. You do not need a big idea.
+</details>
+
+### Stretch: find your own second home
+
+Choose a package that is in the `composer.json` of one of **your** projects and is not on this page. Fill in the health table, do the drill, and write one paragraph: "I would (or would not) contribute here, because…". Then find one real thing you could improve.
+
+<details>
+<summary>Hint</summary>
+
+`composer show --direct` lists the packages you installed yourself. `composer show vendor/name` prints the source address. For the outside contributors, use this GitHub search in the pull requests tab: `is:pr is:merged sort:updated-desc`, and look for the "Contributor" badge.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+There is no single right answer. This example is invented, but a good result has the same parts:
+
+> **Package:** the export package we use for reports.
+> **Health:** last release this autumn, tests for Laravel 13, several people merge, MIT license. Many open issues, and some have had no answer for months.
+> **Drill:** pull requests are 5 to 60 lines and nearly always have a test.
+> **Decision:** yes. We use it every week, so I notice problems early.
+> **First step:** the documentation does not say what happens with an empty query. I tested it: you get a file with only the header row. I will add one sentence and an example.
+
+The last line is the important one. It comes from your own use, it is checked, and it is small.
+</details>
+
+## Key Takeaways
+
+- The Laravel world is much larger than `laravel/framework`. Smaller projects answer faster and teach just as much.
+- Contribute where you are already a **user**, or where two of your skills meet.
+- Check the health of a project before you invest time, and use the same list when you choose packages.
+- Spend twenty minutes on reading before you write: commits, merged and closed pull requests, tests.
+- Two projects over six months are better than ten projects with one typo each.
+
+## Key Primary Sources
+
+- [Laravel on GitHub](https://github.com/laravel) and the [contribution guide](https://laravel.com/docs/13.x/contributions)
+- [Spatie's open-source packages](https://spatie.be/open-source)
+- [Packagist](https://packagist.org), the search for all public PHP packages
+- [GitHub guide: contributing to open source](https://docs.github.com/en/get-started/exploring-projects-on-github/contributing-to-open-source)
+
+Next up: [Lesson 6: Build a Mini-Laravel and Your 90-Day Roadmap](../06-build-a-mini-laravel-and-roadmap/).

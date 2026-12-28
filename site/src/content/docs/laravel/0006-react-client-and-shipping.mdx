@@ -1,0 +1,640 @@
+---
+title: '6 · The React client and shipping'
+description: Connect the React duel UI to Laravel. A small API module with the player token, Laravel Echo inside a custom hook, polling when the socket is down, a Vite proxy for development, and what it takes to put the whole game on a server.
+sidebar:
+  label: '6 · React client & shipping'
+  order: 6
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈50 min · in maths-web and maths-laravel">
+**session & API module** → **Echo behind the Vite proxy** → **one door into state** → **shipping**. Win: a real duel between two browser tabs, which goes on even when you kill the WebSocket server in the middle.
+</Aside>
+
+<Aside type="note" title="You need the React duel UI for this lesson">
+We continue with the project `maths-web` from the React track: [lesson 4](../../react/0004-starting-the-react-project/) creates it and [lesson 5](../../react/0005-building-components/) builds `ScoreBoard` and `QuestionCard`, which we reuse without any change. Not a React person? Read [Brick 4](#brick-4--shipping) and stop there; your backend is complete.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-duel-06-recall-1" prompt="Lesson 5: what are the four steps before a client hears anything on a private channel?" revealLabel="Check">
+Connect to Reverb and get a `socket_id`; ask Laravel for a signature for this socket and channel, with the player token; send the signature to Reverb; get "subscription succeeded".
+</Think>
+
+<Think id="laravel-duel-06-recall-2" prompt="Lesson 5: a push and a poll arrive in the wrong order. How does the client know which one to show?" revealLabel="Check">
+By `version`. It shows an incoming duel only if its version is higher than the one on the screen.
+</Think>
+
+## Brick 1 · The session and the API module
+
+`maths-web` and `maths-laravel` should be sister folders. In `maths-web`, install the two libraries we need: Laravel's client **Echo**, and `pusher-js`, which Echo uses to speak the protocol.
+
+```bash
+npm install laravel-echo pusher-js
+```
+
+All HTTP goes through one small file, so the rest of the app never sees a URL, a header or a status code:
+
+```jsx title="src/api/duels.js"
+async function request(method, path, { token, body, signal } = {}) {
+  const res = await fetch(`/api${path}`, {
+    method,
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      ...(token && { Authorization: `Bearer ${token}` }),
+    },
+    body: body && JSON.stringify(body),
+    signal: signal ?? AbortSignal.timeout(10_000),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const error = new Error(data.message || `Server returned ${res.status}`);
+    error.code = data.error; // for example "DUEL_NOT_WAITING"
+    throw error;
+  }
+  return data;
+}
+
+export const createDuel = (playerName) => request('POST', '/duels', { body: { playerName } });
+
+export const joinDuel = (code, playerName) =>
+  request('POST', `/duels/${code}/join`, { body: { playerName } });
+
+export const fetchDuel = ({ code, token }, signal) =>
+  request('GET', `/duels/${code}`, { token, signal });
+
+export const fetchQuestions = ({ code, token }, signal) =>
+  request('GET', `/duels/${code}/questions`, { token, signal });
+
+export const sendAnswer = ({ code, token }, questionIndex, answer) =>
+  request('POST', `/duels/${code}/answers`, { token, body: { questionIndex, answer } });
+```
+
+Compare it with the [client for the Go server](../../maths/0028-api-contract/#step-3-hand-it-to-the-react-app). The one real difference is the `Authorization` header: Laravel knows who you are from the token, so the body of an answer no longer contains a name.
+
+Where does the browser keep the token? In `sessionStorage`, which belongs to **one tab**. That has two effects we want. A page reload keeps you in the duel. And two tabs are two players, which makes testing easy. `localStorage` is shared by all tabs, so the second tab would become the first player.
+
+`LobbyForm` gets a second field. An empty code means "new duel":
+
+```jsx title="src/components/LobbyForm.jsx"
+import { useState } from 'react';
+
+export default function LobbyForm({ onStart }) {
+  const [name, setName] = useState('');
+  const [code, setCode] = useState('');
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    const clean = name.trim();
+    if (!clean) return;
+    onStart(clean, code.trim().toUpperCase());
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <h2>{code ? 'Join a duel' : 'Start a duel'}</h2>
+      <p>
+        <label htmlFor="player-name">Your name </label>
+        <input
+          id="player-name"
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="e.g. Hari"
+          autoFocus
+        />
+      </p>
+      <p>
+        <label htmlFor="duel-code">Duel code </label>
+        <input
+          id="duel-code"
+          type="text"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          placeholder="empty = new duel"
+          maxLength={4}
+        />
+      </p>
+      <button type="submit" disabled={!name.trim()}>
+        {code ? 'Join' : 'Create'}
+      </button>
+    </form>
+  );
+}
+```
+
+`App` has one job now: is there a session or not?
+
+```jsx title="src/App.jsx"
+import { useState } from 'react';
+import { createDuel, joinDuel } from './api/duels';
+import Duel from './components/Duel';
+import LobbyForm from './components/LobbyForm';
+
+export default function App() {
+  // { code, token, name }, kept for this tab only, so two tabs can be two players
+  const [session, setSession] = useState(() => JSON.parse(sessionStorage.getItem('maths-session')));
+  const [error, setError] = useState(null);
+
+  async function handleStart(name, code) {
+    setError(null);
+    try {
+      const duel = code ? await joinDuel(code, name) : await createDuel(name);
+      const me = { code: duel.code, token: duel.token, name };
+      sessionStorage.setItem('maths-session', JSON.stringify(me));
+      setSession(me);
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  function handleLeave() {
+    sessionStorage.clear();
+    setSession(null);
+  }
+
+  return (
+    <main style={{ maxWidth: 460, margin: '3rem auto', fontFamily: 'system-ui, sans-serif' }}>
+      <h1>Maths Duel</h1>
+      {session ? <Duel session={session} onLeave={handleLeave} /> : <LobbyForm onStart={handleStart} />}
+      {error && <p role="alert">{error}</p>}
+    </main>
+  );
+}
+```
+
+> 📖 **Primary source:** [MDN: sessionStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/sessionStorage).
+
+## Brick 2 · Echo behind the Vite proxy
+
+During development there are three servers: Vite on `:5173`, Laravel on `:8000`, Reverb on `:8080`. For a browser, a different port is a different **origin**, and requests across origins need extra permission (CORS). We avoid the whole topic: the browser talks only to Vite, and Vite passes the calls on.
+
+```mermaid
+flowchart LR
+    B["Browser<br/>localhost:5173"] -- "/api/…" --> V["Vite proxy"]
+    B == "WebSocket /app/…" ==> V
+    V -- ":8000" --> L["Laravel"]
+    V == ":8080" ==> R["Reverb"]
+    L -- "duel.changed" --> R
+```
+
+```js title="vite.config.js"
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig(({ command }) => ({
+  plugins: [react()],
+  base: command === 'build' ? '/duel-app/' : '/', // the URL folder the built files live in
+  build: {
+    outDir: '../maths-laravel/public/duel-app',
+    emptyOutDir: true, // needed because outDir is outside this project
+  },
+  server: {
+    proxy: {
+      '/api': 'http://localhost:8000', // Laravel; its routes already start with /api
+      '/app': { target: 'http://localhost:8080', ws: true }, // Reverb's WebSocket path
+    },
+  },
+}));
+```
+
+`/app` is the path on which Reverb accepts WebSockets. (`base` and `build` are for Brick 4.)
+
+React needs Reverb's public key. Vite reads it from a file `.env.local` in `maths-web`. Copy the value of `REVERB_APP_KEY` from Laravel's `.env`. Only names that start with `VITE_` reach the browser, so never put the secret here:
+
+```ini title="maths-web/.env.local"
+VITE_REVERB_APP_KEY=p0fe7pbuks8lftxkid7q
+```
+
+```jsx title="src/api/echo.js"
+import Echo from 'laravel-echo';
+import Pusher from 'pusher-js';
+
+export function connectEcho(token) {
+  const secure = location.protocol === 'https:';
+  const port = Number(location.port || (secure ? 443 : 80)); // same host and port as the page
+
+  return new Echo({
+    broadcaster: 'reverb',
+    Pusher, // Echo speaks to Reverb through the pusher-js client
+    key: import.meta.env.VITE_REVERB_APP_KEY,
+    wsHost: location.hostname,
+    wsPort: port,
+    wssPort: port,
+    forceTLS: secure,
+    enabledTransports: ['ws', 'wss'],
+    authEndpoint: '/api/broadcasting/auth',
+    bearerToken: token,
+  });
+}
+```
+
+Echo connects to the same host and port as the page, so the same code works behind Vite today and behind Nginx later. `authEndpoint` and `bearerToken` are step 2 of the four steps: Echo asks Laravel for the signature by itself.
+
+> 📖 **Primary source:** [Laravel docs: Client-side installation](https://laravel.com/docs/13.x/broadcasting#client-side-installation) and [Vite: server.proxy](https://vite.dev/config/server-options.html#server-proxy).
+
+## Brick 3 · One door into state
+
+Duels now reach the screen from two directions: pushes and polls. They can arrive late, twice, or in the wrong order. The hook handles this with **one function through which every duel must pass**:
+
+```jsx title="src/hooks/useDuel.js"
+import { useCallback, useEffect, useState } from 'react';
+import { fetchDuel } from '../api/duels';
+import { connectEcho } from '../api/echo';
+
+export function useDuel(session) {
+  const [duel, setDuel] = useState(null);
+  const [live, setLive] = useState(false);
+  const secondsLeft = useCountdown(duel);
+
+  // The one door into state: pushes and polls all pass the version guard
+  const accept = useCallback((incoming) => {
+    setDuel((shown) => (!shown || incoming.version > shown.version ? incoming : shown));
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      accept(await fetchDuel(session));
+    } catch {
+      // one missed poll is fine, the next one catches up
+    }
+  }, [session, accept]);
+
+  // 1. The live channel
+  useEffect(() => {
+    const echo = connectEcho(session.token);
+
+    echo
+      .private(`duel.${session.code}`)
+      .listen('.duel.changed', accept)
+      .subscribed(() => {
+        setLive(true);
+        refresh(); // catch up on anything pushed before we were listening
+      });
+    const stopWatching = echo.connector.onConnectionChange((status) => {
+      if (status !== 'connected') setLive(false);
+    });
+
+    return () => {
+      stopWatching();
+      echo.disconnect();
+    };
+  }, [session, accept, refresh]);
+
+  // 2. The fallback: ask every second while there is no live channel,
+  //    and when the clock says 0 but nobody told us the duel is over
+  const finished = duel?.status === 'FINISHED';
+  const mustAsk = !finished && (!live || secondsLeft === 0);
+  useEffect(() => {
+    if (!mustAsk) return;
+
+    refresh();
+    const timer = setInterval(refresh, 1000);
+    return () => clearInterval(timer);
+  }, [mustAsk, refresh]);
+
+  return { duel, live, secondsLeft };
+}
+
+// Only a display: the server decides when time is really up
+function useCountdown(duel) {
+  const [left, setLeft] = useState(null);
+
+  useEffect(() => {
+    if (duel?.status !== 'PLAYING') return;
+
+    const endsAt = performance.now() + duel.secondsLeft * 1000;
+    const tick = () => setLeft(Math.max(0, Math.ceil((endsAt - performance.now()) / 1000)));
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+  }, [duel]);
+
+  return left;
+}
+```
+
+- **`accept`** is the door. An older or equal version is dropped. It uses `setDuel((shown) => ...)`, so it always compares with the newest state, and no effect has to depend on `duel`.
+- **The live effect** subscribes. As soon as the subscription is accepted, it fetches once, to catch whatever was pushed before.
+- **The fallback effect** runs only while `mustAsk` is true. Socket down: poll every second. Socket back: stop. There is one more case. If the clock shows 0 but nobody told us that the duel is over (perhaps the queue worker is down), we ask too.
+- **`useCountdown`** counts down between two messages. It is only decoration. The server decides when time is up.
+
+The dot in `.listen('.duel.changed')` is not a typo. Without it, Echo would look for a PHP class name, `App\Events\duel.changed`.
+
+<Stepper
+  caption="Reverb is stopped in the middle of a duel"
+  steps={[
+    {
+      title: '1. Live',
+      art: `live = true      mustAsk = false\npush v7  ->  accept: 7 > 6  ->  show`,
+      note: 'No polling at all while the socket works.',
+    },
+    {
+      title: '2. Reverb stops',
+      art: `connection: connected -> connecting\nlive = false     mustAsk = true\nGET /api/duels/YRKR   every second`,
+      note: 'Answers still go through HTTP, so playing goes on.',
+    },
+    {
+      title: '3. Polls bring the news',
+      art: `poll v8  ->  accept: 8 > 7  ->  show\npoll v8  ->  accept: 8 > 8 ?  no, drop`,
+      note: 'The badge on the page now says polling.',
+    },
+    {
+      title: '4. Reverb is back',
+      art: `Echo reconnects and subscribes again\nlive = true      one fetch to catch up\nmustAsk = false`,
+      note: 'pusher-js tries to reconnect by itself.',
+    },
+  ]}
+/>
+
+Last, the screen. `ScoreBoard` and `QuestionCard` are the files from the React track:
+
+```jsx title="src/components/Duel.jsx"
+import { useEffect, useState } from 'react';
+import { fetchQuestions, sendAnswer } from '../api/duels';
+import { useDuel } from '../hooks/useDuel';
+import QuestionCard from './QuestionCard';
+import ScoreBoard from './ScoreBoard';
+
+export default function Duel({ session, onLeave }) {
+  const { duel, live, secondsLeft } = useDuel(session);
+  const [questions, setQuestions] = useState([]);
+  const [next, setNext] = useState(() => Number(sessionStorage.getItem('maths-next') ?? 0));
+  const [feedback, setFeedback] = useState('');
+
+  // Derived on every render
+  const started = duel !== null && duel.status !== 'WAITING';
+  const finished = duel?.status === 'FINISHED';
+  const question = questions[next];
+
+  useEffect(() => {
+    if (!started) return;
+    const controller = new AbortController();
+    fetchQuestions(session, controller.signal)
+      .then(setQuestions)
+      .catch((e) => e.name !== 'AbortError' && setFeedback(e.message));
+    return () => controller.abort();
+  }, [started, session]);
+
+  function goTo(index) {
+    sessionStorage.setItem('maths-next', index); // a page reload continues here
+    setNext(index);
+  }
+
+  async function handleAnswer(value) {
+    try {
+      const result = await sendAnswer(session, question.index, value);
+      setFeedback(result.correct ? `Correct! ${question.text} = ${value}` : `Not quite: ${question.text} is not ${value}`);
+      goTo(question.index + 1);
+    } catch (e) {
+      setFeedback(e.message); // a timeout: press Submit again, a repeat is safe
+      if (e.code === 'ALREADY_ANSWERED') goTo(question.index + 1);
+    }
+  }
+
+  if (!duel) return <p>Connecting…</p>;
+
+  const opponent = session.name === duel.playerName ? duel.opponentName : duel.playerName;
+
+  return (
+    <>
+      <p>
+        Duel <strong>{duel.code}</strong> · {live ? 'live' : 'polling'}
+        {duel.status === 'PLAYING' && ` · ${secondsLeft} s left`}
+      </p>
+
+      {!started && <p>Send the code {duel.code} to a friend. The clock starts when they join.</p>}
+
+      {started && (
+        <>
+          <ScoreBoard
+            playerName={session.name}
+            score={duel.scores[session.name]}
+            round={Math.min(next + 1, 5)}
+            total={5}
+            isFinished={finished}
+          />
+          <p>{opponent}: {duel.scores[opponent]} pts</p>
+        </>
+      )}
+
+      {duel.status === 'PLAYING' && question && <QuestionCard question={question} onAnswer={handleAnswer} />}
+      {duel.status === 'PLAYING' && next >= 5 && <p>All done. Waiting for {opponent}…</p>}
+      {finished && <h2>{duel.winner ? `${duel.winner} wins!` : 'A draw!'}</h2>}
+      {feedback && <p>{feedback}</p>}
+      <button onClick={onLeave}>{finished ? 'Play again' : 'Leave'}</button>
+    </>
+  );
+}
+```
+
+<Think id="laravel-duel-06-error" prompt="Hari presses Submit and the request times out. handleAnswer shows the message and does not move to the next question. Why is it safe that he presses Submit again, and what is the ALREADY_ANSWERED line for?" revealLabel="Check">
+The server treats the same answer as a repeat and returns the saved result, so nothing is counted twice. But he may type something different the second time. If the first request did arrive, the server says `ALREADY_ANSWERED`: his first answer counts, and the client moves on to the next question.
+</Think>
+
+## Play it
+
+<Steps>
+
+1. **Start four programs**, each in its own terminal:
+
+   ```bash
+   # in maths-laravel
+   php artisan serve
+   php artisan reverb:start
+   php artisan queue:work --sleep=1
+   # in maths-web
+   npm run dev
+   ```
+
+2. **Open `http://localhost:5173` in two tabs.** Create a duel as Hari in one. Join with the code as Sita in the other. Both pages should say `live`, and Hari's screen starts the clock the moment Sita joins.
+
+3. **Answer in one tab, watch the other.** The score moves without a click.
+
+4. **Stop Reverb** with Ctrl+C while the duel is running, and go on playing. The badge changes to `polling`, the scores still arrive, now up to a second late, and the duel finishes normally.
+
+   <Think id="laravel-duel-06-kill" prompt="Which of the four programs can you stop during a duel without losing the game, and which not?" revealLabel="Check">
+   Reverb (polling takes over) and the queue worker (the clients ask when their clock shows 0). Vite only during development. Without `php artisan serve` nobody can answer, but the duel is in the database, so after a quick restart it goes on. The 60 seconds keep running, though.
+   </Think>
+
+5. **Reload a tab** in the middle of a duel. You are still in it, on the right question.
+
+</Steps>
+
+## Brick 4 · Shipping
+
+### One origin again
+
+In production there is no Vite. `npm run build` turns the React app into plain files, and with the `vite.config.js` above it puts them into Laravel's `public/duel-app`. One route shows the page:
+
+```php title="routes/web.php"
+<?php
+
+use Illuminate\Support\Facades\Route;
+
+Route::get('/', function () {
+    return view('welcome');
+});
+
+// The React client, built by Vite into public/duel-app
+Route::get('/play', fn () => response()->file(public_path('duel-app/index.html')));
+```
+
+```bash
+cd ../maths-web
+npm run build
+```
+
+Open `http://localhost:8000/play`. The page works and says `polling`. That is correct: it looks for a WebSocket on port 8000, where `artisan serve` has none. On a real server, Nginx closes this gap.
+
+*(Laravel has its own Vite setup too, with React files in `resources/js`. For one small app inside a bigger Laravel project that is a good choice: [Laravel docs: Vite](https://laravel.com/docs/13.x/vite). We keep the client separate, so that the same components can be used with the Go server too. Only `src/api` and the live part of the hook differ.)*
+
+### Limit the open doors
+
+`POST /api/duels` and `join` need no token, so a script could create a million duels, or try all 456,976 codes. A **rate limit** stops that:
+
+```php title="routes/api.php"
+<?php
+
+use App\Http\Controllers\DuelController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/health', fn () => ['status' => 'ok']);
+
+// Open to everyone, so limit it: 20 requests a minute per IP address
+Route::middleware('throttle:20,1')->group(function () {
+    Route::post('/duels', [DuelController::class, 'store']);
+    Route::post('/duels/{code}/join', [DuelController::class, 'join']);
+});
+
+Route::middleware('auth:player')->group(function () {
+    Route::get('/duels/{code}', [DuelController::class, 'show']);
+    Route::get('/duels/{code}/questions', [DuelController::class, 'questions']);
+    Route::post('/duels/{code}/answers', [DuelController::class, 'answer']);
+});
+```
+
+The 21st request within a minute gets a `429`. Our error shape already knows it:
+
+```text
+HTTP/1.1 429 Too Many Requests
+Retry-After: 50
+
+{"error":"TOO_MANY_REQUESTS","message":"Too Many Attempts."}
+```
+
+### On the server
+
+The game is now three long-running programs plus Nginx:
+
+| Program | Development | Production |
+|---|---|---|
+| Laravel | `php artisan serve` | PHP-FPM behind Nginx |
+| WebSockets | `php artisan reverb:start` | the same command, kept alive by Supervisor |
+| Jobs | `php artisan queue:work` | the same command, kept alive by Supervisor |
+| React | `npm run dev` | built files in `public/` |
+
+The full server setup is in [Part 1 · Deploy to production](../../laravel-curriculum/basic/10-deploy-to-production/). For the duel you add two things. *(I could not run these two files on my Windows machine; check them with `nginx -t` and `supervisorctl status`.)*
+
+Nginx sends WebSockets to Reverb. This goes inside the site's `server` block:
+
+```nginx title="Nginx: inside server { }"
+location /app/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "Upgrade";
+}
+```
+
+Supervisor starts both programs and restarts them when they die:
+
+```ini title="/etc/supervisor/conf.d/maths.conf"
+[program:maths-reverb]
+command=php /var/www/maths-laravel/artisan reverb:start --host=127.0.0.1 --port=8080
+user=www-data
+autorestart=true
+
+[program:maths-queue]
+command=php /var/www/maths-laravel/artisan queue:work --sleep=1 --max-time=3600
+user=www-data
+autorestart=true
+```
+
+And with every new version:
+
+```bash
+composer install --no-dev --optimize-autoloader
+php artisan migrate --force
+php artisan optimize          # caches config, routes, events and views
+php artisan queue:restart     # the worker still has the old code in memory
+php artisan reverb:restart
+```
+
+A checklist before you give the link to friends:
+
+- `APP_ENV=production` and `APP_DEBUG=false`. Otherwise errors show your file paths.
+- The two-second push timeout from [lesson 5](../0005-live-updates-with-reverb/#brick-4--when-the-push-fails).
+- HTTPS. The player token travels in a header, and the page then uses `wss:` by itself.
+- `allowed_origins` in `config/reverb.php` is `['*']`. Put your own domain there.
+- SQLite is fine for one server. With two servers, move to MySQL or PostgreSQL; `lockForUpdate()` is then a true row lock, and the `transaction_mode` line has no effect any more.
+
+> 📖 **Primary source:** [Laravel docs: Deployment](https://laravel.com/docs/13.x/deployment) and [Reverb in production](https://laravel.com/docs/13.x/reverb#production).
+
+## Check yourself
+
+<Quiz
+  question="Why is the token in sessionStorage and not in localStorage?"
+  options={[
+    'sessionStorage is encrypted',
+    'Each tab has its own, so two tabs can be two players, and a reload keeps it',
+    'localStorage cannot store strings of 40 characters',
+  ]}
+  answer={1}
+>
+Neither is encrypted, and any script on the page can read both. The difference that matters here is the scope: one tab against all tabs.
+</Quiz>
+
+<Quiz
+  question="A push with version 9 is shown. Then a slow poll arrives with version 8. What does accept() do?"
+  options={[
+    'It shows version 8, because it arrived last',
+    'It asks the server which one is right',
+    'It keeps version 9 and drops the poll',
+  ]}
+  answer={2}
+>
+Order of arrival means nothing on a network. The version says which state is newer.
+</Quiz>
+
+<Quiz
+  question="You deploy a fix in FinishDuel, but the old behaviour stays. What did you forget?"
+  options={[
+    'php artisan queue:restart, because the worker loaded the old code when it started',
+    'npm run build',
+    'php artisan migrate',
+  ]}
+  answer={0}
+>
+Normal requests start from nothing (lesson 1), so they see new code. The worker and Reverb are long-running programs and must be restarted.
+</Quiz>
+
+## Your turn
+
+<Think id="laravel-duel-06-teachback" prompt="Compare the Go backend and the Laravel backend of the same game in 4-6 sentences: where the duel lives, how two moves at once are handled, who holds the WebSockets, and one thing you like better in each." revealLabel="Compare with a model answer">
+*Model answer:* The Go server is one long-running process that keeps the duels in memory; Laravel starts fresh for every request, so the duel lives in a database. Two moves at once wait for each other through a mutex in Go, and through a row lock in a transaction in Laravel. The Go server holds the WebSockets itself, while Laravel hands messages to Reverb, a separate program. I like that Go needs only one program and no database. I like that in Laravel a restart loses no duel, and that a second server can be added without changing the code, once the database is not SQLite. The client hardly notices the difference, because the contract is the same.
+</Think>
+
+## Where to go next
+
+- **[Part 5 · All about features](../all-about-features/)**: ten everyday backend features, from basic to staff level.
+- **[Part 2 · ShopStack](../../laravel-curriculum/intermediate/01-shopstack-architecture-and-setup/)**: the same ideas (actions, locks, queues, tests) in a bigger project, with money at stake.
+- **[Maths: build a duel game](../../maths/)**: the Go version, from the bytes of a TCP connection up.
+- **Make it yours**: a best-of-three match, a list of recent duels, or a third player. Start with a failing test in `DuelStateTest`.

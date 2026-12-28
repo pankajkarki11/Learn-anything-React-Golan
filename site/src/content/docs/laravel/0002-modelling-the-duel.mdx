@@ -1,0 +1,543 @@
+---
+title: '2 · Modelling the duel'
+description: Turn the Maths Duel into three database tables with rules nobody can skip, read them through Eloquent models, use an enum for the status, and give each player a secret token that the database never sees.
+sidebar:
+  label: '2 · Modelling the duel'
+  order: 2
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 bricks · ≈40 min · 6 files">
+**migration & constraints** → **enum cast** → **models & relations** → **player tokens**. Win: you create a duel in the terminal, seat two players, and watch the database itself refuse a third.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-duel-02-recall-1" prompt="Lesson 1: the Go server keeps duels in a map in memory. Why can't a PHP server do the same with an array?" revealLabel="Check">
+PHP frees all variables after each response, so the next request starts with an empty array. State that must survive has to live outside PHP, for example in a database.
+</Think>
+
+<Think id="laravel-duel-02-recall-2" prompt="Lesson 1: where do we decide what an error looks like for the client, and why there?" revealLabel="Check">
+In `withExceptions` in `bootstrap/app.php`. It is the one place that sees every error, including wrong URLs that never reach a route, so all errors get the same `{"error", "message"}` shape.
+</Think>
+
+## What must we remember?
+
+Before any code, list the facts that must survive between two requests, and nothing else:
+
+- a **duel**: its code, its status, when it ends, its version, and the *seed* (one number from which lesson 3 makes the questions)
+- its **players**: a name, a seat (1 made the duel, 2 joined), and how to recognise them
+- each player's **answers**: which question, which number
+
+What is missing from the list matters too. We do **not** store scores, the winner, or the questions. All three can be computed from the seed and the answers. A stored score is a second copy of the truth, and one day the two copies disagree. (React calls this *derived state*; it is the same rule.)
+
+```mermaid
+erDiagram
+    DUELS ||--|{ PLAYERS : "has 1 or 2"
+    PLAYERS ||--o{ ANSWERS : "gives 0 to 5"
+    DUELS {
+        string code UK
+        int seed
+        string status
+        datetime ends_at
+        int version
+    }
+    PLAYERS {
+        int seat
+        string name
+        string token_hash UK
+    }
+    ANSWERS {
+        int question_index
+        int value
+    }
+```
+
+## Brick 1 · A migration with constraints
+
+A **migration** is a PHP file that creates or changes tables. It lives in your repository, so everyone who runs `php artisan migrate` gets the same database. Create the file `database/migrations/2026_01_01_000000_create_duel_tables.php`. (Migrations run in the order of their file names, which is why the name starts with a date.)
+
+```php title="database/migrations/2026_01_01_000000_create_duel_tables.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('duels', function (Blueprint $table) {
+            $table->id();
+            $table->char('code', 4)->unique();
+            $table->unsignedBigInteger('seed');
+            $table->string('status', 10)->default('WAITING');
+            $table->timestamp('ends_at')->nullable();
+            $table->unsignedInteger('version')->default(1);
+            $table->timestamps();
+        });
+
+        Schema::create('players', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('duel_id')->constrained()->cascadeOnDelete();
+            $table->unsignedTinyInteger('seat'); // 1 made the duel, 2 joined it
+            $table->string('name', 30);
+            $table->char('token_hash', 64)->unique();
+            $table->timestamps();
+
+            $table->unique(['duel_id', 'seat']);
+            $table->unique(['duel_id', 'name']);
+        });
+
+        Schema::create('answers', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('player_id')->constrained()->cascadeOnDelete();
+            $table->unsignedTinyInteger('question_index');
+            $table->integer('value');
+            $table->timestamps();
+
+            $table->unique(['player_id', 'question_index']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('answers');
+        Schema::dropIfExists('players');
+        Schema::dropIfExists('duels');
+    }
+};
+```
+
+`foreignId('duel_id')->constrained()` says: this number must be the `id` of a real row in `duels`. `cascadeOnDelete()` says: delete the duel, and its players go too.
+
+The most valuable lines are the five `unique` rules. Read each one as a sentence:
+
+| Constraint | The sentence |
+|---|---|
+| `duels.code` | no two duels share a code |
+| `players.token_hash` | a token belongs to one player |
+| `players (duel_id, seat)` | a duel has at most one player 1 and one player 2 |
+| `players (duel_id, name)` | two players of one duel have different names |
+| `answers (player_id, question_index)` | a player answers a question once |
+
+You will check the same things in PHP, to give a friendly message. The constraint is the last line of defence: it still holds when your PHP code has a bug, and when two requests arrive at the same instant. Lesson 4 shows that this really happens.
+
+```bash
+php artisan migrate
+```
+
+```text
+   INFO  Running migrations.
+
+  2026_01_01_000000_create_duel_tables ................ 642.36ms DONE
+```
+
+> 📖 **Primary source:** [Laravel docs: Migrations](https://laravel.com/docs/13.x/migrations). Migrations for beginners: [Part 1 · Migrations](../../laravel-curriculum/basic/07-migrations-and-eloquent-basics/#migrations-version-control-for-your-tables).
+
+## Brick 2 · An enum for the status
+
+A duel moves through three states and never backwards:
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAITING: create
+    WAITING --> PLAYING: second player joins
+    PLAYING --> FINISHED: both are done, or 60 s are over
+    FINISHED --> [*]
+```
+
+If the status were a plain string, `'PLAYNG'` would be a valid status and the bug would show up much later. A **backed enum** is a type with a fixed list of values, each with a string behind it for the database and for JSON. Create the folder `app/Duel`; it will hold everything that belongs to the game itself.
+
+```php title="app/Duel/DuelStatus.php"
+<?php
+
+namespace App\Duel;
+
+enum DuelStatus: string
+{
+    case Waiting = 'WAITING';
+    case Playing = 'PLAYING';
+    case Finished = 'FINISHED';
+}
+```
+
+`DuelStatus::Playng` is now an error on the line where you typed it.
+
+> 📖 **Primary source:** [PHP manual: Backed enumerations](https://www.php.net/manual/en/language.enumerations.backed.php).
+
+## Brick 3 · Models and relations
+
+An **Eloquent model** is a class for one table; one object is one row. `Duel` belongs to the table `duels`, and Laravel guesses that from the name.
+
+```php title="app/Models/Duel.php"
+<?php
+
+namespace App\Models;
+
+use App\Duel\DuelStatus;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+#[Fillable(['code', 'seed', 'status', 'ends_at', 'version'])]
+#[Hidden(['seed'])] // whoever has the seed can compute the answers
+class Duel extends Model
+{
+    /** Defaults for a new object, before the database has seen it. */
+    protected $attributes = [
+        'status' => 'WAITING',
+        'version' => 1,
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'seed' => 'integer',
+            'version' => 'integer',
+            'status' => DuelStatus::class,
+            'ends_at' => 'immutable_datetime',
+        ];
+    }
+
+    /** @return HasMany<Player, $this> */
+    public function players(): HasMany
+    {
+        return $this->hasMany(Player::class)->orderBy('seat');
+    }
+
+    /** Four random capital letters that no existing duel uses. */
+    public static function newCode(): string
+    {
+        do {
+            $code = '';
+            for ($i = 0; $i < 4; $i++) {
+                $code .= chr(random_int(ord('A'), ord('Z')));
+            }
+        } while (self::where('code', $code)->exists());
+
+        return $code;
+    }
+}
+```
+
+Four things to notice:
+
+- **`casts()`** converts between column and PHP. The column holds the text `WAITING`; `$duel->status` is the enum `DuelStatus::Waiting`. The column holds a date as text; `$duel->ends_at` is a date object.
+- **`#[Fillable]`** lists the columns that `Duel::create([...])` may set. Anything else in the array is ignored, so a stranger's input can't set a column you did not think of.
+- **`#[Hidden]`** removes `seed` when the model becomes JSON. We never plan to send a model to the client directly, but if somebody does it by accident, the answers stay secret.
+- **`players()`** is a relation. `$duel->players` loads the rows of `players` that have this `duel_id`.
+
+`newCode()` checks for a free code, and the `unique` constraint covers the tiny gap between the check and the insert. There are 26⁴ = 456,976 codes, so a clash is rare.
+
+The simplest model is `Answer`:
+
+```php title="app/Models/Answer.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+#[Fillable(['question_index', 'value'])]
+class Answer extends Model
+{
+    protected function casts(): array
+    {
+        return ['question_index' => 'integer', 'value' => 'integer'];
+    }
+
+    /** @return BelongsTo<Player, $this> */
+    public function player(): BelongsTo
+    {
+        return $this->belongsTo(Player::class);
+    }
+}
+```
+
+> 📖 **Primary source:** [Laravel docs: Eloquent](https://laravel.com/docs/13.x/eloquent) and [Casts](https://laravel.com/docs/13.x/eloquent-mutators#attribute-casting). More on relations: [Part 2 · Eloquent relationships](../../laravel-curriculum/intermediate/02-eloquent-relationships-and-queries/).
+
+## Brick 4 · A token for each player
+
+In the Go version, an answer says `"playerName": "Hari"`, and the server believes it. Sita can send Hari's answers and lose the duel for him. The contract admits this. With a database at hand we can do better, and without accounts or passwords.
+
+When you create or join a duel, the server makes a **player token**: 40 random characters. It sends the token to you once. With every later request you send it back, and whoever has the token *is* that player. A login session works in the same way.
+
+What does the server keep? Not the token. It keeps a **hash**: the result of a one-way function. From the token you can compute the hash, but not the other way round. If somebody steals a copy of the database, they get no usable token.
+
+```php title="app/Models/Player.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Str;
+use SensitiveParameter;
+
+#[Fillable(['seat', 'name', 'token_hash'])]
+#[Hidden(['token_hash'])]
+class Player extends Model
+{
+    protected function casts(): array
+    {
+        return ['seat' => 'integer'];
+    }
+
+    /** @return BelongsTo<Duel, $this> */
+    public function duel(): BelongsTo
+    {
+        return $this->belongsTo(Duel::class);
+    }
+
+    /** @return HasMany<Answer, $this> */
+    public function answers(): HasMany
+    {
+        return $this->hasMany(Answer::class)->orderBy('question_index');
+    }
+
+    /**
+     * Sit a player down in a duel.
+     *
+     * @return array{Player, string} the player, and the plain token (shown once, never stored)
+     */
+    public static function seatIn(Duel $duel, int $seat, string $name): array
+    {
+        $token = Str::random(40);
+
+        $player = $duel->players()->create([
+            'seat' => $seat,
+            'name' => $name,
+            'token_hash' => hash('sha256', $token),
+        ]);
+
+        return [$player, $token];
+    }
+
+    public static function findByToken(#[SensitiveParameter] ?string $token): ?self
+    {
+        return $token === null
+            ? null
+            : self::where('token_hash', hash('sha256', $token))->first();
+    }
+}
+```
+
+<Stepper
+  caption="The life of a player token"
+  steps={[
+    {
+      title: '1. Hari creates a duel',
+      art: `Str::random(40)        ->  "lcTjtbaKHKLzyW1B..."\nhash('sha256', token)  ->  "cf3a2f6848b5c19f..."`,
+      note: 'Str::random uses a secure random generator, so nobody can guess the next token.',
+    },
+    {
+      title: '2. The two values part ways',
+      art: `to Hari:      lcTjtbaKHKLzyW1B...   (once, in the response)\nto the table: cf3a2f6848b5c19f...   (token_hash)`,
+      note: 'The plain token is written nowhere on the server.',
+    },
+    {
+      title: '3. Hari sends an answer',
+      art: `Authorization: Bearer lcTjtbaKHKLzyW1B...\nhash it again ->  cf3a2f6848b5c19f...\nWHERE token_hash = 'cf3a2f6848b5c19f...'  ->  Hari`,
+      note: 'The same input always gives the same hash, so the database can look it up by index.',
+    },
+    {
+      title: '4. A thief reads the database',
+      art: `the thief sends:  Bearer cf3a2f6848b5c19f...\nhash of that  ->  something else  ->  no player`,
+      note: 'The stored value is useless as a token.',
+    },
+  ]}
+/>
+
+<Aside type="note" title="Why SHA-256 here, but bcrypt for passwords?">
+People choose short, guessable passwords, so password hashing (`Hash::make`) is slow on purpose, and different every time. Our token is 40 random characters: guessing is hopeless even at full speed. And we need the *same* hash every time to find the row. For passwords, never use a fast hash.
+</Aside>
+
+`#[SensitiveParameter]` tells PHP to hide this argument in error traces, so a token doesn't end up in a log file.
+
+> 📖 **Primary source:** [OWASP: Session management cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html).
+
+## Hands-on
+
+<Steps>
+
+1. **Create a duel in the terminal.** `php artisan tinker` opens a PHP prompt inside your app. Type these lines one by one:
+
+   ```php
+   use App\Models\{Duel, Player};
+   $duel = Duel::create(['code' => Duel::newCode(), 'seed' => random_int(1, PHP_INT_MAX)]);
+   [$hari, $token] = Player::seatIn($duel, 1, 'Hari');
+   $duel->status;
+   $token;
+   $hari->token_hash;
+   echo $duel->load('players')->toJson(JSON_PRETTY_PRINT);
+   ```
+
+   The last line prints:
+
+   ```json
+   {
+       "status": "WAITING",
+       "version": 1,
+       "code": "IRLA",
+       "updated_at": "2026-12-28T06:54:40.000000Z",
+       "created_at": "2026-12-28T06:54:40.000000Z",
+       "id": 1,
+       "players": [
+           {
+               "id": 1,
+               "duel_id": 1,
+               "seat": 1,
+               "name": "Hari",
+               "created_at": "2026-12-28T06:54:41.000000Z",
+               "updated_at": "2026-12-28T06:54:41.000000Z"
+           }
+       ]
+   }
+   ```
+
+   <Think id="laravel-duel-02-hidden" prompt="Two values that are in the database are missing from this JSON. Which two, and which line of code removed them?" revealLabel="Check">
+   `seed` and `token_hash`. The `#[Hidden]` attributes on `Duel` and `Player` leave them out whenever the model becomes JSON. With the seed, a player could compute all the answers.
+   </Think>
+
+2. **Try to seat three players.** Still in tinker:
+
+   ```php
+   Player::seatIn($duel, 2, 'Sita');
+   Player::seatIn($duel, 2, 'Zen');
+   ```
+
+   ```text
+   Illuminate\Database\UniqueConstraintViolationException  SQLSTATE[23000]: Integrity constraint
+   violation: 19 UNIQUE constraint failed: players.duel_id, players.seat …
+   ```
+
+   There is no `if` in our code that checks for a full duel yet. The database refused by itself. Leave tinker with `exit`.
+
+3. **Put it in a test.** Clicking through tinker again after every change gets boring, so write the checks down. `RefreshDatabase` gives every test an empty database, in memory, so your real one is not touched.
+
+   ```php title="tests/Feature/DuelModelTest.php"
+   <?php
+
+   namespace Tests\Feature;
+
+   use App\Duel\DuelStatus;
+   use App\Models\Duel;
+   use App\Models\Player;
+   use Illuminate\Database\UniqueConstraintViolationException;
+   use Illuminate\Foundation\Testing\RefreshDatabase;
+   use Tests\TestCase;
+
+   class DuelModelTest extends TestCase
+   {
+       use RefreshDatabase;
+
+       public function test_a_new_duel_waits_and_reads_back_as_an_enum(): void
+       {
+           $duel = Duel::create(['code' => 'JHVE', 'seed' => 7]);
+
+           $this->assertSame(DuelStatus::Waiting, $duel->fresh()->status);
+       }
+
+       public function test_the_plain_token_finds_the_player_but_is_not_in_the_database(): void
+       {
+           $duel = Duel::create(['code' => 'JHVE', 'seed' => 7]);
+           [$hari, $token] = Player::seatIn($duel, 1, 'Hari');
+
+           $this->assertTrue(Player::findByToken($token)->is($hari));
+           $this->assertNull(Player::findByToken('guess'));
+           $this->assertDatabaseMissing('players', ['token_hash' => $token]);
+       }
+
+       public function test_the_database_refuses_a_second_player_two(): void
+       {
+           $duel = Duel::create(['code' => 'JHVE', 'seed' => 7]);
+           Player::seatIn($duel, 1, 'Hari');
+           Player::seatIn($duel, 2, 'Sita');
+
+           $this->expectException(UniqueConstraintViolationException::class);
+           Player::seatIn($duel, 2, 'Zen');
+       }
+   }
+   ```
+
+   ```bash
+   php artisan test --filter=DuelModelTest
+   ```
+
+   ```text
+   PASS  Tests\Feature\DuelModelTest
+   ✓ a new duel waits and reads back as an enum
+   ✓ the plain token finds the player but is not in the database
+   ✓ the database refuses a second player two
+
+   Tests:    3 passed (5 assertions)
+   ```
+
+4. **Stretch.** A friend wants a rule: a player's name may be used in *many* duels, but never twice in *one*. Which line of the migration already does this, and what would `$table->string('name', 30)->unique()` have done instead?
+
+   <details>
+   <summary>Solution</summary>
+
+   `$table->unique(['duel_id', 'name'])` does it: the **pair** must be unique. A plain `->unique()` on `name` would allow only one Hari in the whole table, so the second duel Hari plays would fail.
+
+   </details>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why does the players table have a unique constraint on (duel_id, seat) if the PHP code will check the status before a join anyway?"
+  options={[
+    'Because two requests can both pass the PHP check at the same moment, and only the database sees both',
+    'Because Eloquent relations need it to work',
+    'Because it makes the PHP check unnecessary',
+  ]}
+  answer={0}
+>
+A PHP check looks first and writes later, and another request can slip in between. The database checks at the moment of writing. We keep the PHP check too, because it can give a readable message.
+</Quiz>
+
+<Quiz
+  question="Why is there no score column?"
+  options={[
+    'SQLite cannot store numbers that change',
+    'The score follows from the seed and the answers, and a second copy could become wrong',
+    'Scores are secret',
+  ]}
+  answer={1}
+>
+Store facts, compute the rest. If one day the counting is slow for a very large table, you can add a stored copy on purpose. Five answers are not that day.
+</Quiz>
+
+<Quiz
+  question="Somebody steals a copy of the players table. Can they play as Hari?"
+  options={[
+    'Yes, token_hash is the token',
+    'Yes, by reversing the SHA-256 hash',
+    'No, the table holds only hashes, and the server hashes whatever it receives',
+  ]}
+  answer={2}
+>
+Sending the stored hash does not help, because the server hashes it again and finds nothing. Going back from the hash to 40 random characters is not possible in practice.
+</Quiz>
+
+## Your turn
+
+<Think id="laravel-duel-02-teachback" prompt="In 3-4 sentences, explain the three tables to a friend: what each row stands for, which rules the database enforces, and what we chose not to store." revealLabel="Compare with a model answer">
+*Model answer:* A row in `duels` is one game with its code, status, seed, deadline and version; a row in `players` is one person in one seat of one duel; a row in `answers` is one answer to one question. Unique constraints make sure that a seat, a name inside a duel, and a question per player can be used only once, even if the PHP code has a bug. We store no scores, winner or questions, because they can always be computed from the seed and the answers. For each player we store only the hash of the token, so a leaked database doesn't let anyone play for somebody else.
+</Think>
+
+**Next:** [Lesson 3 · Game rules and testing](../0003-game-rules-and-testing/). The tables remember; now something has to decide.

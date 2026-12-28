@@ -1,0 +1,1001 @@
+---
+title: 'PHP & Laravel Glossary and Quick-Reference Cheat Sheet'
+description: Plain-English definitions of 128 PHP and Laravel terms with track badges, a starter list of 15, everyday analogies, and one-page cheat sheets for PHP, Artisan, Eloquent, Blade, and validation.
+sidebar:
+  label: 'Glossary & cheat sheet'
+  order: 1
+---
+
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Keep this page open in a second tab. When a lesson uses a word you only half remember, find it here, read the short explanation, and follow the link back to the section that teaches it.
+
+<CardGrid>
+  <Card title="A–Z glossary" icon="open-book">
+    **128 terms** from all six parts. Each one has a **badge**, so you know what to read now and what can wait.
+  </Card>
+  <Card title="Cheat sheets" icon="list-format">
+    Jump to **[PHP](#php-in-one-table)**, **[Artisan](#artisan-commands)**, **[Eloquent](#eloquent-recipes)**, **[Blade](#blade-directives)**, or **[validation](#validation-rules)** while you code.
+  </Card>
+</CardGrid>
+
+**Badges:** **`[Basic]`** start here · **`[Intermediate]`** ShopStack · **`[Duel]`** Part 6 · **`[Features]`** Part 5 · **`[Mastery]`** staff level · **`[Research]`** open source and the future.
+
+**Core A–Z:** [A](#a) · [B](#b) · [C](#c) · [D](#d) · [E](#e) · [F](#f) · [G](#g) · [I](#i) · [L](#l) · [M](#m) · [N](#n) · [P](#p) · [Q](#q) · [R](#r) · [S](#s) · [T](#t) · [V](#v) · [X](#x) · **[Advanced A–Z](#section-2-advanced-terms-az)** · **[Cheat sheets](#one-page-cheat-sheets)** · **[Overview](../)**
+
+<Aside type="tip" title="Read these 15 first">
+  1. [Array](#array-list-and-map--basic) · 2. [Closure](#closure--basic) · 3. [Falsy value](#falsy-value--basic) · 4. [Interface](#interface--basic) · 5. [Backed enum](#backed-enum--basic) · 6. [Namespace](#namespace--basic) · 7. [Composer](#composer--basic) · 8. [Route](#route--basic) · 9. [Controller](#controller--basic) · 10. [Blade](#blade--basic) · 11. [Migration](#migration--basic) · 12. [Eloquent](#eloquent--basic) · 13. [Validation](#validation--basic) · 14. [CSRF token](#csrf-token--basic) · 15. [Mass assignment](#mass-assignment--basic)
+</Aside>
+
+### Quick Side-by-Side Comparisons
+
+| Often confused | Choose the first when… | Choose the second when… |
+|---|---|---|
+| **`==` vs `===`** | Almost never | Always, by default |
+| **`{{ }}` vs `{!! !!}`** | The text may come from a user | You made the HTML yourself and trust it |
+| **`isset($x)` vs `empty($x)`** | You ask "does it exist and is it not null?" | You ask "is it missing or falsy?" (`'0'` counts as empty) |
+| **`include` vs `require`** | The page can live without the file | The page must stop without it |
+| **Authentication vs authorization** | "Who are you?" | "May you do this?" |
+| **`$post->comments` vs `$post->comments()`** | You want the loaded collection | You want to continue the query |
+| **`get()` vs `first()`** | You expect many rows | You expect one row or `null` |
+| **`config()` vs `env()`** | Everywhere in your code | Only inside `config/*.php` |
+| **`paginate()` vs `cursorPaginate()`** | People need page numbers | Very long lists and infinite scroll |
+| **Job vs event** | "Do this" | "This happened" |
+
+### The Whole Request in One Picture
+
+```mermaid
+flowchart LR
+  A["Browser sends request"] --> B["public/index.php"]
+  B --> C["Middleware"]
+  C --> D["Route finds controller"]
+  D --> E["Validate and authorize"]
+  E --> F["Model or action"]
+  F --> G["View or JSON"]
+  G --> H["Response, memory cleared"]
+```
+
+---
+
+## Section 1: Core Terms A–Z
+
+### A
+
+#### Accessor and property hook — `[Basic]`
+- **Meaning:** Code that runs when a property is read or written.
+- **Analogy:** A receptionist who answers for the office: you ask for "the full name" and never see how it was put together.
+- **Takeaway:** Useful for small derived values. Use a normal method when the work is slow.
+- **Learn more:** [Basic 3 · Modern OOP in PHP](../basic/03-modern-oop-in-php/#property-hooks-read-now-use-later)
+
+#### Action class — `[Intermediate]`
+- **Meaning:** A small class that does one business operation, such as `PlaceOrder`.
+- **Analogy:** One recipe card per dish. The restaurant, the delivery app, and the catering team all use the same card.
+- **Takeaway:** The web page, the API, and the console command call the same action.
+- **Learn more:** [Intermediate 4 · Service Container, Actions & the Cart](../intermediate/04-service-container-actions-and-cart/#actions-one-operation-one-class)
+
+#### API resource — `[Intermediate]`
+- **Meaning:** A class that decides which fields of a model go into the JSON answer.
+- **Analogy:** A press office: it decides what the public hears.
+- **Takeaway:** Never return a raw model from an API.
+- **Learn more:** [Intermediate 5 · REST APIs, Resources & Sanctum](../intermediate/05-rest-apis-resources-and-sanctum/#api-resources-the-shape-you-promise)
+
+#### Array (list and map) — `[Basic]`
+- **Meaning:** PHP's one container type. It works as a list `[1, 2]` and as a map `['name' => 'Asha']`.
+- **Analogy:** A cupboard whose drawers can have numbers or labels.
+- **Takeaway:** `array_filter()` keeps the old keys. Use `array_values()` to number them again.
+- **Learn more:** [Basic 2 · Arrays, Functions, and Web Requests](../basic/02-arrays-functions-and-web-requests/#arrays-one-type-for-lists-and-maps)
+
+#### Arrow function — `[Basic]`
+- **Meaning:** A one-expression function: `fn ($x) => $x * 2`. It can read outside variables without `use`.
+- **Analogy:** A sticky note instead of a letter.
+- **Takeaway:** Use `function () use ($x) { ... }` when you need several statements.
+- **Learn more:** [Basic 2 · Arrays, Functions, and Web Requests](../basic/02-arrays-functions-and-web-requests/#closures-and-arrow-functions)
+
+#### Artisan — `[Basic]`
+- **Meaning:** Laravel's command-line tool (`php artisan ...`).
+- **Analogy:** The caretaker with keys to every room of your project.
+- **Takeaway:** `php artisan list` shows every command.
+- **Learn more:** [Basic 5 · Laravel Setup, Routes, and Controllers](../basic/05-laravel-setup-routes-and-controllers/#artisan-and-tinker)
+
+#### Autoloading (PSR-4) — `[Basic]`
+- **Meaning:** PHP finds the file of a class from its namespace and name.
+- **Analogy:** A library where the shelf number is written in the title.
+- **Takeaway:** `App\Models\Post` lives in `app/Models/Post.php`.
+- **Learn more:** [Basic 4 · Composer, PDO, and Why Frameworks Exist](../basic/04-composer-pdo-and-why-frameworks/#composer-and-autoloading)
+
+### B
+
+#### Backed enum — `[Basic]`
+- **Meaning:** A fixed list of allowed values, each stored as a string or number.
+- **Analogy:** Traffic lights: red, yellow, green, and nothing else.
+- **Takeaway:** `OrderStatus::from('paid')` works. A misspelled value throws an error at once.
+- **Learn more:** [Basic 3 · Modern OOP in PHP](../basic/03-modern-oop-in-php/#enums-a-fixed-list-of-choices)
+
+#### Blade — `[Basic]`
+- **Meaning:** Laravel's template language: HTML plus `@if`, `@foreach`, and `{{ }}`.
+- **Analogy:** A letter template with blanks to fill in.
+- **Takeaway:** `{{ $x }}` escapes. `{!! $x !!}` does not.
+- **Learn more:** [Basic 6 · Blade Templates and Components](../basic/06-blade-templates-and-components/#your-first-view)
+
+#### Blade component — `[Basic]`
+- **Meaning:** A reusable piece of HTML with inputs, used like a tag: `<x-card>`.
+- **Analogy:** A rubber stamp for a piece of page.
+- **Takeaway:** A colon passes PHP: `:post="$post"`. Without it you pass text.
+- **Learn more:** [Basic 6 · Blade Templates and Components](../basic/06-blade-templates-and-components/#components-with-props)
+
+### C
+
+#### Cast — `[Duel]`
+- **Meaning:** Automatic conversion between a database column and a PHP type.
+- **Analogy:** A money changer at the border, in both directions.
+- **Takeaway:** List casts in the `casts()` method of the model.
+- **Learn more:** [Duel 2 · Modelling the duel](../../laravel/0002-modelling-the-duel/#brick-3--models-and-relations)
+
+#### Closure — `[Basic]`
+- **Meaning:** A function stored in a variable or passed to another function.
+- **Analogy:** Giving someone instructions in an envelope to open later.
+- **Takeaway:** Routes, collections, and transactions all take closures.
+- **Learn more:** [Basic 2 · Arrays, Functions, and Web Requests](../basic/02-arrays-functions-and-web-requests/#closures-and-arrow-functions)
+
+#### Composer — `[Basic]`
+- **Meaning:** PHP's package manager. It downloads libraries and writes the autoloader.
+- **Analogy:** A shopping list and the shopper in one.
+- **Takeaway:** Commit `composer.lock`. Do not commit `vendor/`.
+- **Learn more:** [Basic 4 · Composer, PDO, and Why Frameworks Exist](../basic/04-composer-pdo-and-why-frameworks/#composer-and-autoloading)
+
+#### Controller — `[Basic]`
+- **Meaning:** A class whose methods answer requests.
+- **Analogy:** A waiter: takes the order, passes it to the kitchen, brings the plate.
+- **Takeaway:** Keep it thin. Business rules belong in actions or models.
+- **Learn more:** [Basic 5 · Laravel Setup, Routes, and Controllers](../basic/05-laravel-setup-routes-and-controllers/#controllers)
+
+#### CORS — `[Intermediate]`
+- **Meaning:** A browser rule that decides if a page from one origin may read answers from another.
+- **Analogy:** A guard who works for the browser, not for your server.
+- **Takeaway:** It does not protect your API. `curl` ignores it.
+- **Learn more:** [Intermediate 5 · REST APIs, Resources & Sanctum](../intermediate/05-rest-apis-resources-and-sanctum/#cors-why-the-browser-says-no)
+
+#### CSRF token — `[Basic]`
+- **Meaning:** A secret value in your form that proves the form came from your site.
+- **Analogy:** A stamp that only your office has.
+- **Takeaway:** Forgot `@csrf`? You get error 419.
+- **Learn more:** [Basic 8 · Forms, Validation, and CRUD](../basic/08-forms-validation-and-crud/#csrf-is-this-really-my-form)
+
+### D
+
+#### `declare(strict_types=1)` — `[Basic]`
+- **Meaning:** Makes PHP refuse `"5"` where a function wants an `int`, for calls made in that file.
+- **Analogy:** A ticket machine that takes exact coins only.
+- **Takeaway:** It must be the first statement in the file.
+- **Learn more:** [Basic 1 · From College Code to PHP](../basic/01-from-college-code-to-php/#functions-and-declarestrict_types1)
+
+#### Dependency injection — `[Intermediate]`
+- **Meaning:** A class receives the objects it needs and does not create them itself.
+- **Analogy:** The surgeon asks for a scalpel and does not go to forge one.
+- **Takeaway:** Type-hint it in the constructor and Laravel supplies it.
+- **Learn more:** [Intermediate 4 · Service Container, Actions & the Cart](../intermediate/04-service-container-actions-and-cart/#dependency-injection-ask-do-not-build)
+
+### E
+
+#### Eager loading — `[Basic]`
+- **Meaning:** Loading related rows in advance with `with()`.
+- **Analogy:** One trip to the shop with a full list.
+- **Takeaway:** `Post::with('category')->get()` runs 2 queries for any number of posts.
+- **Learn more:** [Basic 7 · Migrations and Eloquent Basics](../basic/07-migrations-and-eloquent-basics/#the-n1-problem)
+
+#### Eloquent — `[Basic]`
+- **Meaning:** Laravel's ORM: each table has a model class, each row is an object.
+- **Analogy:** A translator between PHP and SQL.
+- **Takeaway:** Learn to read the SQL it writes.
+- **Learn more:** [Basic 7 · Migrations and Eloquent Basics](../basic/07-migrations-and-eloquent-basics/#models-a-class-for-each-table)
+
+#### Environment file (.env) — `[Basic]`
+- **Meaning:** Settings and secrets that differ per machine.
+- **Analogy:** The label inside your own coat, not the pattern of the coat.
+- **Takeaway:** Never commit it. Call `env()` only inside `config/` files.
+- **Learn more:** [Basic 5 · Laravel Setup, Routes, and Controllers](../basic/05-laravel-setup-routes-and-controllers/#settings-env-and-config)
+
+#### Event and listener — `[Intermediate]`
+- **Meaning:** An event says "this happened". Listeners react to it.
+- **Analogy:** A school bell: one signal, and every class knows what to do.
+- **Takeaway:** Checkout announces `OrderPlaced` and does not need to know about email.
+- **Learn more:** [Intermediate 7 · Queues, Events, Mail & Caching](../intermediate/07-queues-events-mail-and-caching/#events-announce-it-do-not-micromanage)
+
+#### Exception — `[Basic]`
+- **Meaning:** An object that stops normal work and travels up until something catches it.
+- **Analogy:** Pulling the emergency brake.
+- **Takeaway:** Catch only what you can handle.
+- **Learn more:** [Basic 3 · Modern OOP in PHP](../basic/03-modern-oop-in-php/#exceptions-when-something-goes-wrong)
+
+### F
+
+#### Facade — `[Intermediate]`
+- **Meaning:** A short static-looking name (`Cache::get()`) for an object in the container.
+- **Analogy:** A speed-dial button. The real phone number is behind it.
+- **Takeaway:** It is not a real static class, so it can be replaced in tests.
+- **Learn more:** [Intermediate 4 · Service Container, Actions & the Cart](../intermediate/04-service-container-actions-and-cart/#the-service-container-a-factory-that-reads-type-hints)
+
+#### Factory — `[Intermediate]`
+- **Meaning:** A recipe for fake model rows.
+- **Analogy:** A mould that makes as many sample bricks as you want.
+- **Takeaway:** Each test creates its own data with factories.
+- **Learn more:** [Intermediate 1 · ShopStack Architecture & Setup](../intermediate/01-shopstack-architecture-and-setup/#factories-and-seeders)
+
+#### Fake (test) — `[Intermediate]`
+- **Meaning:** A stand-in that records what would have been sent.
+- **Analogy:** A stage phone: the actor talks and nobody is called.
+- **Takeaway:** `Mail::fake()`, then `Mail::assertQueued(...)`.
+- **Learn more:** [Intermediate 8 · Testing Laravel Apps](../intermediate/08-testing-laravel-apps/#fakes-stop-at-the-border)
+
+#### Falsy value — `[Basic]`
+- **Meaning:** A value that counts as false: `false`, `null`, `0`, `0.0`, `''`, `'0'`, `[]`.
+- **Analogy:** An empty box looks like "nothing" even if someone meant to send it empty.
+- **Takeaway:** The string `'0'` is falsy in PHP. It is truthy in JavaScript and Python.
+- **Learn more:** [Basic 1 · From College Code to PHP](../basic/01-from-college-code-to-php/#falsy-values)
+
+#### Form Request — `[Basic]`
+- **Meaning:** A class that holds the validation rules for one form.
+- **Analogy:** The form's own inspector at the door.
+- **Takeaway:** If it fails, your controller method never runs.
+- **Learn more:** [Basic 8 · Forms, Validation, and CRUD](../basic/08-forms-validation-and-crud/#a-form-request-for-the-rules)
+
+#### Front controller — `[Basic]`
+- **Meaning:** One file (`public/index.php`) that receives every request.
+- **Analogy:** A building with one entrance and a reception desk.
+- **Takeaway:** Point the web server at `public/`, never at the project root.
+- **Learn more:** [Basic 4 · Composer, PDO, and Why Frameworks Exist](../basic/04-composer-pdo-and-why-frameworks/#a-front-controller-and-a-router)
+
+### G
+
+#### Guard (auth) — `[Duel]`
+- **Meaning:** The part of Laravel that finds out who sent the request.
+- **Analogy:** The person who reads your ID card.
+- **Takeaway:** Web pages use the session guard. APIs often use a token guard.
+- **Learn more:** [Duel 4 · The duel HTTP API](../../laravel/0004-duel-http-api/#brick-1--a-guard-who-is-asking)
+
+### I
+
+#### Idempotency key — `[Intermediate]`
+- **Meaning:** An id sent with a request so that a repeat has no second effect.
+- **Analogy:** A lift button: pressing twice brings one lift.
+- **Takeaway:** A unique index in the database is what really enforces it.
+- **Learn more:** [Intermediate 6 · Checkout, Transactions & Validation](../intermediate/06-checkout-transactions-and-validation/#step-5-idempotency-against-double-clicks)
+
+#### Interface — `[Basic]`
+- **Meaning:** A list of methods that a class promises to have.
+- **Analogy:** A power socket: any plug with the right shape works.
+- **Takeaway:** Depend on `PaymentGateway`, not on one company's class.
+- **Learn more:** [Basic 3 · Modern OOP in PHP](../basic/03-modern-oop-in-php/#interfaces-a-promise-without-code)
+
+### L
+
+#### Larastan (static analysis) — `[Intermediate]`
+- **Meaning:** A tool that finds type mistakes without running your code.
+- **Analogy:** A spelling checker for types.
+- **Takeaway:** Fix the cause. Do not silence the message.
+- **Learn more:** [Intermediate 0 · Bridge: Zero-Stress Debugging & Typed PHP](../intermediate/00-debugging-and-typed-php-bridge/#larastan-a-reviewer-that-never-sleeps)
+
+### M
+
+#### Mass assignment — `[Basic]`
+- **Meaning:** Filling many model fields from one array.
+- **Analogy:** Handing over a filled form. Someone must check that no extra boxes were added.
+- **Takeaway:** List allowed fields in `#[Fillable]` and pass validated data only.
+- **Learn more:** [Basic 7 · Migrations and Eloquent Basics](../basic/07-migrations-and-eloquent-basics/#mass-assignment)
+
+#### `match` — `[Basic]`
+- **Meaning:** An expression that picks a value by strict comparison.
+- **Analogy:** A coat check: one ticket, one coat.
+- **Takeaway:** No match and no `default` throws an error, which is what you want.
+- **Learn more:** [Basic 1 · From College Code to PHP](../basic/01-from-college-code-to-php/#decisions-if-and-match)
+
+#### Method spoofing — `[Basic]`
+- **Meaning:** HTML forms can only send GET and POST, so `@method('PUT')` adds a hidden field.
+- **Analogy:** A note on the envelope: "treat this as urgent".
+- **Takeaway:** Needed for PUT, PATCH, and DELETE forms.
+- **Learn more:** [Basic 8 · Forms, Validation, and CRUD](../basic/08-forms-validation-and-crud/#method-spoofing)
+
+#### Middleware — `[Intermediate]`
+- **Meaning:** Code that runs around a request, before and after the controller.
+- **Analogy:** Security gates on the way to a plane.
+- **Takeaway:** Use it for questions about the whole request: logged in? too many calls?
+- **Learn more:** [Intermediate 3 · Authentication & Authorization](../intermediate/03-authentication-and-authorization/#middleware-guards-at-the-door)
+
+#### Migration — `[Basic]`
+- **Meaning:** A PHP file that changes the database structure.
+- **Analogy:** A numbered building instruction that every site follows in order.
+- **Takeaway:** Never edit one that already ran elsewhere. Add a new one.
+- **Learn more:** [Basic 7 · Migrations and Eloquent Basics](../basic/07-migrations-and-eloquent-basics/#migrations-version-control-for-your-tables)
+
+### N
+
+#### N+1 problem — `[Intermediate]`
+- **Meaning:** One query for a list and then one more for every row.
+- **Analogy:** Going to the shop once per egg.
+- **Takeaway:** `Model::preventLazyLoading()` turns it into an error in development.
+- **Learn more:** [Intermediate 2 · Eloquent Relationships & Queries](../intermediate/02-eloquent-relationships-and-queries/#the-n1-problem)
+
+#### Namespace — `[Basic]`
+- **Meaning:** A prefix that keeps class names apart.
+- **Analogy:** Surnames: two people called Asha, no confusion.
+- **Takeaway:** "Class not found" usually means a missing `use` line.
+- **Learn more:** [Basic 4 · Composer, PDO, and Why Frameworks Exist](../basic/04-composer-pdo-and-why-frameworks/#namespaces-avoiding-name-clashes)
+
+#### Null operators — `[Basic]`
+- **Meaning:** `??` gives a fallback. `?->` stops if the object is null.
+- **Analogy:** A spare key, and a door you only try if it exists.
+- **Takeaway:** `$user?->address?->city ?? 'Unknown'`
+- **Learn more:** [Basic 1 · From College Code to PHP](../basic/01-from-college-code-to-php/#working-with-null)
+
+### P
+
+#### Pagination — `[Intermediate]`
+- **Meaning:** Showing a long list in pages.
+- **Analogy:** A book, not one endless roll of paper.
+- **Takeaway:** `paginate(20)` reads the page number from the URL by itself.
+- **Learn more:** [Intermediate 2 · Eloquent Relationships & Queries](../intermediate/02-eloquent-relationships-and-queries/#the-catalog-page)
+
+#### PDO — `[Basic]`
+- **Meaning:** PHP's built-in way to talk to databases.
+- **Analogy:** One remote control for several TV brands.
+- **Takeaway:** Eloquent uses it underneath.
+- **Learn more:** [Basic 4 · Composer, PDO, and Why Frameworks Exist](../basic/04-composer-pdo-and-why-frameworks/#talking-to-a-database-with-pdo)
+
+#### Policy — `[Intermediate]`
+- **Meaning:** A class that answers "may this user do this to this record?".
+- **Analogy:** The rule book for one room.
+- **Takeaway:** Always test it with a stranger, not only with the owner.
+- **Learn more:** [Intermediate 3 · Authentication & Authorization](../intermediate/03-authentication-and-authorization/#policies-rules-about-one-model)
+
+#### Polling — `[Duel]`
+- **Meaning:** Asking the server again and again for news.
+- **Analogy:** "Are we there yet?" every two seconds.
+- **Takeaway:** Simple and robust. A good fallback behind WebSockets.
+- **Learn more:** [Duel 5 · Live updates with Reverb](../../laravel/0005-live-updates-with-reverb/#brick-1--polling-and-what-it-costs)
+
+#### POST-Redirect-GET — `[Basic]`
+- **Meaning:** After a successful POST, redirect to a normal page.
+- **Analogy:** Take the receipt and step away from the counter.
+- **Takeaway:** Then a page refresh does not send the form twice.
+- **Learn more:** [Basic 2 · Arrays, Functions, and Web Requests](../basic/02-arrays-functions-and-web-requests/#forms-and-post-redirect-get)
+
+#### Prepared statement — `[Basic]`
+- **Meaning:** SQL sent with placeholders. The values travel separately.
+- **Analogy:** A form with boxes: whatever you write in a box stays an answer.
+- **Takeaway:** This is the cure for SQL injection.
+- **Learn more:** [Basic 4 · Composer, PDO, and Why Frameworks Exist](../basic/04-composer-pdo-and-why-frameworks/#sql-injection-and-the-cure)
+
+#### Private channel — `[Duel]`
+- **Meaning:** A live channel you need permission to join.
+- **Analogy:** A meeting room with a guest list.
+- **Takeaway:** Laravel decides who may join. Reverb checks the signature.
+- **Learn more:** [Duel 5 · Live updates with Reverb](../../laravel/0005-live-updates-with-reverb/#brick-3--who-may-listen)
+
+### Q
+
+#### Queue and worker — `[Intermediate]`
+- **Meaning:** Slow work is written down now and done by another process.
+- **Analogy:** The kitchen works while you sit at the table.
+- **Takeaway:** Restart workers after each deploy, because they keep old code in memory.
+- **Learn more:** [Intermediate 7 · Queues, Events, Mail & Caching](../intermediate/07-queues-events-mail-and-caching/#how-a-queue-works)
+
+### R
+
+#### Race condition — `[Intermediate]`
+- **Meaning:** A result that depends on which request is faster.
+- **Analogy:** Two people see the last seat and both sit down.
+- **Takeaway:** Check and change in one atomic step.
+- **Learn more:** [Intermediate 6 · Checkout, Transactions & Validation](../intermediate/06-checkout-transactions-and-validation/#step-4-the-overselling-race)
+
+#### `readonly` — `[Basic]`
+- **Meaning:** A property that can be set once.
+- **Analogy:** Ink, not pencil.
+- **Takeaway:** Good for value objects and request data.
+- **Learn more:** [Basic 3 · Modern OOP in PHP](../basic/03-modern-oop-in-php/#readonly-and-value-objects)
+
+#### Resource controller — `[Basic]`
+- **Meaning:** A controller with seven standard methods, from `index` to `destroy`.
+- **Analogy:** A standard kitchen layout that every cook knows.
+- **Takeaway:** One line, `Route::resource()`, creates all seven routes.
+- **Learn more:** [Basic 8 · Forms, Validation, and CRUD](../basic/08-forms-validation-and-crud/#resource-controllers)
+
+#### Reverb — `[Duel]`
+- **Meaning:** Laravel's own WebSocket server.
+- **Analogy:** A radio station: say it once, everyone tuned in hears it.
+- **Takeaway:** It is one more long-running process that you must keep alive.
+- **Learn more:** [Duel 5 · Live updates with Reverb](../../laravel/0005-live-updates-with-reverb/#brick-2--broadcasting-say-it-once-reverb-delivers)
+
+#### Route — `[Basic]`
+- **Meaning:** A URL pattern and an HTTP method connected to code.
+- **Analogy:** A signpost.
+- **Takeaway:** Order matters: put `/posts/create` before `/posts/{post}`.
+- **Learn more:** [Basic 5 · Laravel Setup, Routes, and Controllers](../basic/05-laravel-setup-routes-and-controllers/#your-first-routes)
+
+#### Route model binding — `[Basic]`
+- **Meaning:** Laravel turns the id or slug in a URL into the model.
+- **Analogy:** You give a name and the clerk brings the file.
+- **Takeaway:** Not found means a 404, with no code from you.
+- **Learn more:** [Basic 5 · Laravel Setup, Routes, and Controllers](../basic/05-laravel-setup-routes-and-controllers/#route-model-binding)
+
+#### Row lock — `[Intermediate]`
+- **Meaning:** "I am changing this row, please wait."
+- **Analogy:** One key for one changing room.
+- **Takeaway:** `lockForUpdate()` works only inside a transaction. SQLite ignores it.
+- **Learn more:** [Intermediate 6 · Checkout, Transactions & Validation](../intermediate/06-checkout-transactions-and-validation/#step-4-the-overselling-race)
+
+### S
+
+#### Sanctum — `[Intermediate]`
+- **Meaning:** Laravel's package for API tokens and SPA login.
+- **Analogy:** A ticket office for your API.
+- **Takeaway:** Your own SPA uses cookies. Mobile apps and scripts use tokens.
+- **Learn more:** [Intermediate 5 · REST APIs, Resources & Sanctum](../intermediate/05-rest-apis-resources-and-sanctum/)
+
+#### Scope (query) — `[Intermediate]`
+- **Meaning:** A named, reusable query condition.
+- **Analogy:** A saved filter.
+- **Takeaway:** `Product::active()->inStock()` reads like a sentence.
+- **Learn more:** [Intermediate 2 · Eloquent Relationships & Queries](../intermediate/02-eloquent-relationships-and-queries/#scopes-giving-names-to-conditions)
+
+#### Seeder — `[Basic]`
+- **Meaning:** Code that fills the database with starting data.
+- **Analogy:** Stocking the shelves before the shop opens.
+- **Takeaway:** `php artisan migrate:fresh --seed` deletes all data and starts again.
+- **Learn more:** [Basic 7 · Migrations and Eloquent Basics](../basic/07-migrations-and-eloquent-basics/#factories-and-seeders)
+
+#### Service container — `[Intermediate]`
+- **Meaning:** The object that builds other objects by reading their type hints.
+- **Analogy:** A factory that reads the parts list by itself.
+- **Takeaway:** Bind an interface once, and every class receives your choice.
+- **Learn more:** [Intermediate 4 · Service Container, Actions & the Cart](../intermediate/04-service-container-actions-and-cart/#the-service-container-a-factory-that-reads-type-hints)
+
+#### Session — `[Basic]`
+- **Meaning:** Data kept on the server for one visitor. The browser holds only an id.
+- **Analogy:** A cloakroom ticket.
+- **Takeaway:** Create a new session id at login.
+- **Learn more:** [Basic 2 · Arrays, Functions, and Web Requests](../basic/02-arrays-functions-and-web-requests/#remembering-the-visitor-sessions)
+
+#### Shared-nothing — `[Duel]`
+- **Meaning:** Each PHP request starts with empty memory.
+- **Analogy:** A new sheet of paper for every customer.
+- **Takeaway:** State that must survive goes to a database or a cache.
+- **Learn more:** [Duel 1 · Routes and JSON responses](../../laravel/0001-routes-and-json-responses/#brick-5--php-forgets)
+
+#### SQL injection — `[Basic]`
+- **Meaning:** User text that becomes part of your SQL.
+- **Analogy:** A name on a form that says "and also open the safe".
+- **Takeaway:** Bind values. Never join strings into SQL.
+- **Learn more:** [Basic 4 · Composer, PDO, and Why Frameworks Exist](../basic/04-composer-pdo-and-why-frameworks/#sql-injection-and-the-cure)
+
+#### Stack trace — `[Intermediate]`
+- **Meaning:** The list of calls that led to an error.
+- **Analogy:** Footprints from the crash back to the door.
+- **Takeaway:** Start at the first line inside `app/`.
+- **Learn more:** [Intermediate 0 · Bridge: Zero-Stress Debugging & Typed PHP](../intermediate/00-debugging-and-typed-php-bridge/#reading-a-stack-trace)
+
+#### Status code — `[Duel]`
+- **Meaning:** A number that says how a request went.
+- **Analogy:** The colour of the traffic light.
+- **Takeaway:** 401 who are you, 403 not allowed, 404 not here, 409 wrong moment, 422 bad input, 429 slow down.
+- **Learn more:** [Duel 1 · Routes and JSON responses](../../laravel/0001-routes-and-json-responses/#brick-2--a-json-response-with-a-status-code)
+
+### T
+
+#### Tinker — `[Basic]`
+- **Meaning:** A terminal where you type PHP against your real application.
+- **Analogy:** A test kitchen.
+- **Takeaway:** Careful on production: it changes real data.
+- **Learn more:** [Basic 5 · Laravel Setup, Routes, and Controllers](../basic/05-laravel-setup-routes-and-controllers/#artisan-and-tinker)
+
+#### Trait — `[Basic]`
+- **Meaning:** Methods that are copied into a class.
+- **Analogy:** A clip-on tool for several machines.
+- **Takeaway:** Laravel models get `factory()` from `HasFactory`.
+- **Learn more:** [Basic 3 · Modern OOP in PHP](../basic/03-modern-oop-in-php/#traits-reusable-pieces)
+
+#### Transaction — `[Intermediate]`
+- **Meaning:** Several database writes that succeed together or not at all.
+- **Analogy:** A bank transfer: both sides, or nothing.
+- **Takeaway:** Never call a payment API inside one.
+- **Learn more:** [Intermediate 6 · Checkout, Transactions & Validation](../intermediate/06-checkout-transactions-and-validation/#step-3-transactions-all-or-nothing)
+
+#### Type juggling — `[Basic]`
+- **Meaning:** PHP converts types by itself in loose operations.
+- **Analogy:** A helpful assistant who sometimes guesses wrong.
+- **Takeaway:** Use `===` by default.
+- **Learn more:** [Basic 1 · From College Code to PHP](../basic/01-from-college-code-to-php/#type-juggling)
+
+### V
+
+#### Validation — `[Basic]`
+- **Meaning:** Checking input before you use it.
+- **Analogy:** The bouncer with a checklist.
+- **Takeaway:** Browser checks are for comfort. Server checks are for safety.
+- **Learn more:** [Basic 8 · Forms, Validation, and CRUD](../basic/08-forms-validation-and-crud/#rules-you-will-use-most)
+
+#### Value object — `[Intermediate]`
+- **Meaning:** A small immutable object that is defined by its value.
+- **Analogy:** A banknote: which one does not matter, only how much.
+- **Takeaway:** `Money` holds integer cents. Never use floats for money.
+- **Learn more:** [Intermediate 1 · ShopStack Architecture & Setup](../intermediate/01-shopstack-architecture-and-setup/#money-is-integer-cents)
+
+#### Version guard — `[Duel]`
+- **Meaning:** Update only if the row still has the version you read. Also called optimistic locking.
+- **Analogy:** "Has anyone edited this document since I opened it?"
+- **Takeaway:** A late writer is refused, not silently accepted.
+- **Learn more:** [Duel 4 · The duel HTTP API](../../laravel/0004-duel-http-api/#brick-4--the-version-guard)
+
+### X
+
+#### XSS and escaping — `[Basic]`
+- **Meaning:** Escaping turns `<` into harmless text, so a visitor cannot put a script into your page.
+- **Analogy:** Putting a stranger's letter in a glass case: you can read it, it cannot act.
+- **Takeaway:** `{{ }}` does this in Blade. In plain PHP use `htmlspecialchars()`.
+- **Learn more:** [Basic 2 · Arrays, Functions, and Web Requests](../basic/02-arrays-functions-and-web-requests/#escaping-never-trust-text-from-outside)
+
+---
+
+## Section 2: Advanced Terms A–Z
+
+You do not need these in your first weeks. They come from Part 3 (Mastery), Part 4 (Research), and Part 5 (Features).
+
+**Jump to:** [A](#a-advanced) · [C](#c-advanced) · [D](#d-advanced) · [E](#e-advanced) · [F](#f-advanced) · [G](#g-advanced) · [H](#h-advanced) · [I](#i-advanced) · [J](#j-advanced) · [M](#m-advanced) · [O](#o-advanced) · [P](#p-advanced) · [Q](#q-advanced) · [R](#r-advanced) · [S](#s-advanced) · [T](#t-advanced) · [W](#w-advanced)
+
+### A (Advanced)
+
+#### After commit — `[Features]`
+- **Meaning:** Queue the job only when the transaction has been saved.
+- **Analogy:** Post the wedding photos after the wedding.
+- **Takeaway:** Prevents mail about an order that was rolled back.
+- **Learn more:** [Features 6 · Notifications & Email](../../laravel/all-about-features/06-notifications-and-email/#1-did-it-really-happen)
+
+#### At-least-once delivery — `[Mastery]`
+- **Meaning:** A queued message arrives once or more, never "exactly once".
+- **Analogy:** A postman who rings again if nobody signed.
+- **Takeaway:** Write every job as if it will run twice.
+- **Learn more:** [Mastery 5 · Queues & Distributed Workflows](../mastery/05-queues-and-distributed-workflows/#at-least-once-delivery)
+
+#### Audit log — `[Features]`
+- **Meaning:** A record of who changed what, and when.
+- **Analogy:** The logbook of a ship.
+- **Takeaway:** Write it in the same transaction as the change.
+- **Learn more:** [Features 9 · Audit Logs & Soft Deletes](../../laravel/all-about-features/09-audit-logs-and-soft-deletes/#level-3--production-an-audit-log)
+
+### C (Advanced)
+
+#### Cache stampede — `[Mastery]`
+- **Meaning:** Many requests rebuild the same missing cache entry at once.
+- **Analogy:** The whole class runs to one door.
+- **Takeaway:** `Cache::flexible()` helps with old entries, not with empty ones. Use a lock there.
+- **Learn more:** [Mastery 6 · Caching & Performance Engineering](../mastery/06-caching-and-performance-engineering/#the-stampede)
+
+#### Capped count — `[Features]`
+- **Meaning:** Count up to a limit and then show "1,000+".
+- **Analogy:** "Lots" is often a good enough answer.
+- **Takeaway:** Exact totals get expensive on big tables.
+- **Learn more:** [Features 4 · Pagination & Large Lists](../../laravel/all-about-features/04-pagination-and-large-lists/#1-count-less)
+
+#### Circuit breaker — `[Mastery]`
+- **Meaning:** Stop calling a failing service for a while.
+- **Analogy:** The fuse in your house.
+- **Takeaway:** A slow service hurts more than a dead one.
+- **Learn more:** [Mastery 8 · Security, Resilience & Observability](../mastery/08-security-resilience-and-observability/#timeouts-retries--circuit-breakers)
+
+#### Composite index — `[Mastery]`
+- **Meaning:** One database index over several columns.
+- **Analogy:** A phone book sorted by surname, then first name.
+- **Takeaway:** Column order decides which queries it helps.
+- **Learn more:** [Mastery 3 · Database Performance & Locking](../mastery/03-database-performance-and-locking/#composite-index-order)
+
+#### Copy-on-write — `[Mastery]`
+- **Meaning:** PHP copies a value only when someone changes it.
+- **Analogy:** Two people read one newspaper until one starts to draw on it.
+- **Takeaway:** Passing a large array to a function is cheap.
+- **Learn more:** [Mastery 1 · The PHP Engine, OPcache & PHP-FPM](../mastery/01-php-engine-opcache-and-fpm/#zvals-refcounts--copy-on-write)
+
+#### CSV injection — `[Features]`
+- **Meaning:** Exported text that a spreadsheet runs as a formula.
+- **Analogy:** A letter that acts when opened.
+- **Takeaway:** Put `'` before text that starts with `=`, `+`, `-`, or `@`.
+- **Learn more:** [Features 8 · Imports, Exports & Reports](../../laravel/all-about-features/08-imports-exports-and-reports/#a-spreadsheet-runs-what-you-export)
+
+#### Cursor (keyset) pagination — `[Features]`
+- **Meaning:** "Continue after this row" where offset says "skip N rows".
+- **Analogy:** A bookmark instead of counting pages from the start.
+- **Takeaway:** It needs a unique column as tie-breaker.
+- **Learn more:** [Features 4 · Pagination & Large Lists](../../laravel/all-about-features/04-pagination-and-large-lists/#level-3--production-cursor-pagination)
+
+### D (Advanced)
+
+#### Digest — `[Features]`
+- **Meaning:** Many events in one message.
+- **Analogy:** A daily newspaper, not fifty phone calls.
+- **Takeaway:** Fifty comments, one email.
+- **Learn more:** [Features 6 · Notifications & Email](../../laravel/all-about-features/06-notifications-and-email/#fifty-comments-one-email)
+
+#### Direct upload — `[Features]`
+- **Meaning:** The browser sends the file straight to storage.
+- **Analogy:** The lorry goes to the warehouse, not through your office.
+- **Takeaway:** Check the file after it arrives.
+- **Learn more:** [Features 2 · File & Image Uploads](../../laravel/all-about-features/02-file-and-image-uploads/#level-4--expert--staff-the-file-never-touches-your-server)
+
+#### Double-entry ledger — `[Mastery]`
+- **Meaning:** Every money movement is written on both sides and adds up to zero.
+- **Analogy:** Water poured from one glass to another.
+- **Takeaway:** Money is moved, never created.
+- **Learn more:** [Mastery 10 · Staff Backend System Design & Capstone](../mastery/10-staff-backend-system-design-and-capstone/#data-model-every-movement-has-two-sides)
+
+### E (Advanced)
+
+#### Embedding — `[Research]`
+- **Meaning:** A text written as a list of numbers that represents its meaning.
+- **Analogy:** A map position for a sentence.
+- **Takeaway:** Similar meaning gives nearby numbers.
+- **Learn more:** [Research 1 · PHP and Laravel Frontiers (December 2026)](../research/01-php-and-laravel-frontiers/#5c-vector-search-find-by-meaning)
+
+#### ETag — `[Mastery]`
+- **Meaning:** A fingerprint of a response.
+- **Analogy:** "I still have edition 7. Is that the newest?"
+- **Takeaway:** If nothing changed, the server answers with an empty 304.
+- **Learn more:** [Mastery 6 · Caching & Performance Engineering](../mastery/06-caching-and-performance-engineering/#http-caching-the-fastest-request-is-none)
+
+### F (Advanced)
+
+#### Facet — `[Features]`
+- **Meaning:** A filter option with its count, like "Audio (12)".
+- **Analogy:** Shelf labels that say how much is left.
+- **Takeaway:** Each count is an extra query.
+- **Learn more:** [Features 3 · Search, Filter & Sort](../../laravel/all-about-features/03-search-filter-and-sort/#facets-audio-12-office-7)
+
+#### Feature freeze — `[Research]`
+- **Meaning:** The date after which no new feature enters a PHP version.
+- **Analogy:** The kitchen closes and only finishes what was ordered.
+- **Takeaway:** Mid August, for a release in November.
+- **Learn more:** [Research 2 · PHP RFCs, Governance, and the PHP Foundation](../research/02-php-rfcs-governance-and-foundation/#4-the-yearly-release-cycle)
+
+#### Fiber — `[Mastery]`
+- **Meaning:** A function that can pause and continue later.
+- **Analogy:** Putting a bookmark in a book.
+- **Takeaway:** It does not make blocking calls async by itself.
+- **Learn more:** [Mastery 4 · Octane & Long-Running PHP](../mastery/04-octane-and-long-running-php/#fibers-pausing-a-function)
+
+#### Fortify — `[Features]`
+- **Meaning:** Laravel's package for login, password reset, 2FA, and passkeys.
+- **Analogy:** A ready-made door lock, tested by many.
+- **Takeaway:** For real products, do not maintain your own login code.
+- **Learn more:** [Features 1 · Login & Registration](../../laravel/all-about-features/01-login-and-registration/#add-fortify)
+
+### G (Advanced)
+
+#### Generics (PHPDoc) — `[Research]`
+- **Meaning:** A type with a blank to fill in: `Collection<int, Post>`.
+- **Analogy:** A box with a label that says what goes inside.
+- **Takeaway:** PHP has no native syntax. PHPStan reads the comments.
+- **Learn more:** [Research 1 · PHP and Laravel Frontiers (December 2026)](../research/01-php-and-laravel-frontiers/#4a-generics-wanted-by-many-declined-for-now)
+
+### H (Advanced)
+
+#### HMAC signature — `[Features]`
+- **Meaning:** A fingerprint of a message that needs a shared secret.
+- **Analogy:** A wax seal.
+- **Takeaway:** Sign the raw body and the time, and compare with `hash_equals()`.
+- **Learn more:** [Features 7 · Payments & Webhooks](../../laravel/all-about-features/07-payments-and-webhooks/#the-signature)
+
+#### Hydration — `[Research]`
+- **Meaning:** Turning database rows into model objects.
+- **Analogy:** Adding water to instant noodles.
+- **Takeaway:** It costs memory, so limit the rows in SQL first.
+- **Learn more:** [Research 3 · Inside the Laravel Framework Source](../research/03-inside-the-laravel-framework-source/#3-parcel-two-an-eloquent-query)
+
+### I (Advanced)
+
+#### IDOR — `[Mastery]`
+- **Meaning:** Changing an id in the URL shows somebody else's record.
+- **Analogy:** A hotel key that opens every room if you edit the number.
+- **Takeaway:** Finding a row is not permission.
+- **Learn more:** [Mastery 8 · Security, Resilience & Observability](../mastery/08-security-resilience-and-observability/#idor-an-id-becomes-permission)
+
+### J (Advanced)
+
+#### Job batch — `[Features]`
+- **Meaning:** Queued jobs that are followed as a group.
+- **Analogy:** Parcels with one tracking number.
+- **Takeaway:** Gives you progress and a clear end.
+- **Learn more:** [Features 8 · Imports, Exports & Reports](../../laravel/all-about-features/08-imports-exports-and-reports/#level-3--production-a-batch-of-small-jobs)
+
+### M (Advanced)
+
+#### MCP — `[Research]`
+- **Meaning:** An open standard that lets AI assistants call your code as tools.
+- **Analogy:** A standard plug for assistants.
+- **Takeaway:** Protect a tool like any public endpoint.
+- **Learn more:** [Research 1 · PHP and Laravel Frontiers (December 2026)](../research/01-php-and-laravel-frontiers/#5b-mcp-your-application-as-a-tool)
+
+#### Minimal reproduction — `[Research]`
+- **Meaning:** The shortest code that shows only the bug.
+- **Analogy:** One ingredient at a time until you find what made you ill.
+- **Takeaway:** It often shows that the bug is yours.
+- **Learn more:** [Research 4 · Contributing to Laravel, Step by Step](../research/04-contributing-to-laravel-step-by-step/#5-the-minimal-reproduction)
+
+#### Modular monolith — `[Mastery]`
+- **Meaning:** One application with strict inner borders.
+- **Analogy:** Flats in one building, each with its own door.
+- **Takeaway:** Try this before microservices.
+- **Learn more:** [Mastery 9 · Modular Monoliths, Packages & Multi-Tenancy](../mastery/09-modular-monoliths-packages-and-multi-tenancy/#modules-with-a-door)
+
+### O (Advanced)
+
+#### Octane — `[Mastery]`
+- **Meaning:** Keeps the application in memory between requests.
+- **Analogy:** A shop that stays open, not one that is rebuilt for every customer.
+- **Takeaway:** Fast, but you must not leave one customer's data on the counter.
+- **Learn more:** [Mastery 4 · Octane & Long-Running PHP](../mastery/04-octane-and-long-running-php/)
+
+#### Opcode and OPcache — `[Mastery]`
+- **Meaning:** PHP compiles your code to small instructions. OPcache keeps them.
+- **Analogy:** A translated book: translate once, read many times.
+- **Takeaway:** OPcache must be on in production.
+- **Learn more:** [Mastery 1 · The PHP Engine, OPcache & PHP-FPM](../mastery/01-php-engine-opcache-and-fpm/#from-source-code-to-opcodes)
+
+#### Outbox — `[Mastery]`
+- **Meaning:** Save the message in the same transaction as the data and send it later.
+- **Analogy:** Put the letter in the tray while you sign the contract.
+- **Takeaway:** Both are saved, or neither.
+- **Learn more:** [Mastery 5 · Queues & Distributed Workflows](../mastery/05-queues-and-distributed-workflows/#the-outbox-saving-and-sending-together)
+
+### P (Advanced)
+
+#### p95 — `[Mastery]`
+- **Meaning:** 95% of requests are faster than this number.
+- **Analogy:** Judge a bus line by its bad days, not by its average.
+- **Takeaway:** Averages hide unhappy users.
+- **Learn more:** [Mastery 6 · Caching & Performance Engineering](../mastery/06-caching-and-performance-engineering/#measure-first)
+
+#### Partial function application — `[Research]`
+- **Meaning:** A call with a `?` hole becomes a new function.
+- **Analogy:** A form that is filled in except for one box.
+- **Takeaway:** PHP 8.6 and newer.
+- **Learn more:** [Research 1 · PHP and Laravel Frontiers (December 2026)](../research/01-php-and-laravel-frontiers/#3-php-86-the-newest-stable-version)
+
+#### Permission — `[Features]`
+- **Meaning:** A named right that the code checks.
+- **Analogy:** A key for one door. A role is a key ring.
+- **Takeaway:** Check permissions, not role names.
+- **Learn more:** [Features 5 · Roles & Permissions](../../laravel/all-about-features/05-roles-and-permissions/#permissions-are-names-your-code-knows)
+
+#### PHP Foundation — `[Research]`
+- **Meaning:** A non-profit that pays developers to work on PHP.
+- **Analogy:** A club that pays the gardeners of a public park.
+- **Takeaway:** It does not control the votes.
+- **Learn more:** [Research 2 · PHP RFCs, Governance, and the PHP Foundation](../research/02-php-rfcs-governance-and-foundation/#5-the-php-foundation)
+
+#### PHP-FPM worker — `[Mastery]`
+- **Meaning:** A process that handles one request at a time.
+- **Analogy:** One cashier, one customer.
+- **Takeaway:** A slow API call keeps the whole worker busy.
+- **Learn more:** [Mastery 1 · The PHP Engine, OPcache & PHP-FPM](../mastery/01-php-engine-opcache-and-fpm/#php-fpm-processes-not-threads)
+
+#### Pipe operator — `[Research]`
+- **Meaning:** `\|>` passes the left value into the function on the right.
+- **Analogy:** An assembly line.
+- **Takeaway:** PHP 8.5 and newer.
+- **Learn more:** [Research 1 · PHP and Laravel Frontiers (December 2026)](../research/01-php-and-laravel-frontiers/#2-php-85-open-road-use-it-now)
+
+#### Presence channel — `[Mastery]`
+- **Meaning:** A private channel that knows its members.
+- **Analogy:** A meeting room with name tags.
+- **Takeaway:** Use it for "who is online".
+- **Learn more:** [Mastery 7 · Real-Time with Reverb & Broadcasting](../mastery/07-realtime-with-reverb-and-broadcasting/#private-and-presence-channels)
+
+#### Prompt injection — `[Research]`
+- **Meaning:** Hidden instructions inside text that an AI model reads.
+- **Analogy:** A note in a parcel that says "give the courier your keys".
+- **Takeaway:** Check permissions in code, not in the prompt.
+- **Learn more:** [Research 1 · PHP and Laravel Frontiers (December 2026)](../research/01-php-and-laravel-frontiers/#5b-mcp-your-application-as-a-tool)
+
+### Q (Advanced)
+
+#### Query object — `[Features]`
+- **Meaning:** A class that builds one search query.
+- **Analogy:** One control panel for all filters.
+- **Takeaway:** Only sort by columns from a fixed list.
+- **Learn more:** [Features 3 · Search, Filter & Sort](../../laravel/all-about-features/03-search-filter-and-sort/#3-the-query-object)
+
+#### Quota — `[Features]`
+- **Meaning:** How much per month. A rate limit is how fast.
+- **Analogy:** Monthly data on your phone plan.
+- **Takeaway:** Count it in the database, not only in the cache.
+- **Learn more:** [Features 10 · Rate Limits & API Keys](../../laravel/all-about-features/10-rate-limits-and-api-keys/#rate-limit-or-quota)
+
+### R (Advanced)
+
+#### Reconciliation — `[Features]`
+- **Meaning:** Comparing your books with the payment company's books.
+- **Analogy:** Counting the till in the evening.
+- **Takeaway:** Some webhooks will be lost.
+- **Learn more:** [Features 7 · Payments & Webhooks](../../laravel/all-about-features/07-payments-and-webhooks/#the-safety-net)
+
+#### Regression test — `[Research]`
+- **Meaning:** A test that fails on the old code and passes on the new.
+- **Analogy:** A smoke detector where the fire was.
+- **Takeaway:** If you never saw it fail, it proves nothing.
+- **Learn more:** [Research 4 · Contributing to Laravel, Step by Step](../research/04-contributing-to-laravel-step-by-step/#5-the-minimal-reproduction)
+
+#### RFC — `[Research]`
+- **Meaning:** A written proposal for a change to PHP.
+- **Analogy:** A bill in parliament.
+- **Takeaway:** It needs a two-thirds majority.
+- **Learn more:** [Research 2 · PHP RFCs, Governance, and the PHP Foundation](../research/02-php-rfcs-governance-and-foundation/#1-who-runs-what)
+
+### S (Advanced)
+
+#### Saga — `[Mastery]`
+- **Meaning:** Steps across several systems, each with an action that undoes it.
+- **Analogy:** Cancel the hotel if the flight is full.
+- **Takeaway:** You refund. You do not roll back.
+- **Learn more:** [Mastery 5 · Queues & Distributed Workflows](../mastery/05-queues-and-distributed-workflows/#sagas-undoing-work-across-services)
+
+#### Scoped binding — `[Mastery]`
+- **Meaning:** One object per request or job.
+- **Analogy:** A clean plate for each guest.
+- **Takeaway:** Use it for anything about the current user.
+- **Learn more:** [Mastery 2 · Request Lifecycle & Container Internals](../mastery/02-request-lifecycle-and-container-internals/#singleton-scoped-or-new-every-time)
+
+#### Second factor (2FA) — `[Features]`
+- **Meaning:** A second proof besides the password.
+- **Analogy:** A bank card and its PIN.
+- **Takeaway:** Passkeys are stronger than SMS codes.
+- **Learn more:** [Features 1 · Login & Registration](../../laravel/all-about-features/01-login-and-registration/#second-factors-from-weakest-to-strongest)
+
+#### Semantic versioning — `[Research]`
+- **Meaning:** Version numbers that carry a promise.
+- **Analogy:** A warning label on the box.
+- **Takeaway:** Only a major version may break your code.
+- **Learn more:** [Research 2 · PHP RFCs, Governance, and the PHP Foundation](../research/02-php-rfcs-governance-and-foundation/#7-how-laravel-decides)
+
+#### Service provider — `[Mastery]`
+- **Meaning:** A class that registers and starts services.
+- **Analogy:** Stage crew before the show.
+- **Takeaway:** `register()` binds, `boot()` uses.
+- **Learn more:** [Mastery 2 · Request Lifecycle & Container Internals](../mastery/02-request-lifecycle-and-container-internals/#service-providers-eager--deferred)
+
+#### Soft delete — `[Features]`
+- **Meaning:** Hide a row with `deleted_at`.
+- **Analogy:** The recycle bin.
+- **Takeaway:** It is not real deletion, which matters for privacy requests.
+- **Learn more:** [Features 9 · Audit Logs & Soft Deletes](../../laravel/all-about-features/09-audit-logs-and-soft-deletes/#level-2--intermediate-soft-deletes)
+
+#### SSRF — `[Mastery]`
+- **Meaning:** Making your server call an internal address.
+- **Analogy:** Asking a guard to fetch something from the locked room.
+- **Takeaway:** Check the IP address, and connect to that same IP.
+- **Learn more:** [Mastery 8 · Security, Resilience & Observability](../mastery/08-security-resilience-and-observability/#ssrf-your-server-becomes-the-attackers-browser)
+
+#### State leak — `[Mastery]`
+- **Meaning:** Data of one request appears in the next.
+- **Analogy:** The last guest's notes are still on the hotel desk.
+- **Takeaway:** Happens only when PHP stays alive, as with Octane and queue workers.
+- **Learn more:** [Mastery 4 · Octane & Long-Running PHP](../mastery/04-octane-and-long-running-php/#state-leaks-reproduced)
+
+#### Sticky read — `[Mastery]`
+- **Meaning:** After your own write, read from the main database.
+- **Analogy:** Ask the author, not someone who has last week's copy.
+- **Takeaway:** Users see their own change at once.
+- **Learn more:** [Mastery 3 · Database Performance & Locking](../mastery/03-database-performance-and-locking/#read-replicas--sticky-reads)
+
+### T (Advanced)
+
+#### Tenant — `[Mastery]`
+- **Meaning:** A customer organisation with its own data in your app.
+- **Analogy:** One flat in the building.
+- **Takeaway:** Limit every query to the tenant by default, and test with two tenants.
+- **Learn more:** [Mastery 9 · Modular Monoliths, Packages & Multi-Tenancy](../mastery/09-modular-monoliths-packages-and-multi-tenancy/#multi-tenancy-many-customers-one-app)
+
+#### Throttling — `[Features]`
+- **Meaning:** Limiting how often something may be tried.
+- **Analogy:** Three wrong PINs and the card is blocked.
+- **Takeaway:** For login, limit per account and per address.
+- **Learn more:** [Features 1 · Login & Registration](../../laravel/all-about-features/01-login-and-registration/#1-limit-guesses-two-ways)
+
+### W (Advanced)
+
+#### Webhook — `[Features]`
+- **Meaning:** A request from another company to your server.
+- **Analogy:** "Do not call us, we will call you."
+- **Takeaway:** Verify, save, answer quickly, and only then work.
+- **Learn more:** [Features 7 · Payments & Webhooks](../../laravel/all-about-features/07-payments-and-webhooks/#level-3--production-webhooks)
+
+---
+
+## One-Page Cheat Sheets
+
+### PHP in One Table
+
+| Task | PHP | Remember |
+|---|---|---|
+| Print | `echo "Hi {$name}";` | Double quotes fill in variables, single quotes do not |
+| Fallback for null | `$x ?? 'default'` | Does not react to `''` or `0` |
+| Safe call | `$user?->name` | Gives `null` if `$user` is null |
+| Compare | `$a === $b` | Checks type and value |
+| Choose | `match (true) { $n > 90 => 'A', default => 'B' }` | Throws if nothing matches |
+| Change every item | `array_map(fn ($x) => $x * 2, $list)` | Function comes first |
+| Keep some items | `array_filter($list, fn ($x) => $x > 0)` | List comes first, keys are kept |
+| One total | `array_sum($list)` | Use `array_reduce()` for special rules |
+| First match | `array_find($list, fn ($x) => $x > 10)` | PHP 8.4 and newer |
+| Join and split | `implode(', ', $list)` / `explode(',', $text)` | Separator comes first |
+| Text length | `mb_strlen($text)` | `strlen()` counts bytes, which is wrong for नेपाली |
+| Look inside | `var_dump($x)`, or `dd($x)` in Laravel | `dd()` stops the script |
+
+### Artisan Commands
+
+| Command | What it does |
+|---|---|
+| `composer run dev` | Starts the server and the other development processes together |
+| `php artisan make:model Post -mfc` | Model, migration, factory, and controller |
+| `php artisan migrate` | Runs new migrations |
+| `php artisan migrate:fresh --seed` | **Deletes all tables**, then migrates and seeds. Development only |
+| `php artisan route:list` | Shows every route |
+| `php artisan model:show Post` | Columns and relationships of a model |
+| `php artisan tinker` | PHP shell inside your app |
+| `php artisan pail` | Live log |
+| `php artisan test` | Runs the tests |
+| `php artisan queue:work` | Processes queued jobs |
+| `php artisan schedule:list` | Shows planned tasks |
+| `php artisan optimize` | Caches config, routes, views, and events for production |
+| `php artisan optimize:clear` | Removes those caches. Try it when a config change is ignored |
+
+### Eloquent Recipes
+
+```php
+// Read
+Post::find(1);                                   // or null
+Post::findOrFail(1);                             // or 404
+Post::where('is_published', true)->latest()->take(5)->get();
+Post::with('category')->paginate(20);            // no N+1
+Post::withCount('comments')->get();              // $post->comments_count
+Post::whereHas('category', fn ($q) => $q->where('slug', 'news'))->get();
+
+// Write
+$post = Post::create($validated);
+$post->update(['title' => 'New title']);
+$post->delete();
+Post::firstOrCreate(['slug' => 'hello'], ['title' => 'Hello']);
+Product::whereKey($id)->where('stock', '>=', $qty)->decrement('stock', $qty);   // returns changed rows
+
+// Big tables
+Post::lazyById()->each(fn (Post $post) => $post->recalculate());
+```
+
+### Blade Directives
+
+| Directive | Use |
+|---|---|
+| `{{ $x }}` | Print safely |
+| `@if` / `@elseif` / `@else` / `@endif` | Decide |
+| `@forelse` / `@empty` / `@endforelse` | Loop with a text for "nothing here" |
+| `@auth` / `@guest` | Logged in or not |
+| `@can('update', $post)` | Ask the policy |
+| `@csrf`, `@method('PUT')` | Inside forms |
+| `@error('title')` / `@enderror` | Show the message, in `$message` |
+| `@class(['btn', 'btn-off' => $disabled])` | Classes with conditions |
+| `@props(['type' => 'info'])` | Inputs of a component |
+| `<x-alert type="success">` | Use a component |
+| `@vite(['resources/css/app.css'])` | Load CSS and JS |
+
+### Validation Rules
+
+| Need | Rule |
+|---|---|
+| Required text | `['required', 'string', 'max:120']` |
+| May be empty | `['nullable', 'string']` |
+| Email, not used before | `['required', 'email', 'unique:users,email']` |
+| Unique, but ignore this row | `Rule::unique('posts')->ignore($post)` |
+| Must exist in another table | `['exists:categories,id']` |
+| Only certain values | `Rule::enum(OrderStatus::class)` or `Rule::in(['asc', 'desc'])` |
+| Password with confirmation | `['required', 'confirmed', Password::min(12)]` |
+| Image up to 2 MB | `['image', 'max:2048']` (kilobytes) |
+| Every item of an array | `'items.*.quantity' => ['integer', 'min:1']` |
+
+<Aside type="note" title="Missing a word?">
+  Use the search box at the top of the page. It covers all lessons.
+</Aside>

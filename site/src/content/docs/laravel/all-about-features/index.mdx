@@ -1,0 +1,118 @@
+---
+title: 'All about features'
+description: Ten everyday backend features in Laravel, each built four times — from a beginner version that works once to a staff-level version that survives real users, attackers, retries and growth.
+sidebar:
+  label: 'Overview & 4-level ladder'
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="From 'it works on my machine' to 'it works on a bad day'">
+**Part 5** takes ten features that almost every web app needs: login, uploads, search, payments and more. Each guide builds one feature **four times**. You see what the simple version does well, how it breaks, and which few lines repair it. **Levels 1–2** need only [Part 1](../../laravel-curriculum/basic/05-laravel-setup-routes-and-controllers/). **Levels 3–4** build on [Part 2](../../laravel-curriculum/intermediate/01-shopstack-architecture-and-setup/).
+</Aside>
+
+<Aside type="note" title="Part 5 of the unified PHP & Laravel section">
+These 11 pages (this overview and 10 guides) are the backend partner of [All about components](../../react/all-about-components/) in the React section. That series asks "what makes a good button?". This one asks "what happens on the server after the click?". Words you do not know are in the [Glossary & Cheat Sheet](../../laravel-curriculum/glossary/).
+</Aside>
+
+<Aside type="tip" title="Before Level 3–4: quick prerequisite bridges">
+Read any of these first if the topic is new to you:
+- **Policies and gates**: [Authentication & Authorization](../../laravel-curriculum/intermediate/03-authentication-and-authorization/)
+- **Interfaces, the container and action classes**: [Service Container, Actions & the Cart](../../laravel-curriculum/intermediate/04-service-container-actions-and-cart/)
+- **Transactions and row locks**: [Checkout, Transactions & Validation](../../laravel-curriculum/intermediate/06-checkout-transactions-and-validation/)
+- **Queues, events and caching**: [Queues, Events, Mail & Caching](../../laravel-curriculum/intermediate/07-queues-events-mail-and-caching/)
+- **Feature tests and fakes**: [Testing Laravel Apps](../../laravel-curriculum/intermediate/08-testing-laravel-apps/)
+</Aside>
+
+Most tutorials show you a login form or a file upload that works for one polite user, and stop there. Then real life begins. Someone double-clicks "Pay". Someone uploads a script with the name `cat.jpg`. The mail server is down for ten minutes. The table grows from 50 rows to a million.
+
+The good news: the repairs are small, and the same few ideas come back again and again.
+
+## The 4-level engineering ladder
+
+| Level | Mindset | What changes in the code |
+|---|---|---|
+| **Level 1 · Basic** | "It works when I try it" | One route, direct queries, trust in the browser. Fine for learning, and we show exactly where it breaks. |
+| **Level 2 · Intermediate** | "It works for our users" | Validation, form requests, policies, Eloquent scopes, the right Laravel feature instead of hand-made code. |
+| **Level 3 · Production** | "It works when things go wrong" | Transactions, unique indexes, queues with retries, idempotency, signed URLs, limits, and a test for each promise. |
+| **Level 4 · Expert / Staff** | "We can run, change and explain it for years" | Measured performance, abuse cases, privacy, reconciliation, key rotation, and the questions a senior reviewer asks. |
+
+You do not need Level 4 everywhere. A small internal tool is often happy at Level 2. The skill is to know **which level a feature needs**, and what you risk by staying lower.
+
+## How the pieces fit together
+
+Almost every feature in this series has the same shape. The web request does a little and answers fast. The database keeps the promises. The queue does the slow work.
+
+```mermaid
+flowchart TB
+    subgraph Web["Web request: fast"]
+        MW["Middleware<br/>session, API key, rate limit"]
+        FR["Form request + policy<br/>is it valid? is it allowed?"]
+        AC["Action class<br/>one business operation"]
+    end
+
+    subgraph DB["Database: keeps the promises"]
+        TX["Transaction + row locks"]
+        UQ["Unique indexes"]
+        AU["Audit log"]
+    end
+
+    subgraph Later["Queue and scheduler: slow or repeated"]
+        JB["Jobs<br/>mail, images, imports, webhooks"]
+        SC["Schedule<br/>reconcile, prune, seal"]
+    end
+
+    MW --> FR --> AC
+    AC --> TX
+    TX --> UQ
+    TX --> AU
+    AC -- "after commit" --> JB
+    JB --> TX
+    SC --> TX
+```
+
+Five ideas appear in guide after guide. When you know them, the features become variations:
+
+1. **The browser is not trusted.** Prices, roles, file types and "payment successful" are checked on the server.
+2. **Check and act in one step.** Two requests can arrive at the same moment. A unique index, a row lock or one `UPDATE ... WHERE` decides.
+3. **Everything may run twice.** Jobs, webhooks and clicks repeat. Doing it again must change nothing.
+4. **The database must do the work.** Filter, sort and count in SQL with an index, not in PHP.
+5. **Every feature has an owner check.** A `404` for a stranger is part of the feature, and it has a test.
+
+## The 10 feature guides
+
+<CardGrid>
+  <Card title="Each guide stands alone" icon="rocket">
+    Start with the feature that your project needs this week. Every guide has complete code, a stepper or a diagram, a test file, a hands-on task, and questions to check yourself.
+  </Card>
+  <Card title="Tested on Laravel 13" icon="laptop">
+    The test file of every guide was run with PHP 8.5 and SQLite, and the output you see is real. You need no paid service: the payment gateway is a fake one, and mail goes to a log file.
+  </Card>
+</CardGrid>
+
+| # | Feature guide | Key Level 3–4 techniques you'll master |
+|---|---|---|
+| **1** | **[Login & Registration](./01-login-and-registration/)** | Session fixation, login throttling, messages that do not reveal accounts, verified emails, two-factor login and passkeys |
+| **2** | **[File & Image Uploads](./02-file-and-image-uploads/)** | Checking the real file type, private disks, signed URLs, resizing in a queue, removing GPS data, direct uploads to storage |
+| **3** | **[Search, Filter & Sort](./03-search-filter-and-sort/)** | Allow-lists for sorting, a typed filter object, composite indexes and query plans, full-text search, Scout |
+| **4** | **[Pagination & Large Lists](./04-pagination-and-large-lists/)** | Offset against cursor on a million rows, tie-breakers, capped counts, `lazyById`, streaming |
+| **5** | **[Roles & Permissions](./05-roles-and-permissions/)** | From `is_admin` to a role per team, policies that ask for permissions, nobody can promote themselves, a table test of who may do what |
+| **6** | **[Notifications & Email](./06-notifications-and-email/)** | `afterCommit`, retries without duplicate mail, user preferences, digests, one-click unsubscribe |
+| **7** | **[Payments & Webhooks](./07-payments-and-webhooks/)** | Idempotency keys, HMAC signatures, repeated and late events, a forward-only state machine, reconciliation |
+| **8** | **[Imports, Exports & Reports](./08-imports-exports-and-reports/)** | Real CSV parsing, batches with progress, repeatable chunks, formula injection, time zones in reports |
+| **9** | **[Audit Logs & Soft Deletes](./09-audit-logs-and-soft-deletes/)** | Entries in the same transaction, `Context`, append-only triggers, seals, retention and privacy |
+| **10** | **[Rate Limits & API Keys](./10-rate-limits-and-api-keys/)** | Named limiters, hashed keys with scopes, rotation without downtime, exact counting, quotas |
+
+## How to work through a guide
+
+1. Create one practice app with `laravel new features`, and keep it for the whole series. Use a new Git branch for each guide, because the guides replace some of the same files.
+2. Type Level 1, and break it yourself before you read why it breaks.
+3. Read the tests **before** the Level 3 code. They say what the feature promises.
+4. Do the hands-on task. It is where most of the learning happens.
+
+After this part, [Part 6](../) puts many of these ideas into one small project: a two-player maths duel with a live scoreboard.
+
+---
+
+**Ready?** Open **[1 · Login & Registration](./01-login-and-registration/)**. Everybody has built a login form. Few people have built a good one.

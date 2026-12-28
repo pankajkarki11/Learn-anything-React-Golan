@@ -1,0 +1,67 @@
+---
+title: 'The knowledge map'
+description: Every idea in the Laravel Maths Duel track, what each brick is built on, and the lesson that teaches it.
+sidebar:
+  label: 'The knowledge map'
+  order: 0.5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="The rule this track follows">
+**No lesson uses a Laravel idea before it is taught.** Each concept is a **brick** that rests on earlier bricks, plus PHP basics (variables, arrays, functions, classes, enums, exceptions) from [Part 1, lessons 0-4](../../laravel-curriculum/basic/01-from-college-code-to-php/). Lesson 6 also uses React; its bricks come from the [React map](../../react/map/).
+</Aside>
+
+## The layers
+
+Each layer needs only the layers above it.
+
+```mermaid
+flowchart TB
+    A["1 · Talking HTTP<br/>routes · JSON · status codes · one error shape"]
+    B["2 · Remembering<br/>migrations · constraints · enums · Eloquent · tokens"]
+    C["3 · Deciding<br/>plain classes · seeds · state machine · tests first"]
+    D["4 · Two players at once<br/>guard · validation · transaction · row lock · version guard"]
+    E["5 · Telling the others<br/>polling · broadcasting · Reverb · private channel · delayed job"]
+    F["6 · Playing and shipping<br/>API client · Echo hook · fallback · production"]
+    A --> B --> C --> D --> E --> F
+```
+
+## Every brick
+
+**Built on** lists the bricks that must come first. Bricks that start with `R` belong to the [React track](../../react/map/).
+
+| # | Brick | Built on | Lesson |
+|---|---|---|---|
+| D1 | **Route**: method + path → the function that answers | (PHP basics) | [1](../0001-routes-and-json-responses/) |
+| D2 | **JSON response and status code**: an array becomes JSON; `201`, `404`, `409` say what happened | D1 | [1](../0001-routes-and-json-responses/) |
+| D3 | **Reading a request**: path parameters and the JSON body | D1 | [1](../0001-routes-and-json-responses/) |
+| D4 | **One error shape**: exceptions become `{"error", "message"}` in one place | D2 | [1](../0001-routes-and-json-responses/) |
+| D5 | **PHP forgets**: every request starts from nothing, so state must live outside PHP | D1 | [1](../0001-routes-and-json-responses/) |
+| D6 | **Migration and constraints**: tables as code; `unique` and foreign keys as rules nobody can skip | D5 | [2](../0002-modelling-the-duel/) |
+| D7 | **Backed enum cast**: a `status` column that can only be three things | D6 | [2](../0002-modelling-the-duel/) |
+| D8 | **Eloquent model and relations**: a duel has players, a player has answers | D6 | [2](../0002-modelling-the-duel/) |
+| D9 | **Player token**: a random secret, shown once, stored only as a hash | D8 | [2](../0002-modelling-the-duel/) |
+| D10 | **Pure rules, tests first**: a class with no database, no HTTP and no clock, tested in milliseconds | (PHP basics) | [3](../0003-game-rules-and-testing/) |
+| D11 | **Seed**: one stored number that always gives the same five questions | D10 | [3](../0003-game-rules-and-testing/) |
+| D12 | **Immutable state machine**: a rule returns the next duel and leaves the old one alone | D7, D10 | [3](../0003-game-rules-and-testing/) |
+| D13 | **Typed refusals**: every "no" is an enum case, checked in a chosen order | D12 | [3](../0003-game-rules-and-testing/) |
+| D14 | **Time as a parameter**: `$now` comes in, so a 60-second rule is tested without waiting | D10 | [3](../0003-game-rules-and-testing/) |
+| D15 | **Token guard**: `auth:player` turns a Bearer token into the current player | D9 | [4](../0004-duel-http-api/) |
+| D16 | **Form request and error table**: check the input at the door; one table from refusal to status code | D3, D4, D13 | [4](../0004-duel-http-api/) |
+| D17 | **Action, transaction, row lock**: read, decide and write as one step, one request at a time per duel | D8, D12 | [4](../0004-duel-http-api/) |
+| D18 | **Version guard**: `UPDATE … WHERE version = ?` refuses a write based on old data | D17 | [4](../0004-duel-http-api/) |
+| D19 | **Safe retries**: the same answer twice counts once; an `Idempotency-Key` for creates | D13, D17 | [4](../0004-duel-http-api/) |
+| D20 | **Polling**: ask again and again; simple, and what it costs | D2 | [5](../0005-live-updates-with-reverb/) |
+| D21 | **Broadcast event**: announce a change after the commit; Reverb delivers it | D17, D20 | [5](../0005-live-updates-with-reverb/) |
+| D22 | **Private channel**: Laravel signs who may listen | D15, D21 | [5](../0005-live-updates-with-reverb/) |
+| D23 | **Rescue**: a broken push must not break a saved move | D21 | [5](../0005-live-updates-with-reverb/) |
+| D24 | **Delayed job**: something that happens at the deadline even if nobody asks | D14, D21 | [5](../0005-live-updates-with-reverb/) |
+| D25 | **Client session**: API module, token in `sessionStorage` | D15, R18 | [6](../0006-react-client-and-shipping/) |
+| D26 | **Echo behind the Vite proxy**: one origin for the API and the socket | D22, R19 | [6](../0006-react-client-and-shipping/) |
+| D27 | **One door into state**: pushes and polls pass the same version guard; polling takes over when the socket is down | D18, D20, D26 | [6](../0006-react-client-and-shipping/) |
+| D28 | **Shipping**: built files, rate limits, three long-running programs | all of the above | [6](../0006-react-client-and-shipping/) |
+
+Left out on purpose: user accounts (see [Part 5 · Login and registration](../all-about-features/01-login-and-registration/)), chat, more than two players, and running several Reverb servers (see [Part 3 · Real-time](../../laravel-curriculum/mastery/07-realtime-with-reverb-and-broadcasting/)).
+
+**Next:** [Lesson 1 · Routes and JSON responses](../0001-routes-and-json-responses/).

@@ -1,0 +1,690 @@
+---
+title: "Staff Backend System Design & Capstone"
+description: "A clear framework for backend design interviews and RFCs, plus three complete designs with tested Laravel code: a digital wallet with a double-entry ledger, flash-sale ticketing with seat holds, and multi-tenant SaaS billing. Ends with a rubric, an RFC template and a checklist."
+sidebar:
+  label: "10 · System Design & Capstone"
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Synthesis">
+This lesson puts the whole part together: [locking](../03-database-performance-and-locking/#races-two-requests-one-row), [idempotent jobs, outbox and sagas](../05-queues-and-distributed-workflows/), [stampedes](../06-caching-and-performance-engineering/#the-stampede), [timeouts](../08-security-resilience-and-observability/#timeouts-retries--circuit-breakers) and [tenancy](../09-modular-monoliths-packages-and-multi-tenancy/#multi-tenancy-many-customers-one-app).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+System design is like **planning a bridge**. Nobody asks you to pour concrete in the meeting. They want to know: how many cars, how heavy, what happens in a flood, and what did you decide *not* to build? There is no perfect bridge. A good engineer says clearly which problems the design solves, which it does not, and why that is acceptable.
+</Aside>
+
+---
+
+## The Framework: Six Steps
+
+Use the same order in an interview (45 minutes) and in a real design document. The order protects you from the most common mistake: drawing boxes before knowing the problem.
+
+| Step | Minutes | Questions | Result |
+| :--- | :---: | :--- | :--- |
+| **1. Requirements** | 5 | What must it do? What must *never* happen? What is out of scope? | 3-5 functions, 2-3 **invariants** |
+| **2. Numbers** | 5 | Requests per second at peak? Rows per year? Read or write heavy? | A rough size |
+| **3. Data model** | 10 | Which tables, keys, unique indexes? Which constraint protects each invariant? | Schema |
+| **4. API and flow** | 10 | What does the client call? What is synchronous, what is queued? | Endpoints and a diagram |
+| **5. Failure and scale** | 10 | What if it runs twice, runs late, or half? What breaks first at 10×? | Answers with a mechanism |
+| **6. Trade-offs** | 5 | What did you give up? What would change your mind? | An honest list |
+
+An **invariant** is a sentence that must be true at every moment: "money is never created", "a seat is never sold twice". Say it early, and later show **which database constraint or lock** guarantees it. This one habit separates strong designs from collections of product names.
+
+For step 2, some easy arithmetic: a day has 86,400 seconds, so 1 million requests per day are about 12 per second. Peak is often 5 to 10 times the average.
+
+---
+
+## Case A: Digital Wallet With a Double-Entry Ledger
+
+*Design a wallet like eSewa or Khalti. Users load money from a bank, pay shops, send money to friends, and see their history.*
+
+### Requirements & numbers
+
+- Functions: top up, pay a merchant (with a fee), transfer, refund, statement.
+- Out of scope: identity checks (KYC), loans, currency exchange.
+- **Invariants:** (1) money is never created or lost, (2) a user's balance is never negative, (3) one request moves money at most once.
+- Assume 2 million users and 3 million payments per day. That is 35 per second on average and perhaps 350 per second at the evening peak. About 1.1 billion payments per year, with 3 lines each.
+
+350 writes per second is a normal load for one good database server. The hard part of this system is **correctness**, not scale. Say so.
+
+### Data model: every movement has two sides
+
+A beginner stores `users.balance` and changes it. When a customer asks "why do I have 750 rupees?", nobody can answer. Accountants solved this about 500 years ago with **double-entry bookkeeping**: money always moves *from* an account *to* another. Each movement is an entry whose lines add up to zero.
+
+```text
+Sita pays Momo House Rs 250, fee Rs 5            (amounts in paisa)
+
+  account                amount
+  user:sita            -25,000
+  merchant:momo-house  +24,500
+  fees                    +500
+                       --------
+                             0
+```
+
+```php title="database/migrations/..._create_ledger_tables.php"
+Schema::create('accounts', function (Blueprint $table) {
+    $table->id();
+    $table->string('name')->unique();              // user:1, merchant:9, bank:nabil, fees
+    $table->char('currency', 3)->default('NPR');
+    $table->boolean('may_go_negative')->default(false);
+    $table->bigInteger('balance')->default(0);     // paisa; a cache of SUM(postings.amount)
+    $table->timestamps();
+});
+
+Schema::create('journal_entries', function (Blueprint $table) {
+    $table->uuid('id')->primary();
+    $table->string('idempotency_key')->unique();   // invariant 3
+    $table->char('fingerprint', 64);               // hash of what was asked for
+    $table->string('kind');                        // top_up, payment, refund ...
+    $table->timestamp('created_at');
+});
+
+Schema::create('postings', function (Blueprint $table) {
+    $table->id();
+    $table->foreignUuid('journal_entry_id')->constrained();
+    $table->foreignId('account_id')->constrained();
+    $table->bigInteger('amount');                  // paisa: + money in, - money out
+    $table->index(['account_id', 'id']);           // statement pages
+});
+```
+
+Postings are **never updated and never deleted**. A mistake is corrected by a new, opposite entry. The bank has an account too (`bank:nabil`, allowed to be negative). When Sita loads 1,000 rupees, the bank account goes to -100,000 paisa. Its balance then tells you exactly how much real money must be in the bank.
+
+### The core: one function that moves money
+
+```php title="app/Wallet/Ledger.php"
+/** @param array<int, int> $lines account id => signed amount in paisa */
+public function post(string $key, string $kind, array $lines): JournalEntry
+{
+    if (count($lines) < 2 || array_sum($lines) !== 0) {
+        throw new LedgerException('An entry needs two or more lines that add up to zero.');
+    }
+
+    ksort($lines);                                             // same order everywhere: no deadlocks
+    $fingerprint = hash('sha256', json_encode([$kind, $lines]));
+
+    try {
+        return DB::transaction(fn () => $this->write($key, $fingerprint, $kind, $lines), attempts: 3);
+    } catch (UniqueConstraintViolationException $e) {          // another request with this key won
+        return $this->replay($key, $fingerprint) ?? throw $e;
+    }
+}
+
+private function write(string $key, string $fingerprint, string $kind, array $lines): JournalEntry
+{
+    $accounts = Account::whereKey(array_keys($lines))->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+
+    if ($done = $this->replay($key, $fingerprint)) {           // checked AFTER the lock, on purpose
+        return $done;
+    }
+
+    $entry = JournalEntry::create([
+        'idempotency_key' => $key, 'fingerprint' => $fingerprint, 'kind' => $kind, 'created_at' => now(),
+    ]);
+
+    foreach ($lines as $accountId => $amount) {
+        $account = $accounts[$accountId] ?? throw new LedgerException("Unknown account {$accountId}.");
+
+        if ($amount < 0 && $account->balance + $amount < 0 && ! $account->may_go_negative) {
+            throw new LedgerException('Insufficient balance.');
+        }
+
+        DB::table('postings')->insert([
+            'journal_entry_id' => $entry->id, 'account_id' => $accountId, 'amount' => $amount,
+        ]);
+        $account->increment('balance', $amount);
+    }
+
+    return $entry;
+}
+```
+
+`replay()` finds an entry by its key and returns it. If the fingerprint is different, it throws: the same key with another amount is a bug in the caller, not a retry.
+
+<Stepper
+  caption="Two phones, one wallet with Rs 500, two payments of Rs 400"
+  steps={[
+    { title: '1. Both start', art: `A: post(key=a, -400)     B: post(key=b, -400)
+balance: 500`, note: 'Without a lock, both would read 500 and both would succeed.' },
+    { title: '2. A gets the row lock', art: `A: SELECT ... FOR UPDATE  -> 500
+B: SELECT ... FOR UPDATE  -> waits`, note: 'Accounts are locked in id order, so A and B cannot block each other in a circle.' },
+    { title: '3. A commits', art: `A: 500 - 400 >= 0   ->  write lines, balance 100
+A: COMMIT           ->  lock is free`, note: 'Entry, lines and the cached balance change together, or not at all.' },
+    { title: '4. B continues', art: `B: reads 100
+B: 100 - 400 < 0    ->  Insufficient balance. ROLLBACK`, note: 'B reads the new balance because the lock made it wait.' }
+  ]}
+/>
+
+This is the result with real parallel PHP processes against one database:
+
+```text title="Output of lab/crowd.php wallet"
+12 different payments of Rs 100 from a wallet with Rs 500
+  5 x ok
+  7 x LedgerException: Insufficient balance.
+  balance Rs 0, sum of all postings 0
+the same payment sent 12 times
+  12 x ok
+  balance Rs 400, entries for order-99: 1
+```
+
+The test used SQLite, which allows one writer at a time and so gives the same order as the row locks. On MySQL and PostgreSQL, `lockForUpdate()` locks only the two or three accounts, and other users continue. Run the same script against your real database before you trust it.
+
+All 12 repeated requests got a success answer, and the money moved once. That is what a client with a bad mobile connection needs.
+
+### Architecture
+
+```mermaid
+flowchart LR
+  M["Mobile app"] -->|"POST /payments + Idempotency-Key"| A["Laravel API"]
+  A -->|"one transaction"| D[("MySQL primary:<br/>ledger + outbox")]
+  D --> R["Relay"]
+  R --> Q["Queue"]
+  Q --> N["SMS, push"]
+  Q --> H["Merchant webhooks"]
+  B["Bank"] -->|"webhook, daily file"| A
+  D --> P[("Replica: statements")]
+```
+
+### Failure and scale
+
+- **The bank says "maybe".** A top-up request timed out. Do not credit the user and do not say "failed". Store the top-up as `pending`, and ask the bank for the status in a job. The key for the ledger is the *bank's* transaction id, so the webhook and the status job cannot both credit.
+- **Reconciliation.** Every night, compare the bank's file with the `bank:nabil` postings, and check that all postings add up to 0 and each cached balance equals its postings. Any difference opens a ticket. You will not trust the system without this job, and you should not.
+- **The hot account.** Every payment locks the `fees` row. So all payments in the country wait in one line. This is what breaks first. Fix: do not lock or cache a balance for accounts that can never be refused money. Only insert the posting, and sum it up in a background job. Another way is 64 fee accounts, with one chosen at random.
+- **Growth.** `postings` gets over 3 billion rows a year. Partition by month, and move old months to cheaper storage, keeping a closing balance per account.
+
+**Trade-offs:** one primary database means that payments stop during a failover of perhaps 30 seconds. For a wallet, being unavailable for a short time is better than being wrong.
+
+---
+
+## Case B: Flash-Sale Ticketing
+
+*A band plays in Kathmandu. 10,000 numbered seats go on sale at 10:00. 500,000 people are waiting.*
+
+### Requirements & numbers
+
+- Functions: see the seat map, hold seats for 8 minutes, pay, get tickets.
+- **Invariants:** (1) a seat is never sold twice, (2) nobody pays without getting seats or a refund, (3) all chosen seats or none.
+- 500,000 people press reload at 10:00. Even one request each in 10 seconds is **50,000 requests per second**. But the real work is small: 10,000 seats at about 2.5 per order are **4,000 orders**.
+
+This contrast is the key to the design. Do not build a system that sells 50,000 orders per second. Build a door that lets a sensible number of people in.
+
+### The waiting room
+
+```mermaid
+flowchart LR
+  U["500,000 browsers"] --> C["CDN: static waiting page"]
+  C -->|"once"| T["Get a number: Redis INCR"]
+  C -->|"poll every 5 s"| S["CDN: now-serving.json"]
+  S -->|"my number is up"| K["Signed entry token, 15 min"]
+  K --> A["Laravel: seat map, hold, pay"]
+  A --> D[("Database")]
+```
+
+1. The page is a static file on the CDN. It costs you nothing, whether 500 or 500,000 people look at it.
+2. A tiny endpoint gives each visitor a number, once, with `INCR` in Redis. To be fair to slow connections, give everybody who arrives *before* 10:00 a random place.
+3. A scheduled job writes `now-serving.json`. Browsers poll this small cached file, not your server.
+4. When the number is up, the visitor gets a signed token. All shop routes need a valid token.
+
+If 3,000 people are inside and each makes one request every 5 seconds, that is **600 requests per second**. This is a normal Laravel load. The job lets in as many new people as have left, and stops when the seats are gone.
+
+### Data model and the hold
+
+```php title="app/Tickets/BoxOffice.php"
+/** @param list<int> $seatIds */
+public function hold(int $userId, array $seatIds, int $minutes = 8): string
+{
+    return DB::transaction(function () use ($userId, $seatIds, $minutes) {
+        $orderId = (string) Str::uuid7();
+
+        $held = DB::table('seats')
+            ->whereIn('id', $seatIds)
+            ->whereNull('sold_at')
+            ->where(fn ($q) => $q->whereNull('held_until')->orWhere('held_until', '<', now()))
+            ->update(['held_by' => $orderId, 'held_until' => now()->addMinutes($minutes)]);
+
+        if ($held !== count($seatIds)) {
+            throw new SeatsTaken('One of these seats was just taken.');     // rolls back the others
+        }
+
+        DB::table('ticket_orders')->insert([
+            'id' => $orderId,
+            'user_id' => $userId,
+            'status' => 'holding',
+            'total' => DB::table('seats')->where('held_by', $orderId)->sum('price'),
+            'created_at' => now(),
+        ]);
+
+        return $orderId;
+    }, attempts: 3);
+}
+```
+
+There is no "is it free?" question before the update. The check and the change are **one SQL statement**, and the number of changed rows is the answer. An expired hold needs no cleanup job, because the `where` treats it as free.
+
+```text title="Output of lab/crowd.php seats"
+20 people, 10 seats, everybody wants two neighbouring seats
+  16 x SeatsTaken: One of these seats was just taken.
+  4 x ok
+  seats held: 8, orders: 4, orders with exactly 2 seats: 4
+```
+
+Nobody has half of a pair. Two seats stayed free because their neighbours were gone.
+
+### Confirming a payment that may come late or twice
+
+```php title="app/Tickets/BoxOffice.php"
+/** Called by the payment webhook, possibly late and possibly twice. */
+public function confirm(string $orderId, string $paymentId): string
+{
+    return DB::transaction(function () use ($orderId, $paymentId) {
+        $order = DB::table('ticket_orders')->where('id', $orderId)->lockForUpdate()->sole();
+
+        if ($order->status !== 'holding') {
+            return $order->status;                      // already handled
+        }
+
+        // Seats that are still ours, even if the time is over but nobody else took them.
+        $mine = DB::table('seats')->where('held_by', $orderId)->lockForUpdate()->get();
+
+        $status = $mine->isNotEmpty() && $mine->sum('price') === $order->total ? 'paid' : 'refund_due';
+
+        DB::table('seats')->where('held_by', $orderId)->update($status === 'paid'
+            ? ['sold_at' => now(), 'held_until' => null]
+            : ['held_by' => null, 'held_until' => null]);
+
+        DB::table('ticket_orders')->where('id', $orderId)
+            ->update(['status' => $status, 'payment_id' => $paymentId, 'updated_at' => now()]);
+
+        return $status;
+    }, attempts: 3);
+}
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> holding: hold()
+  holding --> paid: payment arrives, seats still ours
+  holding --> refund_due: payment arrives, seats gone
+  refund_due --> refunded: refund job
+  holding --> expired: 8 minutes, no payment
+```
+
+The states `expired` and `refunded` are left for you: one scheduled command and one job. Five Pest tests cover the rest: all or none, expired seats go to the next person, a double webhook sells once, a late payment wins if the seats are still free, and a late payment becomes a refund if they are not.
+
+### Failure and scale
+
+- **The payment provider is slow at 10:01.** Holds expire while people are paying. When a payment has started, extend the hold once, by 5 minutes.
+- **Redis dies.** The waiting room stops, and nobody new gets in. People inside can still buy, because the seats live in the database. That is a good way to fail.
+- **Bots.** One account, a verified phone number, at most 4 seats. The database can enforce the limit, a CAPTCHA only makes it harder.
+- **The seat map.** 3,000 people see it live. Send at most one update per second with the changed seat numbers (see [Lesson 07](../07-realtime-with-reverb-and-broadcasting/)). The map is a hint. `hold()` decides.
+
+**Trade-offs:** waiting is visible and some people will complain. The alternative is a site that is down for everyone.
+
+---
+
+## Case C: Multi-Tenant SaaS Billing
+
+*ShopStack is now a product. Shops pay for a monthly plan that includes 1,000 orders. More orders cost extra. They can change the plan at any time.*
+
+### Requirements & numbers
+
+- Functions: subscribe, change plan, count usage, monthly invoice, collect payment, handle failed cards.
+- **Invariants:** (1) one invoice per subscription and period, (2) an issued invoice never changes, (3) no usage is counted twice.
+- 20,000 shops and 5 million usage events per month: about 2 per second. Again small. The hard parts are **time** and **rules**.
+
+### Data model
+
+```php title="database/migrations/..._create_billing_tables.php"
+Schema::create('subscriptions', function (Blueprint $table) {
+    $table->id();
+    $table->foreignId('tenant_id')->index();
+    $table->string('plan');
+    $table->unsignedInteger('price_cents');                 // a copy: old customers keep their price
+    $table->unsignedInteger('included_units')->default(1000);
+    $table->unsignedInteger('overage_cents')->default(2);   // per extra unit
+    $table->date('period_start');
+    $table->date('period_end');                             // exclusive
+    $table->string('status')->default('active');            // trialing, active, past_due, canceled
+});
+
+Schema::create('usage_events', function (Blueprint $table) {
+    $table->uuid('id')->primary();                          // made by the sender: invariant 3
+    $table->foreignId('tenant_id');
+    $table->unsignedInteger('units');
+    $table->timestamp('occurred_at');
+    $table->index(['tenant_id', 'occurred_at']);
+});
+
+Schema::create('invoices', function (Blueprint $table) {
+    $table->id();
+    $table->foreignId('subscription_id');
+    $table->date('period_start');
+    $table->unsignedInteger('total_cents');
+    $table->string('status')->default('open');              // open, paid, void
+    $table->unique(['subscription_id', 'period_start']);    // invariant 1
+});
+```
+
+The period end is **exclusive**: January is from `2027-01-01` to `2027-02-01`. Then the query is `>= start and < end`, and an event at midnight belongs to exactly one month.
+
+### Closing a period
+
+`ClosePeriod` locks the subscription, looks for an existing invoice, sums the usage, writes the invoice with its lines, and moves the period forward, all in one transaction. It can run twice, or continue after a crash:
+
+```php title="tests/Feature/BillingTest.php"
+it('bills the plan plus the extra usage', function () {
+    useUnits('e1', 900, '2027-01-10 10:00:00');
+    useUnits('e2', 300, '2027-01-31 23:59:59');
+    useUnits('e2', 300, '2027-01-31 23:59:59');       // sent twice
+    useUnits('e3', 500, '2027-02-01 00:00:00');       // next period
+
+    $invoice = (new ClosePeriod)->handle($this->id, '2027-01-01');
+
+    expect(DB::table('invoices')->find($invoice)->total_cents)->toBe(2900 + 200 * 2);
+});
+
+it('creates one invoice when the job runs twice', function () {
+    $first = (new ClosePeriod)->handle($this->id, '2027-01-01');
+    $again = (new ClosePeriod)->handle($this->id, '2027-01-01');
+
+    expect($again)->toBe($first)
+        ->and(DB::table('invoices')->count())->toBe(1);
+});
+```
+
+### Proration without losing a cent
+
+On 11 January, a shop changes from the 29.00 plan to the 99.00 plan. 21 of 31 days are left. Give back the unused part of the old plan, and charge the new plan for the rest:
+
+```php title="app/Billing/Proration.php"
+$credit = intdiv($oldCents * $left * 2 + $days, $days * 2);      // rounds half up, no floats
+$charge = intdiv($newCents * $left * 2 + $days, $days * 2);
+
+return $charge - $credit;                                        // 6706 - 1965 = 4741
+```
+
+If you calculate `(9900 - 2900) * 21 / 31` in one step, you get 4742. Both are defensible, but only one can match the two lines that you print on the invoice. **Decide once, in one function, and write it down.** Many "wrong invoice" tickets are exactly this cent.
+
+Splitting an amount has the same problem. 10.00 divided by three is not 3.33 × 3. Give the remaining cents to somebody:
+
+```php
+Proration::allocate(1000, ['a' => 1, 'b' => 1, 'c' => 1]);   // a => 334, b => 333, c => 333
+```
+
+The test for this function checks 500 random splits, and each one adds up to the total.
+
+### Payment and access
+
+```mermaid
+stateDiagram-v2
+  [*] --> trialing
+  trialing --> active: first payment
+  active --> past_due: payment failed
+  past_due --> active: a retry works
+  past_due --> canceled: day 14
+  active --> canceled: customer leaves
+  canceled --> [*]
+```
+
+- **Dunning** is the polite process of asking for money again: retry on day 1, 3, 7 and 14, with an email each time. Do not lock a shop on the first failure. Cards expire, and that is not a crime.
+- **Separate access from payment.** The code asks `$tenant->can('export')`, and one place decides that from plan and status. If fifty places check `plan === 'pro'`, the next price change costs a month.
+- **Webhooks** from the payment provider arrive twice and out of order. Store the event id with a unique index, then *ask the provider for the current state* instead of trusting the order of messages.
+- **Never change an issued invoice.** Create a credit note, a second document that cancels a part of the first. Tax rules in many countries ask for this, and your own support team will be grateful.
+
+### Failure and scale
+
+- **20,000 invoices at midnight on the 1st.** Let each shop's period start on the day it subscribed. The load spreads over the month without any code.
+- **Late usage.** A device was offline and sends January events on 3 February. Policy: wait 48 hours before closing, and put anything later on the next invoice, clearly named.
+- **Time zones.** Store UTC, and cut the period in the time zone of the shop. Nepal is UTC+5:45, so a job that runs "at midnight UTC" closes the month at 5:45 in the morning.
+
+**Trade-offs:** should you build this at all? [Laravel Cashier](https://laravel.com/docs/13.x/billing) with Stripe solves most of it, where Stripe is available. Build your own when local payment methods, tax rules or your price model do not fit. "Buy it" is a respected staff answer.
+
+---
+
+## Rubric: Senior and Staff
+
+| Area | Senior | Staff |
+| :--- | :--- | :--- |
+| Requirements | Asks good questions | Finds the invariants and removes half of the scope |
+| Numbers | Estimates requests per second | Shows which number decides the design, and which do not matter |
+| Data | Correct schema and indexes | Each invariant is protected by a constraint or a lock, not by hope |
+| Failure | Adds retries | Walks through "twice, late, half done" for every arrow |
+| Scale | Names a cache and a queue | Says what breaks first, at which load, and how you will see it |
+| Simplicity | Uses modern tools | Can explain why one database and one Laravel app are enough today |
+| Rollout | Deploys behind a flag | Plan for migration, comparison of old and new, and the way back |
+| People | Works well in the team | Writes so that five other teams can disagree with it early |
+
+### Capstone challenge
+
+Choose one: **ride sharing for one city**, **hospital appointment booking**, or **a food delivery wallet with refunds**. Write a design of at most three pages with the template. Then build the most dangerous part, the piece that protects your main invariant, with tests that include a parallel run like `lab/crowd.php`.
+
+<details>
+<summary>RFC template (copy this)</summary>
+
+```md
+# RFC: [System name]
+
+Author / Date / Status: draft | accepted | replaced by ...
+Reviewers and deadline for comments:
+
+## 1. Problem and scope
+- In one paragraph, for a reader who does not know the system:
+- Must do:
+- Will NOT do (and why):
+- Invariants (must be true at every moment):
+
+## 2. Numbers
+- Peak requests/s, writes/s, rows/year, growth:
+- Targets: p95 latency, availability, acceptable data loss:
+
+## 3. Data model
+- Tables, keys, unique indexes:
+- Which constraint or lock protects which invariant:
+
+## 4. Flow
+- Diagram:
+- API (method, path, idempotency, errors):
+- Synchronous / queued / scheduled:
+
+## 5. Failure
+| Step | What if it runs twice? | late? | stops in the middle? |
+| :--- | :--- | :--- | :--- |
+
+- What breaks first at 10x, and which alert shows it:
+
+## 6. Security and privacy
+- Who may call it, which personal data, how long is it kept:
+
+## 7. Alternatives and trade-offs
+- Option we did not choose, and what would change our mind:
+
+## 8. Rollout
+- Steps, feature flag, comparison with the old system, way back:
+```
+
+</details>
+
+### Checklist before you say "done"
+
+- [ ] The main invariant is written in one sentence, and a constraint or lock protects it.
+- [ ] Money is an integer. Every split adds up to the total.
+- [ ] Every write from outside has an idempotency key or a unique natural key.
+- [ ] Every external call has a timeout, and a plan for "I do not know".
+- [ ] The outbox (or the same database) connects data and messages.
+- [ ] Something compares your data with the outside world every day.
+- [ ] A test runs the dangerous part in parallel.
+- [ ] You can name what breaks first, and the alert that shows it.
+- [ ] You wrote down what you decided not to build.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Design a Digital Wallet with a Double-Entry Ledger](https://www.youtube.com/watch?v=A-NPR4MBgWw) (whatfromai), Case A in interview form.
+- **Read:** [TigerBeetle: debit and credit](https://docs.tigerbeetle.com/concepts/debit-credit/), a short explanation of ledgers for programmers.
+- **Read:** [Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency) (Stripe).
+</Aside>
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Invariants first" icon="star">
+    Say what must never happen, then point to the constraint that prevents it.
+  </Card>
+  <Card title="Correct before big" icon="magnifier">
+    Two of these three systems have a small load. Do the arithmetic before you add servers.
+  </Card>
+  <Card title="Twice, late, half done" icon="warning">
+    Ask these three questions for every arrow in the diagram.
+  </Card>
+  <Card title="Simple is a decision" icon="approve-check">
+    One Laravel app, one database and a queue carry very far. Explain when that stops being true.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-10-overdraft" prompt="A colleague wants to make the wallet faster: keep all balances in Redis, use DECRBY for payments, and write the ledger lines to MySQL in a queued job. It is 20 times faster in the benchmark. Go through the three invariants and describe one concrete accident for each. When could this design still be right?">
+**Money is never lost:** Redis answers "ok", the shop hands over the goods, and the server stops before the job is stored. The balance changed and no ledger line exists. Or Redis fails over to a replica that misses the last second of writes, and money reappears.
+
+**Never negative:** `DECRBY` does not check. Two payments of 400 from 500 give -300. You need a Lua script that checks and subtracts in one step.
+
+**At most once:** the app repeats the request after a timeout, and `DECRBY` runs again. The idempotency key would also have to live in the same Lua script.
+
+And nightly reconciliation will show differences without telling you who is right, because the fast copy was the one that decided.
+
+It is right when the value is small and a mistake is acceptable: ad budgets, game points, rate limits. For rupees, 350 payments per second do not need it. First remove the hot `fees` account. That was the real limit.
+</Think>
+
+<Quiz
+  question="In Ledger::write(), why is the idempotency key checked after the account rows are locked?"
+  options={[
+    "Because locked reads are faster",
+    "Because two identical requests can arrive together: the second must wait, and then it can see what the first one wrote",
+    "Because the unique index does not work inside a transaction",
+    "It makes no difference"
+  ]}
+  answer={1}
+>
+Checked before the lock, both requests would find nothing. The unique index is still there as the last guard, for requests that use the same key with different accounts.
+</Quiz>
+
+<Quiz
+  question="500,000 people want 10,000 seats. Which statement best explains the waiting room?"
+  options={[
+    "It makes the database faster",
+    "It makes sure that the seats are not sold twice",
+    "It turns an impossible load into a normal one, because the real work is only about 4,000 orders",
+    "It is needed because Laravel cannot use locks"
+  ]}
+  answer={2}
+>
+The atomic update already prevents double sales. The waiting room protects everything in front of it.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Add refunds to the wallet
+
+Design `refund(payment, amount)`. Partial refunds are allowed, several per payment, and the total may never be more than the original. Should the fee go back? Write the ledger lines for a refund of 100 rupees from the 250-rupee payment above, and explain how two parallel refunds of 200 rupees are prevented.
+
+<details>
+<summary>Hint</summary>
+
+The invariant is about the *sum of several entries*. Which single row can both refunds lock?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+A refund is a new entry, linked to the payment by a `refunds_entry_id` column on `journal_entries`. The old entry is not touched. If the business decides that the shop pays the fee:
+
+```text
+merchant:momo-house  -10,000
+user:sita            +10,000
+```
+
+If the fee is also returned in proportion, the parts come from `allocate()`: `Proration::allocate(10_000, ['shop' => 24_500, 'fee' => 500])` gives 9,800 and 200, which add up exactly.
+
+For the limit, both refunds must lock **the same row**, the original journal entry:
+
+```php title="app/Wallet/RefundPayment.php"
+public function handle(string $key, string $paymentId, int $payerId, int $shopId, int $amount): JournalEntry
+{
+    return DB::transaction(function () use ($key, $paymentId, $payerId, $shopId, $amount) {
+        JournalEntry::whereKey($paymentId)->lockForUpdate()->sole();       // one refund at a time
+
+        if ($done = JournalEntry::firstWhere('idempotency_key', $key)) {
+            return $done;                                                  // a repeated request
+        }
+
+        $paid = -(int) DB::table('postings')
+            ->where('journal_entry_id', $paymentId)
+            ->where('account_id', $payerId)
+            ->sum('amount');
+
+        $refunded = (int) DB::table('postings')
+            ->join('journal_entries', 'journal_entries.id', '=', 'postings.journal_entry_id')
+            ->where('journal_entries.refunds_entry_id', $paymentId)
+            ->where('postings.account_id', $payerId)
+            ->sum('postings.amount');
+
+        if ($amount < 1 || $refunded + $amount > $paid) {
+            throw new LedgerException('You cannot refund more than was paid.');
+        }
+
+        $entry = $this->ledger->post($key, 'refund', [$shopId => -$amount, $payerId => $amount]);
+        JournalEntry::whereKey($entry->id)->update(['refunds_entry_id' => $paymentId]);
+
+        return $entry;
+    });
+}
+```
+
+A test pays 250 rupees, refunds 100 (twice with the same key), is refused another 200, and then refunds exactly the last 150.
+
+Locking only the shop's account would also work today, but it is an accident and not a rule: a later change could pay refunds from another account. Lock the thing that the invariant is about.
+
+One more question to ask: may the shop's balance become negative through a refund? If the shop already moved its money to the bank, somebody must decide. That is a business decision with a name in the RFC.
+</details>
+
+### Drill 2: Review a design
+
+A junior engineer proposes for the ticket sale: "Put each order into a Kafka topic. A consumer checks the seats and writes to Cassandra. The user gets an email when it worked. Everything runs on Kubernetes with autoscaling." Write a kind and useful review.
+
+<details>
+<summary>Hint</summary>
+
+Start with the good idea in it. Then use the numbers.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+> Thank you. The best idea here is that a queue makes the orders arrive one after another, so two people cannot take a seat at the same time. Let us keep that thought and look at the numbers.
+>
+> We sell 4,000 orders in total. MySQL handles that with one atomic update per hold, and the user sees the result **at once**. With the email, a person chooses seats, waits, and learns later that they were taken. Then they start again, and the good seats are gone.
+>
+> Cassandra does not have the transaction that we need for "all seats or none". We would have to build it ourselves.
+>
+> Autoscaling needs a minute or two to start machines, and our peak lasts about one minute. So we must be ready before 10:00, or limit the entrance. Can you sketch the waiting room? I think that is the most important part, and I would like you to own it.
+>
+> What would change my mind: 100 concerts at the same minute, or several million seats.
+
+A good review names what is right, argues with numbers, gives the author an interesting next step, and says when the reviewer would be wrong.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: Pessimistic locking](https://laravel.com/docs/13.x/queries#pessimistic-locking) and [Database transactions](https://laravel.com/docs/13.x/database#database-transactions)
+- [Stripe API: idempotent requests](https://docs.stripe.com/api/idempotent_requests), [Khalti documentation](https://docs.khalti.com/)
+- [Service level objectives](https://sre.google/sre-book/service-level-objectives/) (Google SRE book)
+- Next part: [Research 01 · PHP & Laravel Frontiers →](../../research/01-php-and-laravel-frontiers/)

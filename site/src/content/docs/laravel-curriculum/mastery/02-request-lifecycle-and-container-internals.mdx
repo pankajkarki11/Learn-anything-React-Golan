@@ -1,0 +1,518 @@
+---
+title: "Request Lifecycle & Container Internals"
+description: "Follow one HTTP request through Laravel 13's own source: the Application object, bootstrappers, service providers, the middleware pipeline and route matching. Then open the service container: resolution, attributes, contextual binding, scoped services, deferred providers, facades and macros."
+sidebar:
+  label: "02 · Lifecycle & Container"
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You need [routes and controllers](../../basic/05-laravel-setup-routes-and-controllers/) and [everyday use of the service container](../../intermediate/04-service-container-actions-and-cart/). From this part, [how PHP-FPM runs one request per worker](../01-php-engine-opcache-and-fpm/#php-fpm-processes-not-threads) explains why Laravel boots again for every request.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Picture a **theatre**. Before the curtain opens, the crew switches on the lights and builds the stage. Those are the **bootstrappers** and **service providers**. The visitor (the request) then walks through the ticket check, the bag check and the usher. Those are **middleware**, and the visitor passes the same people again on the way out. The **service container** is the prop room: an actor asks for "a sword", and the prop master knows which sword, whether there is one or many, and which parts it needs. PHP-FPM builds the whole stage again for every visitor. Octane (Lesson 04) keeps it standing.
+</Aside>
+
+Most of the time Laravel's "magic" is something to enjoy. But when a binding resolves to the wrong class, a middleware runs in a strange order or a service keeps old data, you need to know the machine. The good news: the machine is small, and it is in your `vendor` folder. All paths below are relative to `vendor/laravel/framework/src/Illuminate`, checked against version **13.49**.
+
+---
+
+## The Path of One Request
+
+`public/index.php` does only four things: check maintenance mode, load Composer's autoloader, get the application object from `bootstrap/app.php`, and call `$app->handleRequest(Request::capture())`.
+
+The rest happens in the HTTP kernel (`Foundation/Http/Kernel.php`). Its default bootstrappers run in this order:
+
+| # | Bootstrapper | What it does |
+| :--- | :--- | :--- |
+| 1 | `LoadEnvironmentVariables` | Reads `.env` (skipped when config is cached) |
+| 2 | `LoadConfiguration` | Loads `config/*.php`, or one cached file |
+| 3 | `HandleExceptions` | Turns PHP errors into exceptions and registers handlers |
+| 4 | `RegisterFacades` | Gives facades the app object and registers aliases such as `Route` |
+| 5 | `RegisterProviders` | Calls `register()` on every service provider |
+| 6 | `BootProviders` | Calls `boot()` on every service provider |
+
+You can watch it. This script does the same work as `index.php` and prints a timestamp at each event:
+
+```php title="lab/lifecycle.php (shortened)"
+$app = require __DIR__.'/../bootstrap/app.php';
+
+foreach ($steps as $step) {                        // the six classes above
+    $app->afterBootstrapping($step, fn () => print($ms().'  '.class_basename($step)."\n"));
+}
+
+$kernel = $app->make(Illuminate\Contracts\Http\Kernel::class);
+$response = $kernel->handle($request = Request::create('/probe'));
+$kernel->terminate($request, $response);
+
+printf("%d providers loaded, %d deferred services, %d files included\n",
+    count($app->getLoadedProviders()), count($app->getDeferredServices()), count(get_included_files()));
+```
+
+```text title="Output (second run, no OPcache, busy laptop)"
+ 106.8 ms  LoadEnvironmentVariables
+ 159.9 ms  LoadConfiguration
+ 160.9 ms  HandleExceptions
+ 164.3 ms  RegisterFacades
+ 284.6 ms  RegisterProviders
+ 347.0 ms  BootProviders
+ 362.8 ms  route matched: probe
+ 410.8 ms  controller runs
+ 432.3 ms  response ready
+            status 200
+ 433.3 ms  terminating callbacks
+26 providers loaded, 161 deferred services, 537 files included
+```
+
+Look at the proportions. About 80% of this request was preparation, before any of your code ran. That is what OPcache and `php artisan optimize` shrink, and what [Octane](../04-octane-and-long-running-php/) removes. With a cached config, the `LoadConfiguration` step in the same script fell from 53 ms to 3 ms.
+
+<Stepper
+  caption="One request, from socket to response"
+  steps={[
+    {
+      title: '1. Entry',
+      art: `public/index.php
+  require vendor/autoload.php
+  $app = require bootstrap/app.php     <- routing, middleware, exceptions
+  $app->handleRequest(Request::capture())`,
+      note: 'bootstrap/app.php returns a configured Application object. Nothing has been booted yet.'
+    },
+    {
+      title: '2. Bootstrap',
+      art: `Kernel::bootstrap()
+  .env -> config -> error handling -> facades
+  every provider: register()
+  every provider: boot()`,
+      note: 'All register() methods finish before the first boot() starts. This order is a promise you can build on.'
+    },
+    {
+      title: '3. Global middleware, inwards',
+      art: `Request
+  └─► TrustProxies
+       └─► PreventRequestsDuringMaintenance
+            └─► TrimStrings ...
+                 └─► Router`,
+      note: 'These run for every request, even for one that ends as a 404.'
+    },
+    {
+      title: '4. Route matching and route middleware',
+      art: `Router::findRoute($request)     which route?
+Router::runRouteWithinStack()
+  └─► web: cookies, session, PreventRequestForgery
+       └─► SubstituteBindings          {order} becomes an Order model
+            └─► auth, throttle, can ...`,
+      note: 'Authentication happens here. A 404 page rendered before this step has no session and no logged-in user.'
+    },
+    {
+      title: '5. Controller',
+      art: `container builds the controller
+container finds each method argument
+controller returns: view | model | array | Response
+Router::prepareResponse() makes it a Response`,
+      note: 'Returning a model or an array becomes JSON in prepareResponse().'
+    },
+    {
+      title: '6. Outwards, send, terminate',
+      art: `Response passes back through the same middleware
+$response->send()                <- the user has the page
+$kernel->terminate()
+  terminate() methods, dispatchAfterResponse(), defer()`,
+      note: 'With PHP-FPM the browser is already released here, but this worker is still busy. Long work belongs in a queue.'
+    }
+  ]}
+/>
+
+---
+
+## The Pipeline: Middleware as Nested Functions
+
+Middleware feels like a list. It really is functions wrapped inside functions. The heart of `Pipeline/Pipeline.php` is one `array_reduce` over the reversed list. Without error handling it says:
+
+```php
+$pipeline = array_reduce(
+    array_reverse($middleware),
+    fn (Closure $next, $layer) => fn ($request) => $layer->handle($request, $next),
+    $controller,                      // the innermost function
+);
+
+return $pipeline($request);
+```
+
+It starts with the controller and wraps the last middleware around it, then the one before, and so on. The first middleware ends up on the outside. You can use the same class for your own work:
+
+```php title="lab/pipeline.php"
+$layer = fn (string $name) => function (string $order, Closure $next) use ($name) {
+    echo "$name: before\n";
+    $result = $next($order);
+    echo "$name: after\n";
+
+    return $result;
+};
+
+echo Pipeline::send('order 7')
+    ->through([$layer('Throttle'), $layer('Authenticate')])
+    ->then(function (string $order) { echo "controller got $order\n"; return "response\n"; });
+```
+
+```text title="Output"
+Throttle: before
+Authenticate: before
+controller got order 7
+Authenticate: after
+Throttle: after
+response
+```
+
+Two facts follow from this shape:
+
+- Code before `$next($request)` runs on the way in, code after it runs on the way out. Returning early without calling `$next` stops everything further inside.
+- Terminable middleware is a trap. `terminateMiddleware()` calls `$this->app->make($name)` again, so `terminate()` runs on a **new object**. Data you saved in `$this->startedAt` inside `handle()` is gone. Register the middleware as a singleton, or store the value on the request.
+
+---
+
+## How a Route Is Found
+
+Without a cache, `RouteCollection::match()` takes the routes for the HTTP method and tries them **in the order you wrote them**. The first match wins:
+
+```php title="routes/web.php"
+Route::get('/orders/{order}', fn (string $order) => "show $order");
+Route::get('/orders/export', fn () => 'export');
+```
+
+Requesting `/orders/export` returns `show export`. The second route can never be reached. Put fixed paths first, or limit the parameter with `->whereNumber('order')`.
+
+With `php artisan route:cache`, Laravel stores the routes in a compiled form and uses Symfony's `CompiledUrlMatcher`. It checks static URLs with one array lookup and combines the dynamic ones into large regular expressions. The more routes you have, the more this helps. The order rule stays the same, so the cache does not repair a conflict.
+
+---
+
+## The Service Container
+
+Everything above is held together by one object. `Application` extends `Container`, and the container is a set of arrays:
+
+| Array | Holds |
+| :--- | :--- |
+| `$bindings` | How to build something: `'abstract' => [closure or class, shared?]` |
+| `$instances` | Finished shared objects |
+| `$scopedInstances` | Names of shared objects that must be forgotten between requests or jobs |
+| `$aliases` | Other names: `cache` is also `Illuminate\Cache\CacheManager` |
+| `$contextual` | "When building X, use Y for Z" rules |
+
+### What `make()` does
+
+This is `Container::resolve()` reduced to its decisions:
+
+```php
+function resolve(string $abstract, array $parameters = [])
+{
+    $abstract   = $this->getAlias($abstract);
+    $contextual = $this->getContextualConcrete($abstract);
+    $special    = $parameters !== [] || $contextual !== null;
+
+    if (isset($this->instances[$abstract]) && ! $special) {
+        return $this->instances[$abstract];                    // 1. already built
+    }
+
+    $concrete = $contextual ?? $this->getConcrete($abstract);  // 2. rule, binding, #[Bind], or the class itself
+
+    $object = $this->isBuildable($concrete, $abstract)
+        ? $this->build($concrete)                              // 3. run the closure, or use reflection
+        : $this->make($concrete);                              //    interface -> class: start again
+
+    foreach ($this->getExtenders($abstract) as $extend) {
+        $object = $extend($object, $this);                     // 4. decorators from extend()
+    }
+
+    if ($this->isShared($abstract) && ! $special) {
+        $this->instances[$abstract] = $object;                 // 5. remember singletons
+    }
+
+    return $object;
+}
+```
+
+`build()` uses **reflection**, PHP's ability to read a class's own code. It looks at each constructor parameter and decides:
+
+1. Was a value passed explicitly? Use it.
+2. Does the parameter have a contextual attribute such as `#[Config('app.name')]`? Ask the attribute.
+3. Is the type a class or interface? Call `make()` for it. This is the recursion that builds whole trees of objects.
+4. Is it a primitive (`string`, `int`)? Look for a contextual value, then a default value, then allow `null`. Otherwise throw.
+
+That last step explains the two errors everybody meets:
+
+```text
+Unresolvable dependency resolving [Parameter #0 [ <required> string $title ]] in class Report
+Target [Disk] is not instantiable while building [Uploader].
+```
+
+The first means a primitive has no value. The second means an interface has no binding. Nothing else is mysterious about them.
+
+### Binding with attributes, and per-consumer rules
+
+```php title="lab/container.php"
+#[Bind(KhaltiGateway::class)]
+interface Gateway { public function name(): string; }
+
+class Checkout { public function __construct(public Gateway $gateway) {} }
+class Refunds  { public function __construct(public Gateway $gateway) {} }
+
+#[Scoped]    class CartSession {}
+#[Singleton] class PriceList {}
+
+$c->make(Checkout::class)->gateway->name();                // khalti   (from the attribute)
+
+$c->when(Refunds::class)->needs(Gateway::class)->give(EsewaGateway::class);
+$c->make(Refunds::class)->gateway->name();                 // esewa    (contextual rule)
+$c->make(Checkout::class)->gateway->name();                // khalti   (unchanged)
+```
+
+Attributes keep the decision next to the interface. They are read only when no explicit binding exists, so `$this->app->bind(...)` in a provider (or a test) still wins.
+
+### Singleton, scoped, or new every time
+
+Continuing the same script:
+
+```text
+same scoped object: bool(true)
+after forgetScoped: bool(false)
+singleton survives: bool(true)
+extra params = new:  bool(true)
+```
+
+- **`bind`**: a new object for every `make()`. The safe default.
+- **`singleton`**: one object for the life of the **process**.
+- **`scoped`**: one object until `forgetScopedInstances()` is called. Queue workers call it before each job and Octane before each request.
+
+Under PHP-FPM a process handles your request with a fresh container, so singleton and scoped look the same. In a queue worker they do not. Anything that contains data about *this* user, request or job must be `scoped`.
+
+The last line of the output is a detail from the code above. `make(PriceList::class, ['x' => 1])` skips the shared instance and returns a new object, although the class is a singleton. If a "singleton" appears twice, look for somebody passing parameters.
+
+### Your own contextual attribute
+
+```php title="app/Attributes/Setting.php"
+#[Attribute(Attribute::TARGET_PARAMETER)]
+final class Setting implements ContextualAttribute
+{
+    public function __construct(public string $key, public mixed $default = null) {}
+
+    public static function resolve(self $attribute, Container $container): mixed
+    {
+        return $container->make(SettingsRepository::class)->get($attribute->key, $attribute->default);
+    }
+}
+
+class InvoicePrinter
+{
+    public function __construct(#[Setting('shop.currency', 'USD')] public string $currency) {}
+}
+```
+
+The class now says which setting it needs, and a unit test can still write `new InvoicePrinter('NPR')`.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Understanding Laravel Architecture](https://www.youtube.com/watch?v=W0KFGXx1HG8) (Program With Gio) walks through the request path and the container on screen.
+- **Docs:** [Service Container](https://laravel.com/docs/13.x/container) and [Request Lifecycle](https://laravel.com/docs/13.x/lifecycle).
+- **Source:** open `Container/Container.php` in your editor and jump to `resolve()`. It is well commented, and you now know its plot.
+</Aside>
+
+---
+
+## Service Providers, Eager & Deferred
+
+`register()` may only **bind** things. `boot()` may **use** things. The reason is the order in step 2 of the Stepper: during your `register()`, other providers may not have registered their services yet.
+
+Some providers are only needed sometimes. A **deferred** provider lists its services in `provides()` and is loaded at the first request for one of them:
+
+```php title="app/Providers/SmsServiceProvider.php"
+use Illuminate\Contracts\Support\DeferrableProvider;
+
+class SmsServiceProvider extends ServiceProvider implements DeferrableProvider
+{
+    public function register(): void
+    {
+        $this->app->singleton(SmsClient::class, fn () => new SmsClient(config('services.sms.token')));
+    }
+
+    public function provides(): array
+    {
+        return [SmsClient::class];
+    }
+}
+```
+
+You can see this with the mail provider, which Laravel itself defers:
+
+```php title="lab/deferred.php"
+$app->make(Illuminate\Contracts\Http\Kernel::class)->bootstrap();
+
+var_dump($app->providerIsLoaded(MailServiceProvider::class));   // false
+$app->make('mail.manager');
+var_dump($app->providerIsLoaded(MailServiceProvider::class));   // true
+```
+
+Laravel keeps the map of deferred services in `bootstrap/cache/services.php`. A deferred provider that also does work in `boot()` (event listeners, routes) is a bug, because that work happens late or never. And be careful when you test this: the **artisan** kernel calls `loadDeferredProviders()` at start, so a problem with deferral can be invisible in the console and appear only on the web.
+
+---
+
+## Facades and Macros
+
+A facade is a class with one interesting method. `Cache::get('x')` calls a static method that does not exist, so PHP calls `__callStatic`:
+
+```php
+public static function __callStatic($method, $args)
+{
+    $instance = static::getFacadeRoot();       // resolves 'cache' from the container, then remembers it
+
+    return $instance->$method(...$args);
+}
+```
+
+So a facade is a short name for "get this service from the container and call it". It is not a static class, which is why `Cache::fake()`-style test doubles work: they replace the remembered instance. The cost to watch is design. A constructor with nine dependencies looks bad and warns you, while nine facade calls inside a class look innocent.
+
+**Macros** add methods to framework classes at run time. The `Macroable` trait stores closures in a static array and calls them from `__call`:
+
+```php title="app/Providers/AppServiceProvider.php"
+public function boot(): void
+{
+    Str::macro('npr', fn (int $paisa) => 'Rs. '.number_format($paisa / 100, 2));
+}
+
+// Str::npr(150000)  ->  Rs. 1,500.00
+```
+
+Editors and static analysis cannot see macros without help, and two packages can silently overwrite each other's. Use them for a few well-known helpers, not as a place for business rules.
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Bootstrapping dominates" icon="rocket">
+    In a small request most of the time is spent before your controller. Cache config and routes, turn on OPcache, then consider Octane.
+  </Card>
+  <Card title="Middleware is an onion" icon="puzzle">
+    First in, last out. An early return skips everything inside. Terminable middleware runs on a new object.
+  </Card>
+  <Card title="Lifetime is a decision" icon="warning">
+    `bind`, `scoped`, `singleton`. If the object knows who the user is, it must not be a singleton.
+  </Card>
+  <Card title="Read the source" icon="open-book">
+    `Kernel`, `Pipeline`, `Container` and `Facade` are short files. Ten minutes there saves hours of guessing.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-02-singleton" prompt="A developer registers a CurrentTenant service as a singleton and sets its tenant in middleware. All feature tests pass and the website works. In the queue, some invoices are emailed with another company's logo. Explain exactly why, and give the smallest fix.">
+On the web, each PHP-FPM request builds a new container, so the singleton lives for one request only. A queue worker is one long process with one container. The first job sets `CurrentTenant` to company A. The next job, for company B, gets the same object. If that job does not set the tenant itself, it uses company A's data.
+
+Smallest fix: `$this->app->scoped(CurrentTenant::class)` (or `#[Scoped]`). The worker calls `forgetScopedInstances()` before each job, so every job starts empty.
+
+That turns wrong data into missing data, which is much safer. The complete fix also stores the tenant ID in the job and sets it before `handle()`. See [multi-tenancy](../09-modular-monoliths-packages-and-multi-tenancy/).
+</Think>
+
+<Quiz
+  question="Where may a service provider safely call another service, for example View::composer(...) or Gate::define(...)?"
+  options={[
+    "In register(), because it runs first",
+    "In boot(), because every provider has been registered by then",
+    "In the constructor",
+    "In provides()"
+  ]}
+  answer={1}
+>
+Laravel calls `register()` on all providers before it calls `boot()` on any. In `register()` the service you want may not be bound yet.
+</Quiz>
+
+<Quiz
+  question="The container throws: Target [App\Contracts\PaymentGateway] is not instantiable while building [App\Actions\PlaceOrder]. What is missing?"
+  options={[
+    "A constructor in PlaceOrder",
+    "composer dump-autoload",
+    "A binding that maps the interface to a concrete class",
+    "The PlaceOrder class must be a singleton"
+  ]}
+  answer={2}
+>
+Reflection found an interface, and nobody told the container which class to use. Add `$this->app->bind(...)` or put `#[Bind(...)]` on the interface.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Find out why the wrong gateway is used
+
+Somewhere in a large app, `PlaceOrder` receives `FakeGateway` in production. You may not change code yet. Write tinker commands that tell you (a) what is bound, (b) whether it is shared, and (c) which file defined the binding.
+
+<details>
+<summary>Hint</summary>
+
+`getBindings()` returns the raw array. If the binding is a closure, reflection can tell you its file and line.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```php
+// php artisan tinker
+$b = app()->getBindings()[App\Contracts\PaymentGateway::class] ?? 'no explicit binding';
+$b['shared'];                                         // true for singleton() and scoped()
+
+$r = new ReflectionFunction($b['concrete']);
+$r->getFileName().':'.$r->getStartLine();             // where the closure was written
+$r->getStaticVariables();                             // bind(A::class, B::class) shows B here
+
+get_class(app(App\Contracts\PaymentGateway::class));  // the general answer
+```
+
+If you wrote `bind(Interface::class, Fake::class)`, Laravel wraps the class name in its own closure. The file is then `Container.php`, and `getStaticVariables()['concrete']` contains the class name. Search the providers for it.
+
+Remember the contextual rules too. `get_class(app(PlaceOrder::class)->gateway)` can differ from the general answer because of a `when(...)->needs(...)` rule.
+</details>
+
+### Drill 2: A decorator without touching callers
+
+Every call to `ExchangeRates::usdToNpr()` makes a slow HTTP request. Add caching for the whole app without changing `ExchangeRates` or any class that uses it.
+
+<details>
+<summary>Hint</summary>
+
+Step 4 of `resolve()` runs the closures registered with `extend()`. Both classes need a common interface.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```php
+interface ExchangeRates { public function usdToNpr(): float; }
+
+final class CachedExchangeRates implements ExchangeRates
+{
+    public function __construct(private ExchangeRates $inner, private Repository $cache) {}
+
+    public function usdToNpr(): float
+    {
+        return $this->cache->remember('fx:usd-npr', 600, fn () => $this->inner->usdToNpr());
+    }
+}
+
+// AppServiceProvider::register()
+$this->app->bind(ExchangeRates::class, HttpExchangeRates::class);
+$this->app->extend(ExchangeRates::class, fn (ExchangeRates $inner, $app) => new CachedExchangeRates($inner, $app->make('cache.store')));
+```
+
+Callers type-hint the interface and notice nothing. In tests, bind a fake. `extend()` still wraps it, so call `app()->forgetExtenders(ExchangeRates::class)` first if you want the plain fake.
+</details>
+
+---
+
+## Primary Sources
+
+- [`Container.php` on the 13.x branch](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Container/Container.php)
+- [The Illuminate source tree](https://github.com/laravel/framework/tree/13.x/src/Illuminate): `Foundation/Http/Kernel.php`, `Pipeline/Pipeline.php`, `Support/Facades/Facade.php`
+- [Laravel docs: Service Providers](https://laravel.com/docs/13.x/providers)
+- Next: [03 · Database Performance & Locking →](../03-database-performance-and-locking/)

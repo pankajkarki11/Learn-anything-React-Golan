@@ -1,0 +1,744 @@
+---
+title: '7 · Migrations and Eloquent Basics'
+description: Give InkPost a real database. Describe tables with migrations, read and write rows with Eloquent models, connect posts to categories, fill the database with factories and seeders, avoid the N+1 problem, and understand mass assignment.
+sidebar:
+  label: '7 · Migrations & Eloquent'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 7 · Posts that survive a restart">
+So far the posts of InkPost are written into a PHP file. Today they move into a database. You will need three new words: a **migration** describes a table, a **model** is a class that talks to that table, and a **seeder** fills it with data to work with.
+</Aside>
+
+## The Plan: Two Tables
+
+A **category** has many posts. A **post** belongs to one category. That is a **one-to-many** relationship. The post remembers its category by storing the category's `id`. Such a column is called a **foreign key**.
+
+```mermaid
+erDiagram
+  CATEGORIES ||--o{ POSTS : "has many"
+  CATEGORIES {
+    int id PK
+    string name
+    string slug
+  }
+  POSTS {
+    int id PK
+    int category_id FK
+    string title
+    string slug
+    string excerpt
+    text body
+    datetime published_at "null means draft"
+  }
+```
+
+Create the files for both. The option `-mf` also creates a **m**igration and a **f**actory:
+
+```bash
+php artisan make:model Category -mf
+php artisan make:model Post -mf
+```
+
+Create `Category` first. Migrations run in the order of their file names, and the posts table needs the categories table to exist.
+
+| New file | Job |
+|---|---|
+| `database/migrations/2026_..._create_posts_table.php` | How the table looks |
+| `app/Models/Post.php` | Read and write posts from PHP |
+| `database/factories/PostFactory.php` | Make fake posts for development and tests |
+
+## Migrations: Version Control for Your Tables
+
+In Lesson 4, `setup.php` deleted the table and created it again. You cannot do that when real visitors have written data. A **migration** is one small step in the history of your database. Each step runs once, and Laravel remembers which steps are done.
+
+Open the two new files in `database/migrations/`. The start of each file name is the date and time of its creation, shown here as `xxxx`.
+
+```php title="database/migrations/xxxx_xx_xx_xxxxxx_create_categories_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('categories', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('slug')->unique();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('categories');
+    }
+};
+```
+
+```php title="database/migrations/xxxx_xx_xx_xxxxxx_create_posts_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('posts', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('category_id')->constrained();
+            $table->string('title');
+            $table->string('slug')->unique();
+            $table->string('excerpt', 300);
+            $table->text('body');
+            $table->timestamp('published_at')->nullable()->index();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('posts');
+    }
+};
+```
+
+| Code | Meaning |
+|---|---|
+| `$table->id()` | A number that grows by itself, the primary key |
+| `->unique()` | The database refuses a second row with the same value |
+| `->nullable()` | The column may be empty. We use an empty `published_at` for drafts |
+| `->index()` | Makes searching and sorting by this column fast |
+| `foreignId('category_id')->constrained()` | Must be the `id` of a real row in `categories` |
+| `$table->timestamps()` | Adds `created_at` and `updated_at`. Laravel fills them |
+
+Run them:
+
+```bash
+php artisan migrate
+```
+
+```text
+   INFO  Running migrations.
+
+  2026_12_28_070329_create_categories_table ......... DONE
+  2026_12_28_070331_create_posts_table .............. DONE
+```
+
+The commands you need to know:
+
+| Command | Effect | Data |
+|---|---|---|
+| `php artisan migrate` | Runs the new steps | Kept |
+| `php artisan migrate:status` | Lists which steps have run | Kept |
+| `php artisan migrate:rollback` | Undoes the last group of steps with `down()` | Those tables are lost |
+| `php artisan migrate:fresh --seed` | Deletes **all** tables, runs everything, adds seed data | **All data is lost** |
+
+<Aside type="caution" title="Do not edit a migration that others have already run">
+Laravel remembers a migration by its file name. If you change a file that has already run, nothing happens on the computers where it ran. While you are alone on your laptop, edit it and use `migrate:fresh`. Once the project is online or shared, create a **new** migration for each change: `php artisan make:migration add_cover_to_posts_table`.
+</Aside>
+
+## Models: A Class for Each Table
+
+**Eloquent** is Laravel's **ORM** (object-relational mapper). It connects a class to a table and an object to a row. `Post` belongs to the table `posts`: Laravel finds the name by making the class name plural.
+
+```php title="app/Models/Category.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+#[Fillable(['name', 'slug'])]
+class Category extends Model
+{
+    use HasFactory;
+
+    public function posts(): HasMany
+    {
+        return $this->hasMany(Post::class);
+    }
+}
+```
+
+```php title="app/Models/Post.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Scope;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+#[Fillable(['category_id', 'title', 'slug', 'excerpt', 'body', 'published_at'])]
+class Post extends Model
+{
+    use HasFactory;
+
+    protected function casts(): array
+    {
+        return ['published_at' => 'datetime'];
+    }
+
+    public function category(): BelongsTo
+    {
+        return $this->belongsTo(Category::class);
+    }
+
+    #[Scope]
+    protected function published(Builder $query): void
+    {
+        $query->where('published_at', '<=', now());
+    }
+
+    public function isPublished(): bool
+    {
+        return $this->published_at !== null && $this->published_at->lte(now());
+    }
+
+    public function readingMinutes(): int
+    {
+        return max(1, (int) ceil(str_word_count($this->body) / 200));
+    }
+}
+```
+
+Notice what is **missing**: there is no `$title` property. Eloquent reads the columns from the database, so `$post->title` simply works. The parts we wrote are:
+
+- `#[Fillable([...])]`: the columns that may be filled from an array. More on this [below](#mass-assignment).
+- `casts()`: `published_at` comes from the database as text, and the cast turns it into a date object. This is why `->format('d M Y')` works.
+- `category()` and `posts()`: the two sides of the relationship.
+- `published()`: a **scope**, a named piece of a query. You call it as `Post::published()`. Rows with an empty `published_at` do not match, because in SQL nothing is "smaller than or equal to" an empty value.
+
+## Create, Read, Update, Delete
+
+These four operations are called **CRUD**. Try them in `php artisan tinker`:
+
+```text
+> use App\Models\{Category, Post};
+
+> $php = Category::create(['name' => 'PHP', 'slug' => 'php']);
+
+> $post = Post::create(['category_id' => $php->id, 'title' => 'Arrays', 'slug' => 'arrays', 'excerpt' => 'Lists and maps.', 'body' => 'An array is...', 'published_at' => now()]);
+
+> Post::count()
+= 1
+
+> $post->update(['title' => 'All about arrays'])
+= true
+
+> Post::firstWhere('slug', 'arrays')->title
+= "All about arrays"
+
+> $post->category->name
+= "PHP"
+
+> $post->delete()
+= true
+```
+
+In a table, with the SQL you would otherwise write:
+
+| Eloquent | SQL, roughly |
+|---|---|
+| `Post::all()` | `select * from posts` |
+| `Post::find(3)` | `select * from posts where id = 3` |
+| `Post::where('title', 'Arrays')->get()` | `select * from posts where title = ?` |
+| `Post::latest('published_at')->take(3)->get()` | `... order by published_at desc limit 3` |
+| `Post::create([...])` | `insert into posts ...` |
+| `$post->update([...])` | `update posts set ... where id = ?` |
+| `$post->delete()` | `delete from posts where id = ?` |
+
+A query is a **chain that ends with a finishing call**. `where()`, `latest()`, and `published()` only add conditions. `get()`, `first()`, `find()`, `count()`, and `paginate()` send the SQL to the database. The values travel separately, as in a [prepared statement](../04-composer-pdo-and-why-frameworks/#sql-injection-and-the-cure).
+
+| Method | When nothing is found |
+|---|---|
+| `find()`, `first()` | `null` |
+| `findOrFail()`, `firstOrFail()` | A 404 page |
+| `get()`, `all()` | An empty collection, never `null` |
+
+<Quiz
+  question="What is in $posts after $posts = Post::where('category_id', 1)->latest(); ?"
+  options={[
+    "A collection of posts",
+    "The first post",
+    "A query that has not run yet, because get() or another finishing call is missing",
+    "null"
+  ]}
+  answer={2}
+>
+  Until you call `get()`, `first()`, `count()`, or `paginate()`, you hold a query builder. If a Blade loop over "posts" shows nothing at all, a forgotten `get()` is a good first guess.
+</Quiz>
+
+## Mass Assignment
+
+`Post::create($array)` fills many columns at once. That is called **mass assignment**. It is practical, but think about where the array comes from. Imagine a user profile form and this controller:
+
+```php title="Dangerous (example)"
+$user->update($request->all());
+```
+
+A visitor can add a field to the form with the browser's developer tools, for example `is_admin=1`. If `is_admin` is a column, they have just made themselves an administrator.
+
+`#[Fillable([...])]` is the protection. Only columns in the list can be mass assigned, and everything else is ignored. So:
+
+- Put normal content columns in the list.
+- Leave out columns that decide about **power or money**, such as `is_admin`, `balance`, or `is_paid`. Set them one by one in code: `$user->is_admin = true; $user->save();`.
+- Use only validated data, not `$request->all()`. You learn that in [Lesson 8](../08-forms-validation-and-crud/).
+
+<Think
+  id="laravel-basic-07-fillable"
+  prompt="You add a column cover_image, add it to the form, and pass it to Post::create(). No error appears, but the column stays empty in the database. What happened, and what would you like Laravel to do instead?"
+>
+  `cover_image` is not in the `#[Fillable]` list, so Eloquent dropped it silently. It is safe, but confusing while you develop. It would be better to get an error. Further down in this lesson you switch on strict mode with `Model::shouldBeStrict()`. Then Laravel throws a `MassAssignmentException` in development and names the column.
+</Think>
+
+## Factories and Seeders
+
+You need data to see your pages. A **factory** knows how to make one believable fake row. The `fake()` helper creates random text, names, and dates.
+
+```php title="database/factories/CategoryFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Category;
+use Illuminate\Database\Eloquent\Factories\Factory;
+use Illuminate\Support\Str;
+
+/**
+ * @extends Factory<Category>
+ */
+class CategoryFactory extends Factory
+{
+    public function definition(): array
+    {
+        $name = ucfirst(fake()->unique()->word());
+
+        return [
+            'name' => $name,
+            'slug' => Str::slug($name),
+        ];
+    }
+}
+```
+
+```php title="database/factories/PostFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Category;
+use App\Models\Post;
+use Illuminate\Database\Eloquent\Factories\Factory;
+use Illuminate\Support\Str;
+
+/**
+ * @extends Factory<Post>
+ */
+class PostFactory extends Factory
+{
+    public function definition(): array
+    {
+        $title = rtrim(fake()->unique()->sentence(5), '.');
+
+        return [
+            'category_id' => Category::factory(),
+            'title' => $title,
+            'slug' => Str::slug($title),
+            'excerpt' => fake()->sentence(14),
+            'body' => fake()->paragraphs(5, true),
+            'published_at' => fake()->dateTimeBetween('-1 year', '-1 day'),
+        ];
+    }
+
+    public function draft(): static
+    {
+        return $this->state(['published_at' => null]);
+    }
+}
+```
+
+`Category::factory()` inside the post factory means: if nobody gives me a category, make one. `draft()` is a **state**, a variation with a name: `Post::factory()->draft()->create()`.
+
+A **seeder** decides what goes into the database:
+
+```bash
+php artisan make:seeder CategorySeeder
+```
+
+```php title="database/seeders/CategorySeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Category;
+use Illuminate\Database\Seeder;
+
+class CategorySeeder extends Seeder
+{
+    public function run(): void
+    {
+        $categories = [
+            'php' => 'PHP',
+            'laravel' => 'Laravel',
+            'notes' => 'Notes',
+        ];
+
+        foreach ($categories as $slug => $name) {
+            Category::updateOrCreate(['slug' => $slug], ['name' => $name]);
+        }
+    }
+}
+```
+
+`updateOrCreate()` looks for the slug first, so you can run this seeder again without getting duplicates. The categories are real content, and you will need them in production too. That is why they have their own seeder.
+
+```php title="database/seeders/DatabaseSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Category;
+use App\Models\Post;
+use App\Models\User;
+use Illuminate\Database\Seeder;
+
+class DatabaseSeeder extends Seeder
+{
+    public function run(): void
+    {
+        User::factory()->create([
+            'name' => 'Asha Rai',
+            'email' => 'admin@inkpost.test',
+        ]);
+
+        $this->call(CategorySeeder::class);
+        $categories = Category::all();
+
+        Post::factory()->create([
+            'category_id' => $categories->firstWhere('slug', 'notes')->id,
+            'title' => 'Hello, InkPost',
+            'slug' => 'hello-inkpost',
+            'excerpt' => 'Why I started this blog and what you will find here.',
+            'body' => "Welcome.\n\nI am learning Laravel, and this blog is my first project.",
+            'published_at' => now()->subHour(),
+        ]);
+
+        Post::factory(9)->recycle($categories)->create();
+        Post::factory(2)->recycle($categories)->draft()->create();
+    }
+}
+```
+
+`recycle($categories)` tells the factory to use the categories we already have instead of making a new one for each post. The user is the future administrator. `UserFactory` gives every user the password `password`, which is fine on your laptop and **nowhere else**.
+
+```bash
+php artisan migrate:fresh --seed
+```
+
+## Use the Database in InkPost
+
+Only the code that finds the posts changes. The views stay nearly the same, because we chose the same names.
+
+```php title="app/Http/Controllers/PageController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Post;
+use Illuminate\View\View;
+
+class PageController extends Controller
+{
+    public function home(): View
+    {
+        return view('home', [
+            'author' => 'Asha Rai',
+            'posts' => Post::published()->with('category')->latest('published_at')->take(3)->get(),
+        ]);
+    }
+
+    public function about(): View
+    {
+        return view('about', ['author' => 'Asha Rai']);
+    }
+}
+```
+
+```php title="app/Http/Controllers/PostController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Post;
+use Illuminate\View\View;
+
+class PostController extends Controller
+{
+    public function index(): View
+    {
+        return view('posts.index', [
+            'posts' => Post::published()->with('category')->latest('published_at')->get(),
+        ]);
+    }
+
+    public function show(Post $post): View
+    {
+        abort_unless($post->isPublished(), 404);
+
+        return view('posts.show', ['post' => $post]);
+    }
+}
+```
+
+`show()` now uses [route model binding](../05-laravel-setup-routes-and-controllers/#route-model-binding). In the route, `{post:slug}` says "find the post by its slug, not by its id":
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\PageController;
+use App\Http\Controllers\PostController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/', [PageController::class, 'home'])->name('home');
+Route::get('/about', [PageController::class, 'about'])->name('about');
+
+Route::get('/posts', [PostController::class, 'index'])->name('posts.index');
+Route::get('/posts/{post:slug}', [PostController::class, 'show'])->name('posts.show');
+```
+
+Why the check with `isPublished()`? Lists show only published posts, but somebody could guess the URL of a draft. **Hiding a link is not protection.** The page itself must check.
+
+The card can now show the category and the reading time:
+
+```blade title="resources/views/components/post-card.blade.php"
+@props(['post'])
+
+<article {{ $attributes->merge(['class' => 'rounded-lg border border-stone-200 bg-white p-6']) }}>
+    <p class="text-sm text-stone-500">
+        {{ $post->published_at->format('d M Y') }}
+        · {{ $post->category->name }}
+        · {{ $post->readingMinutes() }} min read
+    </p>
+
+    <h2 class="mt-1 text-xl font-semibold text-stone-900">
+        <a href="{{ route('posts.show', $post) }}" class="hover:text-teal-700">
+            {{ $post->title }}
+        </a>
+    </h2>
+
+    <p class="mt-2 text-stone-600">{{ $post->excerpt }}</p>
+</article>
+```
+
+`route('posts.show', $post)` accepts the whole model and takes the slug from it, because the route asks for `{post:slug}`.
+
+Delete `app/Support/DemoPosts.php`. It did its job. Reload `/posts` and you see ten posts from the database.
+
+## The N+1 Problem
+
+Both controllers contain `->with('category')`. What happens without it? The card prints `$post->category->name`. Each time, Eloquent notices that the category is not loaded yet and asks the database again. This is called **lazy loading**. Count the queries in tinker:
+
+```text
+> DB::enableQueryLog();
+> foreach (App\Models\Post::all() as $post) { $post->category->name; }
+> count(DB::getQueryLog())
+= 13
+
+> DB::flushQueryLog();
+> foreach (App\Models\Post::with('category')->get() as $post) { $post->category->name; }
+> count(DB::getQueryLog())
+= 2
+```
+
+<Stepper
+  caption="12 posts, each showing its category"
+  steps={[
+    {
+      title: 'Without with(): the first query',
+      art: `select * from posts                      -> 12 posts
+
+queries so far: 1`,
+      note: 'So far everything is fine.'
+    },
+    {
+      title: 'Without with(): one more query per post',
+      art: `select * from categories where id = 3    (post 1)
+select * from categories where id = 1    (post 2)
+select * from categories where id = 3    (post 3)  again!
+...
+select * from categories where id = 2    (post 12)
+
+queries: 1 + 12 = 13`,
+      note: 'One query for the list plus N for the N rows. This is why it is called N+1. With 500 posts it is 501 queries.'
+    },
+    {
+      title: 'With with(): two queries, always',
+      art: `select * from posts
+select * from categories where id in (1, 2, 3)
+
+queries: 2`,
+      note: 'Eloquent collects all category ids first and loads them in one go. This is eager loading.'
+    }
+  ]}
+/>
+
+The page looks the same in both cases, and with twelve posts it feels the same too. That makes the problem dangerous: it appears months later, when there is more data. So let Laravel shout early. Turn on strict mode in the `AppServiceProvider`, a class that runs once at every start of the app:
+
+```php title="app/Providers/AppServiceProvider.php"
+<?php
+
+namespace App\Providers;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\ServiceProvider;
+
+class AppServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        //
+    }
+
+    public function boot(): void
+    {
+        Model::shouldBeStrict(! $this->app->isProduction());
+    }
+}
+```
+
+Now remove `->with('category')` from `index()` for a moment and reload `/posts`:
+
+```text
+Attempted to lazy load [category] on model [App\Models\Post] but lazy loading is disabled.
+```
+
+Put `with()` back. In development, strict mode reports three kinds of mistakes: lazy loading, columns that are not fillable, and columns that do not exist. In production it is off, so a forgotten `with()` makes a page slower instead of breaking it.
+
+<Quiz
+  question="A page lists 50 orders and prints $order->customer->name for each. The controller uses Order::latest()->get(). How many queries run, and what is the fix?"
+  options={[
+    "1 query, nothing to fix",
+    "51 queries, fixed with Order::with('customer')->latest()->get()",
+    "50 queries, fixed by adding an index",
+    "2 queries, because Eloquent caches relations"
+  ]}
+  answer={1}
+>
+  One query loads the orders, and then one runs for each order to load its customer. `with('customer')` turns the 50 extra queries into one.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [30 Days to Learn Laravel, Ep 08 - Introduction to Migrations](https://www.youtube.com/watch?v=Iyy0XZ-ka9g) *(Laracasts)*: what migrations are for, and the first table.
+- 🎥 [30 Days to Learn Laravel, Ep 13 - Eager Loading and the N+1 Problem](https://www.youtube.com/watch?v=gaW9KODumUg) *(Laracasts)*: the same problem, shown on screen.
+- 📖 [Eloquent: Getting Started](https://laravel.com/docs/13.x/eloquent): the complete reference.
+- 📖 [DB Browser for SQLite](https://sqlitebrowser.org/): a free program that opens `database/database.sqlite` so you can look at your tables.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Ask the Database
+
+Write the Eloquent query for each question and try it in tinker:
+
+1. How many drafts are there?
+2. What are the titles of the three oldest published posts?
+3. How many posts does each category have?
+
+<details>
+<summary>Hint</summary>
+
+For 1, use `whereNull()`. For 2, `oldest('published_at')` is the opposite of `latest()`, and `pluck('title')` returns only one column. For 3, look up `withCount()`: it adds a field `posts_count` to each category.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php
+Post::whereNull('published_at')->count();
+
+Post::published()->oldest('published_at')->take(3)->pluck('title');
+
+Category::withCount('posts')->get()->pluck('posts_count', 'name');
+```
+
+`withCount()` does the counting inside the database. `Category::with('posts')` followed by `$category->posts->count()` gives the same number, but it loads every post into memory first.
+</details>
+
+### Stretch: More Posts From the Same Category
+
+At the bottom of a post page, show up to three other published posts from the same category, newest first.
+
+<details>
+<summary>Hint</summary>
+
+Start from the relationship: `$post->category->posts()` **with brackets** gives you a query that you can continue. `whereKeyNot($post->id)` leaves out the current post. The cards need the category, so think about `with()`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Http/Controllers/PostController.php (change show)"
+public function show(Post $post): View
+{
+    abort_unless($post->isPublished(), 404);
+
+    return view('posts.show', [
+        'post' => $post,
+        'related' => $post->category->posts()
+            ->published()
+            ->whereKeyNot($post->id)
+            ->with('category')
+            ->latest('published_at')
+            ->take(3)
+            ->get(),
+    ]);
+}
+```
+
+```blade title="resources/views/posts/show.blade.php (add below the article)"
+@if ($related->isNotEmpty())
+    <section class="mt-12 space-y-4">
+        <h2 class="text-xl font-semibold text-stone-900">More in {{ $post->category->name }}</h2>
+        @foreach ($related as $item)
+            <x-post-card :post="$item" />
+        @endforeach
+    </section>
+@endif
+```
+
+`$category->posts` (no brackets) loads **all** posts of the category into memory. `$category->posts()` (with brackets) is a query to which you can add conditions first.
+</details>
+
+## Key Takeaways
+
+- A migration is one step in the history of your tables. After a project is shared, add new steps and do not edit old ones.
+- A model maps a class to a table and an object to a row. Columns are available as properties.
+- Query methods build the SQL. `get()`, `first()`, `count()`, and `paginate()` run it.
+- `hasMany()` and `belongsTo()` describe the two sides of a one-to-many relationship.
+- Factories make fake rows, seeders decide what goes in. `migrate:fresh --seed` starts over and deletes everything.
+- Use `with()` when a list shows related data. `Model::shouldBeStrict()` finds the places you forgot.
+- `#[Fillable]` lists the columns that may come from an array. Keep power and money columns out.
+
+> 📖 **Primary sources:** [Migrations](https://laravel.com/docs/13.x/migrations) · [Eloquent](https://laravel.com/docs/13.x/eloquent) · [Relationships](https://laravel.com/docs/13.x/eloquent-relationships) · [Factories](https://laravel.com/docs/13.x/eloquent-factories) · [Seeding](https://laravel.com/docs/13.x/seeding)
+
+**Next:** [Lesson 8 · Forms, Validation & CRUD](../08-forms-validation-and-crud/), where visitors send messages and you write posts in the browser.

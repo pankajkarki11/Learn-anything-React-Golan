@@ -1,0 +1,962 @@
+---
+title: Authentication & Authorization
+description: See how session login works under the hood, write register, login and logout by hand, protect ShopStack with middleware, gates and policies, add an admin area, and compare the official Laravel starter kits.
+sidebar:
+  label: '3 · Auth & Policies'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+- [Relationships](../02-eloquent-relationships-and-queries/#relationships-teaching-models-about-foreign-keys): `$user->orders()` is used here
+- [Forms, validation and CRUD](../../basic/08-forms-validation-and-crud/): `@csrf`, `@error`, `old()`
+- [PHP and web requests](../../basic/02-arrays-functions-and-web-requests/): what a cookie is
+</Aside>
+
+InkPost's admin was protected with `auth.basic`, the grey browser popup. A shop needs real accounts: people register, log in, see **their own** orders and nobody else's. And staff see everything.
+
+Two words that sound alike and must not be mixed up:
+
+- **Authentication** (authn): *who are you?* Login answers this. Failure is **401 Unauthorized** (for a web page: a redirect to the login form).
+- **Authorization** (authz): *are you allowed to do this?* Policies answer this. Failure is **403 Forbidden**.
+
+## How Session Login Works Under the Hood
+
+HTTP has no memory. Every request arrives as a stranger. So how does the server know that this request comes from Maya, who logged in ten minutes ago?
+
+It gives her a numbered ticket. The number is the **session id**, a long random string in a cookie. The data behind the ticket (who she is, her cart) stays on the server, in the `sessions` table.
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant L as Laravel
+  participant DB as Database
+  B->>L: POST /login (email, password)
+  L->>DB: find user by email
+  L->>L: compare the password with the stored hash
+  L->>DB: new session row, user_id = 1
+  L-->>B: 302 /orders + Set-Cookie: shopstack-session=...
+  B->>L: GET /orders + Cookie: shopstack-session=...
+  L->>DB: load the session, then user 1
+  L-->>B: 200, Maya's orders
+```
+
+You can see it with your own eyes. Start the app and ask for a page with `curl -i`, which prints the headers:
+
+```bash
+curl -si http://localhost:8000/products
+```
+
+```text
+HTTP/1.1 200 OK
+…
+Set-Cookie: XSRF-TOKEN=eyJpdiI6…; expires=…; Max-Age=7200; path=/; samesite=lax
+Set-Cookie: shopstack-session=eyJpdiI6…; expires=…; Max-Age=7200; path=/; httponly; samesite=lax
+```
+
+- **`httponly`**: JavaScript cannot read this cookie, so an injected script cannot steal it.
+- **`samesite=lax`**: other websites cannot make the browser send it along with a hidden form post.
+- In production, set `SESSION_SECURE_COOKIE=true` so that it travels only over HTTPS.
+- The value is encrypted by Laravel with your `APP_KEY`. Change `APP_KEY` and everybody is logged out.
+
+Even guests get a session. That is how a shop can remember a cart before login, which is Lesson 4.
+
+## Passwords: Stored So That Even You Cannot Read Them
+
+A **hash** is a one-way function: easy to compute, not possible to run backwards. Laravel uses **bcrypt**, which is slow on purpose. A login takes a fraction of a second, but guessing millions of passwords from a stolen table takes far too long.
+
+```php
+> echo Hash::make('password');
+$2y$12$D0KMxzUNipuBCAUa/ylKJOEcw24eFV.hUhKlq60p2xC2yfjmHr5ya
+
+> echo Hash::make('password');      // different! each hash has its own random salt
+$2y$12$VKBUDIpRIvnMG9Smb0ltCOZUpM0tdOmnFgBOD5eVkkJKXphLGRwUS
+
+> Hash::check('password', App\Models\User::first()->password)
+= true
+```
+
+`12` is the cost. Each step up doubles the work. The **salt** is random data mixed into each hash, so two users with the same password have different hashes, and a precomputed list of hashes is useless.
+
+Your `User` model already contains `'password' => 'hashed'` in `casts()`. Assign a plain password and the model hashes it. Do not call `Hash::make()` as well.
+
+## Register, Login, Logout by Hand
+
+You will write this once by hand. After that, use a starter kit with a clear conscience, because you know what is inside.
+
+First, two pieces in the service provider: a **rate limiter** for login attempts, and a password rule for the whole app.
+
+```php title="app/Providers/AppServiceProvider.php (replace the boot method)"
+use App\Models\User;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rules\Password;
+
+public function boot(): void
+{
+    // Loud on a laptop and in tests, quiet for real customers.
+    Model::preventLazyLoading(! $this->app->isProduction());
+    Model::preventSilentlyDiscardingAttributes(! $this->app->isProduction());
+
+    Password::defaults(fn () => $this->app->isProduction()
+        ? Password::min(10)->uncompromised()
+        : Password::min(8));
+
+    RateLimiter::for('login', fn (Request $request) => Limit::perMinute(5)
+        ->by(Str::lower($request->string('email')->value()).'|'.$request->ip()));
+
+    Gate::define('access-admin', fn (User $user) => $user->is_admin);
+}
+```
+
+`uncompromised()` asks the Have I Been Pwned service whether the password appeared in a known leak. Only the first five characters of its hash are sent, never the password. The gate in the last line is explained [below](#gates-yes-or-no-questions-about-a-user).
+
+```php title="app/Http/Controllers/Auth/RegisterController.php"
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Controllers\Controller;
+use App\Models\User;
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\Rules\Password;
+
+class RegisterController extends Controller
+{
+    public function create(): View
+    {
+        return view('auth.register');
+    }
+
+    public function store(Request $request): RedirectResponse
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'string', 'lowercase', 'email', 'max:255', 'unique:users'],
+            'password' => ['required', 'confirmed', Password::defaults()],
+        ]);
+
+        $user = User::create($data);
+
+        Auth::login($user);
+        $request->session()->regenerate();
+
+        return redirect()->route('orders.index')->with('status', 'Welcome to ShopStack.');
+    }
+}
+```
+
+```php title="app/Http/Controllers/Auth/SessionController.php"
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Controllers\Controller;
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
+
+class SessionController extends Controller
+{
+    public function create(): View
+    {
+        return view('auth.login');
+    }
+
+    public function store(Request $request): RedirectResponse
+    {
+        $credentials = $request->validate([
+            'email' => ['required', 'string', 'email'],
+            'password' => ['required', 'string'],
+        ]);
+
+        if (! Auth::attempt($credentials, $request->boolean('remember'))) {
+            throw ValidationException::withMessages([
+                'email' => 'These credentials do not match our records.',
+            ]);
+        }
+
+        $request->session()->regenerate();
+
+        return redirect()->intended(route('orders.index'));
+    }
+
+    public function destroy(Request $request): RedirectResponse
+    {
+        Auth::logout();
+
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect()->route('home');
+    }
+}
+```
+
+Every line that looks optional is there because of a real attack or a real annoyance:
+
+| Line | Why it is there |
+| --- | --- |
+| `Auth::attempt()` | Finds the user, checks the hash, stores the user id in the session. It takes about the same time for unknown emails, so response time reveals nothing. |
+| One error message for both cases | "No such email" would let anyone test which addresses have an account. |
+| `session()->regenerate()` | Stops **session fixation**: an attacker plants a session id they know *before* login, then uses it after you log in. A new id makes the old ticket worthless. |
+| `redirect()->intended()` | You clicked "Orders", were sent to login, and land on Orders afterwards, not on the home page. |
+| `invalidate()` on logout | Empties the session, so the next person on a shared computer does not find your cart. |
+
+Logout is a **POST** (we use the `DELETE` verb through a form). If it were a plain link, any page containing `<img src="https://shop.example/logout">` could log you out.
+
+<Stepper
+  caption="Session fixation, and the one line that stops it"
+  steps={[
+    {
+      title: '1. The attacker prepares a ticket',
+      art: `attacker visits the shop as a guest\nsession id: ABC   →   { cart: [] }`,
+      note: 'Nothing illegal yet. Every guest gets a session.',
+    },
+    {
+      title: '2. The victim is tricked into using it',
+      art: `attacker plants the cookie  session=ABC  in the victim's browser\n(for example through an insecure subdomain)`,
+      note: 'Now two people hold the same ticket number.',
+    },
+    {
+      title: '3a. Without regenerate()',
+      art: `victim logs in  →  ABC  →  { user_id: 1 }\nattacker sends ABC  →  is now logged in as the victim`,
+      note: 'The attacker never needed the password.',
+    },
+    {
+      title: '3b. With regenerate()',
+      art: `victim logs in  →  new id XYZ  →  { user_id: 1 }\n                   ABC  →  deleted\nattacker sends ABC  →  an unknown ticket, a plain guest`,
+      note: 'The new id is sent only to the victim.',
+    },
+  ]}
+/>
+
+### The views
+
+A small component removes the repeated label, input and error lines:
+
+```blade title="resources/views/components/field.blade.php"
+@props(['name', 'label', 'type' => 'text', 'value' => null])
+@php($key = str_replace(['[', ']'], ['.', ''], $name)) {{-- shipping[city] becomes shipping.city --}}
+<label class="block text-sm font-medium">
+    {{ $label }}
+    <input
+        type="{{ $type }}"
+        name="{{ $name }}"
+        value="{{ $type === 'password' ? '' : old($key, $value) }}"
+        {{ $attributes->merge(['class' => 'mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2']) }}
+    >
+    @error($key)
+        <span class="mt-1 block text-red-700">{{ $message }}</span>
+    @enderror
+</label>
+```
+
+The `$key` line is for later: a field called `shipping[city]` in HTML is `shipping.city` for `old()` and `@error`. Checkout in Lesson 6 uses it.
+
+```blade title="resources/views/components/button.blade.php"
+<button {{ $attributes->merge(['class' => 'rounded-lg bg-slate-900 px-4 py-2 font-medium text-white']) }}>{{ $slot }}</button>
+```
+
+```blade title="resources/views/auth/login.blade.php"
+<x-layout title="Log in">
+    <form method="POST" action="{{ route('login') }}" class="mx-auto max-w-sm space-y-4">
+        @csrf
+        <h1 class="text-2xl font-bold">Log in</h1>
+        <x-field name="email" label="Email" type="email" autocomplete="email" required />
+        <x-field name="password" label="Password" type="password" autocomplete="current-password" required />
+        <label class="flex items-center gap-2 text-sm">
+            <input type="checkbox" name="remember" value="1"> Keep me logged in
+        </label>
+        <x-button>Log in</x-button>
+        <p class="text-sm">New here? <a class="underline" href="{{ route('register') }}">Create an account</a></p>
+    </form>
+</x-layout>
+```
+
+```blade title="resources/views/auth/register.blade.php"
+<x-layout title="Create an account">
+    <form method="POST" action="{{ route('register') }}" class="mx-auto max-w-sm space-y-4">
+        @csrf
+        <h1 class="text-2xl font-bold">Create an account</h1>
+        <x-field name="name" label="Name" autocomplete="name" required />
+        <x-field name="email" label="Email" type="email" autocomplete="email" required />
+        <x-field name="password" label="Password" type="password" autocomplete="new-password" required />
+        <x-field name="password_confirmation" label="Repeat password" type="password" autocomplete="new-password" required />
+        <x-button>Create account</x-button>
+    </form>
+</x-layout>
+```
+
+## Middleware: Guards at the Door
+
+**Middleware** is code that every matching request passes through on its way to the controller, and that the response passes through on the way back. You have used it already: sessions, cookies and CSRF checks are all middleware in the `web` group.
+
+Laravel ships the two we need most:
+
+- **`auth`**: guests are redirected to the route named `login` (or get a 401 if they asked for JSON).
+- **`guest`**: logged-in users are sent away from the login and register pages.
+
+Let's write one of our own, so that the idea is not abstract. This one gives every request an id, adds it to all log lines, and returns it in a header. When a customer reports a problem, you can find their exact request in the log.
+
+```bash
+php artisan make:middleware AddRequestId
+```
+
+```php title="app/Http/Middleware/AddRequestId.php"
+<?php
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Context;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\Response;
+
+class AddRequestId
+{
+    /**
+     * @param  Closure(Request): Response  $next
+     */
+    public function handle(Request $request, Closure $next): Response
+    {
+        $id = (string) Str::uuid();
+        Context::add('request_id', $id);          // on the way in
+
+        $response = $next($request);              // the rest of the app runs here
+
+        $response->headers->set('X-Request-Id', $id); // on the way out
+
+        return $response;
+    }
+}
+```
+
+Everything before `$next($request)` runs on the way in, everything after it on the way out. A middleware that never calls `$next()` stops the request, which is exactly what `auth` does to a guest.
+
+Register it for all requests in `bootstrap/app.php`:
+
+```php title="bootstrap/app.php"
+<?php
+
+use App\Http\Middleware\AddRequestId;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Configuration\Exceptions;
+use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
+
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(
+        web: __DIR__.'/../routes/web.php',
+        commands: __DIR__.'/../routes/console.php',
+        health: '/up',
+    )
+    ->withMiddleware(function (Middleware $middleware): void {
+        $middleware->append(AddRequestId::class);
+        $middleware->redirectUsersTo('/orders');
+    })
+    ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->shouldRenderJsonWhen(
+            fn (Request $request) => $request->is('api', 'api/*') || $request->expectsJson(),
+        );
+    })->create();
+```
+
+`redirectUsersTo()` decides where the `guest` middleware sends someone who is already logged in.
+
+## Gates: Yes or No Questions About a User
+
+Staff need an admin area. Add a flag to users:
+
+```bash
+php artisan make:migration add_is_admin_to_users_table
+```
+
+```php title="database/migrations/xxxx_add_is_admin_to_users_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->boolean('is_admin')->default(false);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->dropColumn('is_admin');
+        });
+    }
+};
+```
+
+```php title="app/Models/User.php (replace the casts method)"
+/**
+ * @return array<string, string>
+ */
+protected function casts(): array
+{
+    return [
+        'email_verified_at' => 'datetime',
+        'password' => 'hashed',
+        'is_admin' => 'boolean',
+    ];
+}
+```
+
+<Aside type="danger" title="Do not add is_admin to #[Fillable]">
+If `is_admin` were fillable, anyone could add `is_admin=1` to a registration request and become staff. This attack is called **mass assignment**. Set the flag only with an explicit assignment, `$user->is_admin = true`, in code that a customer cannot reach.
+</Aside>
+
+A **gate** is a named yes/no question about a user. You already defined it in `AppServiceProvider`:
+
+```php
+Gate::define('access-admin', fn (User $user) => $user->is_admin);
+```
+
+Now the same question can be asked in three places: `->middleware('can:access-admin')` on routes, `@can('access-admin')` in Blade, and `Gate::allows('access-admin')` in PHP. When the answer becomes more complicated later ("admin **or** warehouse staff"), you change one line.
+
+## Policies: Rules About One Model
+
+A gate asks "is this person staff?". Most rules are about a pair: may *this user* see *this order*? Those rules live in a **policy**, one class per model.
+
+```bash
+php artisan make:policy OrderPolicy --model=Order
+```
+
+```php title="app/Policies/OrderPolicy.php"
+<?php
+
+namespace App\Policies;
+
+use App\Models\Order;
+use App\Models\User;
+use Illuminate\Auth\Access\Response;
+
+class OrderPolicy
+{
+    public function view(User $user, Order $order): Response
+    {
+        return $user->id === $order->user_id || $user->is_admin
+            ? Response::allow()
+            : Response::denyAsNotFound();
+    }
+}
+```
+
+There is nothing to register. Laravel finds `App\Policies\OrderPolicy` for `App\Models\Order` by its name.
+
+`denyAsNotFound()` answers 404 instead of 403. A 403 would say "this order exists, but it is not yours", which is already more than a stranger should know.
+
+```php title="app/Http/Controllers/OrderController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Order;
+use App\Models\User;
+use Illuminate\Container\Attributes\CurrentUser;
+use Illuminate\Contracts\View\View;
+use Illuminate\Support\Facades\Gate;
+
+class OrderController extends Controller
+{
+    public function index(#[CurrentUser] User $user): View
+    {
+        return view('orders.index', [
+            'orders' => $user->orders()->withCount('items')->latest()->latest('id')->paginate(10),
+        ]);
+    }
+
+    public function show(Order $order): View
+    {
+        Gate::authorize('view', $order);
+
+        return view('orders.show', ['order' => $order->load('items')]);
+    }
+}
+```
+
+Two different protections are at work:
+
+- **`index`** starts from `$user->orders()`. It *cannot* return someone else's order, because the query never looks at them. Prefer this whenever you can.
+- **`show`** receives an order from the URL, so it must ask the policy. Forgetting that one line is called **IDOR** (insecure direct object reference) or broken access control. It is number one on the [OWASP Top 10](https://owasp.org/Top10/), and no error message will ever tell you about it. Only a test will, and you write that test in Lesson 8.
+
+`#[CurrentUser]` asks Laravel for the logged-in user. It has a precise type, unlike `$request->user()`, which may be `null`.
+
+```blade title="resources/views/orders/index.blade.php"
+<x-layout title="Your orders">
+    <h1 class="mb-6 text-2xl font-bold">Your orders</h1>
+
+    @forelse ($orders as $order)
+        <a href="{{ route('orders.show', $order) }}" class="mb-3 flex justify-between rounded-xl border border-slate-200 bg-white p-4">
+            <span>{{ $order->number }} · {{ $order->items_count }} {{ Str::plural('item', $order->items_count) }}</span>
+            <span>{{ $order->status->label() }} · <strong>{{ $order->total() }}</strong></span>
+        </a>
+    @empty
+        <p>No orders yet.</p>
+    @endforelse
+
+    {{ $orders->links() }}
+</x-layout>
+```
+
+```blade title="resources/views/orders/show.blade.php"
+<x-layout :title="'Order '.$order->number">
+    <h1 class="text-2xl font-bold">Order {{ $order->number }}</h1>
+    <p class="mb-6 text-slate-600">{{ $order->status->label() }} · placed {{ $order->created_at->format('j M Y, H:i') }}</p>
+
+    <table class="w-full rounded-xl bg-white text-left">
+        @foreach ($order->items as $item)
+            <tr class="border-b border-slate-200">
+                <td class="p-3">{{ $item->product_name }}</td>
+                <td class="p-3">× {{ $item->quantity }}</td>
+                <td class="p-3 text-right">{{ $item->lineTotal() }}</td>
+            </tr>
+        @endforeach
+        <tr>
+            <td class="p-3 font-bold" colspan="2">Total, including tax and shipping</td>
+            <td class="p-3 text-right font-bold">{{ $order->total() }}</td>
+        </tr>
+    </table>
+</x-layout>
+```
+
+## The Admin Area
+
+Staff can list products and change price, stock and visibility. The form shows dollars, the database stores cents, and the [Form Request](../../basic/08-forms-validation-and-crud/) is the border between them:
+
+```php title="app/Http/Requests/Admin/UpdateProductRequest.php"
+<?php
+
+namespace App\Http\Requests\Admin;
+
+use App\Support\Money;
+use Illuminate\Foundation\Http\FormRequest;
+
+class UpdateProductRequest extends FormRequest
+{
+    /**
+     * @return array<string, list<string>>
+     */
+    public function rules(): array
+    {
+        return [
+            'name' => ['required', 'string', 'max:255'],
+            'price' => ['required', 'string', 'regex:/^\d{1,6}(\.\d{1,2})?$/'],
+            'stock' => ['required', 'integer', 'min:0', 'max:100000'],
+            'is_active' => ['boolean'],
+        ];
+    }
+
+    /**
+     * The validated input, in the shape the products table wants.
+     *
+     * @return array{name: string, price_cents: int, stock: int, is_active: bool}
+     */
+    public function attributesToSave(): array
+    {
+        return [
+            'name' => $this->string('name')->value(),
+            'price_cents' => Money::fromDecimal($this->string('price')->value())->cents,
+            'stock' => $this->integer('stock'),
+            'is_active' => $this->boolean('is_active'),
+        ];
+    }
+}
+```
+
+```php title="app/Http/Controllers/Admin/ProductController.php"
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Http\Requests\Admin\UpdateProductRequest;
+use App\Models\Product;
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\RedirectResponse;
+
+class ProductController extends Controller
+{
+    public function index(): View
+    {
+        return view('admin.products.index', [
+            'products' => Product::query()->with('category')->orderBy('name')->paginate(20),
+        ]);
+    }
+
+    public function edit(Product $product): View
+    {
+        return view('admin.products.edit', ['product' => $product]);
+    }
+
+    public function update(UpdateProductRequest $request, Product $product): RedirectResponse
+    {
+        $product->update($request->attributesToSave());
+
+        return redirect()->route('admin.products.index')->with('status', "{$product->name} saved.");
+    }
+}
+```
+
+```blade title="resources/views/admin/products/index.blade.php"
+<x-layout title="Admin · Products">
+    <h1 class="mb-6 text-2xl font-bold">Products</h1>
+    <table class="w-full rounded-xl bg-white text-left">
+        @foreach ($products as $product)
+            <tr class="border-b border-slate-200">
+                <td class="p-3">{{ $product->name }}</td>
+                <td class="p-3">{{ $product->category->name }}</td>
+                <td class="p-3">{{ $product->price() }}</td>
+                <td class="p-3">{{ $product->stock }} in stock</td>
+                <td class="p-3">{{ $product->is_active ? 'Visible' : 'Hidden' }}</td>
+                <td class="p-3"><a class="underline" href="{{ route('admin.products.edit', $product) }}">Edit</a></td>
+            </tr>
+        @endforeach
+    </table>
+    <div class="mt-6">{{ $products->links() }}</div>
+</x-layout>
+```
+
+```blade title="resources/views/admin/products/edit.blade.php"
+<x-layout :title="'Edit '.$product->name">
+    <form method="POST" action="{{ route('admin.products.update', $product) }}" class="max-w-md space-y-4">
+        @csrf
+        @method('PUT')
+        <h1 class="text-2xl font-bold">Edit product</h1>
+        <x-field name="name" label="Name" :value="$product->name" required />
+        <x-field name="price" label="Price in dollars" :value="$product->price()->toDecimal()" inputmode="decimal" required />
+        <x-field name="stock" label="Stock" type="number" :value="$product->stock" min="0" required />
+        <label class="flex items-center gap-2 text-sm">
+            <input type="hidden" name="is_active" value="0">
+            <input type="checkbox" name="is_active" value="1" @checked(old('is_active', $product->is_active))> Visible in the shop
+        </label>
+        <x-button>Save</x-button>
+    </form>
+</x-layout>
+```
+
+The hidden input before the checkbox is a classic trick: an unticked checkbox sends nothing at all, so the hidden `0` says "no" on its behalf.
+
+### Routes and navigation
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\Admin;
+use App\Http\Controllers\Auth\RegisterController;
+use App\Http\Controllers\Auth\SessionController;
+use App\Http\Controllers\OrderController;
+use App\Http\Controllers\ProductController;
+use Illuminate\Support\Facades\Route;
+
+Route::redirect('/', '/products')->name('home');
+
+Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+Route::get('/products/{product}', [ProductController::class, 'show'])->name('products.show');
+
+Route::middleware('guest')->group(function () {
+    Route::get('/register', [RegisterController::class, 'create'])->name('register');
+    Route::post('/register', [RegisterController::class, 'store'])->middleware('throttle:login');
+    Route::get('/login', [SessionController::class, 'create'])->name('login');
+    Route::post('/login', [SessionController::class, 'store'])->middleware('throttle:login');
+});
+
+Route::middleware('auth')->group(function () {
+    Route::delete('/logout', [SessionController::class, 'destroy'])->name('logout');
+
+    Route::get('/orders', [OrderController::class, 'index'])->name('orders.index');
+    Route::get('/orders/{order}', [OrderController::class, 'show'])->name('orders.show');
+});
+
+Route::middleware(['auth', 'can:access-admin'])
+    ->prefix('admin')
+    ->name('admin.')
+    ->group(function () {
+        Route::resource('products', Admin\ProductController::class)->only(['index', 'edit', 'update']);
+    });
+```
+
+```blade title="resources/views/components/layout.blade.php"
+@props(['title' => 'ShopStack'])
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ $title }}</title>
+    @vite(['resources/css/app.css', 'resources/js/app.js'])
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900">
+    <header class="border-b border-slate-200 bg-white">
+        <nav class="mx-auto flex max-w-6xl items-center gap-6 px-4 py-4">
+            <a href="{{ route('home') }}" class="text-lg font-bold">ShopStack</a>
+            <a href="{{ route('products.index') }}">Catalog</a>
+            @can('access-admin')
+                <a href="{{ route('admin.products.index') }}">Admin</a>
+            @endcan
+            <span class="ml-auto"></span>
+            @auth
+                <a href="{{ route('orders.index') }}">Orders</a>
+                <form method="POST" action="{{ route('logout') }}">
+                    @csrf
+                    @method('DELETE')
+                    <button class="underline">Log out</button>
+                </form>
+            @else
+                <a href="{{ route('login') }}">Log in</a>
+            @endauth
+        </nav>
+    </header>
+
+    <main class="mx-auto max-w-6xl px-4 py-8">
+        @if (session('status'))
+            <p class="mb-6 rounded-lg bg-emerald-100 px-4 py-3 text-emerald-900">{{ session('status') }}</p>
+        @endif
+
+        {{ $slot }}
+    </main>
+</body>
+</html>
+```
+
+Hiding the Admin link with `@can` is only politeness. The `can:access-admin` middleware on the route is the lock.
+
+Add an `admin()` state to the user factory, and seed one admin plus some orders for Maya:
+
+```php title="database/factories/UserFactory.php (add this method)"
+public function admin(): static
+{
+    return $this->state(['is_admin' => true]);
+}
+```
+
+```php title="database/seeders/DatabaseSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Enums\OrderStatus;
+use App\Models\Order;
+use App\Models\User;
+use Illuminate\Database\Seeder;
+
+class DatabaseSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $this->call(CatalogSeeder::class);
+
+        $maya = User::factory()->create(['name' => 'Maya Customer', 'email' => 'maya@example.com']);
+        User::factory()->admin()->create(['name' => 'Sita Staff', 'email' => 'admin@example.com']);
+
+        Order::factory(2)->for($maya)->withItems()->status(OrderStatus::Delivered)->create();
+        Order::factory()->for($maya)->withItems()->status(OrderStatus::Paid)->create();
+    }
+}
+```
+
+`php artisan migrate:fresh --seed`, then log in as `maya@example.com` with the factory's password, `password`. Try `/admin/products` as Maya: 403. Try it as `admin@example.com`: it opens.
+
+Now copy the address of one of Maya's orders, log out, register a new account and open that address. You get a 404. That is the policy at work.
+
+## Starter Kits: When Not to Write This Yourself
+
+Our version has no password reset, no email verification and no two-factor login. You could add them, but in a real project you would start from an official starter kit. `laravel new` offers them:
+
+| Kit | Frontend | Choose it when |
+| --- | --- | --- |
+| **React**, **Vue**, **Svelte** | Inertia 3, TypeScript, Tailwind 4 | The team is strong in that framework and wants an app-like UI without building a separate API |
+| **Livewire** | Blade + Livewire 4, Flux UI | The team wants to stay in PHP and Blade |
+| **None** | Whatever you build | An API-only backend, or learning, as we do here |
+
+What they share:
+
+- The login logic comes from **Laravel Fortify**, a package with routes and actions for login, registration, password reset, email verification, two-factor codes and passkeys. You customise it through `config/fortify.php` and small action classes in `app/Actions/Fortify`.
+- All the code is copied **into your project**. It is yours to change. There is nothing to "upgrade" later, which is good and bad.
+- There is a **WorkOS** variant of each kit, where an outside service handles passkeys, social login and single sign-on.
+
+Everything you learned here still applies inside a kit. The session, the `auth` middleware, gates and policies are the same. The kits do authentication. **Authorization is always your job**, because only you know who may see an order. The [login feature page](../../../laravel/all-about-features/01-login-and-registration/) goes further with resets, verification and 2FA.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Master Laravel Authorization: Gates & Policies Explained](https://www.youtube.com/watch?v=vSslBJH02Aw) (*Programming Fields*). A worked example of both.
+- **Article:** [Laravel: Authentication](https://laravel.com/docs/13.x/authentication). Guards, providers and "remember me" in detail.
+- **Article:** [OWASP: Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html). The checklist professionals use.
+</Aside>
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| Hiding a button with `@can` and stopping there | Anyone can still send the request | Protect the route or call `Gate::authorize()` |
+| `Order::findOrFail($id)` without a policy check | Customer A reads customer B's order | `$user->orders()` or `Gate::authorize('view', $order)` |
+| `Hash::make()` plus the `hashed` cast | Works, but only because the cast detects it; confusing to read | Assign the plain password once |
+| `419 Page Expired` after submitting a form | `@csrf` is missing, or the session expired | Add `@csrf`, reload the form |
+| `Route [login] not defined` | `auth` wants to redirect to a route with that name | Name your login route `login` |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Staff Cannot Hide a Product With Open Orders
+
+Write a `ProductPolicy` with a method `hide(User $user, Product $product)`. Only admins may hide a product, and only if it is not part of an order that is still `paid` (sold, not yet shipped).
+
+<details>
+<summary>Hint</summary>
+
+`$product->orderItems()->whereRelation('order', 'status', OrderStatus::Paid)->exists()` answers the second half with one small query.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Policies/ProductPolicy.php"
+<?php
+
+namespace App\Policies;
+
+use App\Enums\OrderStatus;
+use App\Models\Product;
+use App\Models\User;
+use Illuminate\Auth\Access\Response;
+
+class ProductPolicy
+{
+    public function hide(User $user, Product $product): Response
+    {
+        if (! $user->is_admin) {
+            return Response::deny();
+        }
+
+        $waitingToShip = $product->orderItems()
+            ->whereRelation('order', 'status', OrderStatus::Paid)
+            ->exists();
+
+        return $waitingToShip
+            ? Response::deny('This product is in an order that has not shipped yet.')
+            : Response::allow();
+    }
+}
+```
+
+In `Admin\ProductController::update()`, before saving:
+
+```php
+if ($product->is_active && ! $request->boolean('is_active')) {
+    Gate::authorize('hide', $product);
+}
+```
+
+The message you pass to `deny()` becomes the text of the 403 page.
+</details>
+
+### Stretch: Log Out Other Devices
+
+Maya lost her phone. Add a "Log out everywhere else" button on the orders page that asks for her password and ends all her other sessions.
+
+<details>
+<summary>Hint</summary>
+
+Laravel has `Auth::logoutOtherDevices($password)`. It only works if the routes use the `auth.session` middleware, which compares a password hash stored in the session. Read "Invalidating Sessions on Other Devices" in the authentication docs. Validate the password with the `current_password` rule.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Http/Controllers/Auth/OtherSessionsController.php"
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Controllers\Controller;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+
+class OtherSessionsController extends Controller
+{
+    public function destroy(Request $request): RedirectResponse
+    {
+        $request->validate(['password' => ['required', 'current_password']]);
+
+        Auth::logoutOtherDevices($request->string('password')->value());
+
+        return back()->with('status', 'All other devices are logged out.');
+    }
+}
+```
+
+In `routes/web.php`, change `Route::middleware('auth')` to `Route::middleware(['auth', 'auth.session'])` and add this line to the group:
+
+```php
+Route::delete('/other-sessions', [OtherSessionsController::class, 'destroy'])->name('other-sessions.destroy');
+```
+
+How it works: the method re-hashes the password, so the hash in the database changes. Every other session still remembers the old hash, and `auth.session` logs it out on its next request.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Why does SessionController call session()->regenerate() right after a successful login?"
+  options={[
+    "To make the session last longer",
+    "To give the logged-in user a new session id, so an id that an attacker planted earlier becomes useless",
+    "To clear the guest's cart",
+    "Because Auth::attempt() deletes the old session",
+  ]}
+  answer={1}
+>
+  This prevents session fixation. The data in the session (such as a guest cart) is kept. Only the id, the "ticket number", changes.
+</Quiz>
+
+<Quiz
+  question="OrderController::show(Order $order) uses route model binding and the route has the auth middleware. What is still missing?"
+  options={[
+    "Nothing, auth middleware is enough",
+    "A check that this user may see this particular order, for example Gate::authorize('view', $order)",
+    "A CSRF token",
+    "A try/catch around the query",
+  ]}
+  answer={1}
+>
+  `auth` proves that *someone* is logged in. It says nothing about *whose* order was requested. Without the policy check, any customer can read any order by changing the URL.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-03-401-403-404"
+  prompt="For each case, which status code would you return, and why? (a) A guest calls the orders API. (b) Maya opens /admin/products. (c) Maya opens another customer's order."
+>
+  (a) **401**: we do not know who you are, please authenticate. On a web page this becomes a redirect to `/login`. (b) **403**: we know who you are, and you may not do this. It is no secret that shops have an admin area. (c) **404**: a 403 would confirm that this order number exists. When the existence of a thing is itself private, "not found" is the safer answer, and that is what `denyAsNotFound()` gives you.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Authentication](https://laravel.com/docs/13.x/authentication)
+- [Laravel: Authorization](https://laravel.com/docs/13.x/authorization)
+- [Laravel: Starter kits](https://laravel.com/docs/13.x/starter-kits)
+- [Laravel: Middleware](https://laravel.com/docs/13.x/middleware)
+- [OWASP: Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+
+**Next: [Lesson 4 · Service container, actions and the cart](../04-service-container-actions-and-cart/)**

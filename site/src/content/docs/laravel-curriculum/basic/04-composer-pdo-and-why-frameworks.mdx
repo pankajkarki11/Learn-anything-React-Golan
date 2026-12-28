@@ -1,0 +1,652 @@
+---
+title: '4 · Composer, PDO, and Why Frameworks Exist'
+description: Split code into namespaced classes, let Composer autoload them, store posts in SQLite through PDO, stop SQL injection with prepared statements, and build a tiny router by hand, so you know exactly which work Laravel takes over.
+sidebar:
+  label: '4 · Composer, PDO & Frameworks'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, FileTree, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 4 · Build a tiny framework, then retire it">
+You will build a small blog with no framework: about 150 lines in five files, with a real database and clean URLs. It is a good way to learn what a framework **is**. At the end we list each uncomfortable part, and the Laravel feature that replaces it. From Lesson 5 on, you use Laravel.
+</Aside>
+
+## Namespaces: Avoiding Name Clashes
+
+Your project has a class `Post`. A library you download may also have a class `Post`. PHP does not allow two classes with the same name, so classes live in **namespaces**. A namespace is for a class what a folder is for a file.
+
+```php
+<?php
+
+namespace App\Models;
+
+class Post
+{
+}
+```
+
+The full name of this class is now `App\Models\Post`. In another file, import it once at the top and then use the short name:
+
+```php
+<?php
+
+use App\Models\Post;
+use Library\Forum\Post as ForumPost;
+
+$post = new Post();
+$other = new ForumPost();
+```
+
+If you forget the `use` line, PHP looks for `Post` in the *current* namespace and reports `Class "App\Http\Controllers\Post" not found`. When you see a class name in an error with the wrong folder in front of it, a missing `use` is the reason nearly every time.
+
+<Aside type="note" title="use does not load a file">
+In Python, `import` runs the other file. In PHP, `use` only creates a short name. Something else has to load the file, and that is Composer's job.
+</Aside>
+
+## Composer and Autoloading
+
+Without help you would write `require 'src/Post.php';` for every class. **Autoloading** means that PHP finds the file at the moment a class is first used. The common rule is called **PSR-4**: the namespace matches the folder, and the class name matches the file name.
+
+```text
+App\Models\Post            class name
+ │     │     │
+src/ Models/ Post.php      file
+```
+
+Create the project:
+
+```bash
+mkdir mini-blog
+cd mini-blog
+mkdir src public views data
+```
+
+```json title="composer.json"
+{
+    "require": {
+        "php": "^8.3"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "src/"
+        }
+    }
+}
+```
+
+```bash
+composer install
+```
+
+The `autoload` part says: "classes that start with `App\` are in the folder `src/`". In JSON a backslash is written twice. Composer creates the folder `vendor/` with a file `autoload.php`. Load that one file, and every class in `src/` is available.
+
+### Using other people's code
+
+Composer also downloads packages. Try [Carbon](https://carbon.nesbot.com/), a library for dates that Laravel uses as well:
+
+```bash
+composer require nesbot/carbon
+```
+
+```php title="dates.php"
+<?php
+
+require __DIR__ . '/vendor/autoload.php';
+
+use Carbon\Carbon;
+
+$published = Carbon::parse('2026-12-01');
+
+echo $published->format('d M Y'), PHP_EOL;
+echo $published->diffForHumans(Carbon::parse('2026-12-28')), PHP_EOL;
+```
+
+```text
+01 Dec 2026
+3 weeks before
+```
+
+| File or folder | What it is | Commit to Git? |
+|---|---|---|
+| `composer.json` | What you **asked** for, for example "PHP 8.3 or newer" | Yes |
+| `composer.lock` | The **exact** versions that were installed | Yes |
+| `vendor/` | The downloaded code | **No**. `composer install` recreates it |
+
+If you know npm, these are `package.json`, `package-lock.json`, and `node_modules/`. `composer install` uses the lock file, so your teammate and your server get the same versions as you. `composer update` looks for newer versions and rewrites the lock file.
+
+<Quiz
+  question="You clone a project from GitHub and get: Failed to open stream: vendor/autoload.php: No such file or directory. What do you do?"
+  options={[
+    "Create an empty file vendor/autoload.php",
+    "Run composer install, because vendor/ is not stored in Git",
+    "Reinstall PHP",
+    "Delete composer.lock and try again"
+  ]}
+  answer={1}
+>
+  `vendor/` is left out of Git on purpose. `composer install` reads `composer.lock` and downloads the same packages. This is the first command after cloning any PHP project, including Laravel projects.
+</Quiz>
+
+## Talking to a Database With PDO
+
+**PDO** (PHP Data Objects) is PHP's built-in way to use a database. The same code works with SQLite, MySQL, and PostgreSQL. Only the connection text changes.
+
+A database keeps data in **tables**. A table has **columns** (what we store) and **rows** (one row per item). You speak to it in **SQL**:
+
+| SQL | Meaning |
+|---|---|
+| `CREATE TABLE posts (...)` | Make a new table |
+| `INSERT INTO posts (...) VALUES (...)` | Add a row |
+| `SELECT title FROM posts WHERE id = 3` | Read rows |
+| `UPDATE posts SET title = '...' WHERE id = 3` | Change rows |
+| `DELETE FROM posts WHERE id = 3` | Remove rows |
+
+First, a class that opens the connection:
+
+```php title="src/Database.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+use PDO;
+
+final class Database
+{
+    public static function connect(): PDO
+    {
+        return new PDO('sqlite:' . __DIR__ . '/../data/blog.sqlite', options: [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+    }
+}
+```
+
+The two options mean "throw an exception when SQL fails" and "give me rows as arrays with column names". Next, a script that creates the table and two posts. You run it once in the terminal:
+
+```php title="setup.php"
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
+
+use App\Database;
+
+$db = Database::connect();
+
+$db->exec('DROP TABLE IF EXISTS posts');
+$db->exec('CREATE TABLE posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL
+)');
+
+$insert = $db->prepare('INSERT INTO posts (slug, title, body) VALUES (:slug, :title, :body)');
+$insert->execute(['slug' => 'hello', 'title' => 'Hello', 'body' => 'My first post.']);
+$insert->execute(['slug' => 'why-php', 'title' => 'Why PHP?', 'body' => 'It runs almost everywhere.']);
+
+echo 'Posts: ', $db->query('SELECT COUNT(*) FROM posts')->fetchColumn(), PHP_EOL;
+```
+
+```bash
+php setup.php
+```
+
+```text
+Posts: 2
+```
+
+If you see `could not find driver` instead, go back to [the SQLite section of Lesson 0](../00-zero-to-ready-tools-and-debugging/#could-not-find-driver-switching-on-sqlite-in-windows).
+
+## SQL Injection, and the Cure
+
+Why did we write `:slug` and not simply put the value into the text? Because of the most famous attack on websites. This script contains both ways:
+
+```php title="injection.php"
+<?php
+
+declare(strict_types=1);
+
+$db = new PDO('sqlite::memory:', options: [PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+$db->exec('CREATE TABLE users (email TEXT, is_admin INTEGER)');
+$db->exec("INSERT INTO users VALUES ('asha@example.com', 0), ('boss@example.com', 1)");
+
+$input = "nobody' OR is_admin = 1 -- ";
+
+// WRONG: the input becomes part of the SQL
+$sql = "SELECT email FROM users WHERE email = '$input'";
+echo $sql, PHP_EOL;
+print_r($db->query($sql)->fetchAll());
+
+// RIGHT: a prepared statement
+$statement = $db->prepare('SELECT email FROM users WHERE email = :email');
+$statement->execute(['email' => $input]);
+print_r($statement->fetchAll());
+```
+
+```text title="Output"
+SELECT email FROM users WHERE email = 'nobody' OR is_admin = 1 -- '
+Array
+(
+    [0] => Array
+        (
+            [email] => boss@example.com
+        )
+
+)
+Array
+(
+)
+```
+
+Read the printed SQL. The visitor's quote mark `'` closed the text early, and the rest of the input became **commands**. `--` starts a comment in SQL, so the leftover quote is ignored. The query returned the administrator to a stranger.
+
+A **prepared statement** sends the SQL and the values separately. The database already knows what the command is when the values arrive, so a value can never become a command.
+
+<Stepper
+  caption="What the database receives"
+  steps={[
+    {
+      title: 'Text glued together (dangerous)',
+      art: `PHP     "SELECT ... WHERE email = '" + input + "'"
+              │
+              v
+DB      SELECT ... WHERE email = 'nobody' OR is_admin = 1 -- '
+                                 └─value─┘ └── COMMAND ──┘`,
+      note: 'The database sees one string. It cannot know which part came from a visitor.'
+    },
+    {
+      title: 'Prepared statement: step 1, prepare',
+      art: `PHP     prepare("SELECT ... WHERE email = :email")
+              │
+              v
+DB      understands the command
+        with one empty place: [ :email ]`,
+      note: 'The command is fixed before any visitor input is involved.'
+    },
+    {
+      title: 'Prepared statement: step 2, execute',
+      art: `PHP     execute(email => "nobody' OR is_admin = 1 -- ")
+              │
+              v
+DB      looks for a user whose email is exactly
+        nobody' OR is_admin = 1 --
+        -> no such user, 0 rows`,
+      note: 'The input is only data. Quotes and dashes have no special meaning.'
+    }
+  ]}
+/>
+
+**The rule: never put a variable inside an SQL string.** Use a placeholder (`:name` or `?`), even for values that "surely" are safe. Laravel's database tools use prepared statements for you.
+
+<Think
+  id="laravel-basic-04-escape-vs-prepare"
+  prompt="In Lesson 2 you used htmlspecialchars() against XSS. Why does it not protect you from SQL injection, and why does a prepared statement not protect you from XSS?"
+>
+  They protect different places. `htmlspecialchars()` makes text harmless **for HTML**, at output. SQL has other special characters and other rules, for example a number without quotes: `WHERE id = 5 OR 1=1` contains nothing that `htmlspecialchars()` changes. A prepared statement makes text harmless **for the database**, but it stores `<script>` exactly as it came, so it is still dangerous if you print it unescaped later. Protect each border in its own way: placeholders on the way into SQL, escaping on the way out to HTML.
+</Think>
+
+## One Class for All Post Queries
+
+SQL spread over many pages is hard to change. Put it in one class:
+
+```php title="src/PostRepository.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+use PDO;
+
+final class PostRepository
+{
+    public function __construct(private PDO $db)
+    {
+    }
+
+    public function all(): array
+    {
+        return $this->db->query('SELECT slug, title FROM posts ORDER BY id DESC')->fetchAll();
+    }
+
+    public function findBySlug(string $slug): ?array
+    {
+        $statement = $this->db->prepare('SELECT * FROM posts WHERE slug = :slug');
+        $statement->execute(['slug' => $slug]);
+
+        return $statement->fetch() ?: null;
+    }
+
+    public function create(string $slug, string $title, string $body): void
+    {
+        $this->db
+            ->prepare('INSERT INTO posts (slug, title, body) VALUES (:slug, :title, :body)')
+            ->execute(['slug' => $slug, 'title' => $title, 'body' => $body]);
+    }
+}
+```
+
+`fetch()` returns `false` when there is no row. `?: null` turns that into a `null`, so the return type can honestly say `?array`. The class does not open the database. It [receives the connection](../03-modern-oop-in-php/#interfaces-a-promise-without-code), as you saw in Lesson 3.
+
+## A Front Controller and a Router
+
+In Lesson 2 each page was a file: `/guestbook.php`, `/search.php`. That becomes a problem quickly. Every file repeats the same start-up code, and the URLs show your file names. Worse, any file in the web folder can be opened by a visitor.
+
+The usual solution is a **front controller**: one file, `public/index.php`, answers **every** request. A **router** then decides which piece of code handles the URL.
+
+```mermaid
+flowchart LR
+  B["Browser: GET /posts/hello"] --> I["public/index.php"]
+  I --> R["Router: which pattern fits?"]
+  R -->|"/"| H["list of posts"]
+  R -->|"/posts/{slug}"| S["one post, slug = hello"]
+  R -->|"no match"| N["404 Not Found"]
+```
+
+```php title="src/Router.php"
+<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+use Closure;
+
+final class Router
+{
+    private array $routes = [];
+
+    public function get(string $pattern, Closure $action): void
+    {
+        $this->routes['GET'][$pattern] = $action;
+    }
+
+    public function post(string $pattern, Closure $action): void
+    {
+        $this->routes['POST'][$pattern] = $action;
+    }
+
+    public function dispatch(string $method, string $uri): void
+    {
+        $path = parse_url($uri, PHP_URL_PATH);
+
+        foreach ($this->routes[$method] ?? [] as $pattern => $action) {
+            // "/posts/{slug}" becomes "#^/posts/(?<slug>[^/]+)$#"
+            $regex = '#^' . preg_replace('/\{(\w+)\}/', '(?<$1>[^/]+)', $pattern) . '$#';
+
+            if (preg_match($regex, $path, $matches) === 1) {
+                $action(...array_filter($matches, is_string(...), ARRAY_FILTER_USE_KEY));
+
+                return;
+            }
+        }
+
+        http_response_code(404);
+        echo '<h1>404: page not found</h1>';
+    }
+}
+```
+
+The regular expression looks unfriendly, but its job is simple: it turns `/posts/{slug}` into a test, and remembers which part of the URL was the `slug`. The `...` passes that value to the closure as a named argument, so the closure can declare `string $slug`.
+
+Finally, the front controller:
+
+```php title="public/index.php"
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../vendor/autoload.php';
+
+use App\Database;
+use App\PostRepository;
+use App\Router;
+
+function e(string $text): string
+{
+    return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+}
+
+function view(string $name, array $data = []): void
+{
+    extract($data);
+    require __DIR__ . "/../views/$name.php";
+}
+
+$posts = new PostRepository(Database::connect());
+$router = new Router();
+
+$router->get('/', function () use ($posts): void {
+    view('home', ['posts' => $posts->all()]);
+});
+
+$router->get('/posts/{slug}', function (string $slug) use ($posts): void {
+    $post = $posts->findBySlug($slug);
+
+    if ($post === null) {
+        http_response_code(404);
+        echo '<h1>No such post</h1>';
+
+        return;
+    }
+
+    view('post', ['post' => $post]);
+});
+
+$router->post('/posts', function () use ($posts): void {
+    $title = trim($_POST['title'] ?? '');
+    $body = trim($_POST['body'] ?? '');
+
+    if ($title === '' || $body === '') {
+        http_response_code(422);
+        echo 'Title and body are required.';
+
+        return;
+    }
+
+    $slug = trim(preg_replace('/[^a-z0-9]+/', '-', strtolower($title)), '-');
+    $posts->create($slug, $title, $body);
+
+    header("Location: /posts/$slug", true, 303);
+});
+
+$router->dispatch($_SERVER['REQUEST_METHOD'], $_SERVER['REQUEST_URI']);
+```
+
+`extract($data)` turns `['posts' => ...]` into a variable `$posts` for the view file. The two views contain almost only HTML:
+
+```php title="views/home.php"
+<h1>Mini Blog</h1>
+<ul>
+    <?php foreach ($posts as $post): ?>
+        <li><a href="/posts/<?= e($post['slug']) ?>"><?= e($post['title']) ?></a></li>
+    <?php endforeach; ?>
+</ul>
+
+<form method="post" action="/posts">
+    <p><input name="title" placeholder="Title"></p>
+    <p><textarea name="body" placeholder="Write something"></textarea></p>
+    <button>Publish</button>
+</form>
+```
+
+```php title="views/post.php"
+<p><a href="/">Back</a></p>
+<h1><?= e($post['title']) ?></h1>
+<p><?= nl2br(e($post['body'])) ?></p>
+```
+
+<FileTree>
+- mini-blog/
+  - composer.json
+  - composer.lock
+  - setup.php
+  - data/
+    - blog.sqlite
+  - public/ (the only folder that visitors can reach)
+    - index.php
+  - src/
+    - Database.php
+    - PostRepository.php
+    - Router.php
+  - vendor/
+  - views/
+    - home.php
+    - post.php
+</FileTree>
+
+Start the server with `public` as its root folder:
+
+```bash
+php -S localhost:8000 -t public
+```
+
+Visit `http://localhost:8000`, open a post, publish one, and try `/nothing-here`. You have just built a small framework.
+
+<Aside type="caution" title="Why only public/ is served">
+The database file and your source code are **outside** `public/`, so no URL can reach them. If you started the server in the project root, anybody could download `/data/blog.sqlite`. Laravel has the same layout for the same reason, and Lesson 10 returns to it when you configure a real server.
+</Aside>
+
+## Which Pains Does Laravel Remove?
+
+Your blog works. Now look at it as if you had to maintain it for a year with three other people.
+
+| What hurts in our mini blog | What Laravel gives you | Lesson |
+|---|---|---|
+| The router knows only GET and POST, and has no route names or groups | A complete router: `Route::get('/posts/{post}', ...)` | [5](../05-laravel-setup-routes-and-controllers/) |
+| `public/index.php` creates every object by hand | A **service container** that builds what your classes ask for | [5](../05-laravel-setup-routes-and-controllers/) |
+| One forgotten `e()` is an XSS hole. No shared page layout | **Blade**: `{{ }}` always escapes, with layouts and components | [6](../06-blade-templates-and-components/) |
+| Changing the table means editing `setup.php`, which deletes all data | **Migrations**: small, ordered changes to the database | [7](../07-migrations-and-eloquent-basics/) |
+| You write the same four SQL statements for every table | **Eloquent**: `Post::create([...])`, `$post->update([...])` | [7](../07-migrations-and-eloquent-basics/) |
+| Each form checks its own input. After an error the text is lost | **Validation** rules, error messages, and `old()` | [8](../08-forms-validation-and-crud/) |
+| Another site can submit our form (CSRF) | `@csrf` and a middleware that is on by default | [8](../08-forms-validation-and-crud/) |
+| Two posts with the same title crash on the UNIQUE column | The `unique` validation rule | [8](../08-forms-validation-and-crud/) |
+| Anybody can publish, there is no login | Authentication middleware | [8](../08-forms-validation-and-crud/) |
+| No automatic tests | A test suite that can call your pages | [9](../09-capstone-inkpost-blog/) |
+| Settings are inside the code | An `.env` file for each computer | [5](../05-laravel-setup-routes-and-controllers/) |
+
+Laravel is not magic. `public/index.php`, a router, prepared statements, views, sessions: they are all inside, written and tested by many people. When something in Laravel feels mysterious, ask yourself: *what was this in the mini blog?*
+
+<Quiz
+  question="Which file would you open first to find out how a request to /posts/hello is handled in our mini blog, and which one in a Laravel app?"
+  options={[
+    "views/post.php, and resources/views/posts.php",
+    "public/index.php where the routes are listed, and routes/web.php",
+    "data/blog.sqlite, and database.sqlite",
+    "composer.json in both"
+  ]}
+  answer={1}
+>
+  Start at the routes: they connect a URL to code. In the mini blog they are in `public/index.php`. In Laravel, `public/index.php` only starts the framework, and your routes are in `routes/web.php`.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [How To Use Prepared Statements To Prevent SQL Injections](https://www.youtube.com/watch?v=Q69wdQEQbbE) *(Appsmith)*: the idea of placeholders, shown on screen.
+- 📖 [SQL Injection Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html) *(OWASP)*: the reference that security teams use.
+- 📖 [Composer: Basic usage](https://getcomposer.org/doc/01-basic-usage.md): `composer.json`, the lock file, and autoloading.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: An About Page
+
+Add the page `/about` to the mini blog. It shows a heading and how many posts the blog has. Put the counting into the repository.
+
+<details>
+<summary>Hint</summary>
+
+You need three things: a method `count(): int` in `PostRepository`, a view file `views/about.php`, and a `$router->get('/about', ...)`. `fetchColumn()` returns the first column of the first row.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+Add this method to `src/PostRepository.php`:
+
+```php
+public function count(): int
+{
+    return (int) $this->db->query('SELECT COUNT(*) FROM posts')->fetchColumn();
+}
+```
+
+```php title="views/about.php"
+<p><a href="/">Back</a></p>
+<h1>About</h1>
+<p>This blog has <?= $count ?> posts.</p>
+```
+
+And this route to `public/index.php`, above the `dispatch()` line:
+
+```php
+$router->get('/about', function () use ($posts): void {
+    view('about', ['count' => $posts->count()]);
+});
+```
+
+`$count` is an integer from our own code, so escaping would change nothing. When you are not sure, escape.
+</details>
+
+### Stretch: Delete a Post Safely
+
+Add a "Delete" button to the page of a post. After deleting, send the visitor to the home page. Think first: should this be a link or a form? Why?
+
+<details>
+<summary>Hint</summary>
+
+A link sends a GET request, and GET must not change anything. Search engines and browsers follow links on their own. Use a small form that posts to `/posts/{slug}/delete`, and a prepared `DELETE` statement.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+In `src/PostRepository.php`:
+
+```php
+public function delete(string $slug): void
+{
+    $this->db->prepare('DELETE FROM posts WHERE slug = :slug')->execute(['slug' => $slug]);
+}
+```
+
+In `public/index.php`:
+
+```php
+$router->post('/posts/{slug}/delete', function (string $slug) use ($posts): void {
+    $posts->delete($slug);
+    header('Location: /', true, 303);
+});
+```
+
+At the end of `views/post.php`:
+
+```php
+<form method="post" action="/posts/<?= e($post['slug']) ?>/delete">
+    <button>Delete</button>
+</form>
+```
+
+It works, but anybody can press the button, and any other website could submit this form for you. Those are exactly the two problems that Laravel's authentication and CSRF protection solve in Lesson 8.
+</details>
+
+## Key Takeaways
+
+- A namespace gives a class a unique full name. `use` makes a short name for it.
+- With PSR-4, `App\PostRepository` is in `src/PostRepository.php`, and Composer loads it when needed.
+- Commit `composer.json` and `composer.lock`. Never commit `vendor/`.
+- Never put a variable into an SQL string. Use placeholders.
+- A front controller plus a router gives you clean URLs and one safe entrance.
+- A framework is this same machinery, built and tested by many people.
+
+> 📖 **Primary sources:** [PHP manual: Namespaces](https://www.php.net/manual/en/language.namespaces.php) · [Prepared statements](https://www.php.net/manual/en/pdo.prepared-statements.php) · [PSR-4](https://www.php-fig.org/psr/psr-4/) · [Composer basics](https://getcomposer.org/doc/01-basic-usage.md)
+
+**Next:** [Lesson 5 · Laravel Setup, Routes & Controllers](../05-laravel-setup-routes-and-controllers/), where you create InkPost.

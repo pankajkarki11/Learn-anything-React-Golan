@@ -1,0 +1,890 @@
+---
+title: REST APIs, Resources & Sanctum
+description: Give ShopStack a versioned JSON API with Eloquent API resources, honest status codes, one error format, pagination, Sanctum tokens and SPA cookies, rate limiting and CORS, then connect the React ShopStack to it.
+sidebar:
+  label: '5 · REST API & Sanctum'
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+- [Scopes and CatalogFilters](../02-eloquent-relationships-and-queries/#scopes-giving-names-to-conditions): the API reuses them unchanged
+- [Policies](../03-authentication-and-authorization/#policies-rules-about-one-model): the same rules protect the API
+- [ShopException](../04-service-container-actions-and-cart/#expected-errors-deserve-their-own-exceptions): already speaks JSON
+- From the React course: [Building a typed mock API layer](../../../react-curriculum/intermediate/01-ecommerce-architecture-and-setup/#building-a-typed-mock-api-layer)
+</Aside>
+
+So far ShopStack talks to people: it returns HTML. Now it learns to talk to programs: the React storefront, a mobile app, a partner's warehouse. They do not want a page. They want data in a stable shape.
+
+An **API** (application programming interface) is a contract. Once somebody's mobile app is installed on 5,000 phones, you cannot simply rename `price_cents`. So this lesson is less about "return JSON", which takes one line in Laravel, and more about **promises you can keep**.
+
+## REST in One Table
+
+**REST** is a style, not a library: URLs name *things*, and the HTTP method says what to do with them.
+
+| Request | Meaning | Success | Typical failures |
+| --- | --- | --- | --- |
+| `GET /api/v1/products` | List | `200` | |
+| `GET /api/v1/products/{slug}` | One item | `200` | `404` |
+| `POST /api/v1/orders` | Create | `201` + the new order | `401`, `409`, `422` |
+| `DELETE /api/v1/tokens/current` | Remove | `204`, empty body | `401` |
+
+Status codes are the part of the contract that machines read first:
+
+- **2xx** it worked. `200` with content, `201` created, `204` nothing to say.
+- **4xx** the *client* must change something. `401` who are you, `403` not allowed, `404` no such thing, `409` conflict with the current state (sold out), `422` the data is not valid, `429` slow down.
+- **5xx** the *server* failed. The client may try again later.
+
+The worst habit in APIs is `200 OK` with `{"success": false}`. Every client, cache and monitoring tool believes the request succeeded.
+
+## Installing the API
+
+```bash
+php artisan install:api
+```
+
+This adds `routes/api.php`, installs **Sanctum** (token and cookie authentication for APIs) and creates the `personal_access_tokens` table. Routes in that file get the prefix `/api` and the `api` middleware group: no session, no CSRF check, no cookies.
+
+Add the `HasApiTokens` trait to the user model:
+
+```php title="app/Models/User.php"
+<?php
+
+namespace App\Models;
+
+use Database\Factories\UserFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Laravel\Sanctum\HasApiTokens;
+
+#[Fillable(['name', 'email', 'password'])]
+#[Hidden(['password', 'remember_token'])]
+class User extends Authenticatable
+{
+    /** @use HasFactory<UserFactory> */
+    use HasApiTokens, HasFactory, Notifiable;
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+            'is_admin' => 'boolean',
+        ];
+    }
+
+    /** @return HasMany<Order, $this> */
+    public function orders(): HasMany
+    {
+        return $this->hasMany(Order::class);
+    }
+
+    /** @return HasOne<Cart, $this> */
+    public function cart(): HasOne
+    {
+        return $this->hasOne(Cart::class);
+    }
+}
+```
+
+## API Resources: The Shape You Promise
+
+You *could* write `return $product;` and Laravel would send every column as JSON. Do not. The day someone adds a `supplier_cost_cents` column, your purchase prices are public. And renaming a column breaks every client.
+
+An **API resource** is a translation layer: database row in, promised shape out.
+
+```bash
+php artisan make:resource ProductResource
+php artisan make:resource CategoryResource
+php artisan make:resource OrderResource
+php artisan make:resource OrderItemResource
+```
+
+```php title="app/Http/Resources/CategoryResource.php"
+<?php
+
+namespace App\Http\Resources;
+
+use App\Models\Category;
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+/**
+ * @mixin Category
+ */
+class CategoryResource extends JsonResource
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function toArray(Request $request): array
+    {
+        return [
+            'name' => $this->name,
+            'slug' => $this->slug,
+        ];
+    }
+}
+```
+
+```php title="app/Http/Resources/ProductResource.php"
+<?php
+
+namespace App\Http\Resources;
+
+use App\Models\Product;
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+/**
+ * @mixin Product
+ */
+class ProductResource extends JsonResource
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function toArray(Request $request): array
+    {
+        return [
+            'id' => $this->id,
+            'slug' => $this->slug,
+            'name' => $this->name,
+            'description' => $this->description,
+            'image_url' => $this->image_url,
+            'price_cents' => $this->price_cents,
+            'compare_at_price_cents' => $this->compare_at_price_cents,
+            'stock' => $this->stock,
+            'is_featured' => $this->is_featured,
+            'category' => CategoryResource::make($this->whenLoaded('category')),
+            'tags' => $this->whenLoaded('tags', fn () => $this->tags->pluck('slug')),
+        ];
+    }
+}
+```
+
+```php title="app/Http/Resources/OrderItemResource.php"
+<?php
+
+namespace App\Http\Resources;
+
+use App\Models\OrderItem;
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+/**
+ * @mixin OrderItem
+ */
+class OrderItemResource extends JsonResource
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function toArray(Request $request): array
+    {
+        return [
+            'product_id' => $this->product_id,
+            'name' => $this->product_name,
+            'unit_price_cents' => $this->unit_price_cents,
+            'quantity' => $this->quantity,
+        ];
+    }
+}
+```
+
+```php title="app/Http/Resources/OrderResource.php"
+<?php
+
+namespace App\Http\Resources;
+
+use App\Models\Order;
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+/**
+ * @mixin Order
+ */
+class OrderResource extends JsonResource
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function toArray(Request $request): array
+    {
+        return [
+            'number' => $this->number,
+            'status' => $this->status,
+            'subtotal_cents' => $this->subtotal_cents,
+            'discount_cents' => $this->discount_cents,
+            'shipping_cents' => $this->shipping_cents,
+            'tax_cents' => $this->tax_cents,
+            'total_cents' => $this->total_cents,
+            'coupon_code' => $this->coupon_code,
+            'shipping_address' => $this->shipping_address,
+            'created_at' => $this->created_at?->toIso8601String(),
+            'items' => OrderItemResource::collection($this->whenLoaded('items')),
+        ];
+    }
+}
+```
+
+- **`whenLoaded('category')`** includes the relationship only if the controller loaded it. A resource must never cause a query by itself, or your list endpoint is N+1 again.
+- **Money stays in cents.** `"$149.00"` is for humans, and each client formats it for its own user.
+- **Dates are ISO 8601** (`2026-12-28T09:30:00+00:00`), which every language can parse.
+- The enum in `status` becomes its string value automatically.
+
+<Aside type="note" title="Two house styles">
+We use `snake_case` keys because that is what Laravel's own responses (`current_page`, `per_page`) use. Mixing both styles in one API is worse than either choice. Laravel 13 also ships `JsonApiResource` classes for the stricter [JSON:API](https://jsonapi.org/) standard. Useful to know, more than ShopStack needs.
+</Aside>
+
+## Versioned Routes and Thin Controllers
+
+A client that was built against `/api/v1` keeps working while you design `/api/v2`. What needs a new version? Removing or renaming a field, changing its type or meaning, or making an optional input required. **Adding** a field does not.
+
+```php title="routes/api.php"
+<?php
+
+use App\Http\Controllers\Api\V1\CategoryController;
+use App\Http\Controllers\Api\V1\OrderController;
+use App\Http\Controllers\Api\V1\ProductController;
+use App\Http\Controllers\Api\V1\TokenController;
+use Illuminate\Support\Facades\Route;
+
+Route::prefix('v1')->name('api.v1.')->group(function () {
+    Route::get('/categories', CategoryController::class)->name('categories.index');
+    Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+    Route::get('/products/{product}', [ProductController::class, 'show'])->name('products.show');
+
+    Route::post('/tokens', [TokenController::class, 'store'])->middleware('throttle:login')->name('tokens.store');
+
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::delete('/tokens/current', [TokenController::class, 'destroy'])->name('tokens.destroy');
+        Route::get('/orders', [OrderController::class, 'index'])->name('orders.index');
+        Route::get('/orders/{order}', [OrderController::class, 'show'])->name('orders.show');
+    });
+});
+```
+
+```php title="app/Http/Controllers/Api/V1/CategoryController.php"
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Http\Resources\CategoryResource;
+use App\Models\Category;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+
+class CategoryController extends Controller
+{
+    public function __invoke(): AnonymousResourceCollection
+    {
+        return CategoryResource::collection(Category::query()->orderBy('name')->get());
+    }
+}
+```
+
+```php title="app/Http/Controllers/Api/V1/ProductController.php"
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Http\Resources\ProductResource;
+use App\Models\Product;
+use App\Support\CatalogFilters;
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+
+class ProductController extends Controller
+{
+    public function index(Request $request): AnonymousResourceCollection
+    {
+        $request->validate(['per_page' => ['integer', 'between:1,50']]);
+
+        $products = Product::query()
+            ->active()
+            ->matching(CatalogFilters::fromRequest($request))
+            ->with('category', 'tags')
+            ->paginate($request->integer('per_page', 12))
+            ->withQueryString();
+
+        return ProductResource::collection($products);
+    }
+
+    public function show(Product $product): ProductResource
+    {
+        abort_unless($product->is_active, 404);
+
+        return ProductResource::make($product->load('category', 'tags'));
+    }
+}
+```
+
+```php title="app/Http/Controllers/Api/V1/OrderController.php"
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Http\Resources\OrderResource;
+use App\Models\Order;
+use App\Models\User;
+use Illuminate\Container\Attributes\CurrentUser;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Support\Facades\Gate;
+
+class OrderController extends Controller
+{
+    public function index(#[CurrentUser] User $user): AnonymousResourceCollection
+    {
+        return OrderResource::collection(
+            $user->orders()->with('items')->latest('id')->paginate(20),
+        );
+    }
+
+    public function show(Order $order): OrderResource
+    {
+        Gate::authorize('view', $order);
+
+        return OrderResource::make($order->load('items'));
+    }
+}
+```
+
+Compare `ProductController@index` with the web version from Lesson 2. The scopes and filters are the same objects. Only the last line is different. That is the reward for thin controllers.
+
+The `per_page` limit matters. Without `between:1,50`, one request with `?per_page=1000000` makes your server load the whole table.
+
+### What a page looks like
+
+```bash
+curl -s "http://localhost:8000/api/v1/products?category=audio&per_page=1"
+```
+
+```json
+{
+  "data": [
+    {
+      "id": 2,
+      "slug": "studio-anc-headphones",
+      "name": "Studio ANC Headphones",
+      "description": "Wireless over-ear headphones tuned for focus and clear calls.",
+      "image_url": null,
+      "price_cents": 22900,
+      "compare_at_price_cents": null,
+      "stock": 9,
+      "is_featured": true,
+      "category": { "name": "Audio", "slug": "audio" },
+      "tags": ["wireless"]
+    }
+  ],
+  "links": {
+    "first": "http://localhost:8000/api/v1/products?category=audio&per_page=1&page=1",
+    "last": "http://localhost:8000/api/v1/products?category=audio&per_page=1&page=11",
+    "prev": null,
+    "next": "http://localhost:8000/api/v1/products?category=audio&per_page=1&page=2"
+  },
+  "meta": { "current_page": 1, "last_page": 11, "per_page": 1, "total": 11, "…": "" }
+}
+```
+
+`data` holds the items, `links` ready-made URLs, `meta` the numbers. Clients should follow `links.next` instead of building page URLs themselves.
+
+## One Error Format
+
+A client can only handle errors well if they always look the same. Our rule: every error has a human `message`. Expected shop errors add a stable machine-readable `code`. Validation errors add `errors`, keyed by field.
+
+```json
+{ "message": "Studio ANC Headphones is sold out.", "code": "OUT_OF_STOCK" }
+```
+
+Most of this already works. Laravel returns validation errors in this shape with status 422, `ShopException::render()` covers our own errors, and the skeleton's `shouldRenderJsonWhen()` makes sure that everything under `api/*` fails in JSON, even if the client forgot the `Accept` header.
+
+One message needs work. A missing product answers like this (with `APP_DEBUG=true` you also get a long stack trace):
+
+```json
+{ "message": "No query results for model [App\\Models\\Product] nope" }
+```
+
+This tells strangers the names of your classes and gives the React app nothing stable to check. Fix it in `bootstrap/app.php`, where we also switch on two things explained below:
+
+```php title="bootstrap/app.php"
+<?php
+
+use App\Http\Middleware\AddRequestId;
+use Illuminate\Foundation\Application;
+use Illuminate\Foundation\Configuration\Exceptions;
+use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
+
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(
+        web: __DIR__.'/../routes/web.php',
+        api: __DIR__.'/../routes/api.php',
+        commands: __DIR__.'/../routes/console.php',
+        health: '/up',
+    )
+    ->withMiddleware(function (Middleware $middleware): void {
+        $middleware->append(AddRequestId::class);
+        $middleware->redirectUsersTo('/orders');
+        $middleware->statefulApi();   // SPA cookies, see below
+        $middleware->throttleApi();   // rate limiting, see below
+    })
+    ->withExceptions(function (Exceptions $exceptions): void {
+        $exceptions->shouldRenderJsonWhen(
+            fn (Request $request) => $request->is('api', 'api/*') || $request->expectsJson(),
+        );
+
+        $exceptions->render(function (NotFoundHttpException $e, Request $request) {
+            if ($request->is('api/*')) {
+                return response()->json(['message' => 'Not found.', 'code' => 'NOT_FOUND'], 404);
+            }
+        });
+    })->create();
+```
+
+A `render` callback that returns nothing means "not my case, carry on as usual".
+
+## Tokens or Cookies?
+
+The API routes have no session, so how does the API know who is calling? Sanctum offers two answers, for two different kinds of client.
+
+| | **API token** | **SPA cookie** |
+| --- | --- | --- |
+| Who uses it | Mobile apps, scripts, partner servers | Your own React app in a browser |
+| What is sent | `Authorization: Bearer 3\|kq8…` | The normal session cookie |
+| Where the client keeps it | The phone's secure storage, a server secret | The browser keeps it, `httponly` |
+| Needs CSRF protection | No, browsers never attach it by themselves | Yes |
+| Condition | None | Frontend and API share a top-level domain (`shop.example`, `api.shop.example`) |
+
+For a browser app on your own domain, **choose the cookie**. A token in `localStorage` can be read by any script on the page. If one npm package you use is compromised, all your users' tokens are gone. An `httponly` cookie cannot be read by JavaScript at all.
+
+### Tokens
+
+```php title="app/Http/Controllers/Api/V1/TokenController.php"
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Models\User;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
+
+class TokenController extends Controller
+{
+    public function store(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'email' => ['required', 'string', 'email'],
+            'password' => ['required', 'string'],
+            'device_name' => ['required', 'string', 'max:100'],
+        ]);
+
+        $credentials = ['email' => $data['email'], 'password' => $data['password']];
+
+        if (! Auth::guard('web')->validate($credentials)) {
+            throw ValidationException::withMessages([
+                'email' => 'These credentials do not match our records.',
+            ]);
+        }
+
+        $token = User::where('email', $data['email'])
+            ->sole()
+            ->createToken($data['device_name'], expiresAt: now()->addDays(30));
+
+        return response()->json([
+            'token' => $token->plainTextToken,
+            'expires_at' => $token->accessToken->expires_at?->toIso8601String(),
+        ], 201);
+    }
+
+    public function destroy(Request $request): Response
+    {
+        $token = $request->user()?->currentAccessToken();
+
+        if ($token instanceof PersonalAccessToken) {
+            $token->delete();
+        }
+
+        return response()->noContent();
+    }
+}
+```
+
+`validate()` checks the credentials without starting a session. `createToken()` returns the plain token **once**. The database stores only its SHA-256 hash, so a stolen backup does not contain usable tokens. If a client loses its token, it asks for a new one.
+
+```bash
+curl -s http://localhost:8000/api/v1/tokens \
+  -H "Accept: application/json" \
+  -d "email=maya@example.com&password=password&device_name=Pixel 9"
+```
+
+```json
+{ "token": "1|vGY96mgOkTJB3T4lqfEE…", "expires_at": "2027-01-27T07:14:34+00:00" }
+```
+
+Send it back in a header, and the API knows you. Without it, you get a 401:
+
+```bash
+curl -s http://localhost:8000/api/v1/orders -H "Authorization: Bearer 1|vGY96mgOkTJB3T4lqfEE…"
+curl -s http://localhost:8000/api/v1/orders      # {"message":"Unauthenticated."}
+```
+
+You can also give a token limited powers, called **abilities**: `createToken('partner', ['orders:read'])`, and check `$request->user()->tokenCan('orders:read')`. Abilities limit the *token*. Policies limit the *person*. You need both answers to be yes.
+
+### SPA cookies
+
+Your React app and the API are on the same site, so the browser can carry the session cookie from [Lesson 3](../03-authentication-and-authorization/#how-session-login-works-under-the-hood). `statefulApi()` tells Sanctum: "if the request comes from one of *my* frontends, start the session as usual".
+
+Which frontends are mine? List them, with the port:
+
+```ini title=".env (add)"
+SANCTUM_STATEFUL_DOMAINS=localhost:5173,localhost:8000
+```
+
+Our login controller answers with a redirect, which is useless to `fetch`. Change the last line of `SessionController::store()`:
+
+```php title="app/Http/Controllers/Auth/SessionController.php (excerpt)"
+return $request->expectsJson()
+    ? response()->noContent()
+    : redirect()->intended(route('orders.index'));
+```
+
+The return type becomes `RedirectResponse|Response`, with `use Illuminate\Http\Response;` at the top.
+
+<Stepper
+  caption="A React login with Sanctum cookies"
+  steps={[
+    {
+      title: '1. Ask for the CSRF cookie',
+      art: `GET /sanctum/csrf-cookie\n\n← 204 No Content\n← Set-Cookie: XSRF-TOKEN=eyJ…          (JavaScript may read this one)\n← Set-Cookie: shopstack-session=eyJ…    (httponly)`,
+      note: 'One request, before the first login.',
+    },
+    {
+      title: '2. Log in, and repeat the token in a header',
+      art: `POST /login\nCookie: shopstack-session=…; XSRF-TOKEN=…\nX-XSRF-TOKEN: <value of the XSRF-TOKEN cookie, URL-decoded>\n\n← 204, and a new session id`,
+      note: 'Another website can make the browser send the cookies, but it cannot read them, so it cannot fill in the header. That is the whole CSRF idea.',
+    },
+    {
+      title: '3. Call the API',
+      art: `GET /api/v1/orders\nOrigin: http://localhost:5173\nCookie: shopstack-session=…\n\nSanctum: the origin is in the stateful list → use the session\n← 200, Maya's orders`,
+      note: 'No token anywhere in your JavaScript.',
+    },
+    {
+      title: '4. A mobile app calls the same route',
+      art: `GET /api/v1/orders\nAuthorization: Bearer 3|kq8…\n\nSanctum: no stateful origin → look up the token\n← 200, Maya's orders`,
+      note: 'auth:sanctum accepts both. The controller does not know the difference.',
+    },
+  ]}
+/>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Sanctum - API authentication simplified](https://www.youtube.com/watch?v=iXrfSFEXd-M) (*Laravel*). The official overview.
+- **Video:** [Laravel Sanctum vs Passport & when to use Laravel Sanctum](https://www.youtube.com/watch?v=mdyoNwfIS80) (*Program With Gio*). Tokens and cookies compared at a calm pace.
+- **Article:** [Laravel: Sanctum](https://laravel.com/docs/13.x/sanctum). Read "SPA Authentication" twice. Most 419 and 401 puzzles are answered there.
+</Aside>
+
+## Rate Limiting
+
+A bug in one client, or a bored teenager with a script, can send a thousand requests per second. `throttleApi()` applies a limiter named `api`. Define it in `AppServiceProvider::boot()`:
+
+```php title="app/Providers/AppServiceProvider.php (replace the boot method)"
+public function boot(): void
+{
+    // Loud on a laptop and in tests, quiet for real customers.
+    Model::preventLazyLoading(! $this->app->isProduction());
+    Model::preventSilentlyDiscardingAttributes(! $this->app->isProduction());
+
+    Password::defaults(fn () => $this->app->isProduction()
+        ? Password::min(10)->uncompromised()
+        : Password::min(8));
+
+    RateLimiter::for('login', fn (Request $request) => Limit::perMinute(5)
+        ->by(Str::lower($request->string('email')->value()).'|'.$request->ip()));
+
+    RateLimiter::for('api', fn (Request $request) => Limit::perMinute(60)
+        ->by($request->user()?->id ?: $request->ip()));
+
+    Gate::define('access-admin', fn (User $user) => $user->is_admin);
+}
+```
+
+Every response now tells the client where it stands, and request number 61 is refused:
+
+```text
+HTTP/1.1 429 Too Many Requests
+X-RateLimit-Limit: 60
+X-RateLimit-Remaining: 0
+Retry-After: 32
+
+{ "message": "Too Many Attempts." }
+```
+
+A polite client waits `Retry-After` seconds. The counters live in the cache, so with several web servers they need a shared cache such as the database or Redis. API keys with different limits per customer are in [Rate limits and API keys](../../../laravel/all-about-features/10-rate-limits-and-api-keys/).
+
+## CORS: Why the Browser Says No
+
+Your React dev server runs on `http://localhost:5173`, the API on `http://localhost:8000`. A different port is a different **origin**, and browsers do not let a page read responses from another origin unless that server allows it. The permission is a response header, `Access-Control-Allow-Origin`. The mechanism is called **CORS** (cross-origin resource sharing).
+
+Three facts save hours of confusion:
+
+1. CORS is enforced **by the browser**. `curl` and mobile apps ignore it. "It works in Postman" proves nothing.
+2. It is not a security wall around your API. It protects *users* from *other websites*. Your auth and policies protect the data.
+3. By default Laravel allows every origin for `api/*`, but **without cookies**. To allow cookies you must name the exact origins.
+
+```bash
+php artisan config:publish cors
+```
+
+```php title="config/cors.php"
+<?php
+
+return [
+
+    'paths' => ['api/*', 'sanctum/csrf-cookie', 'login', 'logout'],
+
+    'allowed_methods' => ['*'],
+
+    'allowed_origins' => explode(',', (string) env('CORS_ALLOWED_ORIGINS', 'http://localhost:5173')),
+
+    'allowed_origins_patterns' => [],
+
+    'allowed_headers' => ['*'],
+
+    'exposed_headers' => ['X-Request-Id', 'Retry-After'],
+
+    'max_age' => 3600,
+
+    'supports_credentials' => true,
+
+];
+```
+
+The simplest solution is to have no second origin at all. In development, Vite can forward `/api` to Laravel, so the browser sees only one origin. In production you can serve both from one domain. The [React troubleshooting table](../../../react-curriculum/intermediate/09-capstone-ecommerce-build-and-deploy/#troubleshooting-shopstack) recommends the same.
+
+## Connecting the React ShopStack
+
+In the React course, `catalogApi.ts` has a branch for a real backend. It expects `{ items, total, page, pageSize, totalPages }` in camelCase, and we send `{ data, meta }` in snake_case. Do not bend the API to please one client. Write a small **adapter** at the edge of the React app:
+
+```ts title="vite.config.ts (React project, inside defineConfig)"
+server: {
+  proxy: {
+    '/api': 'http://localhost:8000',
+    '/sanctum': 'http://localhost:8000',
+    '/login': { target: 'http://localhost:8000', bypass: (req) => (req.method === 'GET' ? req.url : null) },
+  },
+},
+```
+
+```ts title="src/features/catalog/api/laravelCatalog.ts (React project)"
+import { apiFetch } from '../../../lib/apiClient';
+import type { CatalogQuery, PaginatedResponse } from '../types';
+
+interface ApiProduct {
+  id: number;
+  slug: string;
+  name: string;
+  description: string;
+  image_url: string | null;
+  price_cents: number;
+  compare_at_price_cents: number | null;
+  stock: number;
+  is_featured: boolean;
+  category?: { name: string; slug: string };
+}
+
+interface ApiPage<T> {
+  data: T[];
+  meta: { current_page: number; per_page: number; total: number; last_page: number };
+}
+
+export interface CatalogProduct {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  imageUrl: string;
+  priceCents: number;
+  compareAtPriceCents?: number;
+  stock: number;
+  featured: boolean;
+  category: string;
+}
+
+export function toProduct(p: ApiProduct): CatalogProduct {
+  return {
+    id: String(p.id),
+    slug: p.slug,
+    name: p.name,
+    description: p.description,
+    imageUrl: p.image_url ?? '/placeholder.svg',
+    priceCents: p.price_cents,
+    compareAtPriceCents: p.compare_at_price_cents ?? undefined,
+    stock: p.stock,
+    featured: p.is_featured,
+    category: p.category?.slug ?? 'accessories',
+  };
+}
+
+export async function fetchProducts(
+  query: CatalogQuery,
+  signal?: AbortSignal,
+): Promise<PaginatedResponse<CatalogProduct>> {
+  const params = new URLSearchParams();
+  if (query.search) params.set('search', query.search);
+  if (query.category && query.category !== 'all') params.set('category', query.category);
+  if (query.maxPriceCents != null) params.set('max_price_cents', String(query.maxPriceCents));
+  if (query.sort) params.set('sort', query.sort);
+  params.set('page', String(query.page ?? 1));
+  params.set('per_page', String(query.pageSize ?? 12));
+
+  const page = await apiFetch<ApiPage<ApiProduct>>(`/products?${params}`, { signal });
+
+  return {
+    items: page.data.map(toProduct),
+    total: page.meta.total,
+    page: page.meta.current_page,
+    pageSize: page.meta.per_page,
+    totalPages: page.meta.last_page,
+  };
+}
+```
+
+A detail for later: the single-product endpoint wraps its item too, so read `.data` there as well. The React `Product` type also has `rating` and `specs`, which our backend does not store yet. Make those fields optional in the React type, or add a `reviews` table. That is a good project of your own.
+
+The React `ApiError` class already reads `message` and `code` from error bodies, so "Studio ANC Headphones is sold out." reaches the customer without extra work.
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| `return Product::all();` | Every column leaks, no paging | A resource and `paginate()` |
+| `env('SANCTUM_…')` has no port | 401 for the SPA although login worked | `localhost:5173`, with the port |
+| `allowed_origins: ['*']` with credentials | The browser refuses the response | List exact origins |
+| A token in `localStorage` for your own SPA | One injected script steals every session | SPA cookies |
+| Loading relationships inside a resource | N+1, or a `LazyLoadingViolationException` | `with()` in the controller, `whenLoaded()` in the resource |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Hide What Customers Should Not Count
+
+Competitors read your exact stock numbers from the API every night. Change `ProductResource` so that everybody gets `in_stock` (true or false) and `low_stock` (true when 1 to 5 are left), but only admins get the exact `stock`.
+
+<details>
+<summary>Hint</summary>
+
+`$this->when($condition, $value)` leaves the key out completely if the condition is false. `$request->user('sanctum')?->is_admin` works on public routes too, where no `auth` middleware has run.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php
+'in_stock' => $this->stock > 0,
+'low_stock' => $this->stock > 0 && $this->stock <= config('shop.low_stock'),
+'stock' => $this->when($request->user('sanctum')?->is_admin === true, $this->stock),
+```
+
+But wait: is this change allowed in `v1`? The React app uses `stock` to limit the quantity picker. **Removing** a field breaks a promise. The honest options are to keep `stock` in v1 and drop it in v2, or to send `max_per_order` (the smaller of the stock and 20) and give clients time to move.
+</details>
+
+### Stretch: Save Bandwidth With ETags
+
+A mobile app asks for the same product again and again. Add the `cache.headers` middleware to the two public product routes so that an unchanged product answers `304 Not Modified` with an empty body.
+
+<details>
+<summary>Hint</summary>
+
+Laravel has a ready middleware alias: `cache.headers:public;max_age=60;etag`. An **ETag** is a fingerprint of the response. The client sends it back in the `If-None-Match` header.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php
+Route::middleware('cache.headers:public;max_age=60;etag')->group(function () {
+    Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+    Route::get('/products/{product}', [ProductController::class, 'show'])->name('products.show');
+});
+```
+
+The first answer carries the fingerprint. The second request sends it back:
+
+```text
+$ curl -si http://localhost:8000/api/v1/products/studio-anc-headphones
+HTTP/1.1 200 OK
+Cache-Control: max-age=60, public
+ETag: "76213d17d160ddb9e0c07681da5cec87"
+…
+
+$ curl -si http://localhost:8000/api/v1/products/studio-anc-headphones \
+    -H 'If-None-Match: "76213d17d160ddb9e0c07681da5cec87"'
+HTTP/1.1 304 Not Modified
+```
+
+The server still runs the queries to compute the fingerprint, so this saves network traffic, not database work. Never put `public` on a response that depends on the logged-in user: a shared proxy could give Maya's data to somebody else.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Your own React app runs on shop.example.com and the API on api.example.com. Which Sanctum mode fits best?"
+  options={[
+    "An API token saved in localStorage",
+    "SPA cookie authentication, because both share a top-level domain and an httponly cookie cannot be stolen by scripts",
+    "HTTP basic auth over HTTPS",
+    "No authentication, because CORS already blocks other sites",
+  ]}
+  answer={1}
+>
+  Same top-level domain plus a browser client is exactly the case for cookies. Tokens are for clients that are not browsers on your domain, such as mobile apps and partner servers. CORS is not authentication.
+</Quiz>
+
+<Quiz
+  question="Which change to /api/v1/products is safe without a new version?"
+  options={[
+    "Renaming price_cents to price",
+    "Sending price_cents as a string",
+    "Adding a new field, weight_grams",
+    "Removing compare_at_price_cents because few products use it",
+  ]}
+  answer={2}
+>
+  Well-written clients ignore fields they do not know. Renaming, retyping or removing a field breaks clients that rely on it, so those changes belong in `/api/v2`.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-05-same-rules"
+  prompt="A customer can see an order on the web page and through the API. How does our code make sure that both follow the same access rule, and what would have to go wrong for them to drift apart?"
+>
+  Both controllers call `Gate::authorize('view', $order)`, which runs the same method in `OrderPolicy`. A change to the policy reaches both doors at once. They drift apart when somebody writes the check inline in one of them ("just this once", `if ($order->user_id !== …)`), or adds a new endpoint and forgets the call. The first is prevented by code review, the second by a test for every endpoint that asks for *another* customer's order and expects 404. You write that test in Lesson 8.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Eloquent API resources](https://laravel.com/docs/13.x/eloquent-resources)
+- [Laravel: Sanctum](https://laravel.com/docs/13.x/sanctum)
+- [Laravel: Rate limiting in routes](https://laravel.com/docs/13.x/routing#rate-limiting)
+- [MDN: Cross-Origin Resource Sharing](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS)
+- [MDN: HTTP response status codes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status)
+
+**Next: [Lesson 6 · Checkout, transactions and validation](../06-checkout-transactions-and-validation/)**

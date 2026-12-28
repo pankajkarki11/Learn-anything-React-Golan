@@ -1,0 +1,554 @@
+---
+title: "Modular Monoliths, Packages & Multi-Tenancy"
+description: "Structure a growing Laravel codebase: modules with small contracts, boundaries enforced by Pest architecture tests, events between modules, writing and installing your own package, three multi-tenancy strategies with a tested global scope, and when to split off a service."
+sidebar:
+  label: "09 · Modules, Packages & Tenancy"
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You need the [service container and scoped bindings](../02-request-lifecycle-and-container-internals/#the-service-container), [action classes](../../intermediate/04-service-container-actions-and-cart/) and the [outbox idea](../05-queues-and-distributed-workflows/#the-outbox-saving-and-sending-together).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+A big codebase is like a **shared flat**. With two people, everyone can use everything. With ten people, somebody eats your food. You do not need ten separate houses (microservices) for that. You need rooms with doors, and one agreed way to ask: you knock, you do not climb through the window. A **module** is a room, its **contract** is the door, and an **architecture test** is the lock that stops people from using the window.
+</Aside>
+
+---
+
+## Why Big Laravel Apps Become Hard
+
+The default folders sort code by *kind*: all models here, all controllers there. This works very well for a long time. The trouble starts when 80 models all use each other:
+
+- You change `Product::$price_cents`, and invoices, search and a mail template break.
+- Nobody can say who owns `OrderService`, so nobody dares to clean it up.
+- Every test needs half of the database.
+
+The problem is not the size and not the framework. It is **coupling**: too many places know too many details of each other. Microservices also cut the couplings, but you pay with networks, versions, distributed transactions and more servers. A **modular monolith** gives you the boundaries inside one application, one database server and one deploy.
+
+---
+
+## Modules With a Door
+
+<FileTree>
+
+- app/Modules
+  - Catalog
+    - **Contracts/** the only part others may use
+      - Catalog.php interface
+      - ProductInfo.php small read-only DTO
+    - Models/Product.php private
+    - Listeners/ReduceStock.php private
+    - EloquentCatalog.php private
+    - CatalogServiceProvider.php
+  - Orders
+    - **Contracts/**
+      - OrderPlaced.php event
+    - Actions/PlaceOrder.php
+    - Models/PlacedOrder.php private
+
+</FileTree>
+
+```php title="app/Modules/Catalog/Contracts"
+interface Catalog
+{
+    public function find(int $productId): ?ProductInfo;
+}
+
+final readonly class ProductInfo
+{
+    public function __construct(public int $id, public string $name, public int $priceCents) {}
+}
+```
+
+The contract returns a **DTO** and not the Eloquent model. A model is a door that leads to everything: relations, `save()`, `delete()`. With the DTO, the Orders module can read three values and nothing else.
+
+```php title="app/Modules/Orders/Actions/PlaceOrder.php"
+class PlaceOrder
+{
+    public function __construct(private Catalog $catalog) {}
+
+    public function handle(int $productId, int $quantity): PlacedOrder
+    {
+        $product = $this->catalog->find($productId)
+            ?? throw new DomainException('This product does not exist.');
+
+        $order = PlacedOrder::create([
+            'product_id' => $product->id,
+            'product_name' => $product->name,               // a copy: the order must not change later
+            'quantity' => $quantity,
+            'total_cents' => $product->priceCents * $quantity,
+        ]);
+
+        OrderPlaced::dispatch($order->id, $product->id, $quantity);
+
+        return $order;
+    }
+}
+```
+
+**Orders asks Catalog** through an interface, because it needs an answer now. **Catalog hears from Orders** through an event, because Orders does not care who reacts:
+
+```php title="app/Modules/Catalog/CatalogServiceProvider.php"
+public function register(): void
+{
+    $this->app->bind(Catalog::class, EloquentCatalog::class);
+}
+
+public function boot(): void
+{
+    Event::listen(OrderPlaced::class, ReduceStock::class);
+}
+```
+
+```mermaid
+flowchart LR
+  subgraph O["Orders"]
+    P["PlaceOrder"]
+    E(["OrderPlaced"])
+  end
+  subgraph C["Catalog"]
+    K(["Catalog interface"])
+    I["EloquentCatalog"]
+    R["ReduceStock"]
+  end
+  P -->|"asks"| K
+  K --- I
+  P -->|"announces"| E
+  E -->|"heard by"| R
+```
+
+A few rules make this work in real life:
+
+- **Tables have one owner.** Prefix them (`catalog_products`, `orders_orders`). No joins and no foreign keys across modules. Store the id and a copy of what you need.
+- **Events carry ids and simple values**, not models.
+- **A listener inside the same process can still be part of the same request.** That is fine to begin with. But if the listener's failure must not break the order, queue it. If the message must never be lost, use the outbox. In this example, two buyers of the last lamp could both succeed, because stock is reduced *after* the order. For a real shop, let Catalog offer `reserve()` in its contract.
+- **Do not start with twelve modules.** Start with two or three that match how the business speaks: Catalog, Orders, Payments. If two modules always change together, they are one module.
+
+---
+
+## Boundaries That Cannot Be Forgotten
+
+A rule in a wiki is broken in the third week. A rule in a test is broken in a pull request, where everybody can see it. Pest can check which class uses which:
+
+```php title="tests/Arch/ModulesTest.php"
+foreach (['Catalog', 'Orders'] as $module) {
+    arch("other modules use only the contracts of {$module}")
+        ->expect("App\\Modules\\{$module}")
+        ->toOnlyBeUsedIn("App\\Modules\\{$module}")
+        ->ignoring("App\\Modules\\{$module}\\Contracts");
+}
+
+arch('contracts do not leak models')
+    ->expect(['App\Modules\Catalog\Contracts', 'App\Modules\Orders\Contracts'])
+    ->not->toUse('Illuminate\Database\Eloquent\Model');
+
+arch('no debugging left')
+    ->expect(['dd', 'dump', 'ray', 'var_dump'])
+    ->not->toBeUsed();
+```
+
+Now somebody is in a hurry and writes this inside `Orders\Actions\PlaceOrder`:
+
+```php
+Product::whereKey($productId)->decrement('stock', $quantity);
+```
+
+It works, all feature tests are green, and the architecture test says:
+
+```text
+Expecting 'App\Modules\Catalog\Models\Product'
+not to be used on 'App\Modules\Orders\Actions\PlaceOrder'.
+
+app/Modules/Orders/Actions/PlaceOrder.php:6
+```
+
+These tests read the `use` lines and types in your source code, so they are fast (under a second here). They cannot see everything: `DB::table('catalog_products')` in the Orders module is invisible to them. Table prefixes help reviewers to find that.
+
+For an old project with hundreds of violations, do not fix all of them first. Add the rule, put the present violations into `->ignoring([...])`, and allow the list only to get shorter.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Unveiling the Modular Monolith](https://www.youtube.com/watch?v=WqL6wgH1fKs) (Mateus Guimarães, Laracon EU 2024).
+- **Read:** [Under deconstruction: the state of Shopify's monolith](https://shopify.engineering/shopify-monolith) and [Monolith first](https://martinfowler.com/bliki/MonolithFirst.html) (Martin Fowler).
+- **Docs:** [Pest architecture testing](https://pestphp.com/docs/arch-testing).
+</Aside>
+
+---
+
+## Writing a Package
+
+When two applications need the same code, make a **package**. You have used hundreds of them. Writing one takes four files. This one adds `Idempotency-Key` support to any API, the server side of what you used in Lessons 05 and 08.
+
+```json title="packages/idempotency/composer.json"
+{
+    "name": "shopstack/idempotency",
+    "description": "Idempotency-Key support for Laravel APIs",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3",
+        "illuminate/contracts": "^13.0",
+        "illuminate/support": "^13.0"
+    },
+    "autoload": {
+        "psr-4": { "ShopStack\\Idempotency\\": "src/" }
+    },
+    "extra": {
+        "laravel": {
+            "providers": ["ShopStack\\Idempotency\\IdempotencyServiceProvider"]
+        }
+    }
+}
+```
+
+The `extra.laravel.providers` part is **package discovery**: Laravel registers the provider without any change in the app.
+
+```php title="packages/idempotency/src/IdempotencyServiceProvider.php"
+class IdempotencyServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->mergeConfigFrom(__DIR__.'/../config/idempotency.php', 'idempotency');
+    }
+
+    public function boot(Router $router): void
+    {
+        $router->aliasMiddleware('idempotent', EnsureIdempotency::class);
+
+        if ($this->app->runningInConsole()) {
+            $this->publishes([
+                __DIR__.'/../config/idempotency.php' => config_path('idempotency.php'),
+            ], 'idempotency-config');
+        }
+    }
+}
+```
+
+```php title="packages/idempotency/src/EnsureIdempotency.php (handle)"
+$key = $request->header($this->config->get('idempotency.header'));
+abort_if(! $key || strlen($key) > 100, 400, 'Send a valid Idempotency-Key header.');
+
+$cache = $this->cache->store($this->config->get('idempotency.store'));
+$user = $request->user()?->getAuthIdentifier() ?? 'guest';
+$id = 'idempotency:'.hash('sha256', $user.'|'.$request->path().'|'.$key);
+$fingerprint = hash('sha256', $request->getContent());
+
+$lock = $cache->lock($id.':lock', 60);
+abort_unless($lock->get(), 409, 'The first request with this key is still running.');
+
+try {
+    if ($saved = $cache->get($id)) {
+        abort_if($saved['fingerprint'] !== $fingerprint, 422, 'This key was used with a different body.');
+
+        return response($saved['body'], $saved['status'], [
+            'Content-Type' => $saved['type'],
+            'Idempotent-Replay' => 'true',
+        ]);
+    }
+
+    $response = $next($request);
+
+    if ($response->getStatusCode() < 500) {              // a server error may be retried
+        $cache->put($id, [
+            'fingerprint' => $fingerprint,
+            'status' => $response->getStatusCode(),
+            'type' => $response->headers->get('Content-Type'),
+            'body' => $response->getContent(),
+        ], $this->config->get('idempotency.ttl'));
+    }
+
+    return $response;
+} finally {
+    $lock->release();
+}
+```
+
+The user's id is part of the cache key. Without it, one customer who guesses another's key would receive the other's stored answer.
+
+While you develop, let Composer link the local folder:
+
+```bash
+composer config repositories.local path "packages/*"
+composer require shopstack/idempotency:@dev
+```
+
+```php title="routes/api.php"
+Route::post('/payments', PaymentController::class)->middleware(['auth:sanctum', 'idempotent']);
+```
+
+What makes a package pleasant for others: it depends on small `illuminate/*` packages instead of the whole framework, it reads settings only from its own config file, it follows [semantic versioning](https://semver.org/), and it is tested against every Laravel version it supports, usually with [Orchestra Testbench](https://packages.tools/testbench). Keep a package private until a second project really uses it.
+
+<Aside type="note" title="Is a cache safe enough for payments?">
+It is a good first wall. But a cache can be emptied. For money, the final guard must be a unique index in the database, as in [Lesson 10](../10-staff-backend-system-design-and-capstone/).
+</Aside>
+
+---
+
+## Multi-Tenancy: Many Customers, One App
+
+A **tenant** is a customer organisation with its own users and data. ShopStack becomes a product, and Everest Books and Lumbini Crafts each get a shop. How do you separate their data?
+
+| | One database, `tenant_id` column | One schema per tenant (PostgreSQL) | One database per tenant |
+| :--- | :--- | :--- | :--- |
+| Isolation | By your code. One forgotten `where` leaks | Better | Strong |
+| 5,000 small tenants | Easy | Migrations get slow | Hard and expensive |
+| Migrations | Once | Once per tenant | Once per tenant |
+| Reports over all tenants | One query | Difficult | Needs a data warehouse |
+| One very big tenant | Slows the others | Slows the others | Gets its own server |
+| Delete or restore one tenant | Many `DELETE`s, hard restore | `DROP SCHEMA` | Drop or restore one database |
+| Good for | Most SaaS products | Tens to hundreds of tenants | Banks, hospitals, contracts that require it |
+
+Start with the column, unless a contract or a law says otherwise. Now make it difficult to forget.
+
+```php title="app/Tenancy/CurrentTenant.php"
+#[Scoped]                                  // one object per request or job, never a singleton
+class CurrentTenant
+{
+    private ?Tenant $tenant = null;
+
+    public function set(Tenant $tenant): void
+    {
+        $this->tenant = $tenant;
+        Context::add('tenant_id', $tenant->id);     // in every log line, and in every queued job
+    }
+
+    public function id(): int
+    {
+        return $this->tenant?->id ?? throw new RuntimeException('No tenant is set.');
+    }
+}
+```
+
+```php title="app/Tenancy/BelongsToTenant.php"
+trait BelongsToTenant
+{
+    protected static function bootBelongsToTenant(): void
+    {
+        static::addGlobalScope(new TenantScope);      // where tenant_id = the current one
+
+        static::creating(function ($model) {
+            $model->tenant_id = app(CurrentTenant::class)->id();       // never from the request
+        });
+    }
+}
+```
+
+A middleware finds the tenant from the subdomain and calls `set()`:
+
+```php title="app/Tenancy/IdentifyTenant.php (handle)"
+$slug = explode('.', $request->getHost())[0];                  // everest.shopstack.test
+
+$this->current->set(Tenant::where('slug', $slug)->firstOrFail());
+
+return $next($request);
+```
+
+And queued jobs? A worker has no subdomain. But `Context` travels with the job, so the worker can restore the tenant before the job starts:
+
+```php title="app/Providers/TenancyServiceProvider.php"
+Context::hydrated(function (Repository $context) {
+    if ($id = $context->get('tenant_id')) {
+        app(CurrentTenant::class)->set(Tenant::findOrFail($id));
+    }
+});
+```
+
+<Stepper
+  caption="One coupon query, from the URL to the SQL"
+  steps={[
+    { title: '1. Request', art: `GET https://everest.shopstack.test/coupons`, note: 'The tenant comes from the host name. It could also come from the logged-in user. It must never come from a form field.' },
+    { title: '2. Middleware', art: `CurrentTenant (scoped)  { tenant: #1 Everest }
+Context                 { tenant_id: 1 }`, note: 'The tenant is known before any controller runs.' },
+    { title: '3. Global scope', art: `Coupon::all()
+select * from coupons
+where coupons.tenant_id = 1`, note: 'Nobody has to remember the where clause.' },
+    { title: '4. Queue', art: `job payload: { ..., context: { tenant_id: 1 } }
+worker: Context::hydrated -> CurrentTenant #1`, note: 'The next job in the same worker may belong to another tenant. That is why the service is scoped.' }
+  ]}
+/>
+
+These tests passed against that code, and they are the ones to write in your own project:
+
+```php title="tests/Feature/TenancyTest.php (shortened)"
+it('shows each shop only its own coupons', function () {
+    $this->get('http://everest.shopstack.test/coupons')->assertExactJson(['DASHAIN', 'BOOK10']);
+    app()->forgetScopedInstances();
+    $this->get('http://lumbini.shopstack.test/coupons')->assertExactJson(['DASHAIN']);
+    $this->get('http://nobody.shopstack.test/coupons')->assertNotFound();
+});
+
+it('fails loudly when no tenant is set', fn () => Coupon::count())
+    ->throws(RuntimeException::class, 'No tenant is set.');
+
+it('does not protect raw queries', function () {
+    app(CurrentTenant::class)->set($this->lumbini);
+
+    expect(Coupon::count())->toBe(1)
+        ->and(DB::table('coupons')->count())->toBe(3);      // everybody's coupons
+});
+```
+
+The third test is a warning, not a feature. The places where tenant isolation usually breaks:
+
+- **`DB::table()` and raw SQL** ignore global scopes.
+- **Validation:** `unique:coupons,code` looks at all tenants. Use `Rule::unique('coupons')->where('tenant_id', $tenantId)`. The database index must be `(tenant_id, code)` too.
+- **Cache keys, file paths, broadcast channels, search indexes** without the tenant in the name.
+- **Artisan commands** have no tenant. Loop over tenants and set each one. The loud exception is what tells you.
+- **Bulk methods**: `Coupon::insert([...])` fires no model events, so `tenant_id` is not filled.
+
+PostgreSQL can add a second wall, **row level security**: the database itself hides rows of other tenants, even from raw queries. For database-per-tenant, look at [Tenancy for Laravel](https://tenancyforlaravel.com/) before you write it yourself.
+
+---
+
+## When to Split Off a Service
+
+Good reasons, with evidence:
+
+1. **Different scaling.** Video processing needs GPUs, the shop does not.
+2. **Different reliability or security.** The part that touches card data gets a small, separate, audited system.
+3. **A different language is clearly better**, for example Python for machine learning.
+4. **Independent teams** really block each other in deploys, although the modules are clean.
+
+Bad reasons: "the code is messy" (you will get distributed mess), "Netflix does it", and "microservices are faster" (a method call takes nanoseconds, a network call takes milliseconds and can fail).
+
+The path is step by step. First a clean module with a contract. Then put a second implementation of the same interface behind it, `HttpCatalog` instead of `EloquentCatalog`. Send a small part of the traffic there and compare. If you cannot make the module's boundary clean inside one codebase, a network between the parts will not help.
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Contracts out, models in" icon="puzzle">
+    Other modules see an interface, DTOs and events. Everything else is private.
+  </Card>
+  <Card title="Test the architecture" icon="approve-check">
+    A boundary that no test checks is only a wish.
+  </Card>
+  <Card title="Scope tenants by default" icon="warning">
+    Global scope, scoped service, and a loud error without a tenant. Then hunt for raw queries.
+  </Card>
+  <Card title="Modules before services" icon="star">
+    Split only for a reason you can measure, and only where the boundary is already clean.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-09-report" prompt="The Reports team needs a table with product name, category and revenue per day. With your modules, Catalog owns products and Orders owns orders, and joins across modules are forbidden. Give two clean solutions and say when you would choose each.">
+**1. Reports builds its own table.** The module listens to `OrderPlaced` and `ProductRenamed`, and keeps `reports_daily_sales` with everything it needs. Reads are very fast and nobody else is affected. Costs: the data is a few seconds old, and you need a command that rebuilds the table from the beginning when a listener had a bug.
+
+**2. A documented exception.** Reports may *read* from a database view, for example `orders_report_view`, that the Orders module owns and keeps stable, ideally on a replica. This is simple and always exact. Cost: the view is now a public contract, and Orders cannot change it freely.
+
+Choose 2 for an internal report with little traffic. Choose 1 when the report is a product feature, or when you plan to separate the modules later. Calling `Catalog::find()` in a loop for 50,000 orders is not a solution. That is an N+1 problem with interfaces.
+</Think>
+
+<Quiz
+  question="Why does the Catalog contract return ProductInfo and not the Product model?"
+  options={[
+    "Because DTOs are faster than models",
+    "Because Eloquent models cannot be used in interfaces",
+    "Because a model gives the caller everything: relations, save(), and every column, and then each change in Catalog can break others",
+    "Because the arch test needs it"
+  ]}
+  answer={2}
+>
+The contract should promise as little as possible. What nobody can see, you may change.
+</Quiz>
+
+<Quiz
+  question="Coupon uses the BelongsToTenant trait. Which line still returns the coupons of all tenants?"
+  options={[
+    "Coupon::where('percent', 10)->get()",
+    "Coupon::find(7)",
+    "DB::table('coupons')->where('percent', 10)->get()",
+    "Coupon::latest()->first()"
+  ]}
+  answer={2}
+>
+Global scopes belong to Eloquent. The plain query builder does not know the model.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Draw the boundaries
+
+ShopStack has: products, categories, carts, orders, coupons, payments, invoices, reviews, users, notifications. Group them into three to five modules. For each arrow between modules, decide: a question (interface) or an announcement (event)?
+
+<details>
+<summary>Hint</summary>
+
+Which things change together? Who needs an answer *before* continuing?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+| Module | Owns | Offers |
+| :--- | :--- | :--- |
+| Catalog | products, categories, reviews, stock | `Catalog::find()`, `reserve()`, `ProductRenamed` |
+| Checkout | carts, coupons, orders | `OrderPlaced`, `OrderCancelled` |
+| Payments | payments, invoices | `PaymentGateway::start()`, `PaymentReceived` |
+| Notifications | templates, preferences | nothing: it only listens |
+
+- Checkout → Catalog: question ("price? reserve 2 pieces"), because the answer decides whether the order exists.
+- Checkout → Payments: question ("start a payment"). Payments → Checkout: event (`PaymentReceived`), because it arrives later.
+- Everything → Notifications: events only. Nobody waits for an email.
+
+Users stay in `app/Models` as shared ground. Everybody needs them, and pretending otherwise creates useless code. Coupons are with Checkout, because the discount rules change together with the order total.
+</details>
+
+### Drill 2: Close the leak
+
+An Artisan command sends a weekly summary to all shops. In production every shop received the numbers of the *first* shop. Explain the bug and fix it.
+
+```php
+$summary = app(WeeklySummary::class);          // uses CurrentTenant in its constructor
+
+foreach (Tenant::all() as $tenant) {
+    app(CurrentTenant::class)->set($tenant);
+    Mail::to($tenant->owner_email)->send(new WeeklyMail(
+        Cache::remember('weekly-summary', 3600, fn () => $summary->build()),
+    ));
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+There is one certain bug and one possible bug. Look at the cache key, then at what a constructor could have saved.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+The certain bug is the **cache key**: `weekly-summary` does not contain the tenant, so the first result is used for everybody. The possible bug: `WeeklySummary` is created once before the loop. If its constructor saved the tenant *id*, it will keep the first one.
+
+```php
+Tenant::query()->lazyById()->each(function (Tenant $tenant) {
+    app()->forgetScopedInstances();                       // nothing from the previous shop
+    app(CurrentTenant::class)->set($tenant);
+
+    SendWeeklySummary::dispatch();                        // the tenant travels in Context
+});
+
+// inside the job
+$week = now()->startOfWeek()->toDateString();
+$data = Cache::remember("tenant:{$tenantId}:weekly-summary:{$week}", 3600, fn () => $summary->build());
+```
+
+One job per shop also means that one broken shop does not stop the others. And the test needs **two** tenants with different numbers. With one tenant, this bug can never be seen.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: Package Development](https://laravel.com/docs/13.x/packages), [Global scopes](https://laravel.com/docs/13.x/eloquent#global-scopes) and [Context](https://laravel.com/docs/13.x/context)
+- [Pest: Architecture Testing](https://pestphp.com/docs/arch-testing)
+- [Monolith First](https://martinfowler.com/bliki/MonolithFirst.html) (Martin Fowler)
+- Next: [10 · Staff System Design & Capstone →](../10-staff-backend-system-design-and-capstone/)

@@ -1,0 +1,646 @@
+---
+title: '1 · From College Code to PHP'
+description: Translate C, Java, and Python basics into modern PHP. Learn tags, variables, strings, types, the difference between == and ===, falsy values, null operators, match, loops, and why strict_types belongs at the top of every file.
+sidebar:
+  label: '1 · College Code to PHP'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 1 · You already know most of this">
+If you have written a loop and an `if` in C, Java, or Python, you know about 70% of the PHP language. This lesson covers the other 30%: how PHP writes things, and three places where it behaves differently from what you expect. Those three places cause most beginner bugs.
+</Aside>
+
+## Why PHP Looks the Way It Does
+
+PHP was made to put small bits of program inside an HTML page. That history explains its most unusual rule: **PHP runs only what is between `<?php` and `?>`**. Everything else is sent to the output unchanged.
+
+```php title="mixed.php"
+<h1>Menu</h1>
+<?php $price = 120; ?>
+<p>Momo: Rs <?= $price ?></p>
+```
+
+```text
+<h1>Menu</h1>
+<p>Momo: Rs 120</p>
+```
+
+`<?= $price ?>` is a short form of `<?php echo $price; ?>`.
+
+Modern PHP code rarely mixes the two. Files that contain only PHP start with `<?php` and **leave out the closing `?>`**, because an invisible blank line after `?>` would be sent to the browser. In this course, almost every file is a pure PHP file:
+
+```php title="hello.php"
+<?php
+
+$name = 'Asha';
+$age = 20;
+
+echo "Hello, $name. Next year you will be " . ($age + 1) . ".\n";
+```
+
+```text title="Output"
+Hello, Asha. Next year you will be 21.
+```
+
+Four things to notice:
+
+- Every variable starts with `$`. There is no `int` or `let`: you create a variable by assigning to it.
+- Every statement ends with `;`.
+- `echo` prints. `"\n"` is a new line in the terminal. (In a browser you would need an HTML tag such as `<br>`.)
+- `.` (a dot) joins strings. `+` is only for numbers.
+
+## The Same Ideas in Four Languages
+
+| Idea | C / Java | Python | PHP |
+|---|---|---|---|
+| Variable | `int age = 20;` | `age = 20` | `$age = 20;` |
+| Constant | `final int MAX = 5;` | `MAX = 5` | `const MAX = 5;` |
+| Join strings | `a + b` (Java) | `a + b` | `$a . $b` |
+| Text with values inside | `String.format(...)` | `f"Hi {name}"` | `"Hi $name"` or `"Hi {$user['name']}"` |
+| And, or, not | `&& \|\| !` | `and or not` | `&& \|\| !` |
+| Nothing | `null` | `None` | `null` |
+| If / else if | `else if` | `elif` | `elseif` |
+| Comment | `// text` | `# text` | `// text` or `# text` |
+| Print for debugging | `printf`, `println` | `print(repr(x))` | `var_dump($x)` |
+| Call a method | `user.getName()` | `user.get_name()` | `$user->getName()` |
+
+The last row surprises many people. Because `.` already joins strings, PHP uses an arrow `->` to reach into an object.
+
+### Strings: single quotes and double quotes
+
+```php title="strings.php"
+<?php
+
+$dish = 'momo';
+
+echo 'I like $dish\n', PHP_EOL;
+echo "I like $dish", PHP_EOL;
+echo "One {$dish}s plate", PHP_EOL;
+
+$text = '  Kathmandu Valley ';
+echo strlen($text), ' ', trim($text), PHP_EOL;
+echo strtoupper(trim($text)), PHP_EOL;
+echo str_replace('Valley', 'City', trim($text)), PHP_EOL;
+var_dump(str_contains($text, 'mandu'));
+
+echo strlen('नेपाल'), ' ', mb_strlen('नेपाल'), PHP_EOL;
+```
+
+```text title="Output"
+I like $dish\n
+I like momo
+One momos plate
+19 Kathmandu Valley
+KATHMANDU VALLEY
+Kathmandu City
+bool(true)
+15 5
+```
+
+- **Single quotes** keep the text exactly as written, including `$dish` and `\n`.
+- **Double quotes** replace variables and understand `\n`.
+- Curly braces show PHP where the variable name ends.
+- `PHP_EOL` is the correct "end of line" for your system.
+- `strlen()` counts **bytes**, not letters. For Nepali, Hindi, or emoji text use the `mb_` versions (`mb` means *multibyte*).
+
+PHP's string functions are plain functions, not methods: you write `trim($text)`, not `$text.trim()`.
+
+## Types, and What PHP Does With Them
+
+PHP checks types **while the program runs**. The basic ones are `int`, `float`, `string`, `bool`, `null`, and `array`. A variable has no fixed type: it takes the type of whatever you put in it.
+
+```php title="types.php"
+<?php
+
+var_dump(20);
+var_dump(19.5);
+var_dump('20');
+var_dump(true);
+var_dump(null);
+var_dump(7 / 2);
+var_dump(intdiv(7, 2));
+var_dump(7 % 2);
+```
+
+```text title="Output"
+int(20)
+float(19.5)
+string(2) "20"
+bool(true)
+NULL
+float(3.5)
+int(3)
+int(1)
+```
+
+Unlike C and Java, `7 / 2` gives `3.5`. Use `intdiv()` when you want whole-number division.
+
+### Type juggling
+
+A web form sends **text**, always. If someone types 3 into a quantity box, PHP receives the string `"3"`. To be helpful, PHP converts strings to numbers when you do arithmetic:
+
+```php title="juggling.php"
+<?php
+
+var_dump('3' * 100);
+var_dump('3' . 100);
+var_dump('3.5' + 1);
+var_dump((int) '42 rupees');
+var_dump((int) 'free');
+
+echo '3 plates' * 100, PHP_EOL;
+echo 'free' * 100, PHP_EOL;
+```
+
+```text title="Output"
+int(300)
+string(4) "3100"
+float(4.5)
+int(42)
+int(0)
+
+Warning: A non-numeric value encountered in juggling.php on line 9
+300
+
+Fatal error: Uncaught TypeError: Unsupported operand types: string * int in juggling.php:10
+Stack trace:
+#0 {main}
+  thrown in juggling.php on line 10
+```
+
+This automatic conversion is called **type juggling**. The operator decides: `*` and `+` want numbers, `.` wants strings. Look at the last two lines. Text that only *starts* with a number gives a warning. Text with no number at all stops the program.
+
+A **cast** such as `(int)` converts without any complaint, even when the text is nonsense: `(int) 'free'` is `0`. So a cast is not a check. In Lesson 8 you will let Laravel **validate** form data before you use it.
+
+<Aside type="caution" title="Never store money in a float">
+Computers cannot store most decimal fractions exactly, so `0.1 + 0.2 === 0.3` is `false` in PHP, as in Java, Python, and JavaScript. Store money as a whole number of the smallest unit: 250 rupees and 50 paisa becomes the integer `25050`. Divide by 100 only when you show it.
+</Aside>
+
+## == and ===: The Most Important Difference
+
+PHP has two ways to compare:
+
+- `==` (**loose**) converts the two sides to a common type first, then compares.
+- `===` (**strict**) is true only when both the **type and the value** are the same.
+
+```php title="compare.php"
+<?php
+
+var_dump(5 == '5');
+var_dump(5 === '5');
+var_dump(null == false);
+var_dump(0 == '');
+var_dump('10' == '1e1');
+var_dump('abc' == 0);
+```
+
+```text title="Output"
+bool(true)
+bool(false)
+bool(true)
+bool(false)
+bool(true)
+bool(false)
+```
+
+Loose comparison produces some results nobody would guess. `'10' == '1e1'` is true, because both strings look like numbers and `1e1` is scientific notation for 10.
+
+<Stepper
+  caption="How PHP answers 5 == '5' and 5 === '5'"
+  steps={[
+    {
+      title: 'The two sides',
+      art: `left           right
+┌─────────┐    ┌────────────┐
+│ int  5  │    │ string "5" │
+└─────────┘    └────────────┘`,
+      note: 'Same digit on screen, but two different types in memory.'
+    },
+    {
+      title: 'Strict ===  checks the type first',
+      art: `int  vs  string   ->  different types
+                      stop here
+
+5 === '5'         ->  false`,
+      note: 'No conversion happens. The answer is easy to predict, which is why we prefer it.'
+    },
+    {
+      title: 'Loose ==  converts, then compares',
+      art: `string "5"  --convert-->  int 5
+
+int 5  vs  int 5  ->  same value
+
+5 == '5'          ->  true`,
+      note: 'Convenient here, but the same conversion also makes null == false and 0 == "" true... the last one only in PHP 7.'
+    }
+  ]}
+/>
+
+**The rule for this course: always write `===` and `!==`.** Use `==` only when you can explain why you need the conversion.
+
+### A real bug caused by falsy values
+
+`strpos()` finds the position of one string inside another. It returns `false` when there is no match, and positions start at `0`:
+
+```php title="strpos-bug.php"
+<?php
+
+$email = '@asha';
+
+if (strpos($email, '@')) {
+    echo "1: found @\n";
+} else {
+    echo "1: no @\n";
+}
+
+if (strpos($email, '@') !== false) {
+    echo "2: found @\n";
+}
+
+if (str_contains($email, '@')) {
+    echo "3: found @\n";
+}
+```
+
+```text title="Output"
+1: no @
+2: found @
+3: found @
+```
+
+The `@` is at position `0`, and PHP treats `0` as false inside an `if`. The first version is wrong, the second is correct, and the third says what we mean.
+
+### Falsy values
+
+Inside `if`, `while`, `&&`, and `!`, PHP converts the value to a bool. These values become `false`. Everything else becomes `true`:
+
+| Falsy value | Watch out for |
+|---|---|
+| `false`, `null` | Nothing surprising |
+| `0`, `0.0` | A valid price, score, or position can be 0 |
+| `''` (empty string) | Useful for "the field is empty" |
+| `'0'` | A **string** with a zero is falsy too. `'0.0'` and `' '` are truthy |
+| `[]` (empty array) | Different from JavaScript, where `[]` is truthy |
+
+So `if ($quantity)` skips the user who typed `0`. If zero is a valid answer, say what you mean: `if ($quantity !== null)`.
+
+<Quiz
+  question="A student writes if ($marks) to check whether marks were entered. Which value of $marks breaks this check?"
+  options={[
+    "35",
+    "0, because it is a real mark but PHP treats it as false",
+    "'35', because it is a string",
+    "100, because it is too large"
+  ]}
+  answer={1}
+>
+  `0` is falsy, so a student who scored zero looks the same as a student with no marks. `$marks !== null` asks the question we really mean.
+</Quiz>
+
+## Working With null
+
+`null` means "no value here". You will meet it all the time: a post without a publish date, a form field that was not sent. PHP has three short operators for it.
+
+```php title="nulls.php"
+<?php
+
+$query = ['page' => '2'];
+
+$page = $query['page'] ?? '1';
+$sort = $query['sort'] ?? 'newest';
+echo "page=$page sort=$sort\n";
+
+$settings = ['theme' => null];
+$settings['theme'] ??= 'light';
+echo $settings['theme'], "\n";
+
+$user = null;
+var_dump($user?->name);
+var_dump($user?->name ?? 'Guest');
+```
+
+```text title="Output"
+page=2 sort=newest
+light
+NULL
+string(5) "Guest"
+```
+
+| Operator | Name | Meaning |
+|---|---|---|
+| `$a ?? $b` | null coalescing | Use `$a` if it exists and is not `null`, otherwise `$b` |
+| `$a ??= $b` | null coalescing assignment | Give `$a` a value only if it has none |
+| `$user?->name` | nullsafe | If `$user` is `null`, the result is `null` instead of an error |
+| `$a ?: $b` | short ternary | Use `$a` if it is **truthy**, otherwise `$b` |
+
+Be careful with the last one. `$discount ?: 10` replaces a discount of `0` with `10`. `$discount ?? 10` keeps the `0`. Most of the time you want `??`.
+
+<Think
+  id="laravel-basic-01-nullsafe"
+  prompt="A colleague adds ?-> to every method call in the project 'so that it never crashes'. Why might this make bugs harder to find?"
+>
+  `?->` hides the fact that something is missing. If a value should **always** be there, for example the customer of an order, then `null` means there is a bug somewhere earlier. A normal `->` stops immediately at the right place with a clear message. With `?->`, the `null` travels on quietly and appears later as an empty name on an invoice. Use `?->` only when "missing" is a normal situation that you have thought about.
+</Think>
+
+## Decisions: if and match
+
+`if`, `elseif`, and `else` work as in C and Java. For choosing one value from several, use `match`:
+
+```php title="match.php"
+<?php
+
+$status = 'shipped';
+
+$message = match ($status) {
+    'pending' => 'Waiting for payment',
+    'paid', 'packed' => 'We are preparing your order',
+    'shipped' => 'On the way',
+    'delivered' => 'Delivered',
+};
+echo $message, PHP_EOL;
+
+$marks = 72;
+$grade = match (true) {
+    $marks >= 80 => 'Distinction',
+    $marks >= 60 => 'First division',
+    $marks >= 40 => 'Pass',
+    default => 'Fail',
+};
+echo $grade, PHP_EOL;
+
+echo match ('lost') {
+    'pending' => 'Waiting',
+    'shipped' => 'On the way',
+};
+```
+
+```text title="Output"
+On the way
+First division
+
+Fatal error: Uncaught UnhandledMatchError: Unhandled match case 'lost' in match.php:22
+Stack trace:
+#0 {main}
+  thrown in match.php on line 22
+```
+
+Why it is better than the old `switch`:
+
+| | `switch` | `match` |
+|---|---|---|
+| Compares with | `==` (loose) | `===` (strict) |
+| Forgotten `break` | Silently runs the next case | Impossible, there is no `break` |
+| Result | You assign inside each case | It **returns** a value |
+| No case fits | Silently does nothing | Throws an error, as the last example shows |
+
+That last error is a good thing. An unknown order status should stop the program where the problem is, not print an empty line.
+
+`match (true)` tests the conditions from top to bottom and uses the first one that is true.
+
+## Loops
+
+```php title="loops.php"
+<?php
+
+for ($i = 1; $i <= 3; $i++) {
+    echo $i, ' ';
+}
+echo PHP_EOL;
+
+$balance = 1000;
+$months = 0;
+while ($balance < 1200) {
+    $balance = $balance + intdiv($balance * 5, 100);
+    $months++;
+}
+echo "$months months, Rs $balance", PHP_EOL;
+
+foreach (['Kathmandu', 'Pokhara', 'Butwal'] as $city) {
+    if ($city === 'Pokhara') {
+        continue;
+    }
+    echo $city, PHP_EOL;
+}
+```
+
+```text title="Output"
+1 2 3 
+4 months, Rs 1214
+Kathmandu
+Butwal
+```
+
+`for`, `while`, `break`, and `continue` are the same as in C. In web code you will use `foreach` nine times out of ten, because the data is almost always a list. The next lesson looks at it closely.
+
+## Functions and declare(strict_types=1)
+
+A function can say which types it accepts and what it returns:
+
+```php title="loose.php"
+<?php
+
+function totalPaisa(int $priceInPaisa, int $quantity): int
+{
+    return $priceInPaisa * $quantity;
+}
+
+echo totalPaisa(12050, 3), PHP_EOL;
+echo totalPaisa('12050', '3'), PHP_EOL;
+```
+
+```text title="Output"
+36150
+36150
+```
+
+The second call passes strings, and PHP silently converted them. By default, type declarations on simple values still allow juggling. Add one line at the top of the file and PHP stops guessing:
+
+```php title="strict.php"
+<?php
+
+declare(strict_types=1);
+
+function totalPaisa(int $priceInPaisa, int $quantity): int
+{
+    return $priceInPaisa * $quantity;
+}
+
+echo totalPaisa(12050, 3), PHP_EOL;
+echo totalPaisa('12050', '3'), PHP_EOL;
+```
+
+```text title="Output"
+36150
+
+Fatal error: Uncaught TypeError: totalPaisa(): Argument #1 ($priceInPaisa) must be of type int, string given, called in strict.php on line 11 and defined in strict.php:5
+Stack trace:
+#0 strict.php(11): totalPaisa('12050', '3')
+#1 {main}
+  thrown in strict.php on line 5
+```
+
+The message even names the wrong argument and the line of the call. A mistake that would have travelled through your program is caught at the door.
+
+Details worth knowing:
+
+- `declare(strict_types=1);` must be the **first statement** in the file, directly after `<?php`.
+- It works **per file**, and it affects the calls written *in that file*.
+- One conversion is still allowed: an `int` may be passed where a `float` is expected.
+- `?int` means "an int or null", `int|string` means "one of these", and `void` means "returns nothing".
+
+```php title="nullable.php"
+<?php
+
+declare(strict_types=1);
+
+function readingTime(?string $body): string
+{
+    if ($body === null || trim($body) === '') {
+        return 'Nothing to read';
+    }
+
+    $minutes = max(1, (int) ceil(str_word_count($body) / 200));
+
+    return "$minutes min read";
+}
+
+echo readingTime(null), PHP_EOL;
+echo readingTime(str_repeat('word ', 450)), PHP_EOL;
+```
+
+```text title="Output"
+Nothing to read
+3 min read
+```
+
+You will reuse the idea of `readingTime()` in the InkPost blog.
+
+<Quiz
+  question="With declare(strict_types=1) in the file, what does the call half('10') do for function half(int $n): float?"
+  options={[
+    "Returns 5",
+    "Returns '5' as a string",
+    "Throws a TypeError, because '10' is a string and the function wants an int",
+    "Prints a warning and returns 0"
+  ]}
+  answer={2}
+>
+  Strict mode does not convert strings to numbers for you. The caller must decide, for example `half((int) '10')`, and that makes the conversion visible in the code.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [PHP Programming Language Tutorial - Full Course](https://www.youtube.com/watch?v=OK_JCtrrv-c) *(freeCodeCamp.org)*: a slow start for people who have not programmed much.
+- 🎥 [Full PHP 8 Tutorial - Learn PHP The Right Way](https://www.youtube.com/watch?v=sVbEyFZKgqk) *(Program With Gio)*: modern PHP, explained carefully.
+- 📖 [PHP type comparison tables](https://www.php.net/manual/en/types.comparisons.php): what `==` and `===` return for each pair of values.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Electricity Bill
+
+Write `billFor(int $units): int` that returns a bill in rupees. The first 20 units cost Rs 4 each, units 21 to 50 cost Rs 7 each, and every unit above 50 costs Rs 10. Use strict types. Print the bill for 0, 20, 35, and 80 units.
+
+<details>
+<summary>Hint</summary>
+
+Work out how many units fall in each band: `min($units, 20)` for the first band, and `max(0, min($units, 50) - 20)` for the second.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="bill.php"
+<?php
+
+declare(strict_types=1);
+
+function billFor(int $units): int
+{
+    $first = min($units, 20);
+    $second = max(0, min($units, 50) - 20);
+    $third = max(0, $units - 50);
+
+    return $first * 4 + $second * 7 + $third * 10;
+}
+
+foreach ([0, 20, 35, 80] as $units) {
+    echo "$units units: Rs ", billFor($units), PHP_EOL;
+}
+```
+
+```text title="Output"
+0 units: Rs 0
+20 units: Rs 80
+35 units: Rs 185
+80 units: Rs 590
+```
+</details>
+
+### Stretch: A Safe Amount Reader
+
+A wallet form (think eSewa or Khalti) sends the amount as text. Write `parseAmount(string $input): ?int` that returns the amount in **paisa**, or `null` when the text is not a valid amount. Accept `"250"`, `" 250.5 "`, and `"99.99"`. Reject `""`, `"abc"`, `"-5"`, `"0"`, and `"1.234"`.
+
+<details>
+<summary>Hint</summary>
+
+Do not cast first. Check the shape of the text with `preg_match('/^(\d+)(?:\.(\d{1,2}))?$/', $text, $parts)`. It returns `1` when the text matches, and fills `$parts` with the pieces in brackets. `str_pad('5', 2, '0')` turns `'5'` into `'50'`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="amount.php"
+<?php
+
+declare(strict_types=1);
+
+function parseAmount(string $input): ?int
+{
+    if (preg_match('/^(\d+)(?:\.(\d{1,2}))?$/', trim($input), $parts) !== 1) {
+        return null;
+    }
+
+    $rupees = (int) $parts[1];
+    $paisa = (int) str_pad($parts[2] ?? '', 2, '0');
+    $total = $rupees * 100 + $paisa;
+
+    return $total > 0 ? $total : null;
+}
+
+foreach (['250', ' 250.5 ', '99.99', '', 'abc', '-5', '0', '1.234'] as $input) {
+    echo str_pad("'$input'", 10), ' => ', var_export(parseAmount($input), true), PHP_EOL;
+}
+```
+
+```text title="Output"
+'250'      => 25000
+' 250.5 '  => 25050
+'99.99'    => 9999
+''         => NULL
+'abc'      => NULL
+'-5'       => NULL
+'0'        => NULL
+'1.234'    => NULL
+```
+
+No float is used anywhere, so there is no rounding error. The function also answers "not valid" with `null` instead of a `0` that looks like a real amount.
+</details>
+
+## Key Takeaways
+
+- Variables start with `$`, statements end with `;`, `.` joins strings, and `->` reaches into objects.
+- Double quotes fill in variables, single quotes do not.
+- Form input is always text. PHP converts it silently unless you check it first.
+- Use `===`. Remember that `0`, `'0'`, `''`, `[]`, and `null` are all falsy.
+- `??` gives a default for `null`. `?:` gives a default for anything falsy.
+- `match` compares strictly, returns a value, and refuses unknown cases.
+- Put `declare(strict_types=1);` at the top of your PHP files.
+
+> 📖 **Primary sources:** [PHP manual: Types](https://www.php.net/manual/en/language.types.php) · [Comparison operators](https://www.php.net/manual/en/language.operators.comparison.php) · [match](https://www.php.net/manual/en/control-structures.match.php) · [Type declarations](https://www.php.net/manual/en/language.types.declarations.php)
+
+**Next:** [Lesson 2 · Arrays, Functions & Web Requests](../02-arrays-functions-and-web-requests/), where data arrives in lists and your code answers a real browser.

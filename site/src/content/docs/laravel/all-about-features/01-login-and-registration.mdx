@@ -1,0 +1,928 @@
+---
+title: '1 · Login & Registration'
+description: Grow a login form from a hand-written password check to session regeneration, throttling, email verification, remember me, and passkeys with Laravel Fortify.
+sidebar:
+  label: '1 · Login & Registration'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈50 min · Login & Registration from scratch">
+**hand-written password check** → **Laravel's `Auth` guard, remember me, clean logout** → **throttling + email verification + tests** → **two-factor codes and passkeys with Laravel Fortify**. By the end you have a login that survives password guessing, stolen session ids and shared computers.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-01-recall-1" prompt="HTTP is stateless: every request arrives alone. So how does a PHP site know on the second request that you logged in on the first one?" revealLabel="Check">
+The server stores your data in a **session** and gives the browser a cookie holding only the session's random id. The browser sends that cookie back with every request, and the server uses it to find your session. Whoever holds the id is you, as far as the server can tell. That is why most of this guide is about protecting that id.
+</Think>
+
+<Think id="laravel-features-01-recall-2" prompt="Why do we store a hash of the password and never the password itself?" revealLabel="Check">
+A hash is one-way. If the database leaks, the attacker gets hashes and must guess each password slowly. Laravel hashes with bcrypt by default, which is slow on purpose. In a new Laravel app the `User` model does it for you: the cast `'password' => 'hashed'` hashes any value you assign.
+</Think>
+
+Two words that people mix up:
+
+- **Authentication** answers *who are you?* This guide.
+- **Authorization** answers *are you allowed to do this?* That is [guide 5](../05-roles-and-permissions/).
+
+---
+
+## Level 1 · Basic: check the password yourself
+
+If you wrote a PHP login in college, it probably looked like this one, translated to Laravel. Start from a fresh Laravel 13 app and try it:
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Route;
+
+Route::view('/login', 'login');
+
+Route::post('/login', function (Request $request) {
+    $user = User::where('email', $request->input('email'))->first();
+
+    if (! $user) {
+        return back()->withErrors(['email' => 'No account with this email.']);
+    }
+
+    if (! Hash::check($request->input('password'), $user->password)) {
+        return back()->withErrors(['password' => 'Wrong password.']);
+    }
+
+    session(['user_id' => $user->id]);
+
+    return redirect('/dashboard');
+});
+
+Route::get('/dashboard', function () {
+    $user = User::find(session('user_id'));
+
+    return $user ? "Hello, {$user->name}" : redirect('/login');
+});
+
+Route::get('/logout', function () {
+    session()->forget('user_id');
+
+    return redirect('/login');
+});
+```
+
+```blade title="resources/views/login.blade.php"
+<form method="POST" action="/login">
+    @csrf
+    <input type="email" name="email" placeholder="Email" required>
+    <input type="password" name="password" placeholder="Password" required>
+    <button>Log in</button>
+    @foreach ($errors->all() as $error) <p>{{ $error }}</p> @endforeach
+</form>
+```
+
+It works. It even does two things right: it compares against a hash, and the `@csrf` field stops other websites from submitting the form for you.
+
+### Why Level 1 breaks in real apps
+
+1. **Session fixation.** The session id is the same before and after login. The stepper below shows how an attacker uses that.
+2. **It tells strangers who your users are.** "No account with this email" and "Wrong password" are two different answers, so anyone can test a list of emails against your site.
+3. **Unlimited guesses.** A script can try passwords all night.
+4. **Logout on a GET link.** Any page containing `<img src="https://yoursite.test/logout">` logs your visitor out. A `GET` request must never change anything.
+5. **Every page repeats the check.** Forget it on one route and that page is public.
+
+<Stepper
+  caption="Session fixation: the attacker chooses your session id before you log in"
+  steps={[
+    {
+      title: '1. The attacker gets a normal, logged-out session',
+      art: 'Attacker browser ── GET /login ──▶ server\ncookie: session = AAA\n\nserver sessions:  AAA → { }',
+      note: 'Nothing special yet. Every visitor gets a session.',
+    },
+    {
+      title: '2. The attacker plants that id in the victim\'s browser',
+      art: 'Victim browser\ncookie: session = AAA   ◀── planted (a shared computer,\n                             a hole in a sibling subdomain...)',
+      note: 'The victim sees an ordinary login page.',
+    },
+    {
+      title: '3. The victim logs in. Level 1 keeps the same id',
+      art: 'POST /login  (cookie AAA, correct password)\n\nserver sessions:  AAA → { user_id: 7 }',
+      note: 'The id did not change. Only the data behind it did.',
+    },
+    {
+      title: '4. The attacker refreshes the page',
+      art: 'Attacker ── GET /dashboard (cookie AAA) ──▶ "Hello, victim"',
+      note: 'No password was stolen. The attacker already held the key.',
+    },
+    {
+      title: '5. The fix: a new id at the moment of login',
+      art: 'POST /login  ──▶  server deletes AAA, creates F3k9\n\nsessions:  AAA → gone\n           F3k9 → { user_id: 7 }   (only the victim has this)',
+      note: 'This is called regenerating the session. Level 2 does it.',
+    },
+  ]}
+/>
+
+---
+
+## Level 2 · Intermediate: let Laravel's guard do it
+
+Laravel ships the whole login mechanism. The part that remembers who is logged in is called a **guard**; you talk to it through the `Auth` facade or the `auth()` helper. You still write the pages and the routes.
+
+### Routes
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\Auth\RegisterController;
+use App\Http\Controllers\Auth\SessionController;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('guest')->group(function () {
+    Route::get('/register', [RegisterController::class, 'create'])->name('register');
+    Route::post('/register', [RegisterController::class, 'store']);
+    Route::get('/login', [SessionController::class, 'create'])->name('login');
+    Route::post('/login', [SessionController::class, 'store']);
+});
+
+Route::middleware('auth')->group(function () {
+    Route::view('/dashboard', 'dashboard')->name('dashboard');
+    Route::post('/logout', [SessionController::class, 'destroy'])->name('logout');
+});
+```
+
+The `auth` middleware sends visitors to the route **named** `login`. The `guest` middleware does the opposite: someone already logged in has no reason to see the login form. One group protects every page inside it, so forgetting one is much harder.
+
+### Registration
+
+```php title="app/Http/Controllers/Auth/RegisterController.php"
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Models\User;
+use Illuminate\Auth\Events\Registered;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\Rules\Password;
+use Illuminate\View\View;
+
+class RegisterController
+{
+    public function create(): View
+    {
+        return view('auth.register');
+    }
+
+    public function store(Request $request): RedirectResponse
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'email' => ['required', 'string', 'lowercase', 'email', 'max:255', 'unique:users'],
+            'password' => ['required', 'confirmed', Password::defaults()],
+        ]);
+
+        $user = User::create($data); // the "hashed" cast hashes the password
+
+        event(new Registered($user));
+
+        Auth::login($user);
+
+        return redirect()->route('dashboard');
+    }
+}
+```
+
+- `lowercase` rejects `Asha@Example.com`. Without a rule like this, some databases treat `Asha@…` and `asha@…` as two people.
+- `confirmed` compares `password` with a second field called `password_confirmation`.
+- `Password::defaults()` is your password policy, defined once:
+
+```php title="app/Providers/AppServiceProvider.php (in boot)"
+use Illuminate\Validation\Rules\Password;
+
+        Password::defaults(fn () => $this->app->isProduction()
+            ? Password::min(12)->uncompromised()
+            : Password::min(8));
+```
+
+`uncompromised()` asks the Have I Been Pwned service whether the password appears in known leaks. Only the first five characters of the password's SHA-1 hash leave your server. Long and not leaked is a better rule than "one capital, one digit, one symbol", which gives you `Password1!`.
+
+### Login and logout
+
+```php title="app/Http/Controllers/Auth/SessionController.php"
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
+use Illuminate\View\View;
+
+class SessionController
+{
+    public function create(): View
+    {
+        return view('auth.login');
+    }
+
+    public function store(Request $request): RedirectResponse
+    {
+        $credentials = $request->validate([
+            'email' => ['required', 'string', 'email'],
+            'password' => ['required', 'string'],
+        ]);
+
+        if (! Auth::attempt($credentials, $request->boolean('remember'))) {
+            throw ValidationException::withMessages([
+                'email' => __('auth.failed'),
+            ]);
+        }
+
+        $request->session()->regenerate();
+
+        return redirect()->intended(route('dashboard'));
+    }
+
+    public function destroy(Request $request): RedirectResponse
+    {
+        Auth::logout();
+
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect()->route('login');
+    }
+}
+```
+
+| Line | What it does |
+|---|---|
+| `Auth::attempt($credentials, $remember)` | Finds the user, checks the hash, logs in. Returns `true` or `false`. |
+| `__('auth.failed')` | One message for both failures: "These credentials do not match our records." |
+| `regenerate()` | New session id. `Auth::attempt` already does this in Laravel 13, but the docs still teach the explicit call, and it keeps you safe on any custom login path. |
+| `intended()` | Sends the user to the page they first asked for, not always the dashboard. |
+| `invalidate()` | Deletes everything in the session, not only the user id. |
+| `regenerateToken()` | New CSRF token, so forms opened before logout stop working. |
+
+### The views
+
+```blade title="resources/views/components/layout.blade.php"
+@props(['title' => 'My app'])
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ $title }}</title>
+</head>
+<body>
+    <main>
+        @if (session('status')) <p role="status">{{ session('status') }}</p> @endif
+        {{ $slot }}
+    </main>
+</body>
+</html>
+```
+
+```blade title="resources/views/auth/login.blade.php"
+<x-layout title="Log in">
+    <h1>Log in</h1>
+    <form method="POST" action="{{ route('login') }}">
+        @csrf
+        <label>Email
+            <input type="email" name="email" value="{{ old('email') }}" autocomplete="username" required autofocus>
+        </label>
+        @error('email') <p role="alert">{{ $message }}</p> @enderror
+
+        <label>Password
+            <input type="password" name="password" autocomplete="current-password" required>
+        </label>
+
+        <label><input type="checkbox" name="remember" value="1"> Remember me</label>
+        <button>Log in</button>
+    </form>
+</x-layout>
+```
+
+```blade title="resources/views/auth/register.blade.php"
+<x-layout title="Create an account">
+    <h1>Create an account</h1>
+    <form method="POST" action="{{ route('register') }}">
+        @csrf
+        <label>Name <input name="name" value="{{ old('name') }}" autocomplete="name" required></label>
+        <label>Email <input type="email" name="email" value="{{ old('email') }}" autocomplete="username" required></label>
+        <label>Password <input type="password" name="password" autocomplete="new-password" required></label>
+        <label>Repeat password <input type="password" name="password_confirmation" autocomplete="new-password" required></label>
+        @foreach ($errors->all() as $error) <p role="alert">{{ $error }}</p> @endforeach
+        <button>Create account</button>
+    </form>
+</x-layout>
+```
+
+```blade title="resources/views/dashboard.blade.php"
+<x-layout title="Dashboard">
+    <h1>Hello, {{ auth()->user()->name }}</h1>
+    <form method="POST" action="{{ route('logout') }}">
+        @csrf
+        <button>Log out</button>
+    </form>
+</x-layout>
+```
+
+The `autocomplete` values are not decoration. They tell a password manager which field is which, and people with password managers choose much better passwords.
+
+### What "Remember me" really is
+
+The normal session ends after 120 minutes without activity (`SESSION_LIFETIME`). When the box is ticked, Laravel also sets a second, encrypted cookie that contains the user id and a random `remember_token` stored on the `users` row. When the session is gone but this cookie is valid, Laravel logs the user in again. The cookie lives for 400 days, and logging out changes the token, which cancels remembered logins on **all** devices.
+
+> 📖 **Primary source:** [Laravel docs: Manually authenticating users](https://laravel.com/docs/13.x/authentication#authenticating-users).
+
+---
+
+## Level 3 · Production: throttling and verified emails
+
+Level 2 is correct for honest users. Production also has robots.
+
+### 1. Limit guesses two ways
+
+An attack comes in two shapes. **Brute force**: many passwords against one account. **Credential stuffing**: one leaked password each, against thousands of accounts. A single limit misses one of them, so count both:
+
+- 5 failures per minute for the pair *email + IP address*;
+- 30 failures per minute for the *IP address* alone, whatever the email.
+
+A Form Request is a good home for this, because the controller then stays short:
+
+```php title="app/Http/Requests/LoginRequest.php"
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Auth\Events\Lockout;
+use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+class LoginRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return [
+            'email' => ['required', 'string', 'email'],
+            'password' => ['required', 'string'],
+            'remember' => ['boolean'],
+        ];
+    }
+
+    protected function prepareForValidation(): void
+    {
+        $this->merge(['email' => Str::lower($this->string('email')->trim()->toString())]);
+    }
+
+    public function authenticate(): void
+    {
+        foreach ($this->limits() as $key => $max) {
+            if (RateLimiter::tooManyAttempts($key, $max)) {
+                event(new Lockout($this));
+
+                throw ValidationException::withMessages([
+                    'email' => __('auth.throttle', ['seconds' => RateLimiter::availableIn($key)]),
+                ])->status(429);
+            }
+        }
+
+        if (! Auth::attempt($this->only('email', 'password'), $this->boolean('remember'))) {
+            foreach (array_keys($this->limits()) as $key) {
+                RateLimiter::increment($key);
+            }
+
+            throw ValidationException::withMessages(['email' => __('auth.failed')]);
+        }
+
+        // Clear the pair only. The IP counter keeps counting.
+        RateLimiter::clear(array_key_first($this->limits()));
+    }
+
+    /** @return array<string, int> limiter key => failures allowed per minute */
+    private function limits(): array
+    {
+        return [
+            'login:'.sha1($this->input('email').'|'.$this->ip()) => 5,
+            'login-ip:'.$this->ip() => 30,
+        ];
+    }
+}
+```
+
+```php title="app/Http/Controllers/Auth/SessionController.php"
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use App\Http\Requests\LoginRequest;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\View\View;
+
+class SessionController
+{
+    public function create(): View
+    {
+        return view('auth.login');
+    }
+
+    public function store(LoginRequest $request): RedirectResponse
+    {
+        $request->authenticate();
+        $request->session()->regenerate();
+
+        return redirect()->intended(route('dashboard'));
+    }
+
+    public function destroy(Request $request): RedirectResponse
+    {
+        Auth::logout();
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect()->route('login');
+    }
+}
+```
+
+Why clear only the pair key? If a success also cleared the IP counter, an attacker could log in to their own account every 29 guesses and never be stopped.
+
+<Aside type="caution" title="Two traps with IP addresses">
+Behind a load balancer or Cloudflare, `$request->ip()` returns the proxy's address until you configure **trusted proxies** in `bootstrap/app.php`. Every visitor then shares one counter, and one robot locks everybody out. Also, a whole college hostel can share one public IP. Keep the per-IP limit generous.
+</Aside>
+
+### 2. Prove the email address
+
+Without verification, I can register with *your* address, and you will receive my invoices. Turning it on takes one interface on the model:
+
+```php title="app/Models/User.php"
+<?php
+
+namespace App\Models;
+
+use Database\Factories\UserFactory;
+use Illuminate\Contracts\Auth\MustVerifyEmail;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+
+#[Fillable(['name', 'email', 'password'])]
+#[Hidden(['password', 'remember_token'])]
+class User extends Authenticatable implements MustVerifyEmail
+{
+    /** @use HasFactory<UserFactory> */
+    use HasFactory, Notifiable;
+
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+        ];
+    }
+}
+```
+
+The `Registered` event we fire in `RegisterController` now sends the email by itself. Three routes finish the flow, and their names are fixed because Laravel's `verified` middleware and email use them:
+
+```php title="routes/web.php (add)"
+use Illuminate\Foundation\Auth\EmailVerificationRequest;
+use Illuminate\Http\Request;
+
+Route::middleware('auth')->group(function () {
+    Route::view('/email/verify', 'auth.verify-email')->name('verification.notice');
+
+    Route::get('/email/verify/{id}/{hash}', function (EmailVerificationRequest $request) {
+        $request->fulfill();
+
+        return redirect()->route('dashboard')->with('status', 'Email verified. Thank you.');
+    })->middleware('signed')->name('verification.verify');
+
+    Route::post('/email/verification-notification', function (Request $request) {
+        $request->user()->sendEmailVerificationNotification();
+
+        return back()->with('status', 'A new link is on its way.');
+    })->middleware('throttle:6,1')->name('verification.send');
+
+    Route::view('/billing', 'dashboard')->middleware('verified')->name('billing');
+});
+```
+
+```blade title="resources/views/auth/verify-email.blade.php"
+<x-layout title="Check your inbox">
+    <h1>Check your inbox</h1>
+    <p>We sent a link to {{ auth()->user()->email }}. Click it to continue.</p>
+    <form method="POST" action="{{ route('verification.send') }}">
+        @csrf
+        <button>Send it again</button>
+    </form>
+</x-layout>
+```
+
+The link is a **signed URL**: Laravel adds an expiry time and a signature made with your `APP_KEY`. Change one character and the `signed` middleware answers 403. Nothing has to be stored in the database.
+
+With `MAIL_MAILER=log` (the default in a new app), the email is written to `storage/logs/laravel.log`. Copy the link from there while you develop.
+
+### 3. Ask again before dangerous actions
+
+A person who left their laptop open is still logged in. For changing the email, deleting the account or viewing API keys, add the `password.confirm` middleware, which asks for the password again if it was not confirmed recently. After a password change, call `Auth::logoutOtherDevices($password)` so that a thief's session ends too; it needs the `auth.session` middleware on your logged-in routes. Both are explained in the [authentication docs](https://laravel.com/docs/13.x/authentication#password-confirmation).
+
+For "I forgot my password", use Laravel's password broker rather than your own token table. It stores the token hashed, expires it, and limits how often a link can be sent: [Resetting passwords](https://laravel.com/docs/13.x/passwords).
+
+### 4. The test that keeps it true
+
+```php title="tests/Feature/LoginTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\User;
+use Illuminate\Auth\Notifications\VerifyEmail;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\URL;
+use Tests\TestCase;
+
+class LoginTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function login(string $email, string $password = 'password')
+    {
+        return $this->post('/login', ['email' => $email, 'password' => $password]);
+    }
+
+    public function test_login_changes_the_session_id(): void
+    {
+        $user = User::factory()->create();
+        $cookie = config('session.cookie');
+        $before = $this->get('/login')->getCookie($cookie)->getValue();
+
+        // Send the old session cookie back, as a real browser does.
+        $response = $this->withCookie($cookie, $before)->login($user->email);
+
+        $response->assertRedirect('/dashboard');
+        $this->assertAuthenticatedAs($user);
+        $this->assertNotSame($before, $response->getCookie($cookie)->getValue());
+    }
+
+    public function test_both_failures_look_the_same(): void
+    {
+        $user = User::factory()->create();
+
+        $sameMessage = ['email' => __('auth.failed')];
+
+        $this->login($user->email, 'wrong-password')->assertSessionHasErrors($sameMessage);
+        $this->login('nobody@example.com')->assertSessionHasErrors($sameMessage);
+        $this->assertGuest();
+    }
+
+    public function test_the_sixth_attempt_is_blocked_even_with_the_right_password(): void
+    {
+        $user = User::factory()->create();
+
+        foreach (range(1, 5) as $_) {
+            $this->login($user->email, 'wrong-password');
+        }
+
+        $this->login($user->email);
+        $this->assertGuest();
+
+        $this->travel(61)->seconds();
+        $this->login($user->email);
+        $this->assertAuthenticatedAs($user);
+    }
+
+    public function test_registration_sends_a_link_and_the_link_verifies(): void
+    {
+        Notification::fake();
+
+        $this->post('/register', [
+            'name' => 'Asha', 'email' => 'asha@example.com',
+            'password' => 'a-long-password', 'password_confirmation' => 'a-long-password',
+        ])->assertRedirect('/dashboard');
+
+        $user = User::firstWhere('email', 'asha@example.com');
+        Notification::assertSentTo($user, VerifyEmail::class);
+        $this->get('/billing')->assertRedirect('/email/verify');
+
+        $link = URL::temporarySignedRoute('verification.verify', now()->addHour(), [
+            'id' => $user->id, 'hash' => sha1($user->email),
+        ]);
+        $this->get($link.'x')->assertForbidden();
+        $this->get($link)->assertRedirect('/dashboard');
+        $this->get('/billing')->assertOk();
+    }
+
+    public function test_logout_needs_post(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $this->get('/logout')->assertMethodNotAllowed();
+        $this->post('/logout')->assertRedirect('/login');
+        $this->assertGuest();
+    }
+}
+```
+
+```bash
+php artisan test --filter=LoginTest
+```
+
+```text
+   PASS  Tests\Feature\LoginTest
+  ✓ login changes the session id
+  ✓ both failures look the same
+  ✓ the sixth attempt is blocked even with the right password
+  ✓ registration sends a link and the link verifies
+  ✓ logout needs post
+
+  Tests:    5 passed (28 assertions)
+```
+
+Read the first test again. It sends the old cookie back with the login request. Against the Level 1 code the id stays the same, so this test fails there. A test that cannot fail proves nothing, so it is worth checking.
+
+A new Laravel 13 project comes with PHPUnit, so this course's feature guides use it. If you installed Pest, the same file runs unchanged: Pest is built on PHPUnit.
+
+---
+
+## Level 4 · Expert / Staff: stop owning the login
+
+At this level the question changes from *how do I write it?* to *which parts should I not write?* A login needs password reset, recovery codes, two-factor, passkeys and audit events. Each one is a place to make a security mistake. Teams with experience buy or borrow this code.
+
+| Option | You own | Good for |
+|---|---|---|
+| Laravel **starter kit** | All pages and code, already written for you | A new app. Pick React, Vue, Svelte or Livewire when you run `laravel new`. |
+| **Fortify** | Only the pages. Routes, controllers and rules come from the package | An existing app, or your own design |
+| **Socialite** | The "log in with Google/GitHub" callback | Consumer apps |
+| **Hosted identity provider** (WorkOS, Auth0, Keycloak…) | A redirect and a callback | Company customers who demand single sign-on |
+
+### Second factors, from weakest to strongest
+
+- **SMS code.** Better than nothing. Attackers can take over a phone number.
+- **TOTP app** (six digits that change every 30 seconds, as in Google Authenticator). Strong, but a fake login page can ask for the code and use it at once.
+- **Passkey.** The browser holds a private key and signs a challenge from your server. The key is tied to your domain, so a fake site gets nothing it can use. This is what "phishing-resistant" means.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant L as Laravel + Fortify
+    B->>L: POST /login (email, password)
+    L->>L: password correct, 2FA is on
+    Note over L: user is NOT logged in yet<br/>session only remembers who is trying
+    L-->>B: redirect /two-factor-challenge
+    B->>L: POST /two-factor-challenge (code)
+    L->>L: verify code, regenerate session
+    L-->>B: redirect /dashboard
+```
+
+The important detail is in the middle. The password alone must not create a logged-in session. A home-made version that calls `Auth::attempt()` first and *then* shows a "please enter your code" page is broken, because the user can simply open `/dashboard`.
+
+### Add Fortify
+
+```bash
+composer require laravel/fortify
+php artisan fortify:install
+php artisan migrate
+```
+
+Choose the features in the published config file, and mark the model:
+
+```php title="config/fortify.php (package)"
+'home' => '/dashboard', // the default is /home, which we do not have
+
+'features' => [
+    Features::registration(),
+    Features::resetPasswords(),
+    Features::emailVerification(),
+    Features::twoFactorAuthentication(['confirm' => true, 'confirmPassword' => true]),
+    Features::passkeys(['confirmPassword' => true]),
+],
+```
+
+```php title="app/Models/User.php (package)"
+use Laravel\Fortify\Contracts\PasskeyUser;
+use Laravel\Fortify\PasskeyAuthenticatable;
+use Laravel\Fortify\TwoFactorAuthenticatable;
+
+class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
+{
+    use HasFactory, Notifiable, PasskeyAuthenticatable, TwoFactorAuthenticatable;
+    // ...
+}
+```
+
+Fortify now owns `/login`, `/register`, `/logout`, the password reset routes, the two-factor routes and the passkey routes, so delete the ones we wrote. Your Blade files stay. Point Fortify at them:
+
+```php title="app/Providers/FortifyServiceProvider.php (package)"
+Fortify::loginView(fn () => view('auth.login'));
+Fortify::registerView(fn () => view('auth.register'));
+Fortify::verifyEmailView(fn () => view('auth.verify-email'));
+Fortify::twoFactorChallengeView(fn () => view('auth.two-factor-challenge'));
+```
+
+```blade title="resources/views/auth/two-factor-challenge.blade.php (package)"
+<x-layout title="Two-factor code">
+    <form method="POST" action="{{ route('two-factor.login') }}">
+        @csrf
+        <label>Six-digit code
+            <input name="code" inputmode="numeric" autocomplete="one-time-code" autofocus>
+        </label>
+        <label>Or a recovery code <input name="recovery_code" autocomplete="off"></label>
+        @error('code') <p role="alert">{{ $message }}</p> @enderror
+        <button>Continue</button>
+    </form>
+</x-layout>
+```
+
+`php artisan route:list` now shows routes you did not write. A few of them:
+
+```text
+POST      login ............................... login.store
+POST      two-factor-challenge ............... two-factor.login.store
+POST      user/two-factor-authentication ..... two-factor.enable
+GET|HEAD  user/two-factor-recovery-codes ..... two-factor.recovery-codes
+GET|HEAD  passkeys/login/options ............. passkey.login-options
+POST      passkeys/login ..................... passkey.login
+POST      user/passkeys ...................... passkey.store
+```
+
+One test is worth writing even though the code is not yours, because a wrong setting could break it:
+
+```php title="tests/Feature/TwoFactorTest.php (package)"
+public function test_a_password_alone_does_not_log_in_a_two_factor_user(): void
+{
+    $user = User::factory()->create();
+    app(EnableTwoFactorAuthentication::class)($user); // Laravel\Fortify\Actions
+    $user->forceFill(['two_factor_confirmed_at' => now()])->save();
+
+    $this->post('/login', ['email' => $user->email, 'password' => 'password'])
+        ->assertRedirect('/two-factor-challenge');
+    $this->assertGuest();
+
+    $code = app(Google2FA::class)->getCurrentOtp(decrypt($user->two_factor_secret)); // PragmaRX\Google2FA
+    $this->post('/two-factor-challenge', ['code' => $code])->assertRedirect('/dashboard');
+    $this->assertAuthenticatedAs($user);
+}
+```
+
+Fortify's generated provider limits logins to five per minute for each email + IP pair. Add our second limit, per IP alone, in the same `RateLimiter::for('login', …)` closure by returning an array of two limits.
+
+For passkeys, the browser part is an official npm package. It talks to those routes:
+
+```js
+import { Passkeys } from '@laravel/passkeys';
+
+await Passkeys.register({ name: 'My laptop' }); // on the settings page, logged in
+await Passkeys.verify();                        // on the login page
+```
+
+Passkeys need HTTPS (or `localhost`), and `passkeys.relying_party_id` in `config/fortify.php` must be your real domain. Decide on that domain early: a passkey registered for `app.example.com` does not work on `example.com`.
+
+> 📖 **Primary source:** [Laravel Fortify](https://laravel.com/docs/13.x/fortify) and the [OWASP Authentication Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html).
+
+### What a staff review asks
+
+- **Recovery is the real front door.** If support will switch off two-factor after a friendly phone call, the login is only as strong as that call. Write the recovery process down.
+- **Can the user see and end their sessions?** With the `database` session driver, the `sessions` table already has `user_id`, `ip_address` and `last_activity`.
+- **Do you notice an attack?** Laravel fires `Login`, `Failed` and `Lockout` events. Count them. A sudden rise in `Failed` across many accounts is credential stuffing. [Guide 9](../09-audit-logs-and-soft-deletes/) stores such events.
+- **Registration also leaks.** "This email is already taken" tells a stranger who has an account. For most shops that is acceptable. For a clinic it is not: always answer "check your inbox", and send the owner a "you already have an account" email instead.
+
+---
+
+## Hands-on: build it and attack it
+
+<Steps>
+
+1. **Create the app and copy the Level 2 and Level 3 files**, then start it:
+
+   ```bash
+   laravel new login-lab
+   cd login-lab
+   php artisan migrate
+   php artisan serve
+   ```
+
+2. **Register** at `http://localhost:8000/register`, find the verification link in `storage/logs/laravel.log`, and open it in the same browser.
+
+3. **Watch the session id change.** Open DevTools → Application → Cookies, note the value of the session cookie, log in, and compare.
+
+4. **Attack your own login.** Enter a wrong password six times. The sixth answer is "Too many login attempts", even if that password is right.
+
+5. **Warm-up:** show "You last logged in on …" on the dashboard.
+
+   <details>
+   <summary>Hint</summary>
+
+   Add a nullable `last_login_at` timestamp, and update it in a listener for the `Illuminate\Auth\Events\Login` event.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   // app/Providers/AppServiceProvider.php, in boot()
+   Event::listen(function (Login $event) {
+       session(['previous_login_at' => $event->user->last_login_at]);
+       $event->user->forceFill(['last_login_at' => now()])->save();
+   });
+   ```
+
+   Keep the old value in the session first. Otherwise the page always says "just now". Add `'last_login_at' => 'datetime'` to `casts()`.
+   </details>
+
+6. **Stretch:** list the user's active sessions with a "log out this device" button.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   Route::get('/sessions', fn (Request $request) => DB::table('sessions')
+       ->where('user_id', $request->user()->id)
+       ->orderByDesc('last_activity')
+       ->get(['id', 'ip_address', 'user_agent', 'last_activity'])
+       ->map(fn ($s) => [
+           'device' => $s->user_agent,
+           'ip' => $s->ip_address,
+           'current' => $s->id === $request->session()->getId(),
+           'key' => hash('sha256', $s->id),
+       ]))->middleware('auth');
+
+   Route::delete('/sessions/{key}', function (Request $request, string $key) {
+       DB::table('sessions')->where('user_id', $request->user()->id)->get(['id'])
+           ->filter(fn ($s) => hash_equals(hash('sha256', $s->id), $key))
+           ->each(fn ($s) => DB::table('sessions')->where('id', $s->id)->delete());
+
+       return back();
+   })->middleware('auth');
+   ```
+
+   Never send the raw session id to the page. It is a password for that session, so we send a hash. A remembered device logs itself in again, so for a complete answer also change the user's `remember_token`.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="What does regenerating the session at login protect against?"
+  options={[
+    'A weak password chosen by the user',
+    'An attacker who knew the session id before the login',
+    'A database leak',
+  ]}
+  answer={1}
+>
+The old id stops working at the moment it would become valuable. That defeats session fixation.
+</Quiz>
+
+<Quiz
+  question="One IP address tries a single leaked password on each of 5,000 different accounts. Which limit stops it?"
+  options={[
+    'The limit on email + IP',
+    'The limit on IP alone',
+    'Neither, because no account sees more than one failure',
+  ]}
+  answer={1}
+>
+This is credential stuffing. Each email + IP pair fails only once, so that counter never fills. The IP counter does. An attacker with thousands of IPs passes both, which is why leaked-password checks and passkeys matter.
+</Quiz>
+
+<Quiz
+  question="With two-factor turned on, when may the server create a logged-in session?"
+  options={[
+    'After the password is correct, then show the code page',
+    'Only after both the password and the code are correct',
+    'As soon as the email is found',
+  ]}
+  answer={1}
+>
+Until the code is verified, the session may only remember who is trying. Otherwise the user can skip the code page by typing another URL.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-01-teachback" prompt="In 3–4 sentences, explain to a classmate why storing user_id in the session after checking the password is not enough, and what each layer you added protects against." revealLabel="Compare with a model answer">
+*Model answer:* The hand-written version keeps the same session id, so someone who planted that id earlier becomes the user after login; regenerating the id fixes that. It also allows endless guesses and tells strangers which emails exist, so we throttle by email + IP and by IP, and give one message for every failure. Email verification proves the address belongs to the person who typed it. Finally, two-factor and passkeys protect accounts whose password has already leaked, and we take those from Fortify because every line of home-made login code is a possible hole.
+</Think>
+
+**Next:** [2 · File & Image Uploads](../02-file-and-image-uploads/): accept files from strangers without letting them run code on your server.

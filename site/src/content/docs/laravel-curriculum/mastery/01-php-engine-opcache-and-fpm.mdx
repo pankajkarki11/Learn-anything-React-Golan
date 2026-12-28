@@ -1,0 +1,532 @@
+---
+title: "The PHP Engine, OPcache & PHP-FPM"
+description: "What happens between a .php file and a response: tokens, AST, opcodes and the Zend VM, zvals and copy-on-write, the cycle collector, packed and hash arrays, OPcache, preloading, what JIT really changes, and how to size PHP-FPM."
+sidebar:
+  label: "01 · PHP Engine & FPM"
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You should be comfortable with PHP itself: [types and variables](../../basic/01-from-college-code-to-php/), [arrays, functions and web requests](../../basic/02-arrays-functions-and-web-requests/) and [classes](../../basic/03-modern-oop-in-php/). It also helps to have [deployed an app once](../../basic/10-deploy-to-production/), because the last third of this lesson is about production servers.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of PHP as a **restaurant kitchen**. Your `.php` file is a handwritten recipe. The **compiler** rewrites it as a numbered list of tiny steps (**opcodes**). The **virtual machine** is the cook who follows that list. **OPcache** pins the finished list to the wall, so nobody rewrites it for the next customer. **PHP-FPM** is the manager who decides how many cooks are on shift. Most "PHP is slow" problems are one of two things: the list is rewritten for every order, or there are too few or too many cooks. Terms like **zval** and **opcode** are in the [Glossary & Cheat Sheet](../../glossary/).
+</Aside>
+
+You can write PHP for years without this knowledge. You need it on the day a server returns 502 under load, a queue worker eats 2 GB of memory, or a teammate wants to "turn on JIT" to fix a slow page.
+
+Every number below was measured on one Windows laptop with PHP 8.5.12 that was busy with other work. Read the **ratios**, not the milliseconds, and measure again on your own machine.
+
+---
+
+## From Source Code to Opcodes
+
+PHP is a compiled language. It just compiles at run time, into instructions for a virtual machine instead of for your CPU.
+
+```mermaid
+flowchart LR
+  A["total.php<br/>source text"] --> B["Lexer<br/>tokens"]
+  B --> C["Parser<br/>syntax tree (AST)"]
+  C --> D["Compiler<br/>opcodes"]
+  D --> E["Optimizer<br/>(OPcache)"]
+  E --> F["Zend VM<br/>runs opcodes"]
+  E -. "stored in shared memory" .-> G["Next request<br/>starts here"]
+  G --> F
+```
+
+**Step 1, tokens.** The lexer cuts the text into words. PHP lets you see them:
+
+```php title="tokens.php"
+<?php
+foreach (PhpToken::tokenize('<?php $total = $price * 3;') as $t) {
+    if (! $t->is(T_WHITESPACE)) {
+        printf("%-14s %s\n", $t->getTokenName(), trim($t->text));
+    }
+}
+```
+
+```text title="Output"
+T_OPEN_TAG     <?php
+T_VARIABLE     $total
+=              =
+T_VARIABLE     $price
+*              *
+T_LNUMBER      3
+;              ;
+```
+
+**Step 2, the AST.** The parser turns the flat list into a tree: *assign to `$total` the product of `$price` and `3`*. An **AST** (abstract syntax tree) is the shape of your code without its spelling. Tools such as Pint, Larastan and Rector read this same kind of tree.
+
+**Step 3, opcodes.** The compiler walks the tree and writes a flat list of instructions. An **opcode** is one small instruction for the Zend virtual machine, such as "multiply these two values".
+
+```php title="total.php"
+<?php
+
+function total(int $price, int $qty): int
+{
+    $tax = 13 / 100;
+    return (int) ($price * $qty * (1 + $tax));
+}
+
+echo total(500, 3), "\n";
+```
+
+OPcache can print the opcodes. `0x10000` prints them before optimization and `0x20000` after:
+
+```bash
+php -d opcache.enable_cli=1 -d opcache.opt_debug_level=0x10000 total.php
+php -d opcache.enable_cli=1 -d opcache.opt_debug_level=0x20000 total.php
+```
+
+<Tabs>
+  <TabItem label="Before the optimizer">
+
+```text
+total:   ; (lines=11, args=2, vars=3, tmps=5)
+0000 CV0($price) = RECV 1
+0001 CV1($qty) = RECV 2
+0002 ASSIGN CV2($tax) float(0.13)
+0003 T4 = MUL CV0($price) CV1($qty)
+0004 T5 = ADD int(1) CV2($tax)
+0005 T6 = MUL T4 T5
+0006 T7 = CAST (long) T6
+0007 VERIFY_RETURN_TYPE T7
+0008 RETURN T7
+0009 VERIFY_RETURN_TYPE
+0010 RETURN null
+```
+
+  </TabItem>
+  <TabItem label="After the optimizer">
+
+```text
+total:   ; (lines=6, args=2, vars=2, tmps=2)
+0000 CV0($price) = RECV 1
+0001 CV1($qty) = RECV 2
+0002 T2 = MUL CV0($price) CV1($qty)
+0003 T3 = MUL T2 float(1.13)
+0004 T2 = CAST (long) T3
+0005 RETURN T2
+```
+
+  </TabItem>
+</Tabs>
+
+`CV` means *compiled variable* (one of your `$names`) and `T` is a temporary value. Three things are visible:
+
+- `13 / 100` was already `0.13` before the optimizer ran. The compiler calculates constant expressions once.
+- The optimizer removed `$tax` completely, folded `1 + 0.13` into `1.13`, and dropped return type checks it could prove.
+- So writing `$tax = 13 / 100;` on its own line for readability costs nothing.
+
+<Aside type="caution" title="Look at what the program printed">
+It printed **1694**, not 1695. 500 × 3 × 1.13 is 1695 on paper, but floats store 1.13 as a value slightly below it, and `(int)` cuts the fraction off. This is why money in this course is always whole cents or paisa, and why tax is calculated with integers: `intdiv($price * $qty * 113 + 50, 100)` gives 1695.
+</Aside>
+
+---
+
+## Zvals, Refcounts & Copy-on-Write
+
+Inside the engine every PHP value is a **zval**: a 16-byte C struct with a value slot and a type tag. Small things (integers, floats, booleans, null) sit directly in it. Strings, arrays and objects live elsewhere on the heap, and the zval holds a pointer.
+
+A heap value also carries a **refcount**, the number of places that point to it. When it reaches zero, PHP frees the memory immediately. There is no waiting for a garbage collector, which is why closing a file by unsetting its variable works in PHP and is unreliable in Java.
+
+This gives PHP a useful trick called **copy-on-write**. Assigning an array looks like a copy, but only the refcount changes. The real copy happens at the first write:
+
+```php title="zval.php"
+<?php
+$base = memory_get_usage();
+$used = fn () => number_format(memory_get_usage() - $base);
+
+$a = range(1, 16_384);
+echo "one array of 16,384 ints   +{$used()}\n";
+$b = $a;
+echo "\$b = \$a (no copy yet)      +{$used()}\n";
+$b[] = 1;
+echo "\$b[] = 1 (now it copies)   +{$used()}\n";
+```
+
+```text title="Output (bytes)"
+one array of 16,384 ints   +267,056
+$b = $a (no copy yet)      +267,088
+$b[] = 1 (now it copies)   +795,528
+```
+
+<Stepper
+  caption="Follow the refcount through an assignment and a write"
+  steps={[
+    {
+      title: '1. $a = range(1, 16_384)',
+      art: `$a ──► [ array, refcount 1 ]   262 KB of values`,
+      note: 'One variable points at one array on the heap.'
+    },
+    {
+      title: '2. $b = $a',
+      art: `$a ──┐
+     ├─► [ array, refcount 2 ]   still one copy
+$b ──┘`,
+      note: 'Only a counter changed. Passing an array to a function works the same way, so do not add & to "save memory".'
+    },
+    {
+      title: '3. $b[] = 1   (separation)',
+      art: `$a ──► [ array, refcount 1 ]   262 KB
+
+$b ──► [ new array, refcount 1 ]   copied, then grown to 32,768 slots`,
+      note: 'The engine sees refcount > 1 before the write, so it copies first. This is called separation.'
+    },
+    {
+      title: '4. unset($b)',
+      art: `$a ──► [ array, refcount 1 ]
+       [ array, refcount 0 ]  ──► freed now`,
+      note: 'Zero references means the memory is released at once, not at the end of the request.'
+    }
+  ]}
+/>
+
+Objects are different. A variable holds a **handle** to an object, so `$b = $a` gives two names for the same object and a change through one is seen through both. Use `clone` when you want a second one.
+
+<Aside type="caution" title="The & that bites later">
+`foreach ($prices as &$price)` leaves `$price` as a live reference to the last element after the loop. A second `foreach ($prices as $price)` then writes into that element:
+
+```php
+$prices = [100, 200, 300];
+foreach ($prices as &$price) { $price *= 2; }
+foreach ($prices as $price) {}
+echo json_encode($prices);   // [200,400,400]  <- 600 is gone
+```
+
+Use `array_map()`, or call `unset($price)` right after the first loop.
+</Aside>
+
+---
+
+## The Cycle Collector
+
+Refcounts have one blind spot. If two objects point at each other, neither count ever reaches zero, even when your code has lost both.
+
+```php title="cycle.php"
+<?php
+class Node
+{
+    public ?Node $other = null;
+    public string $blob;
+
+    public function __construct() { $this->blob = str_repeat('x', 1_000_000); }
+}
+
+gc_disable();                                    // only to make the problem visible
+$start = memory_get_usage();
+for ($i = 0; $i < 20; $i++) {
+    $a = new Node;
+    $b = new Node;
+    $a->other = $b;
+    $b->other = $a;
+    unset($a, $b);
+}
+printf("after loop:       %5.1f MB\n", (memory_get_usage() - $start) / 1e6);
+printf("cycles collected: %5d\n", gc_collect_cycles());
+printf("after collection: %5.1f MB\n", (memory_get_usage() - $start) / 1e6);
+```
+
+```text title="Output"
+after loop:        40.1 MB
+cycles collected:    40
+after collection:   0.0 MB
+```
+
+The **cycle collector** solves this. PHP remembers possible roots of cycles, and when about 10,000 of them are waiting it walks them and frees the groups nobody outside can reach (`gc_status()['threshold']` shows `10001`).
+
+In a normal web request this rarely matters, because PHP frees everything when the request ends. It matters in processes that live for hours: queue workers and [Octane](../04-octane-and-long-running-php/).
+
+---
+
+## Arrays: One Type, Two Layouts
+
+A PHP array is an ordered hash table (`zend_array`, also called `HashTable`). Since PHP 7 the engine has two layouts for it:
+
+- **Packed**: keys are `0, 1, 2, ...` in increasing order. The array is a plain C array of zvals. No hashes and no stored keys.
+- **Hash**: anything else. Each element stores its hash and key, and there is an extra lookup table.
+
+The same 16,384 integers, stored four ways:
+
+| Structure | Bytes per item | Why |
+| :--- | :--- | :--- |
+| `SplFixedArray` | 16.0 | Zvals only, fixed size |
+| Packed array (a list) | 16.3 | Zvals plus a small header |
+| Hash with integer keys (filled in reverse) | 40.0 | 32-byte bucket, lookup table, array header |
+| Hash with string keys (`"k42"`) | 72.0 | The above plus the key strings |
+
+What to do with this:
+
+- Keep lists as lists. `unset($list[3])` or `array_filter()` leaves holes, and `json_encode()` then prints an object instead of an array. `array_values()` repairs both.
+- "Is this ID in the set?" is one step with keys (`isset($ids[$id])`) and a full scan with `in_array($id, $ids)`. Inside a loop, that is the difference between O(n) and O(n²).
+- 100,000 Eloquent models cost far more than 100,000 rows, because each model holds several arrays. [Lesson 03](../03-database-performance-and-locking/#reading-many-rows-without-running-out-of-memory) measures it.
+
+---
+
+## OPcache: Stop Recompiling
+
+Without OPcache, PHP repeats lexing, parsing and compiling for every file on **every request**. One request to an almost empty Laravel app includes **537 files**. OPcache keeps the finished opcodes in memory shared by all workers.
+
+The built-in health route `/up`, 40 measured requests per setting after a warm-up, two runs:
+
+| Setting | Median, run 1 | Median, run 2 |
+| :--- | :--- | :--- |
+| `opcache.enable=0` | 419.0 ms | 367.1 ms |
+| `opcache.enable=1` | 22.8 ms | 23.6 ms |
+| plus `validate_timestamps=0` | 24.7 ms | 24.4 ms |
+| plus `jit=tracing` | 23.6 ms | 24.1 ms |
+
+About 16 times faster from one setting. (Opening files is slow on Windows, so the gap is usually smaller on Linux. It is still the biggest single win PHP offers.) In PHP 8.5, OPcache is part of PHP itself and is always present, but `opcache.enable` must still be on.
+
+```ini title="php.ini for production"
+opcache.enable=1
+opcache.memory_consumption=256        ; MB of shared memory, default 128
+opcache.interned_strings_buffer=32    ; MB, default 8
+opcache.max_accelerated_files=20000   ; default 10000
+opcache.validate_timestamps=0         ; never check files for changes
+```
+
+How to choose the numbers: look at your own app with `opcache_get_status(false)`. After a single request the bare app above had 537 cached scripts, used 22.7 MB, and had already filled **5.5 MB of the 8 MB** interned strings buffer. A real app with a few dozen packages passes the defaults easily. When memory is full OPcache stops caching new files, and slowness returns without any error message.
+
+<Aside type="caution" title="validate_timestamps=0 changes how you deploy">
+In the table above it gained nothing, because by default PHP checks a file at most once every 2 seconds (`revalidate_freq`). Its real value is that a half-finished upload can never be served. The price: after a deploy, workers keep running the **old code** until you reload PHP-FPM. Make `systemctl reload php8.5-fpm` a step in your deploy script, or leave the setting at its default.
+</Aside>
+
+### Preloading
+
+`opcache.preload` names a script that runs once when PHP-FPM starts. Classes it loads are linked and stay in memory for every worker, so even the include step disappears. The costs: any change needs a full restart, all preloaded code must be compatible, and it is not supported on Windows. Try it only after everything else in [Lesson 06](../06-caching-and-performance-engineering/), and keep it only if a load test shows a gain.
+
+---
+
+## JIT: Why It Rarely Helps a Web App
+
+**JIT** (just-in-time compilation) turns hot opcodes into real machine code. It is included in PHP but off by default (`opcache.jit=disable`). Here is why both the excitement and the disappointment are justified:
+
+```php title="jit.php (shortened)"
+function countPrimes(int $limit): int       // pure CPU: loops and integer maths
+{
+    $found = 0;
+    for ($n = 2; $n <= $limit; $n++) {
+        for ($d = 2; $d * $d <= $n; $d++) {
+            if ($n % $d === 0) continue 2;
+        }
+        $found++;
+    }
+    return $found;
+}
+```
+
+```bash
+php -d opcache.enable_cli=1 -d opcache.jit=disable jit.php
+php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M jit.php
+```
+
+| Work | JIT off | JIT tracing | Change |
+| :--- | :--- | :--- | :--- |
+| `countPrimes(1_000_000)` | 3,116 ms | 323 ms | about 10 times faster |
+| 200,000 rounds of `json_decode`, `usort`, `json_encode` in one loop | 2,646 ms | 1,549 ms | faster, but one tight loop |
+| One Laravel request (table above) | 24.4 ms | 24.1 ms | none that we can measure |
+
+JIT removes the cost of *interpreting* opcodes. A web request spends its time elsewhere: waiting for the database, running functions that are already C code (`json_encode`, `preg_match`), and executing each framework line a few times, never the thousands of repeats that make code "hot".
+
+Use JIT for image processing, simulations, parsers and maths in long-running scripts. For a slow page, look at queries first.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [DPC2017: It's All About the Goto](https://www.youtube.com/watch?v=xylZr_-TkJw) (Derick Rethans, Dutch PHP Conference), on how PHP turns `if` and loops into opcodes.
+- **Article:** [PHP 7 Virtual Machine](https://www.npopov.com/2017/04/14/PHP-7-Virtual-machine.html) (Nikita Popov), the classic description of the VM by a core developer. The main ideas still hold.
+</Aside>
+
+---
+
+## PHP-FPM: Processes, Not Threads
+
+Nginx cannot run PHP. It passes the request over a socket to **PHP-FPM** (FastCGI Process Manager), which keeps a pool of worker processes. The rule to remember:
+
+> One worker handles **one request at a time**, from start to finish, including all the time it waits for the database or another API.
+
+```mermaid
+flowchart LR
+  U["Browsers"] --> N["Nginx<br/>thousands of connections"]
+  N --> Q["Listen queue"]
+  Q --> W1["Worker 1: running PHP"]
+  Q --> W2["Worker 2: waiting for SQL"]
+  Q --> W3["Worker 3: waiting for a payment API"]
+  M["FPM master"] -. "starts, stops, restarts" .-> W1
+  M -.-> W2
+  M -.-> W3
+  W1 --> D[("Database")]
+  W2 --> D
+```
+
+This model is simple and safe. A crash hurts one request, and memory is cleaned after each one. It also means that slow outside calls use up workers.
+
+### Sizing `pm.max_children`
+
+Two limits decide the number. Take the smaller one.
+
+**1. Memory.** All workers together must fit in RAM.
+
+```text
+max_children = (RAM - RAM for everything else) / average memory per worker
+
+Example server: 4 GB, with 1 GB kept for the system, Redis and Nginx
+                measured average worker: 60 MB
+                3072 / 60 = 51   ->  set 45 to leave a margin
+```
+
+Measure the worker size under real traffic: `ps -o rss= -C php-fpm8.5 | awk '{s+=$1; n++} END {print s/n/1024 " MB"}'`. RSS counts shared OPcache memory in every worker, so this estimate is on the safe side.
+
+**2. Work arriving.** *Little's law* tells you how many workers are busy on average:
+
+```text
+busy workers = requests per second x seconds per request
+
+100 req/s x 0.15 s = 15 busy workers     fine with 45
+100 req/s x 0.60 s = 60 busy workers     more than 45: requests queue, then time out
+```
+
+Notice what happened in the second line. Traffic did not change. Something got slower (one query, one payment API) and the whole site went down. That is why a timeout on every outside call is a capacity decision, not a detail ([Lesson 08](../08-security-resilience-and-observability/#timeouts-retries--circuit-breakers)).
+
+```ini title="/etc/php/8.5/fpm/pool.d/www.conf"
+pm = static                          ; fixed number: predictable on a dedicated server
+pm.max_children = 45
+pm.max_requests = 1000               ; replace a worker after 1000 requests (limits slow leaks)
+pm.status_path = /fpm-status         ; expose to localhost only
+request_terminate_timeout = 30s      ; kill a stuck request
+request_slowlog_timeout = 3s         ; write a stack trace for anything slower
+slowlog = /var/log/php-fpm-slow.log
+```
+
+`pm = dynamic` starts and stops workers between two limits and suits a server shared with other services. `ondemand` starts them only when needed and suits many small sites on one machine.
+
+| Symptom | Likely cause | Look at |
+| :--- | :--- | :--- |
+| 502 Bad Gateway | FPM is down, or a worker crashed or was killed | FPM log, kernel log for "Out of memory" |
+| 504 Gateway Timeout | PHP is too slow for Nginx's `fastcgi_read_timeout` | Slowlog |
+| `max_children reached` in the log | Every worker is busy | Slowlog first. Add workers only if RAM **and the database** can take them |
+| Server swaps, everything crawls | `max_children` is too high | Lower it. A short queue is better than swapping |
+
+More workers do not make one request faster, and each may open a database connection. 200 workers against a database that allows 100 connections only moves the failure.
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Compile once" icon="rocket">
+    OPcache removes the compile step from every request. Check that it is on, that its memory is not full, and that your deploy reloads FPM.
+  </Card>
+  <Card title="Assignment is cheap, writing copies" icon="puzzle">
+    Arrays and strings are shared until someone writes. Passing a big array to a function is free. References for "speed" cause bugs.
+  </Card>
+  <Card title="JIT is for CPU work" icon="setting">
+    10 times faster on a prime counter, no change on a Laravel request. Measure your own workload before believing either number.
+  </Card>
+  <Card title="Workers are your capacity" icon="warning">
+    Busy workers = arrival rate × duration. Slower requests reduce capacity exactly like less hardware does.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-01-fpm" prompt="A site runs fine with 40 FPM workers. At 8 pm the SMS provider becomes slow: each OTP request now takes 20 seconds instead of 0.3. Only 3 requests per second send an OTP. Explain why pages that never send SMS also stop loading, and give two fixes that do not add hardware.">
+Little's law: 3 × 20 = 60 workers wanted by OTP requests alone, and only 40 exist. Every worker ends up waiting for the SMS provider. The home page needs a worker too, so it waits in the listen queue and times out, although its own code is fast.
+
+Fixes:
+1. **Do not wait in the request.** Send the SMS from a queue job. The request takes milliseconds again.
+2. **Set a short timeout** (`Http::connectTimeout(1)->timeout(3)`). The worst case becomes 3 × 3 = 9 workers.
+
+A separate FPM pool for the OTP route also helps: it can then exhaust only its own workers. That design is called a *bulkhead*.
+</Think>
+
+<Quiz
+  question="$b = $a; where $a holds an array of 100,000 items. What does PHP do at that moment?"
+  options={[
+    "Copies all 100,000 items",
+    "Makes $b an alias, so writing to $b also changes $a",
+    "Increases a refcount; items are copied only if one of the two is modified",
+    "Copies the first items and loads the rest lazily"
+  ]}
+  answer={2}
+>
+That is copy-on-write. An alias, where a write changes both, would need `$b = &$a`.
+</Quiz>
+
+<Quiz
+  question="You set opcache.validate_timestamps=0 and deploy new code. Users still see the old version. Why?"
+  options={[
+    "The browser cache is always the reason",
+    "The workers never look at the files again, so they run cached opcodes until PHP-FPM is reloaded",
+    "OPcache only works on the second deploy",
+    "JIT has to be disabled first"
+  ]}
+  answer={1}
+>
+With timestamps ignored, only a reload or restart (or `opcache_reset()` inside FPM) makes PHP read the new files.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Read the opcodes
+
+Save this file and print its opcodes with `opt_debug_level=0x20000`. Predict first: does the function that uses `sprintf` still contain a function call?
+
+```php title="label.php"
+<?php
+function a(string $name): string { return sprintf('Hello %s!', $name); }
+function b(string $name): string { return "Hello {$name}!"; }
+echo a('Asha'), b('Asha');
+```
+
+<details>
+<summary>Hint</summary>
+
+Look for `INIT_FCALL` and `DO_ICALL` (a function call) or `ROPE_INIT`, `ROPE_ADD` and `ROPE_END` (building one string from parts).
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Both functions contain only `RECV`, three `ROPE_*` instructions and `RETURN`. Since PHP 8.4 the compiler rewrites `sprintf()` calls that use only `%s` and `%d` with a constant format string into string interpolation. So the choice between them is about readability only.
+
+The habit matters more than the fact. When someone says "X is faster than Y", you can now look instead of arguing.
+</details>
+
+### Drill 2: Size a server
+
+You have 8 GB of RAM. MySQL runs on another machine and allows 151 connections. System, Redis and Nginx need 1.5 GB. Workers average 80 MB. Traffic peaks at 120 requests per second with a mean duration of 200 ms. Two queue workers use one database connection each. Choose `pm.max_children`, then say what happens if the mean duration rises to 800 ms.
+
+<details>
+<summary>Hint</summary>
+
+Work out the memory limit, the busy workers from Little's law, and the connection limit. Then compare all three.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+- Memory: (8192 − 1536) / 80 = 83 workers.
+- Demand: 120 × 0.2 = 24 busy workers on average. Short bursts may need two or three times that, so 50 to 70 is comfortable.
+- Connections: 151 − 2 = 149. Memory is the lower limit.
+
+Choose about **70** and keep memory in reserve.
+
+At 800 ms the demand is 120 × 0.8 = 96, which is more than 70 and more than memory allows. The queue grows and requests time out. The right reaction is to find the slow part with the slowlog. Setting `max_children = 100` would need 8 GB for PHP alone, and the server would swap or kill processes.
+</details>
+
+---
+
+## Primary Sources
+
+- [PHP manual: OPcache configuration](https://www.php.net/manual/en/opcache.configuration.php) and [preloading](https://www.php.net/manual/en/opcache.preloading.php)
+- [PHP manual: garbage collection](https://www.php.net/manual/en/features.gc.php)
+- [PHP manual: FPM configuration](https://www.php.net/manual/en/install.fpm.configuration.php)
+- [Zend/zend_types.h](https://github.com/php/php-src/blob/master/Zend/zend_types.h), where `zval` and `zend_array` are defined
+- [PHP RFC: JIT](https://wiki.php.net/rfc/jit) and [PHP RFC: new JIT defaults](https://wiki.php.net/rfc/jit_config_defaults)
+- Next: [02 · Request Lifecycle & Container Internals →](../02-request-lifecycle-and-container-internals/)

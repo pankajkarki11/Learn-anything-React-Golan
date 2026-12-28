@@ -1,0 +1,608 @@
+---
+title: '2 · Arrays, Functions, and Web Requests'
+description: Use PHP arrays as lists and maps, transform them with array functions and closures, then answer real browser requests with $_GET and $_POST, escape output safely, redirect after a form, and remember a visitor with a session.
+sidebar:
+  label: '2 · Arrays, Functions & Requests'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 2 · From data to a working page">
+The first half of this lesson is about **arrays and functions**, because nearly all data in a PHP app travels through them. In the second half you use them to answer a real browser: read a form, show it safely, and remember the visitor. Laravel does all of this for you later, and it will feel much less magical once you have done it by hand.
+</Aside>
+
+## Arrays: One Type for Lists and Maps
+
+C has arrays, Java has `ArrayList` and `HashMap`, Python has `list` and `dict`. PHP has a single type, `array`, that does both jobs. An array is an **ordered set of key and value pairs**.
+
+```php title="arrays.php"
+<?php
+
+$cities = ['Kathmandu', 'Pokhara', 'Butwal'];
+echo $cities[0], PHP_EOL;
+
+$cities[] = 'Dharan';
+echo count($cities), ' cities, last: ', $cities[3], PHP_EOL;
+
+$post = [
+    'title' => 'My first post',
+    'views' => 120,
+];
+echo $post['title'], PHP_EOL;
+
+$post['views'] = $post['views'] + 1;
+$post['author'] = 'Asha';
+unset($post['title']);
+print_r($post);
+
+echo $post['tags'];
+```
+
+```text title="Output"
+Kathmandu
+4 cities, last: Dharan
+My first post
+Array
+(
+    [views] => 121
+    [author] => Asha
+)
+
+Warning: Undefined array key "tags" in arrays.php on line 20
+```
+
+- With no keys given, PHP numbers the items from 0. We call that a **list**.
+- With your own keys, the array works like a dictionary. We call that a **map** (the PHP manual says *associative array*).
+- `$cities[] = ...` adds to the end.
+- Reading a key that does not exist gives a warning and the value `null`. Use `$post['tags'] ?? []` when the key may be missing.
+- `print_r()` prints an array in a readable form. `var_dump()` also shows the types.
+
+<Aside type="note" title="Assigning an array copies it">
+After `$b = $a;`, changing `$b` does **not** change `$a`. This is different from Java, Python, and JavaScript, where both names would point to the same list. Objects do behave like those languages: two variables can point to the same object. More on that in Lesson 3.
+</Aside>
+
+### foreach
+
+`foreach` visits each item. Ask for the key only when you need it:
+
+```php title="foreach.php"
+<?php
+
+$marks = ['Asha' => 82, 'Bikash' => 67, 'Chandra' => 38];
+
+foreach ($marks as $name => $mark) {
+    $result = $mark >= 40 ? 'pass' : 'fail';
+    echo "$name: $mark ($result)", PHP_EOL;
+}
+
+$posts = [
+    ['title' => 'Hello', 'tags' => ['php', 'news']],
+    ['title' => 'Routes', 'tags' => ['laravel']],
+];
+
+foreach ($posts as ['title' => $title, 'tags' => $tags]) {
+    echo $title, ' [', implode(', ', $tags), ']', PHP_EOL;
+}
+```
+
+```text title="Output"
+Asha: 82 (pass)
+Bikash: 67 (pass)
+Chandra: 38 (fail)
+Hello [php, news]
+Routes [laravel]
+```
+
+The second loop unpacks each row into two variables. That is called **destructuring**. A list of maps, like `$posts`, is the most common shape in web code: it is what a database query gives you.
+
+`implode()` joins a list into a string, and `explode(',', $text)` splits a string into a list.
+
+## Functions in More Depth
+
+You wrote typed functions in [Lesson 1](../01-from-college-code-to-php/#functions-and-declarestrict_types1). Three more features matter for Laravel.
+
+### Default values and named arguments
+
+```php title="named.php"
+<?php
+
+declare(strict_types=1);
+
+function excerpt(string $text, int $limit = 20, string $end = '...'): string
+{
+    if (mb_strlen($text) <= $limit) {
+        return $text;
+    }
+
+    return rtrim(mb_substr($text, 0, $limit)) . $end;
+}
+
+$text = 'Laravel makes the boring parts short.';
+
+echo excerpt($text), PHP_EOL;
+echo excerpt($text, 7), PHP_EOL;
+echo excerpt($text, end: ' (more)'), PHP_EOL;
+```
+
+```text title="Output"
+Laravel makes the bo...
+Laravel...
+Laravel makes the bo (more)
+```
+
+With a **named argument** (`end: ' (more)'`) you can skip the options in the middle, and the reader sees what the value means.
+
+### A function sees only its own variables
+
+```php title="scope.php"
+<?php
+
+$siteName = 'InkPost';
+
+function title(string $page): string
+{
+    return "$page | $siteName";
+}
+
+echo title('About'), PHP_EOL;
+```
+
+```text title="Output"
+Warning: Undefined variable $siteName in scope.php on line 7
+About |
+```
+
+In JavaScript and Python the function could read `$siteName`. In PHP it cannot. Pass everything a function needs as a parameter. This feels strict at first, but it means you can understand a function by reading only the function.
+
+### Closures and arrow functions
+
+A function can be stored in a variable or passed to another function. A function without a name is a **closure**.
+
+```php title="closures.php"
+<?php
+
+$taxRate = 13;
+
+$withTax = function (int $paisa) use ($taxRate): int {
+    return $paisa + intdiv($paisa * $taxRate, 100);
+};
+echo $withTax(10000), PHP_EOL;
+
+$short = fn (int $paisa): int => $paisa + intdiv($paisa * $taxRate, 100);
+echo $short(20000), PHP_EOL;
+```
+
+```text title="Output"
+11300
+22600
+```
+
+| | `function () use ($x) { ... }` | `fn () => ...` |
+|---|---|---|
+| Name | Closure | Arrow function |
+| Variables from outside | You list them in `use (...)` | Available automatically (as copies) |
+| Body | Many statements | Exactly one expression, returned for you |
+
+You will see both constantly in Laravel: every route in Lesson 5 starts as a closure.
+
+## Transforming Arrays
+
+Instead of writing a loop each time, you describe the change with a small function:
+
+```php title="transform.php"
+<?php
+
+$posts = [
+    ['title' => 'Hello', 'views' => 120, 'published' => true],
+    ['title' => 'Draft ideas', 'views' => 0, 'published' => false],
+    ['title' => 'Routes explained', 'views' => 340, 'published' => true],
+];
+
+$public = array_filter($posts, fn (array $post): bool => $post['published']);
+$titles = array_map(fn (array $post): string => $post['title'], $public);
+print_r($titles);
+
+usort($posts, fn (array $a, array $b): int => $b['views'] <=> $a['views']);
+echo 'Most read: ', $posts[0]['title'], PHP_EOL;
+
+echo 'Total views: ', array_sum(array_column($posts, 'views')), PHP_EOL;
+```
+
+```text title="Output"
+Array
+(
+    [0] => Hello
+    [2] => Routes explained
+)
+Most read: Routes explained
+Total views: 460
+```
+
+Look at the keys in the first result: `0` and `2`. `array_filter()` removes items but **keeps the old keys**. Wrap it in `array_values()` if you need them numbered from 0 again.
+
+| Function | Job | Remember |
+|---|---|---|
+| `array_map($fn, $list)` | Change every item | The function comes **first** |
+| `array_filter($list, $fn)` | Keep some items | The array comes **first**, keys are kept |
+| `array_column($rows, 'title')` | Take one field from each row | |
+| `array_sum($numbers)` | Add up | |
+| `in_array($x, $list, true)` | Is it in the list? | Pass `true` for a strict `===` search |
+| `array_key_exists('k', $map)` | Does the key exist? | `isset()` is false when the value is `null` |
+| `sort`, `usort`, `ksort` | Sort values, by function, by key | They change the array itself and return `true` |
+| `array_merge($a, $b)` or `[...$a, ...$b]` | Join two lists | |
+
+`<=>` is the "spaceship" operator. It returns -1, 0, or 1, which is exactly what a sort function needs. Put `$b` on the left for largest first.
+
+You do not need to memorize the argument order. Your editor shows it, and in Laravel you will use **collections**, which put these operations in one readable chain.
+
+<Aside type="note" title="New in PHP 8.5">
+PHP 8.5 added `array_first()` and `array_last()`, and the **pipe operator** `|>`, which passes the value on the left into the function on the right:
+
+```php title="pipe.php"
+<?php
+
+echo '  Hello InkPost  ' |> trim(...) |> strtoupper(...), PHP_EOL;
+```
+
+It prints `HELLO INKPOST`. Read it from left to right: take the text, trim it, make it uppercase.
+</Aside>
+
+<Quiz
+  question="After $open = array_filter($orders, $isOpen), the line $open[0] sometimes gives 'Undefined array key 0'. Why?"
+  options={[
+    "array_filter returns an object, not an array",
+    "array_filter keeps the original keys, so key 0 is missing when the first order was removed",
+    "array_filter sorts the result",
+    "Arrow functions cannot be used with array_filter"
+  ]}
+  answer={1}
+>
+  If the first order is not open, the first key left may be `1` or `7`. Use `array_values()` to number the items again, or `array_first()` in PHP 8.5.
+</Quiz>
+
+## Answering a Browser
+
+Time to use the web. PHP includes a small web server for development. Make a folder `web-basics`, start the server inside it, and leave it running:
+
+```bash
+php -S localhost:8000
+```
+
+When the browser asks for `/hello.php?name=Asha`, PHP runs the file `hello.php` and fills some special arrays, called **superglobals**, with details of the request. They are the only variables that you can read inside every function.
+
+| Superglobal | Contains | Example |
+|---|---|---|
+| `$_GET` | Values from the URL after `?` | `/search.php?q=momo` gives `$_GET['q']` |
+| `$_POST` | Fields of a submitted form | `$_POST['message']` |
+| `$_SERVER` | Facts about the request | `$_SERVER['REQUEST_METHOD']` |
+| `$_SESSION` | Data remembered for this visitor | After `session_start()` |
+
+**GET or POST?** Use **GET** to read something: the values are visible in the URL and can be bookmarked. Use **POST** to change something, for example to save a comment or place an order.
+
+## Escaping: Never Trust Text From Outside
+
+Here is a page with a serious mistake:
+
+```php title="hello-unsafe.php"
+<?php
+
+$name = $_GET['name'] ?? 'guest';
+
+echo "<h1>Hello, $name</h1>";
+```
+
+Open `/hello-unsafe.php?name=Asha` and it works. Now imagine a link with this name:
+
+```text
+/hello-unsafe.php?name=<script>alert('hacked')</script>
+```
+
+The page sends the tag to the browser, and the browser **runs it**. An attacker can send such a link to a user of your site and run code in that user's session. This attack is called **cross-site scripting (XSS)**.
+
+The cure is to turn special characters into harmless text at the moment you print them. That is called **escaping**:
+
+```php title="hello-safe.php"
+<?php
+
+declare(strict_types=1);
+
+function e(string $text): string
+{
+    return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+}
+
+$name = $_GET['name'] ?? 'guest';
+
+echo '<h1>Hello, ' . e($name) . '</h1>';
+```
+
+Now the browser receives this, and shows the text instead of running it:
+
+```html
+<h1>Hello, &lt;script&gt;alert(&#039;hacked&#039;)&lt;/script&gt;</h1>
+```
+
+**The rule: escape every value when you print it into HTML**, no matter where it came from. Save the original text in the database and escape on output. In Lesson 6 you will meet Blade, Laravel's template language, where `{{ $name }}` does this automatically. Laravel even has a helper with the same name, `e()`.
+
+## Forms and POST-Redirect-GET
+
+A form that changes something follows three steps. Each step has a reason.
+
+<Stepper
+  caption="Why we redirect after a form is saved"
+  steps={[
+    {
+      title: 'Without a redirect',
+      art: `Browser                         Server
+  POST /guestbook.php   ----->   saves "Hi!"
+  <-----  200 OK + page
+
+User presses F5 (reload)
+
+  POST /guestbook.php   ----->   saves "Hi!" AGAIN`,
+      note: 'Reload repeats the last request. The last request was a POST, so the message is saved twice. In a shop, that would be two orders.'
+    },
+    {
+      title: 'With a redirect: the POST',
+      art: `Browser                         Server
+  POST /guestbook.php   ----->   checks and saves "Hi!"
+  <-----  303 See Other
+          Location: /guestbook.php`,
+      note: 'The answer to the POST is not a page. It says "done, now go and look over there".'
+    },
+    {
+      title: 'With a redirect: the GET',
+      art: `Browser                         Server
+  GET /guestbook.php    ----->   reads messages
+  <-----  200 OK + page
+
+User presses F5 (reload)
+
+  GET /guestbook.php    ----->   reads messages`,
+      note: 'Now reload repeats a harmless GET. This pattern is called POST-redirect-GET.'
+    }
+  ]}
+/>
+
+### Remembering the visitor: sessions
+
+[Every request starts fresh](../00-zero-to-ready-tools-and-debugging/#how-a-server-website-works), so how can a site show "Thank you!" *after* the redirect? With a **session**. PHP gives the browser a random ID in a cookie. The browser sends it back with each request, and PHP uses it to find that visitor's data on the server.
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant P as PHP
+  B->>P: POST /guestbook.php (message=Hi)
+  P->>P: save message and notice in $_SESSION
+  P-->>B: 303 redirect + cookie PHPSESSID=abc
+  B->>P: GET /guestbook.php (cookie PHPSESSID=abc)
+  P->>P: find the data of session abc
+  P-->>B: 200 page with the message and "Thank you"
+```
+
+### The complete page
+
+This one file has everything from this lesson: reading a form, checking it, saving, redirecting, a one-time notice, and escaping.
+
+```php title="guestbook.php"
+<?php
+
+declare(strict_types=1);
+
+session_start();
+
+function e(string $text): string
+{
+    return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+}
+
+$errors = [];
+$name = '';
+$message = '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $name = trim($_POST['name'] ?? '');
+    $message = trim($_POST['message'] ?? '');
+
+    if ($name === '') {
+        $errors['name'] = 'Please enter your name.';
+    }
+    if (mb_strlen($message) < 5) {
+        $errors['message'] = 'Please write at least 5 characters.';
+    }
+
+    if ($errors === []) {
+        $_SESSION['entries'][] = ['name' => $name, 'message' => $message];
+        $_SESSION['notice'] = 'Thank you for your message!';
+
+        header('Location: /guestbook.php', true, 303);
+        exit;
+    }
+}
+
+$notice = $_SESSION['notice'] ?? null;
+unset($_SESSION['notice']);
+$entries = $_SESSION['entries'] ?? [];
+?>
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Guestbook</title>
+</head>
+<body>
+    <h1>Guestbook</h1>
+
+    <?php if ($notice !== null): ?>
+        <p><strong><?= e($notice) ?></strong></p>
+    <?php endif; ?>
+
+    <form method="post" action="/guestbook.php">
+        <p>
+            <label>Name <input name="name" value="<?= e($name) ?>"></label>
+            <?= e($errors['name'] ?? '') ?>
+        </p>
+        <p>
+            <label>Message <textarea name="message"><?= e($message) ?></textarea></label>
+            <?= e($errors['message'] ?? '') ?>
+        </p>
+        <button>Send</button>
+    </form>
+
+    <?php foreach (array_reverse($entries) as $entry): ?>
+        <p><b><?= e($entry['name']) ?></b>: <?= e($entry['message']) ?></p>
+    <?php endforeach; ?>
+</body>
+</html>
+```
+
+Open `http://localhost:8000/guestbook.php` and try it. Then read the code again with these questions in mind:
+
+1. **Why is all the logic above the HTML?** `header()` works only before any output has been sent. Finish the decisions first, then print.
+2. **Why `exit` after `header()`?** `header()` does not stop the script. Without `exit`, the rest of the page would still run.
+3. **Why put `$name` back into the input?** When there is an error, the visitor should not have to type everything again.
+4. **Why `unset()` the notice?** It should appear once. This is called a **flash message**.
+
+`if (...): ... endif;` is another way of writing `if (...) { ... }`. It is easier to read between HTML tags.
+
+<Aside type="caution" title="What this page still lacks">
+Another website could contain a hidden form that posts to your guestbook in the visitor's name. This is called **CSRF**, and this page has no protection against it. Also, the messages live in one visitor's session, so nobody else can see them. Lesson 4 adds a real database, and Lesson 8 shows Laravel's protection against CSRF.
+</Aside>
+
+<Quiz
+  question="In guestbook.php you delete the line exit; after header('Location: ...'). What is the risk?"
+  options={[
+    "The browser never receives the redirect",
+    "PHP shows a syntax error",
+    "The script keeps running and does the rest of its work, although the browser is being sent away",
+    "The session is deleted"
+  ]}
+  answer={2}
+>
+  `header()` only adds a line to the response. The code after it still runs. Here that is only wasted work, but on a page that says "not logged in, go to the login page" it would run the protected code as well. Always `exit` after a redirect.
+</Quiz>
+
+<Think
+  id="laravel-basic-02-escape-when"
+  prompt="A teammate suggests escaping the message with htmlspecialchars() BEFORE saving it, 'so the database is clean'. What problems will that cause later?"
+>
+  The stored text is then only correct for HTML. The same message in an email, a CSV export, a mobile app, or a search would show `&lt;` and `&#039;` instead of `<` and `'`. If someone later escapes on output as well, the text is escaped twice and visitors see `&amp;lt;`. Length checks are wrong too, because `<` became four characters. Store the original, and escape for the place where you print it.
+</Think>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [PHP For Beginners | 3+ Hour Crash Course](https://www.youtube.com/watch?v=BUCiSSyIGGU) *(Traversy Media)*: arrays, forms, and sessions built step by step.
+- 📖 [Cross Site Scripting (XSS)](https://owasp.org/www-community/attacks/xss/) *(OWASP)*: how attackers use unescaped output.
+- 📖 [Web forms](https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Forms) *(MDN)*: everything about the HTML side of forms.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Class Report
+
+Given this array, print the average mark, the best student, and the names of the students who failed (below 40), sorted by name. Use array functions instead of loops where you can.
+
+```php
+$marks = ['Dipa' => 35, 'Asha' => 82, 'Chandra' => 38, 'Bikash' => 67];
+```
+
+<details>
+<summary>Hint</summary>
+
+`array_sum($marks) / count($marks)` gives the average. `array_search(max($marks), $marks, true)` finds the key of the highest mark. For the last part, filter first, take the names with `array_keys()`, then `sort()`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="report.php"
+<?php
+
+declare(strict_types=1);
+
+$marks = ['Dipa' => 35, 'Asha' => 82, 'Chandra' => 38, 'Bikash' => 67];
+
+$average = array_sum($marks) / count($marks);
+$best = array_search(max($marks), $marks, true);
+$failed = array_keys(array_filter($marks, fn (int $mark): bool => $mark < 40));
+sort($failed);
+
+echo 'Average: ', number_format($average, 1), PHP_EOL;
+echo "Best: $best ({$marks[$best]})", PHP_EOL;
+echo 'Failed: ', implode(', ', $failed), PHP_EOL;
+```
+
+```text title="Output"
+Average: 55.5
+Best: Asha (82)
+Failed: Chandra, Dipa
+```
+
+`array_filter()` keeps the keys, and this time that is exactly what we want: the keys are the names.
+</details>
+
+### Stretch: A Search Page
+
+Write `search.php`. It shows a GET form with one text box `q` and a list of dishes. When `q` is filled, show only the dishes that contain the text, ignoring upper and lower case. Keep the search text in the box, print "Nothing found for ..." when the list is empty, and stay safe against XSS.
+
+<details>
+<summary>Hint</summary>
+
+A form with `method="get"` puts the field in the URL by itself. Compare with `str_contains(mb_strtolower($dish), mb_strtolower($q))`. An empty string is contained in every text, so an empty search shows everything without extra code.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="search.php"
+<?php
+
+declare(strict_types=1);
+
+function e(string $text): string
+{
+    return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+}
+
+$dishes = ['Momo', 'Dal Bhat', 'Sel Roti', 'Chatamari', 'Jhol Momo', 'Gundruk'];
+$q = trim($_GET['q'] ?? '');
+
+$found = array_filter(
+    $dishes,
+    fn (string $dish): bool => str_contains(mb_strtolower($dish), mb_strtolower($q)),
+);
+?>
+<form method="get" action="/search.php">
+    <input name="q" value="<?= e($q) ?>" placeholder="Search dishes">
+    <button>Search</button>
+</form>
+
+<?php if ($found === []): ?>
+    <p>Nothing found for "<?= e($q) ?>".</p>
+<?php else: ?>
+    <ul>
+        <?php foreach ($found as $dish): ?>
+            <li><?= e($dish) ?></li>
+        <?php endforeach; ?>
+    </ul>
+<?php endif; ?>
+```
+
+Test it with `/search.php?q=momo` and with `/search.php?q=<b>x</b>`. The second one must show the tags as plain text. We use GET here because searching changes nothing, and the visitor can share the link.
+</details>
+
+## Key Takeaways
+
+- A PHP array is a list, a map, or a list of maps. `??` protects you from missing keys.
+- Functions see only their parameters. Closures take outside variables with `use`, arrow functions take them automatically.
+- `array_map`, `array_filter`, and `usort` replace most loops. `array_filter` keeps the keys.
+- `$_GET` is for reading, `$_POST` is for changing. Both contain text from strangers.
+- Escape every value with `htmlspecialchars()` **when you print it**.
+- After a successful POST, redirect. Use the session to carry a message across the redirect.
+
+> 📖 **Primary sources:** [PHP manual: Array functions](https://www.php.net/manual/en/ref.array.php) · [Arrow functions](https://www.php.net/manual/en/functions.arrow.php) · [htmlspecialchars](https://www.php.net/manual/en/function.htmlspecialchars.php) · [Sessions](https://www.php.net/manual/en/book.session.php)
+
+**Next:** [Lesson 3 · Modern OOP in PHP](../03-modern-oop-in-php/), where arrays with loose keys become objects that protect their own data.

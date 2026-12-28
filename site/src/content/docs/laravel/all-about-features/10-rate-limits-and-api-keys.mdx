@@ -1,0 +1,758 @@
+---
+title: '10 · Rate Limits & API Keys'
+description: Open your API to other programs and stay in control — named rate limiters, hashed keys with scopes and expiry, rotation without downtime, atomic counting, and usage metering for plans.
+sidebar:
+  label: '10 · Rate Limits & API Keys'
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈50 min · Rate Limits & API Keys from scratch">
+**one secret in `.env`** → **`throttle` and named limiters** → **a real key system: hashed, scoped, expiring, rotated** → **exact counting, cost-based limits and metering**. By the end you can hand a key to a stranger and sleep well.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-10-recall-1" prompt="Passwords are stored with bcrypt, which is slow on purpose. Why is slow good there?" revealLabel="Check">
+People choose weak passwords. If the table leaks, an attacker tries billions of guesses. A slow hash makes each guess expensive. Keep this in mind: for API keys we will choose a *fast* hash, and you should be able to say why.
+</Think>
+
+<Think id="laravel-features-10-recall-2" prompt="What does HTTP status 429 mean, and what is the difference between 401 and 403?" revealLabel="Check">
+429 Too Many Requests: slow down. 401: I do not know who you are (no key, or a wrong one). 403: I know who you are, and you may not do this.
+</Think>
+
+Two terms:
+
+- A **rate limit** is a rule such as "60 requests per minute". It protects the server from too much work, and it protects login forms from guessing.
+- An **API key** is a long random text that a *program* sends with each request, so that you know which customer it belongs to. It is a password for software.
+
+---
+
+## Level 1 · Basic: one secret for everybody
+
+```php
+Route::get('/api/products', function (Request $request) {
+    abort_if($request->query('key') !== env('API_KEY'), 401);
+
+    return Product::all();
+});
+```
+
+### Why Level 1 breaks in real apps
+
+1. **Everybody shares one key.** One partner puts it on GitHub, and you must change it for all partners on the same day.
+2. **The key is in the URL.** URLs are written into server logs, browser history and analytics tools. Secrets belong in a header.
+3. **The key can do everything.** A partner who only needs to read products can also delete them, once you add that route.
+4. **No limit.** One endless loop in a partner's script takes your whole site down.
+5. **`env()` outside config files returns `null`** after `php artisan config:cache`. Then `null !== null` is false, so a request **without** a key gets in. This one hurts.
+
+---
+
+## Level 2 · Intermediate: rate limiting
+
+The simplest form needs one word on a route:
+
+```php
+Route::get('/search', SearchController::class)->middleware('throttle:60,1'); // 60 per minute
+```
+
+Laravel counts per logged-in user, or per IP address for guests. For real rules you define **named limiters**:
+
+```php title="app/Providers/AppServiceProvider.php (in boot)"
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
+
+        // The login form: by account AND by address.
+        RateLimiter::for('login', fn (Request $request) => [
+            Limit::perMinute(5)->by('account:'.mb_strtolower($request->string('email'))),
+            Limit::perMinute(30)->by('ip:'.$request->ip()),
+        ]);
+
+        // The API: a short window against bursts, a long one for the plan.
+        RateLimiter::for('api', function (Request $request) {
+            $key = $request->attributes->get('api_key'); // set by our middleware in Level 3
+
+            return $key
+                ? [
+                    Limit::perSecond(10)->by("burst:{$key->id}"),
+                    Limit::perMinute($key->per_minute)->by("minute:{$key->id}"),
+                ]
+                : Limit::perMinute(10)->by('ip:'.$request->ip());
+        });
+```
+
+Three rules that prevent most mistakes:
+
+- **Always give several limits different prefixes** (`burst:`, `minute:`). With the same key they would share one counter.
+- **An IP address is not a person.** A whole college or mobile network can share one. Use the user or key when you know it, and choose generous limits per IP.
+- **Behind a load balancer, `$request->ip()` is the balancer** until you configure `trustProxies` in `bootstrap/app.php`. Then *all* your users share one limit.
+
+Laravel tells the client where it stands:
+
+| Header | Meaning |
+|---|---|
+| `X-RateLimit-Limit` | How many requests the window allows |
+| `X-RateLimit-Remaining` | How many are left |
+| `Retry-After` | Only with a 429: wait this many seconds |
+
+A good client reads `Retry-After` and waits. A bad one tries again immediately, and makes things worse.
+
+You can use the limiter outside of routes too, for example "one export per user every 10 minutes":
+
+```php
+$ran = RateLimiter::attempt("export:{$user->id}", 1, fn () => ExportCustomers::dispatch(/* ... */), 600);
+
+abort_unless($ran, 429, 'You can start a new export in a few minutes.');
+```
+
+> 📖 **Primary source:** [Laravel docs: Rate limiting in routing](https://laravel.com/docs/13.x/routing#rate-limiting).
+
+---
+
+## Level 3 · Production: keys that you can give away
+
+<Aside type="note" title="Sanctum already does much of this">
+Laravel's own package [Sanctum](https://laravel.com/docs/13.x/sanctum) gives users hashed tokens with abilities and expiry. For "a user creates a personal token", use it. We build our own small version here for two reasons: you see how it works, and keys that belong to a *company*, with a plan, rotation and metering, usually need their own table anyway.
+</Aside>
+
+### The design
+
+```text
+lx_live_Zk3vQ81mPq9b_4tYcN0sVJr7uXw2EoHd6KbLfTg5aRiCe8MjUqPn
+└──┬──┘ └────┬─────┘ └──────────────────┬───────────────────┘
+prefix   public id        secret (40 random characters)
+```
+
+- The **prefix** says what this is. Secret scanners such as GitHub's look for such patterns, and so can you, with one search over your logs.
+- The **public id** finds the row. It may appear in the dashboard and in logs.
+- The **secret** is shown once and never stored. We store its SHA-256 hash.
+
+Why SHA-256 and not bcrypt? Bcrypt protects weak, human passwords by being slow. This secret has 40 random characters from a set of 62. Nobody can guess that, with a fast or a slow hash. And we check it on *every request*, so 200 ms of bcrypt would be the slowest part of the API.
+
+```php title="database/migrations/2027_01_01_000001_create_api_keys_tables.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('api_keys', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->string('name');
+            $table->string('public_id', 12)->unique();
+            $table->char('secret_hash', 64);
+            $table->json('scopes');
+            $table->unsignedInteger('per_minute')->default(60);
+            $table->unsignedInteger('per_month')->default(10000);
+            $table->timestamp('expires_at')->nullable();
+            $table->timestamp('last_used_at')->nullable();
+            $table->timestamps();
+        });
+
+        Schema::create('api_usage', function (Blueprint $table) {
+            $table->foreignId('api_key_id')->constrained()->cascadeOnDelete();
+            $table->char('month', 7); // 2027-03
+            $table->unsignedBigInteger('units')->default(0);
+            $table->primary(['api_key_id', 'month']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('api_usage');
+        Schema::dropIfExists('api_keys');
+    }
+};
+```
+
+```php title="app/Models/ApiKey.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
+
+#[Fillable(['user_id', 'name', 'public_id', 'secret_hash', 'scopes', 'per_minute', 'per_month', 'expires_at'])]
+#[Hidden(['secret_hash'])]
+class ApiKey extends Model
+{
+    private const PREFIX = 'lx_live';
+
+    /** @return array{0: self, 1: string} the row, and the full key to show ONCE */
+    public static function issue(User $user, string $name, array $scopes, array $options = []): array
+    {
+        $publicId = Str::random(12);
+        $secret = Str::random(40);
+
+        $key = self::create([
+            'user_id' => $user->id, 'name' => $name, 'scopes' => $scopes,
+            'public_id' => $publicId, 'secret_hash' => hash('sha256', $secret), ...$options,
+        ])->refresh();
+
+        return [$key, implode('_', [self::PREFIX, $publicId, $secret])];
+    }
+
+    public static function findByToken(#[\SensitiveParameter] ?string $token): ?self
+    {
+        if (! preg_match('/^'.self::PREFIX.'_([A-Za-z0-9]{12})_([A-Za-z0-9]{40})$/', (string) $token, $parts)) {
+            return null; // no database query for nonsense
+        }
+
+        $key = self::firstWhere('public_id', $parts[1]);
+
+        return $key
+            && hash_equals($key->secret_hash, hash('sha256', $parts[2]))
+            && ($key->expires_at === null || $key->expires_at->isFuture())
+                ? $key : null;
+    }
+
+    public function allows(string $scope): bool
+    {
+        return in_array($scope, $this->scopes, true);
+    }
+
+    /** A new key with the same rights. The old one works a little longer. */
+    public function rotate(int $graceHours = 24): array
+    {
+        $new = self::issue(User::findOrFail($this->user_id), $this->name, $this->scopes, [
+            'per_minute' => $this->per_minute, 'per_month' => $this->per_month, 'expires_at' => now()->addYear(),
+        ]);
+
+        $end = now()->addHours($graceHours);
+        $this->update(['expires_at' => $this->expires_at?->min($end) ?? $end]);
+
+        return $new;
+    }
+
+    protected function casts(): array
+    {
+        return ['scopes' => 'array', 'expires_at' => 'datetime', 'last_used_at' => 'datetime'];
+    }
+}
+```
+
+`#[\SensitiveParameter]` is a PHP attribute. When an exception happens, PHP hides this argument in the stack trace, so the key does not land in your error tracker.
+
+### The middleware
+
+```php title="app/Http/Middleware/AuthenticateApiKey.php"
+<?php
+
+namespace App\Http\Middleware;
+
+use App\Models\ApiKey;
+use Closure;
+use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+class AuthenticateApiKey
+{
+    public function handle(Request $request, Closure $next, string ...$scopes): Response
+    {
+        $key = ApiKey::findByToken($request->bearerToken());
+
+        // One message for missing, wrong and expired. Do not help people who guess.
+        abort_if($key === null, 401, 'Invalid API key.', ['WWW-Authenticate' => 'Bearer']);
+
+        foreach ($scopes as $scope) {
+            abort_unless($key->allows($scope), 403, "This key needs the scope {$scope}.");
+        }
+
+        // Once every five minutes is exact enough, and saves a write on each request.
+        if ($key->last_used_at === null || $key->last_used_at->lt(now()->subMinutes(5))) {
+            ApiKey::whereKey($key->id)->toBase()->update(['last_used_at' => now()]);
+        }
+
+        $request->attributes->set('api_key', $key);
+
+        return $next($request);
+    }
+}
+```
+
+```php title="bootstrap/app.php (in withMiddleware)"
+        $middleware->alias([
+            'api.key' => \App\Http\Middleware\AuthenticateApiKey::class,
+            'quota' => \App\Http\Middleware\EnforceQuota::class,
+        ]);
+        // The limiter reads the key, so the key check must run first.
+        $middleware->prependToPriorityList(
+            before: \Illuminate\Routing\Middleware\ThrottleRequests::class,
+            prepend: \App\Http\Middleware\AuthenticateApiKey::class,
+        );
+```
+
+That last part is easy to miss. Laravel sorts some middleware by a **priority list**, and `throttle` is on it. Say it explicitly, or a reordering one day gives every customer the anonymous limit.
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\ApiKeyController;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->group(function () {
+    Route::post('/api-keys', [ApiKeyController::class, 'store']);
+    Route::post('/api-keys/{key}/rotate', [ApiKeyController::class, 'rotate']);
+    Route::delete('/api-keys/{key}', [ApiKeyController::class, 'destroy']);
+});
+
+// Usually in routes/api.php, which `php artisan install:api` creates.
+Route::prefix('api')->withoutMiddleware('web')->group(function () {
+    Route::get('/products', fn () => ['data' => ['Lamp', 'Desk']])
+        ->middleware(['api.key:products:read', 'throttle:api', 'quota:1']);
+    Route::post('/reports', fn () => response()->json(['status' => 'queued'], 202))
+        ->middleware(['api.key:reports:create', 'throttle:api', 'quota:50']);
+});
+```
+
+```php title="app/Http/Controllers/ApiKeyController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\ApiKey;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Validation\Rule;
+
+class ApiKeyController
+{
+    private const SCOPES = ['products:read', 'reports:create'];
+
+    public function store(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'name' => ['required', 'max:100'],
+            'scopes' => ['required', 'array', 'min:1'],
+            'scopes.*' => ['distinct', Rule::in(self::SCOPES)],
+        ]);
+
+        return $this->showOnce(ApiKey::issue($request->user(), $data['name'], $data['scopes'], [
+            'expires_at' => now()->addYear(),
+        ]));
+    }
+
+    public function rotate(Request $request, ApiKey $key): JsonResponse
+    {
+        abort_unless($key->user_id === $request->user()->id, 404);
+
+        return $this->showOnce($key->rotate());
+    }
+
+    public function destroy(Request $request, ApiKey $key): Response
+    {
+        abort_unless($key->user_id === $request->user()->id, 404);
+        $key->update(['expires_at' => now()]); // keep the row for the usage history
+
+        return response()->noContent();
+    }
+
+    private function showOnce(array $issued): JsonResponse
+    {
+        [$key, $token] = $issued;
+
+        return response()->json(['key' => $key, 'token' => $token], 201, ['Cache-Control' => 'no-store']);
+    }
+}
+```
+
+### Rotation without downtime
+
+<Stepper
+  caption="Changing a key while the partner's system keeps running"
+  steps={[
+    {
+      title: '1. One key in use',
+      art: 'key A   valid\n\npartner ──A──▶ your API   200',
+      note: 'If you simply replaced A now, the partner would be down until somebody deploys the new key.',
+    },
+    {
+      title: '2. Rotate: both keys work',
+      art: 'key A   expires in 24 h\nkey B   valid        ← shown once\n\npartner ──A──▶ 200',
+      note: 'The new key has the same scopes and limits.',
+    },
+    {
+      title: '3. The partner switches when it suits them',
+      art: 'key A   expires in 9 h      last used: 14:05\nkey B   valid               last used: 14:20\n\npartner ──B──▶ 200',
+      note: 'last_used_at shows whether anything still uses the old key.',
+    },
+    {
+      title: '4. The old key dies by itself',
+      art: 'key A   expired   → 401\nkey B   valid     → 200',
+      note: 'For a leaked key, do not wait: rotate with zero hours of grace.',
+    },
+  ]}
+/>
+
+### Tests
+
+```php title="tests/Feature/ApiKeyTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\ApiKey;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\RateLimiter;
+use Tests\TestCase;
+
+class ApiKeyTest extends TestCase
+{
+    use RefreshDatabase;
+
+    /** @return array{0: ApiKey, 1: string} */
+    private function key(array $scopes = ['products:read'], array $options = []): array
+    {
+        return ApiKey::issue(User::factory()->create(), 'Test', $scopes, $options);
+    }
+
+    public function test_the_secret_is_shown_once_and_never_stored(): void
+    {
+        $response = $this->actingAs(User::factory()->create())
+            ->postJson('/api-keys', ['name' => 'Shop', 'scopes' => ['products:read']])
+            ->assertCreated()->assertJsonMissingPath('key.secret_hash');
+
+        $secret = substr($response->json('token'), -40);
+        $this->assertStringNotContainsString($secret, json_encode(DB::table('api_keys')->get()));
+        $this->withToken($response->json('token'))->getJson('/api/products')->assertOk();
+    }
+
+    public function test_missing_wrong_and_expired_keys_look_the_same(): void
+    {
+        [$key, $token] = $this->key();
+        $wrong = substr($token, 0, -1).($token[-1] === 'a' ? 'b' : 'a');
+
+        $this->getJson('/api/products')->assertUnauthorized();
+        $this->withToken($wrong)->getJson('/api/products')->assertUnauthorized();
+        $key->update(['expires_at' => now()->subSecond()]);
+        $this->withToken($token)->getJson('/api/products')->assertUnauthorized()->assertJson(['message' => 'Invalid API key.']);
+    }
+
+    public function test_a_key_can_do_only_what_its_scopes_say(): void
+    {
+        [, $token] = $this->key(['products:read']);
+
+        $this->withToken($token)->postJson('/api/reports')->assertForbidden();
+    }
+
+    public function test_each_key_has_its_own_limit(): void
+    {
+        [, $small] = $this->key(options: ['per_minute' => 2]);
+        [, $other] = $this->key(options: ['per_minute' => 2]);
+
+        $this->withToken($small)->getJson('/api/products')->assertOk();
+        $this->withToken($small)->getJson('/api/products')->assertOk()->assertHeader('X-RateLimit-Remaining', 0);
+        $this->withToken($small)->getJson('/api/products')->assertTooManyRequests()->assertHeader('Retry-After');
+        $this->withToken($other)->getJson('/api/products')->assertOk();
+
+        $this->travel(61)->seconds();
+        $this->withToken($small)->getJson('/api/products')->assertOk();
+    }
+
+    public function test_rotation_keeps_the_old_key_for_a_day(): void
+    {
+        [$key, $old] = $this->key();
+        $new = $this->actingAs(User::find($key->user_id))->postJson("/api-keys/{$key->id}/rotate")->json('token');
+
+        $this->withToken($old)->getJson('/api/products')->assertOk();
+        $this->withToken($new)->getJson('/api/products')->assertOk();
+
+        $this->travel(25)->hours();
+        $this->withToken($old)->getJson('/api/products')->assertUnauthorized();
+        $this->withToken($new)->getJson('/api/products')->assertOk();
+    }
+
+    public function test_expensive_calls_cost_more_and_the_month_has_an_end(): void
+    {
+        $this->travelTo('2027-03-30 12:00:00');
+        [$key, $token] = $this->key(['products:read', 'reports:create'], ['per_month' => 60]);
+
+        $this->withToken($token)->postJson('/api/reports')->assertAccepted();       // 50 units
+        $this->withToken($token)->postJson('/api/reports')->assertTooManyRequests(); // would be 100
+        $this->withToken($token)->getJson('/api/products')->assertOk();             // 51
+        $this->assertEquals(51, DB::table('api_usage')->where('api_key_id', $key->id)->sum('units'));
+
+        $this->travelTo('2027-04-01 00:00:01');
+        $this->withToken($token)->postJson('/api/reports')->assertAccepted();
+    }
+
+    public function test_another_user_cannot_touch_my_key(): void
+    {
+        [$key] = $this->key();
+        $this->actingAs(User::factory()->create());
+
+        $this->postJson("/api-keys/{$key->id}/rotate")->assertNotFound();
+        $this->deleteJson("/api-keys/{$key->id}")->assertNotFound();
+    }
+
+    public function test_login_is_limited_per_account(): void
+    {
+        $limits = RateLimiter::limiter('login')(request()->merge(['email' => 'ASHA@example.com']));
+
+        $this->assertSame('account:asha@example.com', $limits[0]->key);
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\ApiKeyTest
+  ✓ the secret is shown once and never stored
+  ✓ missing wrong and expired keys look the same
+  ✓ a key can do only what its scopes say
+  ✓ each key has its own limit
+  ✓ rotation keeps the old key for a day
+  ✓ expensive calls cost more and the month has an end
+  ✓ another user cannot touch my key
+  ✓ login is limited per account
+
+  Tests:    8 passed (29 assertions)
+```
+
+The quota test belongs to Level 4.
+
+---
+
+## Level 4 · Expert / Staff: count exactly, and charge fairly
+
+### Rate limit or quota?
+
+They look alike, and they are different promises:
+
+| | Rate limit | Quota |
+|---|---|---|
+| Question | How *fast*? | How *much*? |
+| Window | Seconds or minutes | A billing month |
+| Protects | The server | The business |
+| Stored in | The cache. Losing it does no harm. | The database. It is money. |
+| Being a little wrong | Fine | Causes a complaint |
+
+### One unit is not one request
+
+A list of products costs you 2 ms. A report costs 5 seconds. If both count as "one request", then the limit is either too strict or useless. So each route has a **cost** in units, and the quota counts units:
+
+```php title="app/Http/Middleware/EnforceQuota.php"
+<?php
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\Response;
+
+class EnforceQuota
+{
+    public function handle(Request $request, Closure $next, string $cost): Response
+    {
+        $key = $request->attributes->get('api_key');
+        $month = ['api_key_id' => $key->id, 'month' => now()->format('Y-m')];
+
+        DB::table('api_usage')->insertOrIgnore($month);
+
+        // Check and count in ONE statement, so two requests cannot both take the last unit.
+        $counted = DB::table('api_usage')
+            ->where($month)
+            ->where('units', '<=', $key->per_month - (int) $cost)
+            ->increment('units', (int) $cost);
+
+        if ($counted === 0) {
+            $wait = (int) ceil(now()->diffInSeconds(now()->addMonthNoOverflow()->startOfMonth()));
+
+            abort(429, 'Monthly quota used up.', ['Retry-After' => $wait]);
+        }
+
+        return $next($request);
+    }
+}
+```
+
+The same row is the number in your customer's dashboard, and the base for the invoice. If you want a chart per day, or usage per route, count that in a second table. That one may be slightly wrong, so it can be updated by a queued job.
+
+### Check-then-act, again
+
+This bug has followed us through the whole series. The naive version is:
+
+```php
+if ($used < $limit) {   // two requests read 59
+    $used++;            // both write 60, and both get in
+}
+```
+
+You may be surprised that Laravel's own `throttle` middleware works in two steps too. It first asks "too many already?", and then it counts. With many requests at exactly the same moment, a few extra ones can pass. For protecting a server, that is fine. For anything that must be exact, such as "five attempts for a PIN" or paid units, count **first** and look at the result:
+
+```php
+$attempts = RateLimiter::increment("pin:{$user->id}", decaySeconds: 900);
+
+abort_if($attempts > 5, 429);
+```
+
+`increment` returns the new number. With the Redis, Memcached and database cache stores this is one atomic step, so two requests never get the same number.
+
+We tried it: 8 PHP processes, 40 attempts each, all starting at the same moment, with a limit of 100. We ran each version three times with the database cache on SQLite.
+
+| Version | Let through |
+|---|---|
+| `tooManyAttempts()`, then `hit()` | 101, 103, 101 |
+| `increment()`, then compare | 100, 100, 100 |
+| The quota middleware above | 100, 100, 100 |
+
+SQLite allows one writer at a time, so many attempts of the first two versions also ended with *database is locked*. A busy production site keeps its rate limits in Redis.
+
+A few too many is not dramatic. But you now know which of your rules may be "about 100", and which may not.
+
+### The edge of the window
+
+Laravel uses a **fixed window**. A counter starts with the first request and is forgotten after a minute. A client can send 60 requests at the end of one window and 60 at the beginning of the next: 120 in two seconds. That is why the `api` limiter above has a second rule, 10 per second. Two simple windows are usually enough. If you need a perfectly smooth limit, read about the *sliding window* and the *token bucket*. Many proxies and API gateways have them built in.
+
+```mermaid
+flowchart LR
+    R["Request"] --> E["Edge / CDN<br/>stops floods"]
+    E --> K{"Key valid?"}
+    K -- no --> U["401"]
+    K -- yes --> S{"Scope?"}
+    S -- no --> F["403"]
+    S -- yes --> T{"Rate limit<br/>(cache)"}
+    T -- over --> W["429 + Retry-After"]
+    T -- ok --> Q{"Quota<br/>(database)"}
+    Q -- over --> W
+    Q -- ok --> H["Controller"]
+```
+
+The order matters: cheap checks first. And a real flood must be stopped *before* PHP. A 429 from Laravel still costs one PHP worker and a database query.
+
+### What a staff review asks
+
+- **What happens when the cache is down?** *Fail open* (let everybody in) keeps the API alive. *Fail closed* is right for login and PIN attempts. Decide it per limiter.
+- **Do we count failures?** If a customer pays per request, a 500 from our side should not cost them. Give the units back, or count after success. Write the rule in the API documentation.
+- **What does the leaked-key plan look like?** Who can revoke, how fast, and how do we see what the key did? `last_used_at` and the [audit log](../09-audit-logs-and-soft-deletes/) answer the last part.
+- **Do people learn about limits before they hit them?** Send an email at 80%. A surprise 429 on a Friday evening loses customers.
+- **Is a key the right tool?** A key identifies a program. It must never be inside a mobile app or in browser JavaScript, because every user can read it there. For "this app acts for this person", use OAuth.
+
+> 📖 **Primary source:** [Laravel docs: Rate limiting](https://laravel.com/docs/13.x/rate-limiting) and [OWASP: Unrestricted Resource Consumption](https://owasp.org/API-Security/editions/2023/en/0xa4-unrestricted-resource-consumption/).
+
+---
+
+## Hands-on: be your own difficult customer
+
+<Steps>
+
+1. **Create the files**, run `php artisan migrate`, and make a key in `php artisan tinker`:
+
+   ```php
+   [$key, $token] = App\Models\ApiKey::issue(App\Models\User::first(), 'Me', ['products:read'], ['per_minute' => 20]);
+   $token
+   ```
+
+2. **Call the API** and read the headers. In PowerShell write `curl.exe` instead of `curl`:
+
+   ```bash
+   curl -i -H "Accept: application/json" -H "Authorization: Bearer YOUR_TOKEN" http://localhost:8000/api/products
+   ```
+
+3. **Hit the limit.** Send the request 25 times in a row. Find the first 429 and its `Retry-After`.
+
+4. **Break your key.** Change one letter. Then ask for `/api/reports` with `POST`. You see 401 and then 403.
+
+5. **Warm-up:** send an email when a key has used 80% of its month, only once per month.
+
+   <details>
+   <summary>Hint</summary>
+
+   `Cache::add()` returns `true` only for the first caller.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   // in EnforceQuota, after counting; $used is the sum of this month
+   if ($used >= $key->per_month * 0.8
+       && Cache::add("quota-warning:{$key->id}:".now()->format('Y-m'), true, now()->addMonth())) {
+       User::find($key->user_id)->notify(new QuotaAlmostUsed($key));
+   }
+   ```
+   </details>
+
+6. **Stretch:** allow a key only from certain IP addresses.
+
+   <details>
+   <summary>Solution</summary>
+
+   Add a JSON column `allowed_ips` that is empty by default. In the middleware, after the key was found:
+
+   ```php
+   use Symfony\Component\HttpFoundation\IpUtils;
+
+   abort_if($key->allowed_ips && ! IpUtils::checkIp($request->ip(), $key->allowed_ips), 403, 'Not allowed from this address.');
+   ```
+
+   `IpUtils` also understands ranges such as `203.0.113.0/24`. It works only if `trustProxies` is right. Otherwise you check the address of your own load balancer.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why is SHA-256 good enough for these API keys, but wrong for passwords?"
+  options={[
+    'SHA-256 is newer than bcrypt',
+    'The key is long and random, so guessing is hopeless even with a fast hash; passwords are guessable',
+    'API keys are not important',
+  ]}
+  answer={1}
+>
+Slowness protects weak secrets. This one has 40 random characters.
+</Quiz>
+
+<Quiz
+  question="All your customers suddenly get 429 at the same time, after you added a load balancer. What is the likely reason?"
+  options={[
+    'The load balancer is too slow',
+    'request()->ip() now returns the balancer, so everybody shares one counter',
+    'The cache is full',
+  ]}
+  answer={1}
+>
+Configure `trustProxies`, and limit by key or user where you can.
+</Quiz>
+
+<Quiz
+  question="A key leaked on GitHub. What is the right first step?"
+  options={[
+    'Rotate with the normal 24 hours of grace',
+    'Revoke it now, then give the customer a new key and look at what the old one did',
+    'Delete the file from GitHub',
+  ]}
+  answer={1}
+>
+Bots find published keys very quickly. Removing the file does not remove it from the Git history.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-10-teachback" prompt="In 3–5 sentences, follow one API request from the header to the controller, and name the status code of each check that can stop it." revealLabel="Compare with a model answer">
+*Model answer:* The middleware takes the bearer token, finds the row by its public id, and compares the SHA-256 hash of the secret in constant time. A missing, wrong or expired key gives 401. If the key lacks the scope of the route, the answer is 403. Then the rate limiter counts in the cache, per key and with two windows, and answers 429 with `Retry-After`. Last, one SQL statement adds the cost of this route to the usage of this month if there is still room, or else the answer is 429 again.
+</Think>
+
+**You finished the series.** Go back to the [overview](../), pick the feature that your own project needs next, and build it to Level 3. Then use everything together in Part 6, the hands-on [Laravel project](../../).

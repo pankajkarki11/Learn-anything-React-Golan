@@ -1,0 +1,500 @@
+---
+title: "Real-Time with Reverb & Broadcasting"
+description: "Push updates from Laravel to the browser: polling vs server-sent events vs WebSockets, the journey of a broadcast, private and presence channels, what happens to missed messages and how sequence numbers repair them, failure modes, and scaling Reverb with Redis."
+sidebar:
+  label: "07 · Real-Time & Reverb"
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You need [events](../../intermediate/07-queues-events-mail-and-caching/#events-announce-it-do-not-micromanage), [at-least-once delivery](../05-queues-and-distributed-workflows/#at-least-once-delivery) and [policies](../../intermediate/03-authentication-and-authorization/). For a slower, step-by-step build, see [Live updates with Reverb](../../../laravel/0005-live-updates-with-reverb/) in the CodeDuel project.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Normal HTTP is like **asking at the counter**: "Is my food ready?" The kitchen never speaks first. Real-time means the kitchen can call your number. The easy part is the loudspeaker. The hard part is the customer who was outside when the number was called. A loudspeaker does not repeat itself. So a serious system always has two things: a loudspeaker for speed, and a **board with all the numbers** for truth.
+</Aside>
+
+---
+
+## Three Ways to Be Live
+
+| | Polling | Server-sent events (SSE) | WebSocket |
+| :--- | :--- | :--- | :--- |
+| Idea | Ask again every few seconds | One long HTTP response, the server keeps writing | A separate two-way connection |
+| Direction | Client asks | Server to client | Both |
+| Reconnects | Not needed | The browser does it alone | Your library must do it |
+| Needs | Nothing new | A server that can hold many open responses | A WebSocket server |
+| In Laravel | `useQuery` with an interval, Livewire `wire:poll` | `response()->eventStream()`, or the Mercure broadcaster | Reverb, Pusher, Ably |
+| Good for | Status pages, small dashboards | AI answers, progress, notifications | Chat, presence, games, collaboration |
+
+**Start with polling.** An order page that asks every 10 seconds is boring, reliable, cacheable, and works through every company firewall. With an ETag, most answers are an empty 304. Do the calculation: 2,000 open pages with a poll every 10 seconds are 200 requests per second. For one small shop with 40 open pages it is 4 per second, and there is no reason for anything else.
+
+**SSE** is simple too:
+
+```php title="routes/web.php"
+Route::get('/orders/{orderId}/stream', function (Request $request, int $orderId) {
+    $last = $request->integer('after');
+
+    return response()->eventStream(function () use ($orderId, &$last) {
+        for ($i = 0; $i < 30; $i++) {
+            foreach (newEvents($orderId, $last) as $row) {      // your query: seq > $last, ordered by seq
+                $last = $row->seq;
+                yield new StreamedEvent(event: 'status', data: ['seq' => $row->seq, 'status' => $row->status]);
+            }
+
+            sleep(1);
+        }
+    });
+});
+```
+
+```text title="What the browser receives"
+event: status
+data: {"seq":5,"status":"refund-asked"}
+
+event: status
+data: {"seq":6,"status":"refunded"}
+
+event: update
+data: </stream>
+```
+
+But remember [Lesson 01](../01-php-engine-opcache-and-fpm/#php-fpm-processes-not-threads): under PHP-FPM, each open stream occupies one worker. Twenty people watching their order stop a server with 20 workers. For short streams, such as an AI answer, that is acceptable. For streams that stay open all day, let another program hold the connections: a **Mercure** hub (FrankenPHP has one built in, and Laravel 13 has a `mercure` broadcast driver), or a WebSocket server.
+
+**Reverb** is Laravel's own WebSocket server, written in PHP. One Reverb process uses an event loop, so it can hold many idle connections in one process, which FPM cannot.
+
+---
+
+## The Journey of a Broadcast
+
+```mermaid
+sequenceDiagram
+  participant B as Browser (Echo)
+  participant L as Laravel (HTTP)
+  participant Q as Queue worker
+  participant R as Reverb
+  B->>R: open WebSocket
+  R-->>B: socket_id
+  B->>L: POST /broadcasting/auth (socket_id, channel)
+  L-->>B: signature, or 403
+  B->>R: subscribe (channel, signature)
+  Note over L: Staff changes the order
+  L->>Q: job BroadcastEvent
+  Q->>R: HTTP POST /apps/.../events
+  R-->>B: status.changed
+```
+
+Two connections, two protocols. Browsers talk to Reverb by WebSocket, and Laravel talks to Reverb by ordinary HTTP. Reverb itself never runs your policies or touches your database. It only checks a signature.
+
+```bash
+php artisan install:broadcasting --reverb    # installs Reverb, Echo, routes/channels.php
+php artisan reverb:start --debug             # the WebSocket server
+php artisan queue:work                       # broadcasts are queued jobs
+```
+
+```php title="app/Events/OrderStatusChanged.php"
+class OrderStatusChanged implements ShouldBroadcast, ShouldDispatchAfterCommit
+{
+    use Dispatchable;
+
+    public function __construct(public int $orderId, public int $seq, public string $status) {}
+
+    public function broadcastOn(): Channel
+    {
+        return new PrivateChannel("orders.{$this->orderId}");
+    }
+
+    public function broadcastAs(): string
+    {
+        return 'status.changed';
+    }
+
+    public function broadcastWith(): array
+    {
+        return ['seq' => $this->seq, 'status' => $this->status];
+    }
+}
+```
+
+Three decisions here are worth copying:
+
+- **`ShouldDispatchAfterCommit`**: nobody hears about a change that is later rolled back.
+- **`broadcastAs`**: the name is part of your public contract. Without it, renaming the PHP class breaks every open browser tab.
+- **`broadcastWith`**: without it, *all public properties* are sent. If one of them is an Eloquent model, you send every visible column to the browser.
+
+<Tabs>
+<TabItem label="React">
+
+```tsx title="resources/js/OrderStatus.tsx"
+import { useEcho, useConnectionStatus } from '@laravel/echo-react';
+
+type StatusChanged = { seq: number; status: string };
+
+export function OrderStatus({ orderId }: { orderId: number }) {
+  const connection = useConnectionStatus();
+  const { events, receive } = useOrderTimeline(orderId); // your own hook, see below
+
+  useEcho<StatusChanged>(`orders.${orderId}`, '.status.changed', receive);
+
+  return (
+    <section>
+      {connection !== 'connected' && <p role="status">Reconnecting...</p>}
+      <p>{events.at(-1)?.status ?? 'pending'}</p>
+    </section>
+  );
+}
+```
+
+</TabItem>
+<TabItem label="Plain JavaScript">
+
+```js title="resources/js/order.js"
+Echo.private(`orders.${orderId}`)
+    .listen('.status.changed', (event) => receive(event));
+```
+
+</TabItem>
+</Tabs>
+
+The **dot** before `.status.changed` is required when you use `broadcastAs`. Without it, Echo adds your PHP namespace to the name and waits for an event that never comes. No error is shown.
+
+---
+
+## Private and Presence Channels
+
+Anybody can subscribe to a **public** channel, so it may contain only what you would print on a public page. A **private** channel asks your application first:
+
+```php title="routes/channels.php"
+Broadcast::channel('orders.{orderId}', function (User $user, int $orderId) {
+    return Order::whereKey($orderId)->where('user_id', $user->id)->exists();
+});
+
+// a presence channel: return data about the member, or false
+Broadcast::channel('support.orders.{orderId}', function (User $user, int $orderId) {
+    return $user->is_staff ? ['id' => $user->id, 'name' => $user->name] : false;
+});
+```
+
+When the callback says yes, Laravel answers with an HMAC signature of `socket_id:channel` made with the Reverb secret. The browser gives that signature to Reverb. It is valid only for this connection and this channel, so it cannot be passed to a friend.
+
+This was tested with a real Reverb server and WebSocket clients written in Node. Asha owns order 1. Bikash does not. Sita and Ram work in support.
+
+```text title="Output of lab/live.mjs, first part"
+--- who may listen
+bikash  private-orders.1 -> 403
+bikash  pusher:error {"code":4009,"message":"Connection is unauthorized"}
+--- presence
+sita    subscribed members: Sita (support)
+sita    joined: Ram (support)
+ram     subscribed members: Sita (support), Ram (support)
+sita    left: user 4
+```
+
+The second Bikash line is an attempt to skip Laravel and send a made-up signature directly to Reverb. A **presence** channel additionally knows its members. Support staff can see who else is looking at the same order, so that two people do not answer it.
+
+<Aside type="caution" title="Authorization happens once">
+The callback runs when the browser subscribes. If you remove a user from a team afterwards, their open tab keeps receiving messages until it reconnects. For sensitive data, broadcast only "something changed, load it again", and let the normal API with its policies return the content.
+</Aside>
+
+Client events (`whisper`), for example "Asha is typing", go from browser to browser through Reverb without touching Laravel. Nobody validates them. Never use them for anything that matters.
+
+---
+
+## Missed and Unordered Messages
+
+The most important fact about broadcasting: **it is at-most-once.** Reverb keeps no history. If the browser is offline for a second, the messages of that second are gone.
+
+The rest of the same test shows this, and then repairs it:
+
+```text title="Output of lab/live.mjs, second part"
+--- live
+asha    live message {"seq":1,"status":"paid"}
+--- asha loses the network
+asha    subscribed
+asha    last seq: 1 (two messages are gone)
+--- the next message shows the gap
+asha    live message {"seq":4,"status":"delivered"}
+asha    gap: have 1, got 4
+asha    from the API {"seq":2,"status":"packed"}
+asha    from the API {"seq":3,"status":"shipped"}
+asha    from the API {"seq":4,"status":"delivered"}
+asha    last seq: 4
+```
+
+The repair needs three parts.
+
+**1. Save every event with a number that has no gaps**, per order, in the same transaction as the change:
+
+```php title="app/Actions/ChangeOrderStatus.php"
+return DB::transaction(function () use ($orderId, $status) {
+    $order = Order::whereKey($orderId)->lockForUpdate()->firstOrFail();   // one writer per order
+    $order->update(['status' => $status]);
+
+    $seq = 1 + (int) DB::table('order_events')->where('order_id', $orderId)->max('seq');
+
+    DB::table('order_events')->insert([
+        'order_id' => $orderId,
+        'seq' => $seq,                                     // unique (order_id, seq)
+        'status' => $status,
+        'created_at' => now(),
+    ]);
+
+    OrderStatusChanged::dispatch($orderId, $seq, $status);     // sent after the commit
+
+    return $seq;
+});
+```
+
+**2. Offer the list by HTTP**: `GET /orders/{order}/events?after=1`, with the normal policy.
+
+**3. Let the client check the number:**
+
+```js title="resources/js/timeline.js"
+let last = 0;
+
+export async function receive(event) {
+  if (event.seq <= last) return;                 // duplicate, or older than what we have
+  if (event.seq > last + 1) return catchUp();    // a gap: the live message is only a hint
+  apply(event);
+}
+
+export async function catchUp() {
+  const response = await fetch(`/orders/${orderId}/events?after=${last}`);
+  for (const event of await response.json()) {
+    if (event.seq > last) apply(event);
+  }
+}
+
+function apply(event) {
+  last = event.seq;
+  render(event);
+}
+```
+
+Also call `catchUp()` on the first load and after every reconnect. Then the user does not have to wait for the next message to discover the gap.
+
+<Stepper
+  caption="Why the sequence number solves three problems at once"
+  steps={[
+    { title: 'Normal', art: `last = 1   message seq 2
+2 == last + 1   ->  apply, last = 2`, note: 'The fast path needs no HTTP request.' },
+    { title: 'Duplicate', art: `last = 2   message seq 2 again
+2 <= last       ->  ignore`, note: 'A queue worker may send the same broadcast twice (at-least-once).' },
+    { title: 'Wrong order', art: `last = 2   message seq 4 arrives first
+4 > last + 1    ->  GET ?after=2  ->  3, 4
+then seq 3      ->  3 <= last  ->  ignore`, note: 'Two queue workers can overtake each other. Nothing guarantees the order of broadcasts.' },
+    { title: 'Offline', art: `last = 4   ... tunnel ...   reconnect
+GET ?after=4    ->  5, 6, 7`, note: 'The database is the truth. The socket is only faster.' }
+  ]}
+/>
+
+---
+
+## When Reverb Is Down
+
+With `QUEUE_CONNECTION=sync`, or an event that implements `ShouldBroadcastNow`, the broadcast is part of the request. After stopping Reverb, changing the status gave:
+
+```text
+Illuminate\Broadcasting\BroadcastException
+Pusher error: cURL error 7: Failed to connect to 127.0.0.1:8103 after 0 ms
+```
+
+The strange part is the database: the order **was** changed, because the event is sent after the commit. The staff member sees an error page, clicks again, and the change happens twice. A decoration (live updates) has broken the core function (changing an order).
+
+Two protections:
+
+- **Queue the broadcast** with a real queue. The job fails and retries, and the user notices nothing. Give it a short life, because a live update from an hour ago has no value.
+- **Implement `ShouldRescue`**. The exception is logged but not thrown. The same test with `ShouldRescue` finished normally and returned the new number 6.
+
+---
+
+## Running and Scaling Reverb
+
+```nginx title="nginx: Reverb behind the same domain"
+location ~ ^/apps?/ {
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Upgrade $http_upgrade;       # turns HTTP into a WebSocket
+    proxy_set_header Connection "Upgrade";
+    proxy_read_timeout 120s;                      # longer than the ping interval
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+`/app` is the WebSocket endpoint and `/apps` is the HTTP API for Laravel. If only your own servers send broadcasts, do not expose `/apps` to the internet.
+
+What limits one server:
+
+1. **Open files.** Every connection is a file on Linux. Raise `ulimit -n`, Supervisor's `minfds` and Nginx's `worker_connections`.
+2. **The event loop.** PHP's default `stream_select` handles about 1,000 connections. Install the `uv` extension above that, and Reverb will use it.
+3. **Fan-out.** One message to a channel with 5,000 listeners is 5,000 sends. This, not the number of connections, is usually what fills the CPU.
+
+Two servers have a new problem. Asha is connected to server A, and the message arrives at server B:
+
+```mermaid
+flowchart LR
+  L["Laravel queue worker"] -->|HTTP| LB["Load balancer"]
+  LB --> B["Reverb B"]
+  B -->|publish| X[("Redis pub/sub")]
+  X --> A["Reverb A"]
+  X --> B
+  A --> U1["Asha"]
+  B --> U2["Bikash"]
+```
+
+`REVERB_SCALING_ENABLED=true` connects the servers through Redis pub/sub. That is also at-most-once: if Redis restarts, messages are lost. Your sequence numbers already handle it.
+
+Plan the deploy as well. `reverb:restart` closes all connections, and 20,000 browsers reconnect in the same seconds. Each one calls `/broadcasting/auth` and then `catchUp()`. That is 40,000 requests. Add a random delay before `catchUp()`, deploy Reverb separately from the application, and restart one server at a time.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Learn to Fly with Laravel Reverb](https://www.youtube.com/watch?v=60g-Z-dAWNk) (Joe Dixon, creator of Reverb, Laracon US 2024).
+- **Read:** [Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) (MDN) and [Mercure](https://mercure.rocks/).
+</Aside>
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Polling is a real option" icon="star">
+    Calculate requests per second first. Many products never need a socket.
+  </Card>
+  <Card title="Socket = hint, database = truth" icon="warning">
+    Broadcasts are at-most-once. Number the events and let the client catch up over HTTP.
+  </Card>
+  <Card title="Authorize the channel" icon="setting">
+    One callback per private channel, checked only when subscribing. Test the 403.
+  </Card>
+  <Card title="Live updates may fail" icon="rocket">
+    The main action must work when Reverb is down: queue it, or rescue it.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-07-price" prompt="A product manager wants live stock numbers on all product pages: 8,000 visitors watch the same popular phone, and during a sale the stock changes 50 times per second. Calculate the messages per second for the simple design, then find a cheaper design that feels the same to the visitor.">
+Simple: 50 changes × 8,000 listeners = 400,000 messages per second for one product. That is a very expensive way to show a number that nobody can read at that speed.
+
+A person notices about one change per second. So collect the changes and send at most one message per second with the newest value: 8,000 per second, 50 times less. In Laravel, a job with `#[DebounceFor]` or a unique job per product does this.
+
+Better still: the visitor does not need the number, only "in stock", "few left" or "sold out". Broadcast only when this *level* changes. That is perhaps three messages in the whole sale. The exact check happens at checkout, in the database.
+</Think>
+
+<Quiz
+  question="A user closes their laptop for ten minutes. During this time their order changes from paid to shipped. What do they see when Echo reconnects, if you wrote no extra code?"
+  options={[
+    "Reverb delivers the stored messages",
+    "The queue worker sends the job again",
+    "Still paid, until the page is loaded again or the next change arrives",
+    "An error"
+  ]}
+  answer={2}
+>
+Reverb has no memory of old messages. Load the current state after each reconnect.
+</Quiz>
+
+<Quiz
+  question="Your event uses broadcastAs() returning 'status.changed', and the browser listens with .listen('status.changed', ...). Nothing arrives and there is no error. Why?"
+  options={[
+    "The channel is private",
+    "Without a leading dot, Echo adds the App.Events namespace to the name",
+    "broadcastAs only works with Pusher",
+    "The queue must be sync"
+  ]}
+  answer={1}
+>
+Write `.listen('.status.changed', ...)`. The dot means: use this name exactly.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Test the channel
+
+Write Pest tests which prove that only the owner may listen to `private-orders.{id}`, and that changing the status broadcasts the right data to the right channel.
+
+<details>
+<summary>Hint</summary>
+
+The authorization is a normal HTTP request to `/broadcasting/auth`. For the event, `Event::fake()` is enough. You do not need a running Reverb.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```php title="tests/Feature/OrderBroadcastTest.php"
+beforeEach(function () {
+    config([
+        'broadcasting.default' => 'reverb',
+        'broadcasting.connections.reverb.key' => 'test-key',
+        'broadcasting.connections.reverb.secret' => 'test-secret',
+        'broadcasting.connections.reverb.app_id' => '1',
+    ]);
+    require base_path('routes/channels.php');      // register the channels on this driver
+});
+
+function subscribe(User $user, int $orderId)
+{
+    return test()->actingAs($user)->postJson('/broadcasting/auth', [
+        'socket_id' => '1234.5678',
+        'channel_name' => "private-orders.{$orderId}",
+    ]);
+}
+
+it('lets only the owner listen', function () {
+    [$owner, $stranger] = User::factory(2)->create();
+    $order = Order::forceCreate(['user_id' => $owner->id, 'total_cents' => 4500, 'status' => 'pending']);
+
+    subscribe($owner, $order->id)->assertOk()->assertJsonStructure(['auth']);
+    subscribe($stranger, $order->id)->assertForbidden();
+});
+
+it('announces the change with the next number', function () {
+    Event::fake([OrderStatusChanged::class]);
+    $order = Order::forceCreate(['total_cents' => 4500, 'status' => 'pending']);
+
+    app(ChangeOrderStatus::class)->handle($order->id, 'paid');
+    app(ChangeOrderStatus::class)->handle($order->id, 'shipped');
+
+    Event::assertDispatched(fn (OrderStatusChanged $event) => $event->seq === 2
+        && $event->status === 'shipped'
+        && $event->broadcastOn()->name === "private-orders.{$order->id}");
+});
+```
+
+The test environment uses the `null` broadcaster, which allows everybody. Without the `config()` lines the "stranger" test would fail, or worse, a careless `assertOk()` would pass and prove nothing.
+</details>
+
+### Drill 2: Choose the transport
+
+Pick polling, SSE or WebSocket for each, with one sentence of reasoning: (a) import progress bar, (b) table reservation screen used by 15 waiters, (c) answer of an AI assistant, (d) support chat, (e) currency rates that change once an hour.
+
+<details>
+<summary>Hint</summary>
+
+Ask: who speaks, how often, how many listeners, and how long does it last?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+- **(a) Polling** every 2 seconds. It lasts one minute and has one viewer.
+- **(b) WebSocket**, plus catch-up. Changes by one waiter must reach the others within a second, or a table is given away twice. The database still decides who gets the table.
+- **(c) SSE.** One direction, many small pieces, ends after some seconds.
+- **(d) WebSocket.** Both sides speak, and you want presence and "is typing".
+- **(e) None.** Normal HTTP caching with `max-age`.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: Broadcasting](https://laravel.com/docs/13.x/broadcasting) and [Reverb](https://laravel.com/docs/13.x/reverb)
+- [laravel/reverb source](https://github.com/laravel/reverb): `src/Protocols/Pusher` is a readable WebSocket protocol implementation
+- [Redis pub/sub](https://redis.io/docs/latest/develop/pubsub/), including its delivery guarantee
+- Next: [08 · Security, Resilience & Observability →](../08-security-resilience-and-observability/)

@@ -1,0 +1,952 @@
+---
+title: '8 · Imports, Exports & Reports'
+description: Move thousands of rows in and out of your app — correct CSV, row errors people can fix, chunked queue batches with progress, streamed exports, spreadsheet formula injection, and reports in the right time zone.
+sidebar:
+  label: '8 · Imports, Exports & Reports'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈50 min · Imports, Exports & Reports from scratch">
+**`explode(',')`** → **real CSV functions, row errors, a streamed download** → **a queue batch with progress that survives a crash** → **formula injection, exports in the background, honest reports**. By the end a 100,000-row file is a normal event.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-08-recall-1" prompt="PHP stops a web request after max_execution_time, often 30 seconds. Name two ways to do a job that needs ten minutes." revealLabel="Check">
+Put it in a **queue**, where a worker runs it outside the web request. Or cut it into small pieces that each finish quickly. For imports we do both. Raising the limit only moves the problem, because the browser, the proxy and the user all have their own patience.
+</Think>
+
+<Think id="laravel-features-08-recall-2" prompt="What does an upsert do?" revealLabel="Check">
+It inserts a row, or updates the existing one if a unique column already has that value. One SQL statement does it for many rows. It makes an import repeatable: running the same file twice gives the same result.
+</Think>
+
+The example imports customers from a CSV file with three columns: name, email, city.
+
+```php title="database/migrations/2027_01_01_000001_create_customers_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('customers', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('email')->unique();
+            $table->string('city')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('customers');
+    }
+};
+```
+
+```php title="app/Models/Customer.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['name', 'email', 'city'])]
+class Customer extends Model {}
+```
+
+---
+
+## Level 1 · Basic: `explode(',')`
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Customer;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/customers/import', function (Request $request) {
+    foreach (file($request->file('csv')->getRealPath()) as $line) {
+        [$name, $email, $city] = explode(',', trim($line));
+        Customer::create(['name' => $name, 'email' => $email, 'city' => $city]);
+    }
+
+    return 'Imported.';
+});
+
+Route::get('/customers/export', function () {
+    $csv = "name,email,city\n";
+    foreach (Customer::all() as $customer) {
+        $csv .= "{$customer->name},{$customer->email},{$customer->city}\n";
+    }
+
+    return response($csv)->header('Content-Type', 'text/csv');
+});
+```
+
+With your own five-line file it works.
+
+### Why Level 1 breaks in real apps
+
+1. **CSV is not "split at commas".** A correct file may contain `"Shrestha, Asha"`, or a quote, or even a line break inside a cell.
+2. **One bad row stops everything.** Row 812 has no email, the page shows an error, and rows 1 to 811 are already saved. The user uploads again and gets duplicates or a unique error.
+3. **The first line is a header.** You just created a customer called "name".
+4. **It is slow and hungry.** One `INSERT` per row, and the export loads every customer and builds one giant string.
+
+---
+
+## Level 2 · Intermediate: real CSV, and errors that help
+
+PHP has had the right tools for decades: `fgetcsv()` reads one row and understands quotes, and `fputcsv()` writes one. Pass `escape: ''`: it turns off an old PHP-only escaping rule that other programs do not know, and since PHP 8.4 leaving the argument out gives a deprecation warning.
+
+The rules for one group of rows go into a class of their own, because Level 3 will use them again:
+
+```php title="app/Imports/CustomerRows.php"
+<?php
+
+namespace App\Imports;
+
+use App\Models\Customer;
+use Illuminate\Support\Facades\Validator;
+
+class CustomerRows
+{
+    public const HEADER = ['name', 'email', 'city'];
+
+    /**
+     * @param  iterable<int, list<?string>>  $rows  row number => cells
+     * @return list<array{row: int, message: string}>
+     */
+    public function save(iterable $rows): array
+    {
+        $valid = $errors = [];
+
+        foreach ($rows as $number => $cells) {
+            if ($cells === [null]) {
+                continue; // an empty line
+            }
+
+            $error = $this->check($cells, $data);
+
+            if ($error !== null) {
+                $errors[] = ['row' => $number, 'message' => $error];
+            } else {
+                $valid[$data['email']] = $data; // twice in one file: the last one wins
+            }
+        }
+
+        Customer::upsert(array_values($valid), uniqueBy: ['email'], update: ['name', 'city']);
+
+        return $errors;
+    }
+
+    /** Returns an error message, or null and fills $data. */
+    private function check(array $cells, ?array &$data): ?string
+    {
+        if (count($cells) !== count(self::HEADER)) {
+            return 'Expected '.count(self::HEADER).' columns, found '.count($cells).'.';
+        }
+
+        $cells = array_map(fn (?string $cell) => trim((string) $cell), $cells);
+
+        if (! mb_check_encoding(implode($cells), 'UTF-8')) {
+            return 'Unreadable characters. Save the file as "CSV UTF-8".';
+        }
+
+        $data = array_combine(self::HEADER, $cells);
+        $data['email'] = mb_strtolower($data['email']);
+        $data['city'] = $data['city'] ?: null;
+
+        $validator = Validator::make($data, [
+            'name' => ['required', 'max:255'],
+            'email' => ['required', 'email', 'max:255'],
+            'city' => ['nullable', 'max:100'],
+        ]);
+
+        return $validator->fails() ? implode(' ', $validator->errors()->all()) : null;
+    }
+}
+```
+
+The best thing here is the row number. "Row 812: The email field must be a valid email address." is a message that a person can act on in Excel. "Import failed" is not.
+
+The file reader gives us rows one at a time. It is a **generator**: a function with `yield`, which hands out one value and pauses, so the whole file is never in memory.
+
+```php title="app/Imports/CsvFile.php"
+<?php
+
+namespace App\Imports;
+
+use Generator;
+use RuntimeException;
+
+class CsvFile
+{
+    /** @var resource */
+    private $handle;
+
+    public function __construct(string $path)
+    {
+        $this->handle = fopen($path, 'rb') ?: throw new RuntimeException("Cannot open {$path}");
+    }
+
+    /** @return list<string> lower case, without the invisible BOM that Excel adds */
+    public function header(): array
+    {
+        rewind($this->handle);
+        $cells = $this->read() ?: [];
+
+        return array_map(fn (?string $cell) => strtolower(trim((string) $cell, "\xEF\xBB\xBF \t")), $cells);
+    }
+
+    /** @return Generator<int, list<?string>> row number => cells, as a spreadsheet counts them */
+    public function rows(?int $offset = null, int $firstRow = 2, int $limit = PHP_INT_MAX): Generator
+    {
+        $offset === null ? $this->header() : fseek($this->handle, $offset);
+
+        for ($row = $firstRow; $row < $firstRow + $limit && ($cells = $this->read()) !== false; $row++) {
+            yield $row => $cells;
+        }
+    }
+
+    /** @return Generator<array{offset: int, firstRow: int}> where each group of rows starts */
+    public function chunks(int $size): Generator
+    {
+        $this->header();
+        $row = 2;
+
+        do {
+            $start = ['offset' => ftell($this->handle), 'firstRow' => $row];
+
+            for ($count = 0; $count < $size && $this->read() !== false; $count++) {
+                $row++;
+            }
+
+            if ($count > 0) {
+                yield $start;
+            }
+        } while ($count === $size);
+    }
+
+    private function read(): array|false
+    {
+        return fgetcsv($this->handle, escape: '');
+    }
+}
+```
+
+(`chunks()` is for Level 3.) The controller for small files:
+
+```php title="app/Http/Controllers/CustomerCsvController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Imports\CsvFile;
+use App\Imports\CustomerRows;
+use App\Models\Customer;
+use App\Support\Csv;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class CustomerCsvController
+{
+    public function import(Request $request, CustomerRows $customers): JsonResponse
+    {
+        $request->validate(['csv' => ['required', 'file', 'mimes:csv,txt', 'max:1024']]); // 1 MB
+
+        $file = new CsvFile($request->file('csv')->getRealPath());
+
+        if ($file->header() !== CustomerRows::HEADER) {
+            throw ValidationException::withMessages([
+                'csv' => 'The first line must be: '.implode(',', CustomerRows::HEADER),
+            ]);
+        }
+
+        return response()->json(['errors' => $customers->save($file->rows())]);
+    }
+
+    public function export(): StreamedResponse
+    {
+        return response()->streamDownload(function () {
+            $out = fopen('php://output', 'wb');
+            fwrite($out, "\xEF\xBB\xBF"); // tells Excel that the file is UTF-8
+            fputcsv($out, CustomerRows::HEADER, escape: '');
+
+            foreach (Customer::query()->lazyById(1000) as $customer) {
+                fputcsv($out, Csv::row([$customer->name, $customer->email, $customer->city]), escape: '');
+            }
+        }, 'customers-'.now()->format('Y-m-d').'.csv', ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+}
+```
+
+```php title="app/Support/Csv.php"
+<?php
+
+namespace App\Support;
+
+final class Csv
+{
+    /** Make cells safe to open in a spreadsheet. Level 4 explains why. */
+    public static function row(array $cells): array
+    {
+        return array_map(function (mixed $cell): mixed {
+            $isRisky = is_string($cell) && ! is_numeric($cell) && preg_match('/^\s*[=+\-@\t\r]/', $cell);
+
+            return $isRisky ? "'".$cell : $cell;
+        }, $cells);
+    }
+}
+```
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\CustomerCsvController;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->group(function () {
+    Route::post('/customers/import', [CustomerCsvController::class, 'import']);
+    Route::get('/customers/export', [CustomerCsvController::class, 'export']);
+});
+```
+
+`streamDownload` sends each row to the browser while reading the next thousand. Memory stays flat, and the download starts at once. [Guide 4](../04-pagination-and-large-lists/) explains `lazyById`.
+
+---
+
+## Level 3 · Production: a batch of small jobs
+
+For 100,000 rows the import leaves the web request. The plan:
+
+```mermaid
+flowchart LR
+    U["Upload"] --> I[("imports row<br/>+ private file")]
+    I --> P["PrepareImport<br/>finds where each<br/>1,000 rows start"]
+    P --> B{{"Batch"}}
+    B --> C1["ImportChunk<br/>rows 2–1001"]
+    B --> C2["ImportChunk<br/>rows 1002–2001"]
+    B --> C3["ImportChunk<br/>…"]
+    C1 --> E[("customers<br/>import_errors")]
+    C2 --> E
+    C3 --> E
+    B -- "all finished" --> D["status: done"]
+```
+
+A **batch** is a group of queued jobs that Laravel follows together. You can ask how many are finished, cancel the rest, and run code at the end. The table `job_batches` already exists in a new Laravel app.
+
+```php title="database/migrations/2027_01_01_000002_create_imports_tables.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('imports', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained();
+            $table->string('path');
+            $table->string('status')->default('queued'); // queued, running, done, incomplete, failed
+            $table->uuid('batch_id')->nullable();
+            $table->timestamps();
+        });
+
+        Schema::create('import_errors', function (Blueprint $table) {
+            $table->foreignId('import_id')->constrained()->cascadeOnDelete();
+            $table->unsignedInteger('row');
+            $table->string('message', 500);
+            $table->primary(['import_id', 'row']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('import_errors');
+        Schema::dropIfExists('imports');
+    }
+};
+```
+
+```php title="app/Models/Import.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['user_id', 'path', 'status', 'batch_id'])]
+class Import extends Model {}
+```
+
+### Finding the starting points
+
+How does job number 57 get rows 56,002 to 57,001? It could read and skip 56,000 rows, but then the last job reads the whole file. Better: one quick pass remembers the **byte position** where each group starts, and a job jumps there with `fseek`.
+
+<Stepper
+  caption="Cutting a file into jobs, two rows per job"
+  steps={[
+    {
+      title: '1. PrepareImport reads the file once',
+      art: 'byte 0    name,email,city\nbyte 16   Asha,asha@x.np,Pokhara        row 2\nbyte 39   "Rai, Bina",bina@x.np,Dharan  row 3\nbyte 68   Chandra,oops,Butwal           row 4',
+      note: 'It uses fgetcsv, so a comma or a line break inside quotes does not confuse it.',
+    },
+    {
+      title: '2. It writes down only the positions',
+      art: 'ImportChunk(offset: 16, firstRow: 2)\nImportChunk(offset: 68, firstRow: 4)',
+      note: 'The jobs are tiny. The rows themselves stay in the file and do not fill the queue.',
+    },
+    {
+      title: '3. Two workers run the jobs at the same time',
+      art: 'worker A: fseek(16) → rows 2, 3 → upsert\nworker B: fseek(68) → row 4     → "email must be valid"',
+      note: 'The order does not matter, because each row stands alone.',
+    },
+    {
+      title: '4. Worker A dies halfway, and the job runs again',
+      art: 'rows 2, 3 → upsert again → same two customers\nerrors of rows 2..3 → replaced, not added',
+      note: 'Every write can be repeated without harm. That is what makes automatic retries safe.',
+    },
+  ]}
+/>
+
+```php title="app/Jobs/PrepareImport.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Imports\CsvFile;
+use App\Models\Import;
+use Illuminate\Bus\Batch;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Storage;
+use Throwable;
+
+class PrepareImport implements ShouldQueue
+{
+    use Queueable;
+
+    public const ROWS_PER_JOB = 1000;
+
+    public function __construct(public Import $import) {}
+
+    public function handle(): void
+    {
+        $file = new CsvFile(Storage::disk('local')->path($this->import->path));
+        $id = $this->import->id;
+        $jobs = [];
+
+        foreach ($file->chunks(self::ROWS_PER_JOB) as $chunk) {
+            $jobs[] = new ImportChunk($id, $chunk['offset'], $chunk['firstRow'], self::ROWS_PER_JOB);
+        }
+
+        $batch = Bus::batch($jobs)
+            ->name("import:{$id}")
+            ->allowFailures() // one broken chunk does not cancel the others
+            ->before(static fn (Batch $batch) => Import::whereKey($id)->update([
+                'status' => 'running', 'batch_id' => $batch->id,
+            ]))
+            ->finally(static fn (Batch $batch) => Import::whereKey($id)->update([
+                'status' => $batch->failedJobs === 0 ? 'done' : 'incomplete',
+            ]))
+            ->dispatch();
+    }
+
+    public function failed(?Throwable $e): void
+    {
+        $this->import->update(['status' => 'failed']);
+    }
+}
+```
+
+```php title="app/Jobs/ImportChunk.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Imports\CsvFile;
+use App\Imports\CustomerRows;
+use App\Models\Import;
+use Illuminate\Bus\Batchable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+
+#[Tries(3)]
+#[Backoff(5, 60)]
+class ImportChunk implements ShouldQueue
+{
+    use Batchable, Queueable;
+
+    public function __construct(
+        public int $importId,
+        public int $offset,
+        public int $firstRow,
+        public int $limit,
+    ) {}
+
+    public function handle(CustomerRows $customers): void
+    {
+        if ($this->batch()?->cancelled()) {
+            return;
+        }
+
+        $import = Import::findOrFail($this->importId);
+        $file = new CsvFile(Storage::disk('local')->path($import->path));
+
+        DB::transaction(function () use ($customers, $file) {
+            $errors = $customers->save($file->rows($this->offset, $this->firstRow, $this->limit));
+
+            DB::table('import_errors')
+                ->where('import_id', $this->importId)
+                ->whereBetween('row', [$this->firstRow, $this->firstRow + $this->limit - 1])
+                ->delete();
+
+            DB::table('import_errors')->insert(array_map(
+                fn (array $error) => ['import_id' => $this->importId, 'row' => $error['row'], 'message' => mb_substr($error['message'], 0, 500)],
+                $errors,
+            ));
+        });
+    }
+}
+```
+
+Look for a counter like `$import->increment('imported')`. There is none, on purpose. A retried job would count its rows twice. We count the errors when somebody asks.
+
+### Start, watch, fix
+
+```php title="app/Http/Controllers/ImportController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Imports\CsvFile;
+use App\Imports\CustomerRows;
+use App\Jobs\PrepareImport;
+use App\Models\Import;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class ImportController
+{
+    public function store(Request $request): JsonResponse
+    {
+        $request->validate(['csv' => ['required', 'file', 'mimes:csv,txt', 'max:51200']]); // 50 MB
+
+        // Check the header now, while the user is still looking at the form.
+        if ((new CsvFile($request->file('csv')->getRealPath()))->header() !== CustomerRows::HEADER) {
+            throw ValidationException::withMessages(['csv' => 'The first line must be: '.implode(',', CustomerRows::HEADER)]);
+        }
+
+        $import = Import::create([
+            'user_id' => $request->user()->id,
+            'path' => $request->file('csv')->store('imports', 'local'),
+            'status' => 'queued',
+        ]);
+        PrepareImport::dispatch($import);
+
+        return response()->json(['id' => $import->id], 202);
+    }
+
+    public function show(Request $request, Import $import): JsonResponse
+    {
+        abort_unless($import->user_id === $request->user()->id, 404);
+        $errors = DB::table('import_errors')->where('import_id', $import->id);
+
+        return response()->json([
+            'status' => $import->status,
+            'progress' => $import->batch_id ? Bus::findBatch($import->batch_id)?->progress() : 0, // percent
+            'error_count' => $errors->count(),
+            'errors' => $errors->orderBy('row')->limit(50)->get(['row', 'message']),
+        ]);
+    }
+
+    public function destroy(Request $request, Import $import): Response
+    {
+        abort_unless($import->user_id === $request->user()->id, 404);
+        $import->batch_id && Bus::findBatch($import->batch_id)?->cancel();
+
+        return response()->noContent();
+    }
+}
+```
+
+```php title="routes/web.php (add)"
+use App\Http\Controllers\ImportController;
+
+Route::middleware('auth')->group(function () {
+    Route::post('/imports', [ImportController::class, 'store']);
+    Route::get('/imports/{import}', [ImportController::class, 'show']);
+    Route::delete('/imports/{import}', [ImportController::class, 'destroy']);
+});
+```
+
+We measured it on a laptop with SQLite: 100,000 rows (4.2 MB, every 500th row broken), one worker. The import took 29 seconds, and the PHP process never used more than 36 MB. The streamed export of the 99,800 customers took 2.8 seconds and 38 MB. We also killed the worker after 30,938 customers. A new worker finished the rest, and the result was the same: 99,800 customers and 200 errors.
+
+> 📖 **Primary source:** [Laravel docs: Job batching](https://laravel.com/docs/13.x/queues#job-batching).
+
+### Tests
+
+```php title="tests/Feature/CustomerImportTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Imports\CsvFile;
+use App\Jobs\ImportChunk;
+use App\Models\Customer;
+use App\Models\Import;
+use App\Models\User;
+use App\Support\Csv;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
+use Tests\TestCase;
+
+class CustomerImportTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Storage::fake('local');
+        $this->actingAs(User::factory()->create());
+    }
+
+    private function upload(string $csv, string $url = '/imports')
+    {
+        return $this->postJson($url, ['csv' => UploadedFile::fake()->createWithContent('customers.csv', $csv)]);
+    }
+
+    public function test_good_rows_are_saved_and_bad_rows_are_explained(): void
+    {
+        $csv = "\xEF\xBB\xBFName,Email,City\n"
+            ."\"Shrestha, Asha\",ASHA@example.com,Pokhara\n"
+            ."No Email,,Dharan\n"
+            ."Two Columns,x@example.com\n"
+            ."Chandra,chandra@example.com,\n";
+
+        $id = $this->upload($csv)->assertAccepted()->json('id');
+
+        $this->assertDatabaseHas('customers', ['name' => 'Shrestha, Asha', 'email' => 'asha@example.com']);
+        $this->assertDatabaseCount('customers', 2);
+        $this->getJson("/imports/{$id}")
+            ->assertJson(['status' => 'done', 'progress' => 100, 'error_count' => 2])
+            ->assertJsonPath('errors.0', ['row' => 3, 'message' => 'The email field is required.'])
+            ->assertJsonPath('errors.1.message', 'Expected 3 columns, found 2.');
+    }
+
+    public function test_the_same_file_twice_gives_the_same_customers(): void
+    {
+        $this->upload("name,email,city\nAsha,asha@example.com,Pokhara\n");
+        $this->upload("name,email,city\nAsha,asha@example.com,Kathmandu\n");
+
+        $this->assertSame('Kathmandu', Customer::sole()->city);
+    }
+
+    public function test_chunks_cover_every_row_once_even_with_line_breaks_in_cells(): void
+    {
+        $lines = ['name,email,city'];
+        foreach (range(1, 25) as $i) {
+            $lines[] = "\"Person\n{$i}\",p{$i}@example.com,City";
+        }
+        Storage::disk('local')->put('big.csv', implode("\n", $lines));
+        $path = Storage::disk('local')->path('big.csv');
+
+        $rows = [];
+        foreach ((new CsvFile($path))->chunks(10) as $chunk) {
+            foreach ((new CsvFile($path))->rows($chunk['offset'], $chunk['firstRow'], 10) as $row => $cells) {
+                $rows[$row] = $cells[1];
+            }
+        }
+
+        $this->assertSame(range(2, 26), array_keys($rows));
+        $this->assertSame('p25@example.com', $rows[26]);
+    }
+
+    public function test_a_chunk_that_runs_twice_changes_nothing(): void
+    {
+        $id = $this->upload("name,email,city\nAsha,asha@example.com,Pokhara\nBad,not-an-email,X\n")->json('id');
+
+        ImportChunk::dispatchSync($id, strlen("name,email,city\n"), 2, 1000);
+
+        $this->assertDatabaseCount('customers', 1);
+        $this->assertDatabaseCount('import_errors', 1);
+        $this->assertSame('done', Import::find($id)->status);
+    }
+
+    public function test_formulas_are_neutralised_but_numbers_are_not(): void
+    {
+        $this->assertSame(["'=1+1", "'@SUM(A1)", '-250', 12, 'Asha'], Csv::row(['=1+1', '@SUM(A1)', '-250', 12, 'Asha']));
+
+        Customer::create(['name' => '=HYPERLINK("https://evil.example","Click")', 'email' => 'a@example.com']);
+        $this->assertStringContainsString("'=HYPERLINK", $this->get('/customers/export')->streamedContent());
+    }
+
+    public function test_a_report_day_follows_the_shops_clock(): void
+    {
+        // 18:30 UTC on 31 January is already 00:15 on 1 February in Kathmandu.
+        Customer::forceCreate(['name' => 'A', 'email' => 'a@example.com', 'created_at' => '2027-01-31 18:30:00']);
+        Customer::forceCreate(['name' => 'B', 'email' => 'b@example.com', 'created_at' => '2027-01-31 18:00:00']);
+
+        $this->assertSame(1, \App\Reports\NewCustomersReport::forMonth('2027-01', 'Asia/Kathmandu'));
+        $this->assertSame(1, \App\Reports\NewCustomersReport::forMonth('2027-02', 'Asia/Kathmandu'));
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\CustomerImportTest
+  ✓ good rows are saved and bad rows are explained
+  ✓ the same file twice gives the same customers
+  ✓ chunks cover every row once even with line breaks in cells
+  ✓ a chunk that runs twice changes nothing
+  ✓ formulas are neutralised but numbers are not
+  ✓ a report day follows the shops clock
+
+  Tests:    6 passed (16 assertions)
+```
+
+In tests the queue connection is `sync`, so the whole batch runs inside the upload request. The last two tests belong to Level 4.
+
+---
+
+## Level 4 · Expert / Staff: files are code, and reports are promises
+
+### A spreadsheet runs what you export
+
+Someone registers with the name `=HYPERLINK("https://evil.example","Click for invoice")`. Your app stores it correctly and Blade shows it correctly. Then your accountant exports the customers and opens the file in Excel. A cell that starts with `=` is not text there. It is a **formula**, and it runs on the accountant's computer. This is called **CSV injection** or formula injection.
+
+`Csv::row()` puts an apostrophe in front of risky text, so the spreadsheet treats it as text. The dangerous first characters are `=`, `+`, `-`, `@`, tab and carriage return. We do not touch real numbers, or every negative amount in a financial report would turn into text. The price is a visible `'` if another *program* reads the file. So use this for files that people open, and not for data that machines exchange.
+
+> 📖 **Primary source:** [OWASP: CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection).
+
+### Exports that take minutes
+
+A streamed download fails when the connection drops at 80%. A worker can prepare large exports, and the user gets a link when the file is ready:
+
+```php title="app/Jobs/ExportCustomers.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Imports\CustomerRows;
+use App\Models\Customer;
+use App\Support\Csv;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Timeout;
+use Illuminate\Support\Facades\Storage;
+
+#[Timeout(900)]
+class ExportCustomers implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public int $userId, public string $exportId) {}
+
+    public function handle(): void
+    {
+        $file = tmpfile(); // on this worker's disk, removed automatically
+        fputcsv($file, CustomerRows::HEADER, escape: '');
+
+        foreach (Customer::query()->lazyById(1000) as $customer) {
+            fputcsv($file, Csv::row([$customer->name, $customer->email, $customer->city]), escape: '');
+        }
+
+        rewind($file);
+        Storage::disk('local')->writeStream("exports/{$this->userId}/{$this->exportId}.csv", $file);
+        // Now notify the user (guide 6) with a temporary URL (guide 2).
+    }
+}
+```
+
+An export is a copy of your customer list in one file. So it needs its own permission, an entry in the [audit log](../09-audit-logs-and-soft-deletes/), a link that expires, and a scheduled job that deletes old files.
+
+### Reports: whose midnight?
+
+Laravel stores times in UTC. "New customers in January" for a shop in Kathmandu does not start at midnight UTC. Nepal is 5 hours 45 minutes ahead, so its January begins on 31 December at 18:15 UTC. Do the calendar math in the shop's zone, and convert only the two borders:
+
+```php title="app/Reports/NewCustomersReport.php"
+<?php
+
+namespace App\Reports;
+
+use App\Models\Customer;
+use Carbon\CarbonImmutable;
+
+final class NewCustomersReport
+{
+    public static function forMonth(string $month, string $timezone): int
+    {
+        $start = CarbonImmutable::createFromFormat('!Y-m', $month, $timezone);
+
+        return Customer::query()
+            ->where('created_at', '>=', $start->utc())
+            ->where('created_at', '<', $start->addMonth()->utc())
+            ->count();
+    }
+}
+```
+
+`>=` start and `<` next start is called a **half-open range**. No moment is counted twice and none is lost. `BETWEEN '2027-01-01' AND '2027-01-31'` silently drops almost all of the last day. Because the column stays untouched, an index on `created_at` works. `whereMonth('created_at', 1)` calculates on every row and usually cannot use that index.
+
+### CSV, XLSX or something else?
+
+| Need | Use |
+|---|---|
+| Move data between systems | CSV, or NDJSON ([guide 4](../04-pagination-and-large-lists/)) |
+| Several sheets, column widths, real dates | XLSX with [OpenSpout](https://github.com/openspout/openspout), which streams, or [Laravel Excel](https://laravel-excel.com/), which does more for you |
+| A fixed layout to print or sign | PDF |
+| The same numbers every Monday | A page with filters. Many exports are only a missing screen. |
+
+### What a staff review asks
+
+- **Can I see it before it happens?** Offer a dry run: validate everything, save nothing, show "4,812 new, 131 changed, 9 errors", and ask. Bulk mistakes are the most expensive ones.
+- **Can I undo it?** Store `import_id` on each row that an import created. Then "remove import 41" is one query.
+- **All or nothing, or best effort?** For customers, saving the good rows helps. For accounting entries that must balance, one bad row must reject the file. Decide it with the user, and write it on the page.
+- **Will the numbers match?** Two reports that define "customer" differently destroy trust in both. Put each definition in one query class, like the one above.
+- **Does a report slow down checkout?** Heavy reports belong on a read replica, or in a summary table that a job fills every night.
+
+---
+
+## Hands-on: import a hundred thousand rows
+
+<Steps>
+
+1. **Create the files** and make a test file:
+
+   ```bash
+   php -r '$f = fopen("big.csv", "w"); fputcsv($f, ["name","email","city"], escape: ""); for ($i = 1; $i <= 100000; $i++) fputcsv($f, ["Person $i", $i % 500 ? "p$i@example.com" : "broken", "Pokhara"], escape: "");'
+   ```
+
+   In PowerShell, put that code in a small `make.php` file. PowerShell and `php -r` disagree about quotes and `$`.
+
+2. **Raise the PHP limits** if you upload through a form: the file is about 4 MB, and `upload_max_filesize` is often 2 MB. [Guide 2](../02-file-and-image-uploads/) shows how.
+
+3. **Start `composer run dev`**, upload the file, and call `/imports/1` every second. Watch `progress` grow.
+
+4. **Kill the worker** in the middle, and start it again. The import continues. The chunk that was interrupted comes back after 90 seconds: this is `retry_after` in `config/queue.php`, the time after which Laravel believes that a worker is dead. At the end you have 99,800 customers and 200 errors. Not one more.
+
+5. **Warm-up:** let the user download the errors as a CSV file.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   public function errors(Request $request, Import $import): StreamedResponse
+   {
+       abort_unless($import->user_id === $request->user()->id, 404);
+
+       return response()->streamDownload(function () use ($import) {
+           $out = fopen('php://output', 'wb');
+           fputcsv($out, ['row', 'message'], escape: '');
+           $errors = DB::table('import_errors')->where('import_id', $import->id)->orderBy('row')->lazy();
+           foreach ($errors as $error) {
+               fputcsv($out, Csv::row([$error->row, $error->message]), escape: '');
+           }
+       }, "import-{$import->id}-errors.csv");
+   }
+   ```
+   </details>
+
+6. **Stretch:** accept files with the columns in any order.
+
+   <details>
+   <summary>Hint</summary>
+
+   Compare sorted headers. Then build a map from *our* column to *their* position, and pass it to each job.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   $header = $file->header();
+   $missing = array_diff(CustomerRows::HEADER, $header);
+   // $missing not empty → validation error that names the missing columns
+
+   $positions = array_map(fn (string $name) => array_search($name, $header, true), CustomerRows::HEADER);
+   // name,email,city in a file "city,name,email" → [1, 2, 0]
+
+   $ordered = array_map(fn (int $position) => $cells[$position] ?? null, $positions);
+   ```
+
+   Extra columns are ignored, which is what people expect when they export from another program.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="A worker crashes after upserting half of a chunk, and the job runs again. Why is that harmless here?"
+  options={[
+    'Laravel never runs a job twice',
+    'The chunk is in a transaction, upsert repeats safely, and old errors of those rows are replaced',
+    'The batch is cancelled automatically',
+  ]}
+  answer={1}
+>
+Every write is idempotent. Counters would not be, so there are none.
+</Quiz>
+
+<Quiz
+  question="Which exported cell is dangerous when an accountant opens the file?"
+  options={['Asha, Pokhara', '=HYPERLINK(...)', '-250']}
+  answer={1}
+>
+Text that begins with `=` is a formula. A plain negative number is only a number, so it stays as it is.
+</Quiz>
+
+<Quiz
+  question="A report uses created_at BETWEEN 2027-01-01 AND 2027-01-31. What is wrong?"
+  options={[
+    'BETWEEN is slower than two conditions',
+    'Everything after 00:00 on 31 January is missing',
+    'Nothing',
+  ]}
+  answer={1}
+>
+The second date means midnight at the *start* of that day. Use `>= start` and `< start of the next month`.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-08-teachback" prompt="In 3–5 sentences, describe what happens between the upload of a 100,000-row file and the message 'done, 200 errors', and why you could stop a worker at any moment." revealLabel="Compare with a model answer">
+*Model answer:* The controller checks only the header, stores the file on the private disk and answers 202 with an import id. `PrepareImport` reads the file once and creates a batch of 100 small jobs, each with a byte position and a first row number. Every `ImportChunk` jumps to its position, validates 1,000 rows, upserts the good ones and stores one message per bad row, all in one transaction. When a worker stops, that transaction rolls back or the job repeats with the same result. The page reads progress from the batch, and the number of errors from the table.
+</Think>
+
+**Next:** [9 · Audit Logs & Soft Deletes](../09-audit-logs-and-soft-deletes/): who changed this, and can we get it back?

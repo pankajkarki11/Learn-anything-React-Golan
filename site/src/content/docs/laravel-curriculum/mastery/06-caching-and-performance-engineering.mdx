@@ -1,0 +1,426 @@
+---
+title: "Caching & Performance Engineering"
+description: "Make a Laravel app fast with a method instead of tricks: response budgets, profiling first, cache keys and invalidation, stampedes with Cache::remember vs flexible vs locks, tags, HTTP caching with ETags, optimize commands, and reading a load test."
+sidebar:
+  label: "06 · Caching & Performance"
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You should know `Cache::remember()` and simple invalidation from [Part 2, caching](../../intermediate/07-queues-events-mail-and-caching/#caching-remember-the-answer), and have read [Indexes & EXPLAIN](../03-database-performance-and-locking/#indexes--explain) in this part.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+A cache is a **note on the kitchen door**: "Today's special: 250 rupees". The waiter reads the note instead of asking the cook every time. That is fast, but now there are two truths, the cook and the note. Somebody must change the note when the price changes. So a cache is never free. You pay for speed with the risk of being wrong, and good engineers ask first: *can I make the cook faster instead?*
+</Aside>
+
+---
+
+## Measure First
+
+"The site is slow" is a feeling. Turn it into a number, and split the number into parts.
+
+**1. Set a budget.** For example: the product page must answer in 200 ms for 95% of requests. This is called the **p95**: sort all response times, and 95% are below this value. Do not use the average. If 95 requests take 50 ms and 5 take 4 seconds, the average is 248 ms and looks fine, but one user in twenty is angry.
+
+**2. Divide the budget.**
+
+| Part | Budget | How to see it |
+| :--- | ---: | :--- |
+| Network + web server | 40 ms | Browser's Network tab, "Waiting for server" |
+| Framework boot | 20 ms | The timeline script from [Lesson 02](../02-request-lifecycle-and-container-internals/#the-path-of-one-request) |
+| SQL, at most 8 queries | 60 ms | Debugbar or Telescope locally, Pulse in production |
+| External APIs | 0 ms | Move them to a queue or a cache |
+| Your PHP and Blade | 50 ms | A profiler such as Xdebug, Excimer or SPX |
+| Reserve | 30 ms | |
+
+**3. Fix the largest part first.** If SQL takes 900 of 1,000 ms, a perfect cache for your Blade template saves nothing that anybody can feel. This is Amdahl's law from your computer architecture course.
+
+You can make the budget visible to every developer. This code logs any request that spends more than 200 ms in the database:
+
+```php title="app/Providers/AppServiceProvider.php"
+use Illuminate\Database\Connection;
+use Illuminate\Database\Events\QueryExecuted;
+
+public function boot(): void
+{
+    DB::whenQueryingForLongerThan(200, function (Connection $connection, QueryExecuted $event) {
+        Log::warning('database budget exceeded', [
+            'total_ms' => round($connection->totalQueryDuration()),
+            'last_sql' => $event->sql,
+            'url' => request()->path(),
+        ]);
+    });
+}
+```
+
+### The order of work
+
+<Steps>
+
+1. **Remove work.** Delete the N+1 query, load fewer columns, paginate.
+2. **Make the work cheaper.** Add the index, use a better algorithm.
+3. **Move the work.** Queue it, or do it after the response with `defer()`.
+4. **Remember the result.** Now a cache.
+5. **Add machines.**
+
+</Steps>
+
+Teams like to start at step 4 because it is one line of code. The slow query is then still there, and it returns every time the cache is empty, usually at the worst moment.
+
+---
+
+## Cache Keys and the Two Hard Questions
+
+**Question 1: What does the answer depend on?** Everything that changes the answer belongs in the key.
+
+```php
+// WRONG: a price list that depends on the customer's currency
+Cache::remember('products', 600, fn () => ...);
+
+// RIGHT
+$key = "shop:{$shop->id}:products:v2:{$currency}:page:{$page}";
+```
+
+The forgotten part is usually the user or the tenant, and then one customer sees another customer's data. That is a security incident, not a performance bug. `v2` is the version of the *format*. If a deploy changes the cached array, new code must not read the old one.
+
+**Question 2: Who removes it when the truth changes?** There are four answers:
+
+| Strategy | How | Good for |
+| :--- | :--- | :--- |
+| Expiry only | A short TTL | Data that may be a minute old: counters, bestseller lists |
+| Delete on write | `Cache::forget()` after commit | One row, one key |
+| Version in the key | Increase a number, and old keys are never read again | Groups of keys (all pages of a category) |
+| Tags | `Cache::tags(['category:3'])->flush()` | Groups, on Redis or Memcached |
+
+Versioned keys work with every cache store:
+
+```php
+$version = Cache::rememberForever("category:{$id}:version", fn () => 1);
+$page = Cache::remember("category:{$id}:v{$version}:page:{$n}", 3600, fn () => ...);
+
+// in the action that changes any product of the category
+DB::afterCommit(fn () => Cache::increment("category:{$id}:version"));
+```
+
+```text title="Keys before and after the change"
+category:3:v1:page:1
+category:3:v2:page:1
+```
+
+The old entries are not deleted. They simply expire, so always give them a TTL.
+
+`DB::afterCommit` matters. If you delete the cache *inside* the transaction, another request can read the old row (yours is not committed yet) and store it again. The cache is then wrong for a full hour.
+
+**Tags** look simpler but have a rule that surprises people. An item stored with tags can be read only with the same tags:
+
+```php title="lab/tags.php"
+Cache::tags(['products', 'category:3'])->put('product:7', 'Clean Code', 600);
+
+Cache::get('product:7');                                  // NULL
+Cache::tags(['products', 'category:3'])->get('product:7'); // "Clean Code"
+```
+
+And on the `database` or `file` store you get `BadMethodCallException: This cache store does not support tagging.`
+
+<Aside type="caution" title="Cache data, not models">
+Store arrays or small DTOs. A cached Eloquent model carries its class name and attributes in serialized form. After you rename the class or a column, old entries break. Laravel 13 also has a `serializable_classes` option in `config/cache.php`: new apps set it to `false`, so that objects from the cache are not rebuilt unless you list their classes. [Lesson 08](../08-security-resilience-and-observability/) explains the attack behind it.
+</Aside>
+
+### The same key many times in one request
+
+If a setting is read 5 times during a request from the `database` store, that is 5 queries. `Cache::memo()` keeps the value in memory until the request ends:
+
+```text title="Queries for five reads"
+plain get x5: 5 queries
+memo get x5:  1 queries
+```
+
+---
+
+## The Stampede
+
+A report needs 0.8 seconds of SQL and is cached for a minute. At 12:00:00 the entry expires. In that second 200 visitors arrive, all find nothing, and all start the same heavy query. The database slows down, so the query takes longer, so even more visitors arrive while it is empty. This is a **cache stampede**.
+
+This experiment starts ten PHP processes at the same moment and counts how often the report is computed:
+
+```text title="Output of lab/stampede.php"
+remember, empty cache    computed 10 times   slowest visitor waited  871 ms
+flexible, empty cache    computed 10 times   slowest visitor waited  884 ms
+flexible, stale value    computed  1 times   slowest visitor waited   99 ms
+lock, empty cache        computed  1 times   slowest visitor waited 2364 ms
+```
+
+Read the lines carefully, because they correct a common belief.
+
+- **`Cache::remember`** has no protection at all.
+- **`Cache::flexible('report', [60, 600], ...)`** has two times. For 60 seconds the value is fresh. From 60 to 600 seconds it is **stale**: visitors get the old value at once, and *one* of them, holding a lock, computes the new value after the response. The HTTP version of this idea is called *stale-while-revalidate*.
+- But when there is **no value at all** (after a deploy, after `cache:clear`, or when nobody came for 10 minutes), `flexible` protects nothing. All ten computed.
+- **A lock** lets one process compute while the others wait. Protection is complete, but everybody waits. The 2.4 seconds are the 0.8 of work plus waiting, because `block()` checks the lock only every 250 ms and ten processes shared this busy laptop.
+
+<Stepper
+  caption="Cache::flexible with [60, 600]"
+  steps={[
+    { title: '0 to 60 s: fresh', art: `|=====fresh=====|-----------stale-----------|  gone
+0        ^     60                          600
+visitor: value, 1 ms`, note: 'A normal cache hit.' },
+    { title: '60 to 600 s: stale', art: `|=====fresh=====|-----------stale-----------|  gone
+0              60      ^                   600
+visitors A..Z: OLD value, 1 ms
+after A's response: A computes the new one`, note: 'Only the process that gets the lock refreshes. The others return at once.' },
+    { title: 'After the refresh', art: `                       |=====fresh=====|-------stale---
+                       0              60`, note: 'The clock starts again. A popular key never becomes empty.' },
+    { title: 'After 600 s without visitors', art: `|=====fresh=====|-----------stale-----------|  gone
+                                               ^
+visitors A..Z: all compute, all wait`, note: 'The unprotected case. Warm the key, or use a lock.' }
+  ]}
+/>
+
+For an expensive key, combine both ideas:
+
+```php title="app/Support/StampedeSafeCache.php"
+public function get(string $key, array $ttl, Closure $compute): mixed
+{
+    if (Cache::has($key)) {
+        return Cache::flexible($key, $ttl, $compute);       // fresh, or stale with one refresh
+    }
+
+    return Cache::lock("build:{$key}", 30)->block(10, fn () => Cache::flexible($key, $ttl, $compute));
+}
+```
+
+The process that wins the lock fills the key. The others get the lock one after another, find the value and return. If waiting 10 seconds is not enough, `block()` throws a `LockTimeoutException`, and you decide what to show.
+
+For the most important pages, a scheduled command that refreshes the key every minute is even simpler. No visitor ever waits.
+
+---
+
+## HTTP Caching: The Fastest Request Is None
+
+The browser and the CDN have caches too. They are free, and they are closer to the user.
+
+```php title="routes/api.php"
+Route::middleware('cache.headers:public;max_age=60;etag')
+    ->get('/products', [ProductController::class, 'index']);
+```
+
+- `max_age=60`: for a minute, the browser and the CDN do not ask you at all.
+- `etag`: a fingerprint of the content. After the minute, the browser asks "I have version `1ad6f3...`, is it still good?"
+
+```text title="Two real requests to a list of 200 products"
+200  etag "1ad6f39f0f45c184cfebb921825dc47e"  cache-control max-age=60, public   10077 bytes
+304  0 bytes
+```
+
+The second request sent `If-None-Match` with the ETag and received **304 Not Modified** with an empty body. Know what this saves and what it does not. The middleware computes the ETag from the finished response, so your queries have already run. You saved 10 KB of transfer, not server time. To save both, check a cheap value first:
+
+```php
+public function show(Request $request, Product $product): Response|JsonResponse
+{
+    $response = response()->json()->setEtag(md5($product->id.$product->updated_at));
+
+    if ($response->isNotModified($request)) {
+        return $response;                             // 304, before the expensive part
+    }
+
+    return $response->setData($this->expensiveDetails($product));
+}
+```
+
+<Aside type="danger" title="public plus a cookie">
+The same test showed a trap. The route was first in `routes/web.php`, and the response was marked `public` **and** contained a `Set-Cookie` header with a session. A badly configured CDN could store that response and give one visitor's session cookie to everybody. Use `public` only on routes without the session middleware, and `private` for everything that depends on the logged-in user.
+</Aside>
+
+---
+
+## What `optimize` Really Does
+
+```bash title="In the deploy script, after composer install --no-dev"
+php artisan optimize      # config, events, routes, views (and packages that hook in)
+php artisan reload        # queue workers, Octane, Reverb: load the new code
+```
+
+| Command | Saves | Watch out |
+| :--- | :--- | :--- |
+| `config:cache` | Reading `.env` and all config files. In Lesson 02 it went from 53 to 3 ms | `env()` outside `config/` returns `null` afterwards |
+| `route:cache` | Registering every route | Changes need a new cache |
+| `event:cache` | Scanning folders for listeners | |
+| `view:cache` | Compiling Blade on the first visit | |
+| `composer install -o` | File lookups while autoloading | |
+
+Never run `optimize` on your development machine. You will edit `.env`, nothing will change, and you will lose an hour. `php artisan optimize:clear` is the way out. It also clears the application cache, so think before using it in production.
+
+---
+
+## Load Testing: Finding the Knee
+
+A load test answers "how many requests per second can we serve *before the response time breaks the budget*?" You need a tool ([k6](https://grafana.com/docs/k6/latest/), or `ab` for something quick) and a careful method.
+
+```js title="load/products.js (k6)"
+import http from 'k6/http';
+import { check } from 'k6';
+
+export const options = {
+  stages: [
+    { duration: '1m', target: 20 },
+    { duration: '3m', target: 100 },
+    { duration: '1m', target: 0 },
+  ],
+  thresholds: {
+    http_req_duration: ['p(95)<200'],
+    http_req_failed: ['rate<0.01'],
+  },
+};
+
+export default function () {
+  const response = http.get('https://staging.example.com/api/v1/products');
+  check(response, { 'status is 200': (r) => r.status === 200 });
+}
+```
+
+What the result looks like is more interesting than the exact numbers. This is a real measurement of the product list on PHP's built-in development server, which has **one** worker:
+
+```text title="Output of php/load.mjs"
+concurrency  1    18 req/s   p50   58 ms   p95   78 ms
+concurrency  2    15 req/s   p50  137 ms   p95  163 ms
+concurrency  4    17 req/s   p50  229 ms   p95  275 ms
+concurrency  8    19 req/s   p50  427 ms   p95  462 ms
+concurrency 16    14 req/s   p50 1121 ms   p95 1261 ms
+```
+
+More users did not produce more work. The server completes about 17 requests per second, and everything above that waits in a line. Time doubles when the number of users doubles. With 20 FPM workers you see the same picture, only later: throughput grows until all workers (or the CPU, or the database) are busy, and then only the waiting time grows. That point is the **knee**. Your safe capacity is somewhat below it, around 70%.
+
+Rules for a test you can believe:
+
+- Use a copy of production with **realistic data size**. A table with 50 rows is always fast.
+- Run the load generator on another machine. Both compete for CPU otherwise.
+- Warm up first, then measure. Change one thing at a time. Repeat each run.
+- Mix the pages like real users do, and use many different products, or you only test the cache.
+- Never load test somebody else's system, including the payment sandbox, without permission.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Let's Talk About Caching Dos and Don'ts](https://www.youtube.com/watch?v=ZEH4Ryd96H0) (Laravel).
+- **Video:** [Tim MacDonald: Thoughtful Performance](https://www.youtube.com/watch?v=NcucthcnGY0) (Laracon EU 2024).
+- **Guide:** [HTTP caching](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching) (MDN) explains every `Cache-Control` directive.
+</Aside>
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Budget, measure, fix the biggest" icon="magnifier">
+    Use p95, split the time into parts, and change one thing at a time.
+  </Card>
+  <Card title="A cache is step four" icon="list-format">
+    Remove, make cheaper, move, and only then remember. A cache hides a slow query but does not repair it.
+  </Card>
+  <Card title="flexible is not a lock" icon="warning">
+    It protects a stale key. An empty key still causes a stampede.
+  </Card>
+  <Card title="The key is a security boundary" icon="setting">
+    Everything the answer depends on goes into the key, above all the user and the tenant.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-06-redis-down" prompt="Your home page needs 40 queries and 1.2 seconds without the cache, and 90 ms with it. It gets 80 requests per second and you have 60 PHP workers. Redis restarts and is empty. Calculate what happens, and list what you would change so that it cannot happen again.">
+Without the cache, Little's law gives 80 × 1.2 = 96 busy workers. You have 60. So the line grows, users press reload, and the site is down **although every server is healthy**. It may not even recover, because timeouts stop the pages before they fill the cache.
+
+The lesson: with a 90 ms page you believed you had capacity for 60 / 0.09 = 666 requests per second. The real safe capacity is 50, the number without the cache.
+
+Changes:
+
+- Make the page cheaper without the cache. 40 queries are too many.
+- Build the page's data in a scheduled job, and never in a visitor's request.
+- Use a lock, so that one process computes and the others wait or get a simple version.
+- Test it: clear the cache during a load test on staging. If you never tried, you do not know.
+</Think>
+
+<Quiz
+  question="You use Cache::flexible for an expensive report and run php artisan cache:clear at peak time. What happens?"
+  options={[
+    "One request computes the report and the others wait",
+    "Every request that arrives before the first result is stored computes the report",
+    "Visitors get the stale value",
+    "A LockTimeoutException is thrown"
+  ]}
+  answer={1}
+>
+There is no stale value to serve, and in that case `flexible` calls your closure directly, without a lock. The experiment above shows 10 computations for 10 visitors.
+</Quiz>
+
+<Quiz
+  question="A page has a p50 of 60 ms and a p99 of 3,000 ms. What should you look at first?"
+  options={[
+    "The framework boot time, because it affects all requests",
+    "Nothing, because the median is good",
+    "What the slow 1% have in common: an empty cache, one large customer, a lock, a slow external API",
+    "The average"
+  ]}
+  answer={2}
+>
+The usual request is fine, so the base cost is fine. Something special happens in the slow ones. Log the user, the query time and the cache status, then group.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Cache a product page correctly
+
+`GET /products/{slug}` shows the product, its average rating (from 40,000 reviews), and "3 people are viewing this now". Prices are in the customer's currency. Design the caching: which parts, which keys, which times, and who invalidates.
+
+<details>
+<summary>Hint</summary>
+
+The three parts change at very different speeds. Is there a way to have the rating without any cache?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+| Part | Decision | Reason |
+| :--- | :--- | :--- |
+| Product and price | `product:{id}:v1` with the base price only, forgotten after commit in `UpdateProduct`. Convert the currency when rendering | One key instead of one per currency |
+| Rating | No cache. Store `reviews_count` and `reviews_sum` on the product and increase them when a review is saved | The query disappears, step 1 of the order of work |
+| Viewers | Never in the page cache. Load it separately from the browser, with a TTL of 10 seconds | It would make the whole page uncacheable |
+| Stock | Show "in stock" from a 30-second cache, but **check the real row at checkout** | A cache may be wrong. A sale may not |
+
+Because the page no longer contains anything personal, the HTML for guests can also use `public, max_age=30` on a CDN, if the route has no session.
+
+Test the invalidation, not only the hit: request the page, run `UpdateProduct`, request it again and assert the new price.
+</details>
+
+### Drill 2: Read a slow request
+
+A request takes 2,400 ms: boot 25 ms, 312 queries with a total of 610 ms, one call to a courier API 1,500 ms, Blade 200 ms, the rest 65 ms. The budget is 300 ms. Write a plan with the expected result of each step.
+
+<details>
+<summary>Hint</summary>
+
+Start with the largest part, and ask whether the user needs it inside this response.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. **Courier API, 1,500 ms.** Shipping prices change rarely. Refresh them in a scheduled job into your own table and read from there. Expected: 2,400 → about 900 ms. The page also stops failing when the courier is down.
+2. **312 queries.** This is an N+1. Eager load and select only the needed columns. With 6 queries, about 30 ms: 900 → 320 ms. Turn on `Model::preventLazyLoading()` outside production so that it does not return.
+3. **Blade, 200 ms.** Much of this was probably lazy loading inside the template, so measure again. If a large component is still slow, render fewer rows or paginate: → about 200 ms.
+4. Stop. The budget is met without a cache. Write down the p95 and add an alert.
+
+A cache in front of the original page would have shown 90 ms in a demo, and 2,400 ms to every first visitor.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: Cache](https://laravel.com/docs/13.x/cache) (atomic locks, `flexible`, `memo`) and [Deployment: Optimization](https://laravel.com/docs/13.x/deployment#optimization)
+- [`Cache/Repository.php` on the 13.x branch](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Cache/Repository.php): read `flexible()`
+- [RFC 9111: HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111) and the [k6 documentation](https://grafana.com/docs/k6/latest/)
+- Next: [07 · Real-Time with Reverb & Broadcasting →](../07-realtime-with-reverb-and-broadcasting/)

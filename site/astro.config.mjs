@@ -119,6 +119,48 @@ export default defineConfig({
           ],
         },
         {
+          label: 'PHP & Laravel',
+          items: [
+            { label: 'Overview & learning path', slug: 'laravel-curriculum' },
+            { label: '0 · Preface: Why Laravel & the 20/80 Rule', slug: 'laravel-curriculum/preface' },
+            { label: 'Glossary & cheat sheet', slug: 'laravel-curriculum/glossary' },
+            {
+              label: '1 · Pure Basic (PHP → First Laravel App)',
+              items: [{ autogenerate: { directory: 'laravel-curriculum/basic' } }],
+            },
+            {
+              label: '2 · Intermediate (E-Commerce Backend)',
+              items: [{ autogenerate: { directory: 'laravel-curriculum/intermediate' } }],
+            },
+            {
+              label: '3 · Mastery (Staff Backend Engineer)',
+              items: [{ autogenerate: { directory: 'laravel-curriculum/mastery' } }],
+            },
+            {
+              label: '4 · Research & Open Source',
+              items: [{ autogenerate: { directory: 'laravel-curriculum/research' } }],
+            },
+            {
+              label: '5 · All About Features (Backend Kit)',
+              items: [{ autogenerate: { directory: 'laravel/all-about-features' } }],
+            },
+            {
+              label: '6 · Hands-On Track: Maths Duel + Laravel',
+              collapsed: true,
+              items: [
+                { label: 'Track overview', slug: 'laravel' },
+                { label: 'The knowledge map', slug: 'laravel/map' },
+                { label: '1 · Routes and JSON responses', slug: 'laravel/0001-routes-and-json-responses' },
+                { label: '2 · Modelling the duel', slug: 'laravel/0002-modelling-the-duel' },
+                { label: '3 · Game rules and testing', slug: 'laravel/0003-game-rules-and-testing' },
+                { label: '4 · The duel HTTP API', slug: 'laravel/0004-duel-http-api' },
+                { label: '5 · Live updates with Reverb', slug: 'laravel/0005-live-updates-with-reverb' },
+                { label: '6 · React client & shipping', slug: 'laravel/0006-react-client-and-shipping' },
+              ],
+            },
+          ],
+        },
+        {
           label: 'Go (Golang): from scratch',
           items: [
             { label: 'Start here', slug: 'golang' },

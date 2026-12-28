@@ -1,0 +1,557 @@
+---
+title: "Database Performance & Locking"
+description: "Make a growing database fast and correct: how B-tree indexes work, reading EXPLAIN, composite index order, keyset pagination, streaming millions of rows, isolation levels, optimistic and pessimistic locks, deadlocks, read replicas, zero-downtime migrations, and when to partition or shard."
+sidebar:
+  label: "03 · Database & Locking"
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You should already know [migrations and Eloquent](../../basic/07-migrations-and-eloquent-basics/), [relationships, eager loading and the N+1 problem](../../intermediate/02-eloquent-relationships-and-queries/), and [database transactions in a checkout](../../intermediate/06-checkout-transactions-and-validation/). Fix N+1 first. No index can rescue a page that runs 500 queries.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+A table without an index is a **library with books in the order they arrived**. To find one author you walk past every shelf. An **index** is the card catalogue: sorted by author, then title, with a shelf number on each card. A catalogue sorted by *author, title* is useless when you only know the title, and every new book now needs a new card. **Locks** are about two people who want to change the same card at the same moment: either one waits (pessimistic), or both write and the second one is told "this card has changed, start again" (optimistic).
+</Aside>
+
+The web server is easy to scale: add another machine. The database is where most Laravel apps reach their first real limit. This lesson uses one table of 200,000 orders from 5,000 customers and shows real plans and timings. They come from SQLite, because you can repeat it without installing anything. The ideas are the same in MySQL and PostgreSQL, and the differences are pointed out.
+
+---
+
+## Indexes & EXPLAIN
+
+An index is a **B-tree**: a sorted tree that stays shallow. Even a table with 100 million rows needs only about four or five steps from root to leaf. A **scan** reads everything. The skill is to know which one your query gets, and the database will tell you.
+
+The page to speed up: *the latest paid orders of one customer*.
+
+```php title="lab/index.php"
+$query = DB::table('orders')
+    ->select('id', 'total_cents', 'placed_at')
+    ->where('user_id', 42)
+    ->where('status', 'paid')
+    ->orderByDesc('placed_at')
+    ->limit(20);
+
+// SQLite. On MySQL and PostgreSQL use $query->explain()->dd();
+foreach (DB::select('explain query plan '.$query->toSql(), $query->getBindings()) as $row) {
+    echo $row->detail, "\n";
+}
+```
+
+The same query with four sets of indexes:
+
+| Index | Plan | Best of 7 |
+| :--- | :--- | :--- |
+| none | `SCAN orders`, then `USE TEMP B-TREE FOR ORDER BY` | 25.70 ms |
+| `(user_id)` | `SEARCH orders USING INDEX i_user (user_id=?)`, then `USE TEMP B-TREE FOR ORDER BY` | 0.20 ms |
+| `(user_id, status, placed_at)` | `SEARCH ... (user_id=? AND status=?)` | 0.19 ms |
+| `(user_id, status, placed_at, total_cents)` | `SEARCH ... USING COVERING INDEX` | 0.18 ms |
+
+Read the plan words, not only the times:
+
+- **SCAN** reads every row. The cost grows with the table.
+- **SEARCH** walks the tree directly to the matching rows.
+- **USE TEMP B-TREE FOR ORDER BY** means the rows were not in the right order and had to be sorted. The third index is already sorted by `placed_at` within each user and status, so the sort disappears and the database can stop after 20 rows.
+- **COVERING INDEX** means every requested column is in the index, so the table is never opened.
+
+The honest part: here the first index gave 99% of the win, because each customer has only about 40 orders. The better indexes matter for the customer with 50,000 orders. **Always test with your worst customer, not an average one.**
+
+<Tabs>
+  <TabItem label="Reading MySQL EXPLAIN">
+
+| Column | Good | Bad |
+| :--- | :--- | :--- |
+| `type` | `const`, `ref`, `range` | `ALL` (full table), `index` (full index) |
+| `key` | the index you expected | `NULL` |
+| `rows` | close to the rows returned | thousands of times more |
+| `Extra` | `Using index` (covering) | `Using filesort`, `Using temporary` on many rows |
+
+  </TabItem>
+  <TabItem label="Reading PostgreSQL EXPLAIN">
+
+Use `EXPLAIN (ANALYZE, BUFFERS)`. It really runs the query and shows actual times. Look for `Seq Scan` on big tables, a big difference between estimated and actual `rows` (run `ANALYZE`), and `Sort Method: external merge Disk` (the sort did not fit in memory).
+
+  </TabItem>
+</Tabs>
+
+### Composite index order
+
+An index on `(user_id, status, placed_at)` is sorted by user, then by status inside each user, then by date inside each status. It can only be searched from the left:
+
+```text
+where user_id = 42                                    uses 1 column
+where user_id = 42 and status = 'paid'                uses 2
+where user_id = 42 and status = 'paid' order by date  uses 3, no sort
+where status = 'paid'                                 cannot search: the first column is missing
+```
+
+The last case, measured with a date filter added, was a `SCAN` that took 47 ms. The rule for choosing the order:
+
+> **Equality columns first, then the column you sort by or use with a range (`>`, `<`, `between`).** After a range column, the columns behind it no longer narrow the search.
+
+Three ways to lose an index that you do have:
+
+- **A function on the column.** `whereRaw('user_id + 0 = 42')` became a full scan of 23 ms. `whereDate('placed_at', $day)` and `whereYear()` do the same to many databases. Use a range: `->where('placed_at', '>=', $day)->where('placed_at', '<', $day->addDay())`.
+- **A leading wildcard.** `like '%momo%'` cannot use a sorted list. Use a full-text index or a search engine.
+- **Too few different values.** An index on a boolean that is true for half the rows is usually ignored, and rightly so.
+
+Each index also makes every insert slower and takes disk space. Delete the ones nobody uses. If you have `(user_id, status, placed_at)`, a separate index on `(user_id)` is normally redundant.
+
+---
+
+## Keyset Pagination
+
+`paginate()` uses `OFFSET`. For page 9,500 the database reads 190,000 rows, throws them away, and returns 20.
+
+| Query | Plan | Best of 7 |
+| :--- | :--- | :--- |
+| `offset 0 limit 20` | scan, stops after 20 | 0.23 ms |
+| `offset 190000 limit 20` | scan, stops after 190,020 | 17.00 ms |
+| `where id > 190000 limit 20` | search | 0.21 ms |
+
+**Keyset pagination** (also called cursor pagination) remembers the last row and asks for the rows after it. Laravel has it built in:
+
+```php
+$orders = Order::where('user_id', 42)->where('status', 'paid')
+    ->orderByDesc('placed_at')
+    ->orderByDesc('id')              // a unique tie-breaker, required
+    ->cursorPaginate(20);
+```
+
+The SQL it runs for page 2:
+
+```sql
+select * from "orders" where "user_id" = ? and "status" = ?
+  and ("placed_at" < ? or ("placed_at" = ? and ("id" < ?)))
+order by "placed_at" desc, "id" desc limit 21
+```
+
+The cursor in the URL is just Base64 JSON: `{"placed_at":"2026-02-26 21:50:00","id":81950,"_pointsToNextItems":true}`. It is not encrypted, so never sort by a column the user may not see.
+
+Two gains and one price. Deep pages are as fast as the first, and a new order arriving does not shift rows between pages. But there is no total and no "jump to page 57". For an infinite scroll or an API nobody misses those. The product side of this choice is in [Pagination & Large Lists](../../../laravel/all-about-features/04-pagination-and-large-lists/).
+
+---
+
+## Reading Many Rows Without Running Out of Memory
+
+Add up one column of all 200,000 orders, four ways:
+
+| Method | Extra peak memory | Queries | Notes |
+| :--- | :--- | :--- | :--- |
+| `Order::all()` | 357.4 MB | 1 | Over the default 128 MB limit: a crash |
+| `chunk(1000)` | 1.8 MB | 201 | Uses OFFSET, so it gets slower towards the end |
+| `lazyById(1000)` | 1.8 MB | 201 | Uses `where id > ?`. The best default |
+| `cursor()` | about 0 MB | 1 | One model at a time, but no eager loading |
+
+If you only need the total, none of these is right. `Order::sum('total_cents')` lets the database do it.
+
+`cursor()` has a hidden catch on MySQL: the PHP driver fetches the **whole result set** into memory first, unless you turn on unbuffered queries. The models are lazy, the raw rows are not. `lazyById()` has no such surprise.
+
+### The bug in `chunk()` that skips half your rows
+
+Change a column that you also filter by, and `chunk()` misses rows:
+
+```php
+$pending = fn () => DB::table('orders')->where('status', 'pending');
+
+$pending()->orderBy('id')->chunk(100, fn ($rows) =>
+    DB::table('orders')->whereIn('id', $rows->pluck('id'))->update(['status' => 'cancelled']));
+```
+
+```text title="Output"
+pending before:       20105
+left after chunk:     10005
+left after chunkById: 0
+```
+
+After the first 100 rows are cancelled, they no longer match. The remaining rows move up by 100, and then `OFFSET 100` jumps over the next 100. `chunkById()` continues from the last ID and is not affected. Nothing throws an error, which makes this one of the most expensive small bugs in Laravel apps.
+
+---
+
+## Races: Two Requests, One Row
+
+Twelve people click "Buy" at the same moment. There are five items. This is code that many apps have in production:
+
+```php title="naive"
+$stock = DB::table('products')->where('id', 1)->value('stock');
+// ... 50 ms of other work ...
+if ($stock < 1) return false;
+DB::table('products')->where('id', 1)->update(['stock' => $stock - 1]);
+return true;
+```
+
+Here it runs in 12 real PHP processes that start together, followed by three fixes tested the same way:
+
+```text title="Output of lab/race.php"
+naive        5 in stock, 12 buyers:  sold 12, stock now 4
+atomic       5 in stock, 12 buyers:  sold  5, stock now 0
+optimistic   5 in stock, 12 buyers:  sold  5, stock now 0
+pessimistic  5 in stock, 12 buyers:  sold  5, stock now 0
+```
+
+Twelve sold, and stock went down by one. Everybody read 5 and everybody wrote 4. This is a **lost update**.
+
+<Stepper
+  caption="How a lost update happens, and how a lock prevents it"
+  steps={[
+    {
+      title: 'Naive: both read',
+      art: `Request A                 stock = 5                Request B
+read stock  -> 5
+                                                  read stock  -> 5`,
+      note: 'Nothing is wrong yet. Both have a true answer to an old question.'
+    },
+    {
+      title: 'Naive: both write',
+      art: `Request A                 stock = 4                Request B
+write 5 - 1 = 4
+                                                  write 5 - 1 = 4
+sold!                                             sold!`,
+      note: 'Two sales, stock decreased by one. Putting each request inside a transaction does not help by itself: at the default level both reads still return 5.'
+    },
+    {
+      title: 'Pessimistic: B must wait',
+      art: `Request A                 row locked by A          Request B
+SELECT ... FOR UPDATE -> 5
+                                                  SELECT ... FOR UPDATE
+write 4                                           ... waiting ...
+COMMIT                    lock released`,
+      note: 'The lock is taken when reading. B is stopped before it can read an old value.'
+    },
+    {
+      title: 'Pessimistic: B continues',
+      art: `Request A                 stock = 4                Request B
+done                                              -> reads 4
+                                                  write 3
+                                                  COMMIT`,
+      note: 'Correct. The price is waiting time, so do not call a payment API while you hold a lock.'
+    }
+  ]}
+/>
+
+<Tabs>
+  <TabItem label="1. Atomic update">
+
+```php
+$sold = DB::table('products')
+    ->where('id', 1)
+    ->where('stock', '>=', 1)
+    ->decrement('stock') === 1;          // number of changed rows
+```
+
+Check and change happen in one statement, and the database handles the race. **Use this whenever the rule fits into one `where`.**
+
+  </TabItem>
+  <TabItem label="2. Optimistic lock">
+
+```php
+for ($try = 1; $try <= 10; $try++) {
+    $product = DB::table('products')->find(1);
+    if ($product->stock < 1) return false;
+
+    $won = DB::table('products')
+        ->where('id', 1)
+        ->where('version', $product->version)      // unchanged since I read it?
+        ->update(['stock' => $product->stock - 1, 'version' => $product->version + 1]);
+
+    if ($won === 1) return true;
+    usleep(random_int(5_000, 40_000));             // someone was faster: read again
+}
+return false;
+```
+
+No lock is held while you work. Good when conflicts are rare, and the only option when a human edits a form for ten minutes: send `version` in a hidden field and show "somebody changed this record" on a mismatch.
+
+  </TabItem>
+  <TabItem label="3. Pessimistic lock">
+
+```php
+return DB::transaction(function () {
+    $product = DB::table('products')->lockForUpdate()->find(1);
+
+    if ($product->stock < 1) return false;
+
+    DB::table('products')->where('id', 1)->update(['stock' => $product->stock - 1]);
+
+    return true;
+}, attempts: 3);
+```
+
+Best when conflicts are frequent or the decision needs several rows. `lockForUpdate()` outside a transaction does nothing useful, because the lock ends with the statement. SQLite has no row locks. In this test the connection used `'transaction_mode' => 'IMMEDIATE'`, which locks the whole database file instead.
+
+  </TabItem>
+</Tabs>
+
+---
+
+## Isolation Levels & Deadlocks
+
+An **isolation level** says how much of other people's unfinished or recent work a transaction can see.
+
+| Level | A second read in the same transaction | Notes |
+| :--- | :--- | :--- |
+| Read committed | May return newer data | PostgreSQL default |
+| Repeatable read | Returns the same snapshot | MySQL default. PostgreSQL also refuses to overwrite a row that changed after your snapshot, MySQL does not |
+| Serializable | As if transactions ran one after another | Safest. The database aborts some transactions and you must retry them |
+
+The classic trap that survives repeatable read is **write skew**. A hospital requires one doctor on call. Two are on duty. Both check "is somebody else on call?", both see yes, and both sign off. They changed *different* rows, so no lost update happened, and still the rule is broken. Fix it with `lockForUpdate()` on all rows that the rule reads, a lock on one shared parent row, or the serializable level with retries.
+
+A **deadlock** is two transactions that each hold a lock the other needs:
+
+```mermaid
+sequenceDiagram
+  participant A as Transfer: Asha to Bikash
+  participant DB as Database
+  participant B as Transfer: Bikash to Asha
+  A->>DB: lock row Asha
+  B->>DB: lock row Bikash
+  A->>DB: lock row Bikash (waits for B)
+  B->>DB: lock row Asha (waits for A)
+  DB-->>B: deadlock found, rolled back
+  DB-->>A: continues
+```
+
+Deadlocks are normal in a busy system. Do three things:
+
+1. **Lock in the same order everywhere.** `Account::whereKey($ids)->orderBy('id')->lockForUpdate()->get()` makes the picture above impossible.
+2. **Retry.** `DB::transaction($callback, attempts: 3)` repeats the closure. In the source, `causedByConcurrencyError()` checks for SQLSTATE 40001 and messages such as "Deadlock found" and "Lock wait timeout". Any other exception is thrown at once. Because the closure can run more than once, it must not send mail or call APIs.
+3. **Keep transactions short.** Validate and call other services before or after, never inside.
+
+A detail from the same file: retries work only for the outermost transaction. A deadlock inside a nested `DB::transaction()` is rethrown as `DeadlockException`, because the database has already rolled back everything.
+
+---
+
+## Read Replicas & Sticky Reads
+
+When reads are the problem, copy the data to **replicas** and send `SELECT`s there. Laravel does the routing:
+
+```php title="config/database.php"
+'mysql' => [
+    'driver' => 'mysql',
+    'read' => ['host' => ['10.0.0.11', '10.0.0.12']],   // one is chosen at random
+    'write' => ['host' => ['10.0.0.10']],
+    'sticky' => true,
+    // ...
+],
+```
+
+Replicas are a little behind, usually milliseconds and sometimes minutes. A user saves a profile, the next page reads from a replica, and the change seems lost. This test uses two SQLite files as "primary" and "replica" that never synchronise:
+
+```text title="Output of lab/sticky.php"
+sticky=false before write: Pokhara   after write: Pokhara    forced primary: Kathmandu
+sticky=true  before write: Pokhara   after write: Kathmandu  forced primary: Kathmandu
+```
+
+`sticky` sends reads to the primary **for the rest of the same request** after a write. It does not help the *next* request, which is where users notice. For that, Laravel 13 has a middleware that remembers the write in the session:
+
+```php title="bootstrap/app.php"
+->withMiddleware(function (Middleware $middleware): void {
+    $middleware->web(append: [
+        PreventStaleDatabaseReads::for(5),     // seconds on the primary after a write
+    ]);
+})
+```
+
+Reads that lead to a decision (balance, stock, permissions) belong on the primary always: `->useWritePdo()`, or any locking read inside a transaction.
+
+---
+
+## Zero-Downtime Migrations
+
+During a deploy, old and new code run at the same time for a while. A migration must therefore work with **both**. Renaming a column in one step breaks one of them. Use **expand, migrate, contract**:
+
+```mermaid
+flowchart LR
+  A["1 Expand<br/>add new column, nullable"] --> B["2 Deploy<br/>write both, read old"]
+  B --> C["3 Backfill<br/>copy old rows in small batches"]
+  C --> D["4 Deploy<br/>read new"]
+  D --> E["5 Deploy<br/>stop writing old"]
+  E --> F["6 Contract<br/>drop old column"]
+```
+
+```php title="A backfill job you can stop and start again"
+Order::whereNull('total_paisa')
+    ->chunkById(1000, function ($orders) {
+        Order::whereKey($orders->modelKeys())->update(['total_paisa' => DB::raw('total_cents * 1')]);
+        usleep(50_000);                   // let replicas and other queries breathe
+    });
+```
+
+The second danger is the lock taken by the change itself. Laravel lets you say which algorithm you expect, so the database refuses instead of quietly locking a big table:
+
+```php
+$table->string('currency', 3)->nullable()->instant();                      // MySQL
+$table->index(['user_id', 'status', 'placed_at'])->inplace()->lock('none'); // MySQL
+$table->index(['user_id', 'status', 'placed_at'])->online();                // PostgreSQL
+```
+
+```sql title="The SQL Laravel generates"
+alter table `orders` add `currency` varchar(3) null, algorithm=instant
+alter table `orders` add index `...`(`user_id`, `status`, `placed_at`), algorithm=inplace, lock=none
+create index concurrently "..." on "orders" ("user_id", "status", "placed_at")
+```
+
+PostgreSQL does not allow `CONCURRENTLY` inside a transaction, so set `public $withinTransaction = false;` in that migration. On several servers run `php artisan migrate --force --isolated`, which takes a cache lock so that only one of them migrates. For very large MySQL tables, tools like [gh-ost](https://github.com/github/gh-ost) copy the table in the background.
+
+---
+
+## Partitioning & Sharding
+
+Try these in order. Each step costs more than the one before.
+
+| Step | Solves | Costs |
+| :--- | :--- | :--- |
+| Better queries and indexes | Most problems | Your time |
+| Caching ([Lesson 06](../06-caching-and-performance-engineering/)) | Repeated reads | Stale data |
+| A bigger database server | Everything, for a while | Money |
+| Read replicas | Too many reads | Replication lag |
+| Archiving or **partitioning** | One huge table (logs, events) | Every query needs the partition key |
+| **Sharding** | More writes than one server can take | No joins, unique keys or transactions across shards |
+
+**Partitioning** splits one table inside one database, for example by month. Dropping last year's data becomes instant instead of a delete that runs for hours. **Sharding** puts rows on different servers by a key such as `tenant_id`. The choice of key is nearly permanent. A good key appears in almost every query and spreads the load evenly, and one giant customer can break the second condition.
+
+Before you shard, do the sum. A single modern server handles thousands of simple writes per second. An app with 1 million orders per day has an average of 12 per second.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Laravel Eloquent Performance with Jonathan Reinink](https://www.youtube.com/watch?v=jII5z4srivk) (Laracon Online), on letting the database do the work.
+- **Site:** [Use The Index, Luke](https://use-the-index-luke.com/) is a free book about indexes. The page [No Offset](https://use-the-index-luke.com/no-offset) covers keyset pagination.
+- **Course:** [MySQL for Developers](https://planetscale.com/learn/courses/mysql-for-developers) (PlanetScale), short free videos.
+</Aside>
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Ask the database" icon="magnifier">
+    Read the plan before you add an index and again after. Test with the biggest customer.
+  </Card>
+  <Card title="Equality, then sort or range" icon="puzzle">
+    That order makes one composite index serve the filter and the sort.
+  </Card>
+  <Card title="Read-then-write is a race" icon="warning">
+    Put the condition into the `UPDATE`, or lock, or compare a version. Then prove it with parallel processes.
+  </Card>
+  <Card title="Expand before you contract" icon="rocket">
+    Old and new code overlap in every deploy. Each migration must work with both.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-03-lock" prompt="A colleague protects checkout like this: start a transaction, lockForUpdate the product, call the payment gateway (1 to 3 seconds), decrease the stock, commit. It is correct in tests. Describe what happens in a flash sale with 200 buyers of one product, and propose a better order of steps.">
+Everybody needs the same row lock, so buyers go one after another. At 2 seconds each, buyer 200 waits almost 7 minutes. Long before that, the lock wait timeout fires, all FPM workers are occupied by waiting requests, and the whole site is down.
+
+Better: **reserve, pay, confirm.**
+1. A short transaction: `UPDATE products SET stock = stock - 1 WHERE id = ? AND stock >= 1` and insert a reservation that expires in 10 minutes.
+2. Call the gateway with no transaction open, using an idempotency key.
+3. A second short transaction marks the order as paid. If payment fails or the reservation expires, a job returns the stock.
+
+[Lesson 10](../10-staff-backend-system-design-and-capstone/) designs this completely.
+</Think>
+
+<Quiz
+  question="Which index serves: where shop_id = ? and created_at > ? order by created_at?"
+  options={[
+    "(created_at, shop_id)",
+    "(shop_id, created_at)",
+    "Two separate indexes on shop_id and created_at",
+    "(created_at)"
+  ]}
+  answer={1}
+>
+The equality column comes first, then the range and sort column. The matching rows are then next to each other and already sorted.
+</Quiz>
+
+<Quiz
+  question="Why did chunk(100) leave half of the pending orders unchanged?"
+  options={[
+    "The transaction was rolled back",
+    "chunk() stops after a fixed number of pages",
+    "Updated rows stop matching the filter, so OFFSET jumps over rows that moved up",
+    "SQLite does not support chunk()"
+  ]}
+  answer={2}
+>
+Use `chunkById()` or `lazyById()` whenever the loop changes something that the query filters by.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Design the index
+
+A support page runs this query 50 times per second on 30 million tickets, and `status = 'open'` matches 2% of them:
+
+```sql
+select id, subject, created_at from tickets
+where tenant_id = ? and status = 'open' and assignee_id is null
+order by priority desc, created_at asc
+limit 25
+```
+
+Choose the index and explain the order. Then say what changes on PostgreSQL.
+
+<details>
+<summary>Hint</summary>
+
+`IS NULL` behaves like an equality check. The sort uses two directions.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+`(tenant_id, status, assignee_id, priority DESC, created_at)`. First the three equality conditions, then the sort columns with their directions. MySQL 8 and PostgreSQL both support descending index columns. If the directions in the index do not match, the database must sort all matches before it can take 25.
+
+On PostgreSQL a **partial index** is much smaller, because it contains only open, unassigned tickets:
+
+```sql
+create index concurrently tickets_open_unassigned
+  on tickets (tenant_id, priority desc, created_at)
+  where status = 'open' and assignee_id is null;
+```
+
+Do not add `subject` to make it covering. The page needs 25 lookups, which is nothing, and the wider index would slow down every insert.
+</details>
+
+### Drill 2: Prove your fix
+
+Take a "use this coupon only once per customer" check that does `exists()` and then `create()`. Write the fix that stays correct with any number of parallel requests, and handle the loser politely.
+
+<details>
+<summary>Hint</summary>
+
+There is no row to lock yet when nobody has used the coupon. What can the database guarantee by itself?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+```php
+// migration
+$table->unique(['coupon_id', 'user_id']);
+
+// action
+try {
+    CouponUse::create(['coupon_id' => $coupon->id, 'user_id' => $user->id]);
+} catch (UniqueConstraintViolationException) {
+    throw ValidationException::withMessages(['coupon' => 'You have already used this coupon.']);
+}
+```
+
+`lockForUpdate()` on a query with no result does not reliably protect you. A unique index always does. Keep `exists()` if you like, but only to show a friendly message early. The constraint is the real rule.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: Database](https://laravel.com/docs/13.x/database) and [Migrations](https://laravel.com/docs/13.x/migrations)
+- [PostgreSQL: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) and [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html)
+- MySQL Reference Manual: [InnoDB isolation levels](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html) and [deadlocks](https://dev.mysql.com/doc/refman/8.4/en/innodb-deadlocks.html)
+- [Percona: pt-online-schema-change](https://docs.percona.com/percona-toolkit/pt-online-schema-change.html)
+- Next: [04 · Octane & Long-Running PHP →](../04-octane-and-long-running-php/)

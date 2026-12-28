@@ -1,0 +1,535 @@
+---
+title: '10 · Deploy to Production'
+description: Put a Laravel 13 app on the internet. Learn what changes between your laptop and a server, compare hosting options, run tests with GitHub Actions, set up a VPS with nginx and PHP-FPM step by step, and fix 500, 404, 403, and permission errors.
+sidebar:
+  label: '10 · Deploy to Production'
+  order: 10
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 10 · From your laptop to a real address">
+**Deploying** means putting your app on a server that is always on, so that everybody can open it. The app itself does not change. What changes is everything around it: settings, permissions, HTTPS, and who sees your error messages. Today you learn what a server needs, choose a host, and do one complete deployment.
+</Aside>
+
+## What Is Different on a Server
+
+"But it works on my machine!" It does, because your machine is a friendly place. A server is not:
+
+| | Your laptop | The server ("production") |
+|---|---|---|
+| `APP_ENV` | `local` | `production` |
+| `APP_DEBUG` | `true`: errors show code | **`false`**: errors show a plain page |
+| `APP_KEY` | Its own key | **Another** key, made on the server |
+| Web server | `php artisan serve` | nginx with PHP-FPM, or a hosting platform |
+| CSS and JS | Vite is running | Built once with `npm run build` |
+| Packages | All | Without the dev packages (`--no-dev`) |
+| Database | You may delete it at any time | Real data. **Never** `migrate:fresh` |
+| Speed | Settings are read each time | Settings and routes are cached with `optimize` |
+| Address | `http://localhost:8000` | `https://` with a certificate |
+
+Three words you will need. **Production** is the version real people use. **Local** is the version on your laptop. The **environment** is the place where the app runs, with its own `.env` file.
+
+<Aside type="danger" title="APP_DEBUG=false is a safety rule">
+With `APP_DEBUG=true`, an error page shows your code, your queries, and parts of your settings to every visitor. On a server it must always be `false`. You then read the details in `storage/logs/laravel.log`, where only you can see them.
+</Aside>
+
+### GitHub Pages cannot run PHP
+
+If you know GitHub Pages, Netlify, or similar hosts for **static** files: they hand out finished files and do not run PHP on the server. InkPost makes each page fresh with PHP and a database, so it needs a host with PHP. GitHub is still useful for two jobs: it stores your code, and it runs your tests.
+
+## Where to Host
+
+| Option | What you do yourself | Good for | Keep in mind |
+|---|---|---|---|
+| [Laravel Cloud](https://cloud.laravel.com/) | Connect your GitHub repository, set the environment values, click deploy | Getting online with little server knowledge | Made by the Laravel team. Use its managed database, not an SQLite file |
+| [Laravel Forge](https://forge.laravel.com/) with a VPS | Rent a server. Forge installs and updates nginx, PHP, and certificates | Several apps, teams | You pay for Forge **and** for the server |
+| A plain **VPS** | Everything. This lesson shows it | Learning how it really works, full control | You are responsible for updates and backups |
+| **Shared hosting** (cPanel) | Upload files, set the document root | Small budgets, many local hosts in Nepal offer it | Check first: PHP 8.3 or newer, SSH access, document root can be changed to `public/` |
+
+A **VPS** (virtual private server) is a rented Linux computer in a data center, usually with a small monthly price. Prices and free plans change often, so read the current page of each provider before you decide.
+
+Why does the document root matter so much? Only the folder `public/` may be reachable from outside. If the server shows the whole project folder, anybody can download your `.env` file. You know this rule from [the front controller in Lesson 4](../04-composer-pdo-and-why-frameworks/#a-front-controller-and-a-router).
+
+<Quiz
+  question="A friend uploads a Laravel project to shared hosting. The site works only under example.com/public. Why is that dangerous?"
+  options={[
+    "The address is too long for search engines",
+    "The document root is the project folder, so files such as .env may be reachable from outside",
+    "Laravel is slower in a subfolder",
+    "CSS cannot be loaded from there"
+  ]}
+  answer={1}
+>
+  The document root must be the `public/` folder itself. Then the address has no `/public` in it, and everything above that folder is out of reach for visitors.
+</Quiz>
+
+## Step 1: Code on GitHub, Tests on Every Push
+
+Create an empty repository on GitHub, then push InkPost:
+
+```bash
+git init
+git add .
+git status
+git commit -m "InkPost"
+git branch -M main
+git remote add origin https://github.com/YOUR-USERNAME/inkpost.git
+git push -u origin main
+```
+
+Read the output of `git status` before you commit. `.env`, `vendor/`, `node_modules/`, and `database/database.sqlite` must **not** be in the list. Laravel's `.gitignore` files take care of that. If a password ever gets into Git, deleting the file is not enough, because the history keeps it. Change the password.
+
+Now let GitHub run your tests after each push:
+
+```yaml title=".github/workflows/tests.yml"
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install PHP packages
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Prepare the environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+
+      - name: Run the tests
+        run: php artisan test
+
+      - name: Build CSS and JS
+        run: |
+          npm ci
+          npm run build
+```
+
+This is **continuous integration** (CI): a fresh computer downloads your code, installs everything, and runs the tests. If something works only because of a file on your laptop, you find out here. After the push, open the tab **Actions** in your repository. A green check means that all steps passed.
+
+`npm ci` installs exactly the versions from `package-lock.json`. That is why both lock files, for Composer and for npm, belong in Git.
+
+## Step 2: A Command for the Admin Account
+
+On your laptop, the seeder creates an admin with the password `password`. That must never happen on a real server. It would not even work there: `fake()` and the factories need Faker, a **dev** package, so with `--no-dev` you get this:
+
+```text
+Call to undefined function Database\Factories\fake()
+```
+
+Write a small command that asks for the data instead. Laravel reads your own commands from `routes/console.php`:
+
+```php title="routes/console.php"
+<?php
+
+use App\Models\User;
+use Illuminate\Support\Facades\Artisan;
+
+Artisan::command('inkpost:admin', function () {
+    $name = $this->ask('Name');
+    $email = $this->ask('Email');
+    $password = $this->secret('Password (at least 12 characters)');
+
+    if (! filter_var($email, FILTER_VALIDATE_EMAIL) || strlen((string) $password) < 12) {
+        $this->error('Please use a valid email address and a longer password.');
+
+        return 1;
+    }
+
+    User::updateOrCreate(['email' => $email], ['name' => $name, 'password' => $password]);
+    $this->info("{$email} can log in now.");
+})->purpose('Create the admin account or change its password');
+```
+
+`secret()` does not show what you type, and the password does not end up in the command history. The `User` model hashes it before saving, because its `casts()` contain `'password' => 'hashed'`. Try it on your laptop with `php artisan inkpost:admin`, then commit and push.
+
+## Step 3: A Server from Zero
+
+This walkthrough uses **Ubuntu 26.04 LTS**, because PHP 8.5, Composer, nginx, and Node.js 22 are all in its own package list. You need a VPS with this system, a user with `sudo` rights, and a domain whose **A record** points to the IP address of the server. In all commands, replace `inkpost.example` with your domain.
+
+```mermaid
+flowchart LR
+  B["Browser"] -->|"HTTPS"| N["nginx"]
+  N -->|"file exists in public/"| F["CSS, JS, images"]
+  N -->|"everything else"| P["PHP-FPM runs public/index.php"]
+  P --> L["Laravel"]
+  L --> D[("SQLite file in storage/")]
+```
+
+**nginx** receives every request. It answers requests for files itself, which is fast. Everything else goes to **PHP-FPM**, a program that keeps several PHP processes ready.
+
+<Steps>
+1. **Connect and install the software.**
+
+   ```bash
+   ssh you@inkpost.example
+
+   sudo apt update && sudo apt upgrade -y
+   sudo apt install -y nginx git unzip composer nodejs npm \
+     php8.5-fpm php8.5-cli php8.5-curl php8.5-mbstring \
+     php8.5-sqlite3 php8.5-xml php8.5-zip
+   ```
+
+2. **Open only the ports you need.** Allow SSH first, or you lock yourself out.
+
+   ```bash
+   sudo ufw allow OpenSSH
+   sudo ufw allow 'Nginx Full'
+   sudo ufw enable
+   ```
+
+3. **Get the code.** For a private repository, add a read-only *deploy key* in the settings of the repository first.
+
+   ```bash
+   sudo mkdir -p /var/www/inkpost
+   sudo chown $USER:$USER /var/www/inkpost
+   git clone https://github.com/YOUR-USERNAME/inkpost.git /var/www/inkpost
+   cd /var/www/inkpost
+   ```
+
+4. **Install packages and build the CSS.**
+
+   ```bash
+   composer install --no-dev --optimize-autoloader
+   npm ci
+   npm run build
+   ```
+
+5. **Write the settings.** Run `cp .env.example .env`, open the file with `nano .env`, and change these lines:
+
+   ```ini title=".env (on the server)"
+   APP_NAME=InkPost
+   APP_ENV=production
+   APP_DEBUG=false
+   APP_URL=https://inkpost.example
+
+   LOG_STACK=daily
+   LOG_LEVEL=warning
+
+   DB_CONNECTION=sqlite
+   DB_DATABASE=/var/www/inkpost/storage/app/inkpost.sqlite
+
+   SESSION_SECURE_COOKIE=true
+   ```
+
+   Then create the key: `php artisan key:generate`. Do this **once**. If the key changes later, all logins end and encrypted data becomes unreadable.
+
+6. **Set the permissions.** nginx and PHP run as the user `www-data`. This user must write to two folders, and only to these two: `storage` and `bootstrap/cache`.
+
+   ```bash
+   sudo usermod -aG www-data $USER
+   sudo chown -R www-data:www-data storage bootstrap/cache
+   sudo chmod -R ug+rwX storage bootstrap/cache
+   sudo chgrp www-data .env
+   chmod 640 .env
+   ```
+
+   Log out and in again, so that your new group membership counts.
+
+7. **Prepare the database.** We run Artisan as `www-data`, so that new files belong to the right user.
+
+   ```bash
+   cd /var/www/inkpost
+   sudo -u www-data touch storage/app/inkpost.sqlite
+   sudo -u www-data php artisan migrate --force
+   sudo -u www-data php artisan db:seed --class=CategorySeeder --force
+   sudo -u www-data php artisan inkpost:admin
+   sudo -u www-data php artisan optimize
+   ```
+
+   In production, Artisan asks "Are you sure?" before it changes the database. `--force` answers yes, which scripts need.
+</Steps>
+
+### The nginx configuration
+
+Create the file with `sudo nano /etc/nginx/sites-available/inkpost`:
+
+```nginx title="/etc/nginx/sites-available/inkpost"
+server {
+    listen 80;
+    listen [::]:80;
+    server_name inkpost.example;
+    root /var/www/inkpost/public;
+    index index.php;
+    charset utf-8;
+
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    error_page 404 /index.php;
+
+    location ~ ^/index\.php(/|$) {
+        fastcgi_pass unix:/run/php/php8.5-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        include fastcgi_params;
+        fastcgi_hide_header X-Powered-By;
+    }
+
+    location ~ \.php$ {
+        return 404;
+    }
+
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+}
+```
+
+The three important parts:
+
+- `root .../public` is the rule from above: only this folder is visible.
+- `try_files` looks for a real file first. If there is none, the request goes to `index.php`, and Laravel's routes decide.
+- Only `index.php` may run as PHP. Hidden files such as `.git` are blocked.
+
+Switch it on. `nginx -t` checks the file for mistakes before you reload:
+
+```bash
+sudo ln -s /etc/nginx/sites-available/inkpost /etc/nginx/sites-enabled/
+sudo rm /etc/nginx/sites-enabled/default
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+### HTTPS
+
+Our admin login sends a password, so HTTPS is not optional. [Certbot](https://certbot.eff.org/) gets a free certificate from Let's Encrypt, changes the nginx file, and renews the certificate automatically:
+
+```bash
+sudo apt install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d inkpost.example
+```
+
+Open `https://inkpost.example`, then `/admin`, and log in with the account from step 7. The address `/up` is a health check that Laravel includes: it answers 200 when the app can start. Monitoring services can call it every few minutes.
+
+<Stepper
+  caption="One request on the server, and where each error comes from"
+  steps={[
+    {
+      title: 'The domain finds the server',
+      art: `Browser ── DNS: inkpost.example ──> 203.0.113.10
+        ── port 443 ─────────────> nginx
+
+Fails here:  "This site can't be reached"
+Look at:     A record, firewall (ufw), is nginx running?`,
+      note: 'Nothing reached your app yet, so its log is empty.'
+    },
+    {
+      title: 'nginx hands the request to PHP-FPM',
+      art: `nginx ── /run/php/php8.5-fpm.sock ──> PHP-FPM
+
+Fails here:  502 Bad Gateway
+Look at:     systemctl status php8.5-fpm
+             the socket name in the nginx file`,
+      note: 'The error page comes from nginx, not from Laravel.'
+    },
+    {
+      title: 'Laravel starts',
+      art: `public/index.php ──> .env, config, storage/
+
+Fails here:  500 Server Error
+Look at:     storage/logs/
+             APP_KEY, permissions, missing build`,
+      note: 'The reason is almost always written in the Laravel log.'
+    },
+    {
+      title: 'The route answers',
+      art: `GET /posts ──> PostController ──> SQLite ──> HTML
+
+200 OK`,
+      note: 'Work through the chain from left to right, and you find every problem.'
+    }
+  ]}
+/>
+
+## Step 4: Updates with One Script
+
+The next version of your app needs the same steps in the same order. Put them in a script so that you forget nothing:
+
+```bash title="deploy.sh"
+#!/usr/bin/env bash
+set -e
+cd /var/www/inkpost
+
+sudo -u www-data php artisan down --retry=15
+
+git pull --ff-only
+composer install --no-dev --optimize-autoloader --no-interaction
+npm ci
+npm run build
+
+sudo -u www-data php artisan migrate --force
+sudo -u www-data php artisan optimize
+sudo systemctl reload php8.5-fpm
+
+sudo -u www-data php artisan up
+```
+
+Run it with `bash deploy.sh`. `artisan down` shows a "Service Unavailable" page (status 503) while the files change. `set -e` stops at the first error. In that case the site stays in this mode: fix the problem, then run `sudo -u www-data php artisan up`.
+
+<Aside type="caution" title="After optimize, .env is not read any more">
+`php artisan optimize` caches your settings in one file. From then on, a change in `.env` has **no effect** until you run `optimize` again. It is also the reason why you call `env()` only in the files in `config/`: with a cached configuration, `env('APP_NAME')` anywhere else gives `null`. Use `config('app.name')`.
+</Aside>
+
+<Think
+  id="laravel-basic-10-migrations"
+  prompt="You want to rename the column excerpt to summary. The migration takes one second. But between git pull and migrate, the new code already runs with the old table. What do visitors see, and what does artisan down change about that?"
+>
+  The new code asks for `summary`, the table still has `excerpt`, and visitors get a 500 error for some seconds. `artisan down` shows a friendly page during this time, which is fine for a blog. Large sites cannot stop for each update. They split the change: first add the new column, then use it, and remove the old one in a later deployment.
+</Think>
+
+### Backups
+
+The database is one file, which makes a backup easy. But do not simply copy it while the app is writing. SQLite has a command that makes a clean copy:
+
+```bash
+sudo apt install -y sqlite3
+sudo -u www-data sqlite3 storage/app/inkpost.sqlite ".backup '/tmp/inkpost-backup.sqlite'"
+```
+
+Download the copy to another computer, for example with `scp`. A backup on the same server does not help when the server is gone.
+
+### Do I need MySQL?
+
+Not for this blog. SQLite is fine for one server with few writes. Move to MySQL or PostgreSQL when you have several servers, many people writing at the same time, or a platform where files do not survive a deployment. Your Laravel code stays nearly the same. You install the PHP extension and change `.env`:
+
+```ini title=".env (example for MySQL)"
+DB_CONNECTION=mysql
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_DATABASE=inkpost
+DB_USERNAME=inkpost
+DB_PASSWORD="a long random password"
+```
+
+### Queues and scheduled tasks
+
+InkPost does everything during the request. Bigger apps send emails in the background (a **queue**) or run tasks every night (the **scheduler**). On a server, both need a program that runs all the time:
+
+- **Scheduler:** one line in the crontab of `www-data` calls Laravel every minute: `* * * * * cd /var/www/inkpost && php artisan schedule:run >> /dev/null 2>&1`
+- **Queue:** a process monitor such as Supervisor or systemd keeps `php artisan queue:work` running. After each deployment, `php artisan reload` tells the worker to stop, and the monitor starts it again with the new code.
+
+You will use both in [Part 2](../../intermediate/07-queues-events-mail-and-caching/). Now you know what the server needs for them.
+
+## Troubleshooting
+
+First rule: **read the log, do not guess**.
+
+```bash
+tail -n 50 storage/logs/laravel-*.log     # Laravel (LOG_STACK=daily)
+sudo tail -n 50 /var/log/nginx/error.log  # nginx
+sudo systemctl status php8.5-fpm nginx    # are they running?
+```
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| 500, log says `No application encryption key has been specified` | `APP_KEY` is empty | `php artisan key:generate`, then `optimize` |
+| 500, log says `Vite manifest not found` | The CSS was not built on the server | `npm ci && npm run build` |
+| 500, log says `Database file at path [...] does not exist` | Wrong `DB_DATABASE`, or the file is missing | Use the full path, create the file, run the migrations |
+| 500, `attempt to write a readonly database` | `www-data` cannot write to the file **or its folder** | Repeat step 6 |
+| 500, `Permission denied` for `storage/logs` | You ran Artisan as yourself, and the new file belongs to you | Repeat the `chown` line, then use `sudo -u www-data` |
+| 500, and the log is empty | Laravel cannot write its log, or PHP itself failed | Look at the nginx log, check permissions |
+| 404 on every page except the home page | `try_files` is missing in nginx | Compare with the configuration above |
+| 404 only for a new route | Old route cache | `sudo -u www-data php artisan optimize` |
+| 403 Forbidden | `root` points to the project folder, not to `public/` | Correct `root`, reload nginx |
+| 502 Bad Gateway | PHP-FPM is not running, or the socket has another name | `ls /run/php/`, correct `fastcgi_pass` |
+| A change in `.env` does nothing | Cached configuration | `sudo -u www-data php artisan optimize` |
+| Login or forms fail with 419 | `SESSION_SECURE_COOKIE=true`, but the page is open over `http://` | Use `https://` |
+
+Never "repair" permissions with `chmod -R 777`. It lets every program on the server change your code.
+
+<Quiz
+  question="After deployment you see a plain '500 Server Error' page. What is the best first step?"
+  options={[
+    "Set APP_DEBUG=true on the server to see the error in the browser",
+    "Read the newest file in storage/logs",
+    "Run chmod -R 777 on the project",
+    "Delete vendor and install everything again"
+  ]}
+  answer={1}
+>
+  The log contains the full error message, and only you can read it. `APP_DEBUG=true` would show the same information to every visitor.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [How to Deploy Laravel on VPS | Nginx, MySQL & PHP Setup on Ubuntu 24](https://www.youtube.com/watch?v=26XCV3ilfoM) *(SilverPoint Communication)*: the same path on video, with MySQL and an older Ubuntu.
+- 📖 [Laravel: Deployment](https://laravel.com/docs/13.x/deployment): the official list of requirements and commands.
+- 📖 [GitHub Actions quickstart](https://docs.github.com/en/actions/writing-workflows/quickstart): what workflows, jobs, and steps are.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Production Mode on Your Laptop
+
+Meet the production error page before your visitors do. Set `APP_ENV=production` and `APP_DEBUG=false` in your local `.env`, make a mistake on purpose, and find the reason **without** the browser.
+
+<details>
+<summary>Hint</summary>
+
+Write a wrong column name in `PageController::home()`, for example `latest('publishd_at')`. Then open the home page.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+The browser shows only "500 | Server Error". The last entry in `storage/logs/laravel.log` starts with `production.ERROR` and names the missing column. Now repair the code and set `APP_ENV=local` and `APP_DEBUG=true` again.
+
+If the page still behaves like before, a cached configuration is active. Run `php artisan optimize:clear`.
+</details>
+
+### Stretch: A Red Build
+
+Prove that your CI protects you. Create a branch, break the rule that hides drafts, push, and open a pull request.
+
+<details>
+<summary>Hint</summary>
+
+`git switch -c break-it`, remove the `abort_unless` line in `PostController`, commit, `git push -u origin break-it`. The workflow runs for each pull request.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+The pull request shows a red cross next to **Tests**. Click on it, open the step "Run the tests", and read which test failed: `drafts and future posts are hidden`. Close the pull request without merging and delete the branch.
+
+In the repository settings you can also require the check for the branch `main`. Then GitHub does not merge a pull request with failing tests.
+</details>
+
+## Key Takeaways
+
+- Production means `APP_ENV=production`, `APP_DEBUG=false`, its own `APP_KEY`, and HTTPS.
+- The document root is `public/`, never the project folder.
+- `composer install --no-dev`, `npm run build`, `migrate --force`, `optimize`: these commands belong to every deployment. Put them in a script.
+- `www-data` writes to `storage` and `bootstrap/cache`, and to nothing else.
+- After `optimize`, changes in `.env` need another `optimize`.
+- CI runs your tests on a clean computer after every push.
+- For a 500 error, read the log first.
+
+> 📖 **Primary sources:** [Laravel: Deployment](https://laravel.com/docs/13.x/deployment) · [Laravel: Configuration](https://laravel.com/docs/13.x/configuration) · [setup-php](https://github.com/shivammathur/setup-php) · [PHP: Supported versions](https://www.php.net/supported-versions.php)
+
+**You finished Part 1.** You can read and write modern PHP, you know what happens between a request and a response, and you have built, tested, and deployed a Laravel app. **Next:** [Part 2, Lesson 0 · Debugging and Typed PHP](../../intermediate/00-debugging-and-typed-php-bridge/), the bridge to ShopStack, a complete online shop.

@@ -1,0 +1,548 @@
+---
+title: '5 · Live updates with Reverb'
+description: 'Push every change of a duel to both players. What polling costs, how a broadcast event travels through Laravel Reverb, private channels opened by a player token, what happens when the push fails, and a delayed job that ends the duel on time.'
+sidebar:
+  label: '5 · Live updates (Reverb)'
+  order: 5
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈50 min · 4 new files, 3 small edits">
+**polling** → **broadcast event** → **private channel** → **rescue** → **delayed job**. Win: a script with two players finishes a duel, and both see every change without asking for it.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-duel-05-recall-1" prompt="Lesson 4: why does the lock have to live in the database and not in a PHP variable?" revealLabel="Check">
+The two requests run in two PHP processes with separate memory, perhaps on two servers. The database is the one thing they share, so only a lock there is seen by both.
+</Think>
+
+<Think id="laravel-duel-05-recall-2" prompt="Lesson 4: nothing in our server runs 'after 60 seconds'. How does a duel end when its time is up?" revealLabel="Check">
+Lazily: the next request that looks at the duel (a `GET` or an answer) notices that the time is up and saves `FINISHED`. If nobody asks, the row stays `PLAYING`.
+</Think>
+
+## Brick 1 · Polling, and what it costs
+
+Hari answers and his score goes up. How does Sita's screen find out? HTTP has one rule that gets in the way: **the client speaks first**. The server can't call her.
+
+The simplest answer is **polling**: Sita's client asks `GET /api/duels/{code}` every second. It needs no new server code. It works through every network. It repairs itself, because a lost request is followed by another. For many applications it is the right choice.
+
+The price for our duel:
+
+- **Delay.** A change is seen up to one second late, on average half a second. That is a lot in a race.
+- **Waste.** One duel lasts 60 seconds with 10 answers. Two players who poll send 120 requests to learn about 11 changes. Each request starts Laravel and reads three tables.
+
+A **WebSocket** turns this around. It is a connection that stays open, and both sides may speak at any time. We'll use WebSockets for speed, and keep polling as the fallback for when they fail.
+
+> The same two steps in Go: [polling](../../maths/0023-polling/) and [WebSocket](../../maths/0024-websocket/).
+
+## Brick 2 · Broadcasting: say it once, Reverb delivers
+
+An open connection needs a program that stays running and holds it. A PHP request can't be that program: it ends after a few milliseconds and forgets everything. So Laravel splits the job:
+
+```mermaid
+sequenceDiagram
+    participant H as Hari
+    participant L as Laravel (short requests)
+    participant R as Reverb (keeps running)
+    participant S as Sita
+    S->>R: opens a WebSocket, listens on private-duel.JHVE
+    H->>L: POST /api/duels/JHVE/answers
+    L->>L: lock, decide, save, commit
+    L->>R: HTTP: "duel.changed on private-duel.JHVE"
+    R-->>S: push the new duel
+    R-->>H: push the new duel
+    L-->>H: 200, the result
+```
+
+**Reverb** is Laravel's WebSocket server. It is written in PHP too, but started once and kept running, like the Go server. It knows nothing about duels. It keeps a list of who listens to which **channel** (a name such as `private-duel.JHVE`), and it passes messages on.
+
+*In Go one process does both: it holds the sockets and knows the duels. Here the parts are separate, and either one can be restarted without the other.*
+
+On Laravel's side, we describe *what happened* as an **event** class:
+
+```php title="app/Events/DuelChanged.php"
+<?php
+
+namespace App\Events;
+
+use App\Duel\DuelState;
+use App\Http\DuelJson;
+use Illuminate\Broadcasting\PrivateChannel;
+use Illuminate\Contracts\Broadcasting\ShouldBroadcastNow;
+use Illuminate\Contracts\Broadcasting\ShouldRescue;
+use Illuminate\Contracts\Events\ShouldDispatchAfterCommit;
+use Illuminate\Foundation\Events\Dispatchable;
+
+final class DuelChanged implements ShouldBroadcastNow, ShouldDispatchAfterCommit, ShouldRescue
+{
+    use Dispatchable;
+
+    public function __construct(public readonly DuelState $duel) {}
+
+    public function broadcastOn(): PrivateChannel
+    {
+        return new PrivateChannel('duel.'.$this->duel->code);
+    }
+
+    public function broadcastAs(): string
+    {
+        return 'duel.changed';
+    }
+
+    /** The same JSON as GET /api/duels/{code}, so a client needs only one way to read a duel. */
+    public function broadcastWith(): array
+    {
+        return DuelJson::from($this->duel, now()->toImmutable());
+    }
+}
+```
+
+- `broadcastOn()` says where, `broadcastAs()` gives the message its name, `broadcastWith()` is its content.
+- The content is **the whole duel**, the same JSON as from `GET`. We don't send "+1 for Hari". If a message gets lost, the next one repairs everything.
+- `ShouldBroadcastNow` sends during the request. The normal `ShouldBroadcast` puts the message into a queue first, for a worker program to send. A queue is better when sending is slow or there is a lot of it. For a race, we want the shortest way.
+- `ShouldDispatchAfterCommit` waits until the transaction is committed. Without it, Sita could hear about an answer that is undone a moment later.
+
+Where do we announce a change? Every change of a duel goes through one method, so one line is enough:
+
+```diff lang="php" title="app/Models/Duel.php (edit)"
+ use App\Duel\Refusal;
++use App\Events\DuelChanged;
+```
+
+```diff lang="php" title="app/Models/Duel.php (edit)"
+             throw new StaleDuel("Duel {$this->code} changed while you were changing it, send the request again");
+         }
++
++        DuelChanged::dispatch($next); // sent after the transaction commits
+     }
+```
+
+A repeated answer never reaches `store()`, so it is not announced. The event carries `$next`, the exact state that was saved, and doesn't read the database again.
+
+> 📖 **Primary source:** [Laravel docs: Broadcasting](https://laravel.com/docs/13.x/broadcasting) and [Reverb](https://laravel.com/docs/13.x/reverb).
+
+## Brick 3 · Who may listen?
+
+A channel whose name starts with `private-` can't be joined just like that. The client must bring a signature, and it gets one from Laravel, if Laravel agrees. The rule goes in a new file:
+
+```php title="routes/channels.php"
+<?php
+
+use App\Models\Player;
+use Illuminate\Support\Facades\Broadcast;
+
+Broadcast::channel(
+    'duel.{code}',
+    fn (Player $player, string $code) => $player->duel->code === $code,
+    ['guards' => ['player']],
+);
+```
+
+Read it as: "for the channel `duel.{code}`, find the current **player** (the guard from lesson 4), and allow it if the player sits in the duel with this code".
+
+Then register that file, and the URL that hands out signatures, behind our own guard:
+
+```diff lang="php" title="bootstrap/app.php (edit)"
+         health: '/up',
+     )
++    ->withBroadcasting(
++        __DIR__.'/../routes/channels.php',
++        ['prefix' => 'api', 'middleware' => ['api', 'auth:player']],
++    )
+     ->withMiddleware(function (Middleware $middleware): void {
+```
+
+Now install Reverb. The second command writes its settings into `.env`; answer **yes** if it asks to enable the driver.
+
+```bash
+composer require laravel/reverb
+php artisan reverb:install
+```
+
+```ini title=".env (what the installer added; your values differ)"
+BROADCAST_CONNECTION=reverb
+
+REVERB_APP_ID=515017
+REVERB_APP_KEY=p0fe7pbuks8lftxkid7q
+REVERB_APP_SECRET=rov2tkopssiyubt78vde
+REVERB_HOST="localhost"
+REVERB_PORT=8080
+REVERB_SCHEME=http
+```
+
+The **key** is public; it is part of the WebSocket address. The **secret** is known only to Laravel and Reverb, and it is what makes the signature trustworthy.
+
+<Stepper
+  caption="What really goes over the WebSocket (frames from a real run)"
+  steps={[
+    {
+      title: '1. The client connects',
+      art: `ws://localhost:8080/app/p0fe7pbuks8lftxkid7q\n\n<- pusher:connection_established\n   socket_id "606337822.399969459"`,
+      note: 'Reverb speaks the Pusher protocol, so the existing pusher client libraries work with it.',
+    },
+    {
+      title: '2. The client asks Laravel for a signature',
+      art: `POST /api/broadcasting/auth     Bearer (player token)\n  socket_id, channel_name "private-duel.JYWN"\n\n200 {"auth":"p0fe7pbuks8lftxkid7q:1ed7a784..."}`,
+      note: 'Somebody else\'s token gets 403, and no token gets 401. Reverb is not involved in this decision.',
+    },
+    {
+      title: '3. The client shows the signature to Reverb',
+      art: `-> pusher:subscribe\n   channel "private-duel.JYWN", auth "p0fe...:1ed7..."\n<- pusher_internal:subscription_succeeded`,
+      note: 'The signature is made for this socket and this channel, with the shared secret. It is useless elsewhere.',
+    },
+    {
+      title: '4. Something changes',
+      art: `<- duel.changed\n   {"code":"JYWN","status":"PLAYING",\n    "scores":{"Hari":0,"Sita":0},\n    "secondsLeft":60,"version":2, ...}`,
+      note: 'The same JSON as GET /api/duels/JYWN.',
+    },
+  ]}
+/>
+
+> 📖 **Primary source:** [Laravel docs: Authorizing channels](https://laravel.com/docs/13.x/broadcasting#authorizing-channels) and the [Pusher protocol](https://pusher.com/docs/channels/library_auth_reference/pusher-websockets-protocol/).
+
+## Brick 4 · When the push fails
+
+Reverb is a second program, so sometimes it is down while Laravel is up. Look at the event class once more and find `ShouldRescue`.
+
+<Think id="laravel-duel-05-rescue" prompt="Reverb is stopped and ShouldRescue is removed. Sita sends her join. The transaction commits, then the push throws an exception. What does Sita get, and what does the database say?" revealLabel="Check">
+I tried it. Sita gets a **`500`**, but the duel is already `PLAYING`, with her in it. Her token was in the response that never came. When she tries again: `409 DUEL_NOT_WAITING`. She is in a duel she can never play.
+</Think>
+
+The saved move is the truth. The push is only news about it, and failing news must not undo or hide the truth. `ShouldRescue` tells Laravel to catch the error, write it to the log, and carry on. With it, and Reverb still stopped, the same join answers `200`, and the log says:
+
+```text
+local.ERROR: Pusher error: cURL error 7: Failed to connect to localhost:8080 after 10 ms: Could not connect to server …
+```
+
+Sita's client shows the change a little later, by polling. Nobody lost anything.
+
+<Aside type="caution" title="Down is easy. Hanging is worse">
+A stopped Reverb refuses the connection at once. A Reverb that accepts the connection and then never answers is different: the push waits for up to 30 seconds. I tried it, and the join ended in a `500` after 31 seconds, even with `ShouldRescue`, because PHP's own time limit stopped the whole request.
+
+Run `php artisan config:publish broadcasting`, and add `'timeout' => 2,` to the `options` of the `reverb` connection in `config/broadcasting.php`. The same join then answered `200` after 2.6 seconds, with the error in the log. (The nearby `client_options` looks like the right place, but a timeout there had no effect.)
+</Aside>
+
+> 📖 **Primary source:** [Laravel docs: Rescuing broadcasts](https://laravel.com/docs/13.x/broadcasting#rescuing-broadcasts).
+
+## Brick 5 · A job that runs at the deadline
+
+If both players stare at the last question until time runs out, nobody sends a request, nothing calls `FinishIfTimeUp`, and so nothing is pushed. We need something that happens *at a certain time*.
+
+A **job** is a piece of work that is written down now and done later by another process, the **queue worker**. Laravel keeps the list of jobs in a database table that already exists, and a job can have a delay.
+
+```php title="app/Jobs/FinishDuel.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Actions\FinishIfTimeUp;
+use App\Models\Duel;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+
+class FinishDuel implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(private string $code) {}
+
+    public function handle(FinishIfTimeUp $finishIfTimeUp): void
+    {
+        $finishIfTimeUp(Duel::byCode($this->code), now()->toImmutable());
+    }
+}
+```
+
+The job has no logic of its own. It is one more visitor who looks at the duel, at the right moment. If the duel is already finished, `finishIfTimeUp()` returns the same object and nothing happens, so it does no harm if the job runs twice.
+
+`JoinDuel` plans it, because that is where the clock starts:
+
+```diff lang="php" title="app/Actions/JoinDuel.php (edit)"
+ use App\Duel\DuelState;
++use App\Jobs\FinishDuel;
+```
+
+```diff lang="php" title="app/Actions/JoinDuel.php (edit)"
+             $duel->store($next);
++            FinishDuel::dispatch($duel->code)->delay($next->endsAt)->afterCommit();
+```
+
+Is the job now the thing that ends the duel? No. If the worker is stopped, late answers are still refused, because the rule checks the time. The job only makes sure that the players *hear* about the end.
+
+> 📖 **Primary source:** [Laravel docs: Delayed dispatching](https://laravel.com/docs/13.x/queues#delayed-dispatching).
+
+## Hands-on
+
+<Steps>
+
+1. **Test what can be tested without a socket.** `Event::fake()` and `Queue::fake()` replace the real thing by a notebook: nothing is sent, and we can ask what would have been.
+
+   ```php title="tests/Feature/DuelLiveTest.php"
+   <?php
+
+   namespace Tests\Feature;
+
+   use App\Events\DuelChanged;
+   use App\Jobs\FinishDuel;
+   use App\Models\Duel;
+   use Illuminate\Foundation\Testing\RefreshDatabase;
+   use Illuminate\Support\Facades\Auth;
+   use Illuminate\Support\Facades\Event;
+   use Illuminate\Support\Facades\Queue;
+   use Tests\TestCase;
+
+   class DuelLiveTest extends TestCase
+   {
+       use RefreshDatabase;
+
+       /** @return array{string, string} code and Hari's token */
+       private function startDuel(): array
+       {
+           $created = $this->postJson('/api/duels', ['playerName' => 'Hari']);
+           $this->postJson("/api/duels/{$created['code']}/join", ['playerName' => 'Sita']);
+
+           return [$created['code'], $created['token']];
+       }
+
+       public function test_every_change_is_announced_and_a_retry_is_not(): void
+       {
+           Event::fake([DuelChanged::class]);
+           [$code, $hari] = $this->startDuel();
+           $body = ['questionIndex' => 0, 'answer' => 1];
+
+           $this->withToken($hari)->postJson("/api/duels/{$code}/answers", $body)->assertOk();
+           $this->withToken($hari)->postJson("/api/duels/{$code}/answers", $body)->assertOk();
+
+           Event::assertDispatchedTimes(DuelChanged::class, 2); // the join and one answer
+           Event::assertDispatched(DuelChanged::class, fn (DuelChanged $e) => $e->broadcastWith()['version'] === 3);
+       }
+
+       public function test_a_join_schedules_the_end_of_the_duel(): void
+       {
+           Queue::fake();
+           [$code] = $this->startDuel();
+
+           Queue::assertPushed(FinishDuel::class,
+               fn (FinishDuel $job) => $job->delay->getTimestamp() === Duel::byCode($code)->ends_at->getTimestamp(),
+           );
+       }
+
+       public function test_only_the_players_of_a_duel_may_listen_to_it(): void
+       {
+           config(['broadcasting.default' => 'reverb']);
+           require base_path('routes/channels.php'); // register the rule on the reverb driver too
+
+           [$code, $hari] = $this->startDuel();
+           [, $stranger] = $this->startDuel();
+           $body = ['channel_name' => "private-duel.{$code}", 'socket_id' => '1234.5678'];
+
+           $this->withToken($hari)->postJson('/api/broadcasting/auth', $body)
+               ->assertOk()->assertJsonStructure(['auth']);
+
+           Auth::forgetGuards();
+           $this->withToken($stranger)->postJson('/api/broadcasting/auth', $body)->assertForbidden();
+       }
+   }
+   ```
+
+   ```bash
+   php artisan test
+   ```
+
+   ```text
+   Tests:    23 passed (106 assertions)
+   ```
+
+2. **Start the three programs**, each in its own terminal:
+
+   ```bash
+   php artisan serve
+   php artisan reverb:start
+   php artisan queue:work --sleep=1
+   ```
+
+   Reverb and the worker keep running, so they don't notice when you change the code. Restart them after an edit. *(After `npm install`, `composer run dev` starts these programs together, plus Vite.)*
+
+3. **Let two scripted players play.** This script uses only the contract: HTTP for actions, one raw WebSocket per player for what they see. Save it and read `watch()`; it is the four steps from above.
+
+   ```js title="scripts/play.mjs"
+   // Two scripted players finish one duel: HTTP for actions, a WebSocket each for what they see.
+   // node scripts/play.mjs <api> <websocket server> <reverb app key> [silent]
+   const [api, ws, key, silent] = process.argv.slice(2);
+   const startedAt = Date.now();
+   const log = (who, text) =>
+     console.log(`${((Date.now() - startedAt) / 1000).toFixed(2).padStart(5)}s  ${who.padEnd(5)} ${text}`);
+
+   async function call(method, path, { token, body } = {}) {
+     const res = await fetch(api + path, {
+       method,
+       headers: {
+         Accept: 'application/json',
+         'Content-Type': 'application/json',
+         ...(token && { Authorization: `Bearer ${token}` }),
+       },
+       body: body && JSON.stringify(body),
+     });
+     const data = await res.json();
+     if (!res.ok) throw new Error(`${res.status} ${data.error}: ${data.message}`);
+     return data;
+   }
+
+   // Resolves when the subscription is accepted; `finished` resolves at the FINISHED push.
+   async function watch(who, code, token) {
+     const socket = new WebSocket(`${ws}/app/${key}?protocol=7`);
+     const channel = `private-duel.${code}`;
+     let finish;
+     const finished = new Promise((resolve) => (finish = resolve));
+
+     await new Promise((subscribed, failed) => {
+       socket.onerror = () => failed(new Error(`${who}: no WebSocket server at ${ws}`));
+       socket.onmessage = async ({ data: frame }) => {
+         const { event, data } = JSON.parse(frame);
+         if (event === 'pusher:connection_established') {
+           const { socket_id } = JSON.parse(data);
+           const { auth } = await call('POST', '/api/broadcasting/auth', {
+             token,
+             body: { socket_id, channel_name: channel },
+           });
+           socket.send(JSON.stringify({ event: 'pusher:subscribe', data: { channel, auth } }));
+         } else if (event === 'pusher_internal:subscription_succeeded') {
+           log(who, `listens on ${channel}`);
+           subscribed();
+         } else if (event === 'pusher:ping') {
+           socket.send(JSON.stringify({ event: 'pusher:pong' }));
+         } else if (event === 'duel.changed') {
+           const duel = JSON.parse(data);
+           log(who, `sees v${duel.version} ${duel.status} ${JSON.stringify(duel.scores)}`
+             + (duel.status === 'FINISHED' ? ` winner ${duel.winner}` : ''));
+           if (duel.status === 'FINISHED') finish();
+         }
+       };
+     });
+
+     return { finished, close: () => socket.close() };
+   }
+
+   const hari = await call('POST', '/api/duels', { body: { playerName: 'Hari' } });
+   const { code } = hari;
+   log('Hari', `created duel ${code}`);
+   const hariWatch = await watch('Hari', code, hari.token);
+
+   const sita = await call('POST', `/api/duels/${code}/join`, { body: { playerName: 'Sita' } });
+   log('Sita', 'joined');
+   const sitaWatch = await watch('Sita', code, sita.token);
+
+   const questions = await call('GET', `/api/duels/${code}/questions`, { token: sita.token });
+   log('Sita', `got ${questions.length} questions: ${questions.map((q) => q.text).join(', ')}`);
+
+   const solve = (text) => text.split(' x ').reduce((a, b) => a * b, 1);
+   for (const { index, text } of silent ? [] : questions) { // silent: nobody answers, wait for the deadline
+     await Promise.all([
+       // Hari is always right; Sita gets every other question wrong
+       call('POST', `/api/duels/${code}/answers`, {
+         token: hari.token, body: { questionIndex: index, answer: solve(text) },
+       }),
+       call('POST', `/api/duels/${code}/answers`, {
+         token: sita.token, body: { questionIndex: index, answer: solve(text) + (index % 2) },
+       }),
+     ]);
+   }
+
+   await Promise.all([hariWatch.finished, sitaWatch.finished]);
+   hariWatch.close();
+   sitaWatch.close();
+   ```
+
+   Use your own key from `.env`:
+
+   ```bash
+   node scripts/play.mjs http://localhost:8000 ws://localhost:8080 p0fe7pbuks8lftxkid7q
+   ```
+
+   ```text
+    0.41s  Hari  created duel CFMU
+    0.51s  Hari  listens on private-duel.CFMU
+    0.66s  Hari  sees v2 PLAYING {"Hari":0,"Sita":0}
+    0.68s  Sita  joined
+    0.76s  Sita  listens on private-duel.CFMU
+    0.86s  Sita  got 5 questions: 2 x 7, 9 x 5, 2 x 6, 9 x 3, 7 x 6
+    0.98s  Hari  sees v3 PLAYING {"Hari":1,"Sita":0}
+    0.98s  Sita  sees v3 PLAYING {"Hari":1,"Sita":0}
+    …
+    2.04s  Hari  sees v12 FINISHED {"Hari":5,"Sita":3} winner Hari
+    2.04s  Sita  sees v12 FINISHED {"Hari":5,"Sita":3} winner Hari
+   ```
+
+   Twelve versions, from `WAITING` to `FINISHED`, the same count as in the [Go version](../../maths/0028-api-contract/#step-2-prove-it-by-playing).
+
+   <Think id="laravel-duel-05-missed" prompt="Sita starts to listen only after she has joined, so she never sees the push for version 2. Is that a problem? What should every real client do right after its subscription succeeds?" revealLabel="Check">
+   Not for Sita: the response to her join was version 2. But in general, anything pushed before the subscription is lost. So a client fetches the duel once right after subscribing. The version tells it which of the two is newer. We do that in lesson 6.
+   </Think>
+
+4. **Watch the deadline.** Add `DUEL_SECONDS=8` to `.env`, so you don't have to wait a minute, and run the script with the extra word `silent` at the end. Nobody answers now:
+
+   ```text
+    0.68s  Hari  sees v2 PLAYING {"Hari":0,"Sita":0}
+    …
+    8.31s  Hari  sees v3 FINISHED {"Hari":0,"Sita":0} winner null
+    8.31s  Sita  sees v3 FINISHED {"Hari":0,"Sita":0} winner null
+   ```
+
+   Nobody sent a request at the end. The queue worker did it. Remove the line from `.env` again.
+
+5. **Stop Reverb** (Ctrl+C) and join a duel with `curl`. You get your `200`. Look for the error in `storage/logs/laravel.log`.
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="Why does the message contain the whole duel instead of only 'Hari +1'?"
+  options={[
+    'Reverb can send only complete JSON documents',
+    'A client that missed a message is correct again after the next one',
+    'It makes the message smaller',
+  ]}
+  answer={1}
+>
+With differences, one lost message leaves the score wrong for good. With the full state and a version, a client needs only the newest message.
+</Quiz>
+
+<Quiz
+  question="Who decides whether Zen may listen to private-duel.JHVE?"
+  options={[
+    'Reverb, by looking into the database',
+    'The browser',
+    'Laravel, in routes/channels.php; Reverb only checks the signature',
+  ]}
+  answer={2}
+>
+Reverb knows nothing about duels or players. It checks that the signature was made with the shared secret, for this socket and this channel.
+</Quiz>
+
+<Quiz
+  question="The queue worker has crashed. What happens to a duel whose 60 seconds are over?"
+  options={[
+    'Players can go on answering',
+    'Late answers are refused as before, but the players are not told until somebody asks',
+    'The duel is deleted',
+  ]}
+  answer={1}
+>
+The rule lives in `DuelState` and is checked with every answer. The job only makes the news arrive on time. Polling clients find out on their own.
+</Quiz>
+
+## Your turn
+
+<Think id="laravel-duel-05-teachback" prompt="Describe in 4-5 sentences the way of one answer: from Hari's POST until Sita's client has the new score. Mention the commit, the event, Reverb, the channel, and what happens if Reverb is down." revealLabel="Compare with a model answer">
+*Model answer:* Hari's request locks the duel, asks the rules, and saves the answer with the new version in one transaction. After the commit, the `DuelChanged` event sends the whole duel to Reverb with one HTTP call. Reverb is a long-running program that holds the WebSockets, and it passes the message to everyone on the channel `private-duel.CODE`. Sita is on that channel because Laravel signed her subscription after checking her player token. If Reverb is down, the error is only logged, the answer stays saved, and Sita's client finds the new score by polling.
+</Think>
+
+How to run Reverb on several servers, presence channels, and load numbers are the topic of [Part 3 · Real-time with Reverb and broadcasting](../../laravel-curriculum/mastery/07-realtime-with-reverb-and-broadcasting/).
+
+**Next:** [Lesson 6 · The React client and shipping](../0006-react-client-and-shipping/). Time to play it with two browser tabs.

@@ -1,0 +1,747 @@
+---
+title: '2 · File & Image Uploads'
+description: From move_uploaded_file habits to validated uploads, storage disks, private files with temporary URLs, queued image processing, and direct-to-S3 uploads.
+sidebar:
+  label: '2 · File & Image Uploads'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈50 min · Uploads from scratch">
+**save it under the name the user sent** → **validation, random names, storage disks** → **private originals, queued resizing, links that expire** → **the browser uploads straight to S3**. By the end you can accept a file from a stranger without trusting anything about it.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-02-recall-1" prompt="Which folder of a Laravel project can a browser reach directly, and what happens if a .php file lands inside it?" revealLabel="Check">
+Only `public/`. The web server serves whatever is there. If a `.php` file is inside, a typical server **runs** it. So a stranger who can place `shell.php` in `public/` can run any code on your server.
+</Think>
+
+<Think id="laravel-features-02-recall-2" prompt="Resizing a 12-megapixel photo takes a second or more. Why should that not happen inside the upload request?" revealLabel="Check">
+The user waits, and the PHP worker that serves them can do nothing else. Twenty uploads at once can use every worker, and the whole site feels dead. Put slow work in a **queue**: the request saves a small job and answers at once, and a separate worker process does the job.
+</Think>
+
+---
+
+## Level 1 · Basic: keep the name the user sent
+
+A form needs `enctype="multipart/form-data"`, or the browser sends only the file's name.
+
+```blade title="resources/views/photos.blade.php"
+<form method="POST" action="/photos" enctype="multipart/form-data">
+    @csrf
+    <input type="file" name="photo" accept="image/*" required>
+    <button>Upload</button>
+    @error('photo') <p role="alert">{{ $message }}</p> @enderror
+</form>
+```
+
+```php title="routes/web.php"
+<?php
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::view('/photos', 'photos');
+
+Route::post('/photos', function (Request $request) {
+    $file = $request->file('photo');
+    $name = $file->getClientOriginalName();
+
+    $file->move(public_path('uploads'), $name);
+
+    return "Saved: /uploads/{$name}";
+});
+```
+
+### Why Level 1 breaks in real apps
+
+1. **Remote code execution.** Upload `shell.php`, open `/uploads/shell.php`, and the server runs it. This is one of the oldest ways to take over a PHP site. `accept="image/*"` is only a hint to the browser's file picker. An attacker does not use your form.
+2. **Files overwrite each other.** Two users upload `IMG_001.jpg`. One photo is gone.
+3. **No size limit of your own.** Disks fill up.
+4. **Everything is public forever.** Fine for a profile picture. Not fine for a citizenship card.
+5. **It is tied to one machine.** Add a second server and half of the images are missing.
+
+<Aside type="caution" title="The first error you will really meet">
+PHP has its own limits, and they apply **before** Laravel runs. A default `php.ini` allows 2 MB per file (`upload_max_filesize`) and 8 MB for the whole request (`post_max_size`). A 3 MB phone photo gives "The photo failed to upload." If the whole request is too big, Laravel answers *413 Content Too Large*. Check yours with `php -i | findstr "max_filesize post_max"` on Windows or `php -i | grep -E "max_filesize|post_max"` elsewhere. Raise both, and remember that nginx has a third limit, `client_max_body_size`.
+</Aside>
+
+---
+
+## Level 2 · Intermediate: validate, rename, use a disk
+
+Laravel puts files on a **disk**: a named place defined in `config/filesystems.php`. Your code says *which disk*, and the config says *where that is*.
+
+| Disk | Where files go | Who can open them |
+|---|---|---|
+| `local` (the default) | `storage/app/private` | Only your code |
+| `public` | `storage/app/public`, reachable at `/storage` after `php artisan storage:link` | Anyone with the URL |
+| `s3` | A bucket on Amazon S3 or any compatible service (Cloudflare R2, MinIO) | You decide per file |
+
+The database stores the **path**, never the file itself and never the full URL. If you move to S3 next year, the paths stay the same.
+
+```php title="database/migrations/2027_01_01_000001_create_photos_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('photos', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->string('original_name');
+            $table->string('original_path')->nullable(); // private disk (Level 3)
+            $table->string('path')->nullable();          // public disk
+            $table->string('status')->default('ready');  // pending, ready, failed (Level 3)
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('photos');
+    }
+};
+```
+
+```php title="app/Models/Photo.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Storage;
+
+#[Fillable(['user_id', 'original_name', 'original_path', 'path', 'status'])]
+class Photo extends Model
+{
+    public function url(): ?string
+    {
+        return $this->path ? Storage::disk('public')->url($this->path) : null;
+    }
+}
+```
+
+```php title="app/Http/Controllers/PhotoController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Photo;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Rules\File;
+
+class PhotoController
+{
+    public function store(Request $request): JsonResponse
+    {
+        $request->validate([
+            'photo' => [
+                'required',
+                File::image()
+                    ->max('5mb')
+                    ->dimensions(Rule::dimensions()->maxWidth(8000)->maxHeight(8000)),
+            ],
+        ]);
+
+        $file = $request->file('photo');
+
+        $photo = Photo::create([
+            'user_id' => $request->user()->id,
+            'original_name' => $file->getClientOriginalName(),
+            'path' => $file->store('photos', 'public'),
+        ]);
+
+        return response()->json(['id' => $photo->id, 'url' => $photo->url()], 201);
+    }
+
+    public function destroy(Request $request, Photo $photo): Response
+    {
+        abort_unless($photo->user_id === $request->user()->id, 404);
+
+        Storage::disk('public')->delete($photo->path);
+        $photo->delete();
+
+        return response()->noContent();
+    }
+}
+```
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\PhotoController;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->group(function () {
+    Route::view('/photos', 'photos');
+    Route::post('/photos', [PhotoController::class, 'store']);
+    Route::delete('/photos/{photo}', [PhotoController::class, 'destroy']);
+});
+```
+
+What changed:
+
+- **`File::image()`** looks at the *content* of the file, not at its name. A PHP script renamed to `cat.jpg` fails. SVG is refused too, on purpose: an SVG file can contain JavaScript.
+- **`dimensions()`** stops a *decompression bomb*. A tiny file can describe a 30,000 × 30,000 image that needs several gigabytes of memory to open.
+- **`store('photos', 'public')`** invents a random 40-character name and takes the extension from the content. The original name is only text to show, so it goes in the database, and Blade escapes it.
+- **Deleting a row does not delete a file.** You must do both.
+
+> 📖 **Primary source:** [Laravel docs: File uploads](https://laravel.com/docs/13.x/filesystem#file-uploads) and [Validating files](https://laravel.com/docs/13.x/validation#validating-files).
+
+---
+
+## Level 3 · Production: private originals, a queue, links that expire
+
+Two things are still wrong. The user's original photo is public, and phones write the **GPS position** of the place into the photo (the *EXIF* data). A photo of a bicycle for sale can publish the seller's home address. Also, we send a 5 MB image to a page that shows it 400 pixels wide.
+
+The production flow:
+
+```mermaid
+flowchart LR
+    U["Browser"] -- "POST /photos" --> C["PhotoController<br/>validate"]
+    C -- "original" --> P[("local disk<br/>private")]
+    C -- "status: pending" --> D[("photos table")]
+    C -- "ProcessPhoto job" --> Q[["queue"]]
+    C -- "202 Accepted" --> U
+    Q --> W["Worker<br/>orient, shrink, WebP"]
+    P --> W
+    W -- "new file, no EXIF" --> S[("public disk")]
+    W -- "status: ready" --> D
+```
+
+Laravel 13 has an image API built in. It uses the Intervention Image package and PHP's GD extension underneath:
+
+```bash
+composer require intervention/image:^4.0
+php -m | findstr gd    # Windows. Empty? Remove the ; before extension=gd in php.ini
+```
+
+### The job
+
+```php title="app/Jobs/ProcessPhoto.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Models\Photo;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\DeleteWhenMissingModels;
+use Illuminate\Queue\Attributes\Timeout;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Facades\Storage;
+use Throwable;
+
+#[Tries(3)]
+#[Backoff(10, 60)]
+#[Timeout(60)]
+#[DeleteWhenMissingModels]
+class ProcessPhoto implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Photo $photo) {}
+
+    public function handle(): void
+    {
+        $path = "photos/{$this->photo->id}.webp";
+
+        Storage::disk('local')->image($this->photo->original_path)
+            ->orient()
+            ->scale(1600, 1600)
+            ->toWebp()
+            ->quality(80)
+            ->storePubliclyAs('photos', basename($path), 'public');
+
+        $this->photo->update(['path' => $path, 'status' => 'ready']);
+    }
+
+    public function failed(?Throwable $e): void
+    {
+        $this->photo->update(['status' => 'failed']);
+    }
+}
+```
+
+- `orient()` turns the picture the right way up, using the EXIF data. It must come first.
+- `scale(1600, 1600)` makes the image fit inside that box, keeps its shape, and never enlarges it.
+- Writing a **new** WebP file leaves the EXIF data behind. It also destroys any code hidden inside the original file.
+- The output name depends only on the photo's id. If the job runs twice, the second run overwrites the same file. This property has a name: the job is **idempotent**.
+
+### The controller
+
+```php title="app/Http/Controllers/PhotoController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Jobs\ProcessPhoto;
+use App\Models\Photo;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Rules\File;
+
+class PhotoController
+{
+    public function store(Request $request): JsonResponse
+    {
+        $request->validate([
+            'photo' => [
+                'required',
+                File::image()
+                    ->max('5mb')
+                    ->dimensions(Rule::dimensions()->maxWidth(8000)->maxHeight(8000)),
+            ],
+        ]);
+
+        $file = $request->file('photo');
+
+        $photo = Photo::create([
+            'user_id' => $request->user()->id,
+            'original_name' => $file->getClientOriginalName(),
+            'original_path' => $file->store('originals', 'local'),
+            'status' => 'pending',
+        ]);
+
+        ProcessPhoto::dispatch($photo);
+
+        return response()->json(['id' => $photo->id, 'status' => $photo->status], 202);
+    }
+
+    public function show(Request $request, Photo $photo): JsonResponse
+    {
+        $this->authorizeOwner($request, $photo);
+
+        return response()->json([
+            'id' => $photo->id,
+            'status' => $photo->status,
+            'url' => $photo->url(),
+        ]);
+    }
+
+    /** The untouched original: only for the owner, only for five minutes. */
+    public function original(Request $request, Photo $photo): RedirectResponse
+    {
+        $this->authorizeOwner($request, $photo);
+
+        return redirect()->away(
+            Storage::disk('local')->temporaryUrl($photo->original_path, now()->addMinutes(5))
+        );
+    }
+
+    public function destroy(Request $request, Photo $photo): Response
+    {
+        $this->authorizeOwner($request, $photo);
+
+        $photo->delete();
+        Storage::disk('local')->delete(array_filter([$photo->original_path]));
+        Storage::disk('public')->delete(array_filter([$photo->path]));
+
+        return response()->noContent();
+    }
+
+    private function authorizeOwner(Request $request, Photo $photo): void
+    {
+        abort_unless($photo->user_id === $request->user()->id, 404);
+    }
+}
+```
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\PhotoController;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->group(function () {
+    Route::view('/photos', 'photos');
+    Route::post('/photos', [PhotoController::class, 'store'])->middleware('throttle:20,1');
+    Route::get('/photos/{photo}', [PhotoController::class, 'show']);
+    Route::get('/photos/{photo}/original', [PhotoController::class, 'original']);
+    Route::delete('/photos/{photo}', [PhotoController::class, 'destroy']);
+});
+```
+
+**202 Accepted** means "I have your file, and I am still working on it". The page asks `GET /photos/{id}` every second or two until the status is `ready`.
+
+A **temporary URL** is a link with an expiry time and a signature. On the `local` disk Laravel serves the file itself. On `s3` the same line returns a link to Amazon, so the file never passes through your server. Note the order: first check the owner, then create the link. Anyone who has the link can open it until it expires, so keep the time short.
+
+<Aside type="note" title="Why 404 and not 403 for someone else's photo?">
+403 says "this exists, but not for you". 404 says nothing. With ids like 1, 2, 3 in the URL, 403 lets a stranger count your photos.
+</Aside>
+
+<Stepper
+  caption="One upload, from click to picture"
+  steps={[
+    {
+      title: '1. The request saves the original and answers',
+      art: 'local disk:   originals/x7Gq...jpg   (5 MB, with GPS)\nphotos table: id 41 | pending | path: null\nqueue:        ProcessPhoto(41)\n\nbrowser ◀── 202 { id: 41, status: "pending" }',
+      note: 'The user sees "processing" almost at once.',
+    },
+    {
+      title: '2. A worker picks up the job',
+      art: 'php artisan queue:work\n\noriginals/x7Gq...jpg ──▶ orient ──▶ scale 1600 ──▶ WebP',
+      note: 'If the worker is killed here, the job is tried again later. Nothing is lost.',
+    },
+    {
+      title: '3. The new file is public, and the row says so',
+      art: 'public disk:  photos/41.webp   (smaller, no GPS)\nphotos table: id 41 | ready | path: photos/41.webp',
+      note: 'The file is written first and the row is updated second. The other order would show a broken image for a moment.',
+    },
+    {
+      title: '4. The page asks again',
+      art: 'browser ── GET /photos/41 ──▶\n        ◀── 200 { status: "ready", url: "/storage/photos/41.webp" }',
+      note: 'The original stays private. The owner gets it through a five-minute link.',
+    },
+  ]}
+/>
+
+### The tests
+
+`Storage::fake()` replaces a disk with an empty temporary folder, so tests never touch real files:
+
+```php title="tests/Feature/PhotoUploadTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Photo;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
+use Tests\TestCase;
+
+class PhotoUploadTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Storage::fake('local');
+        Storage::fake('public');
+    }
+
+    public function test_a_photo_is_shrunk_and_converted(): void
+    {
+        $user = User::factory()->create();
+
+        // Tests use the "sync" queue, so the job runs inside this request.
+        $this->actingAs($user)
+            ->postJson('/photos', ['photo' => UploadedFile::fake()->image('beach.jpg', 3000, 1500)])
+            ->assertAccepted();
+
+        $photo = Photo::sole();
+        $this->assertSame('ready', $photo->status);
+        $this->assertSame('beach.jpg', $photo->original_name);
+
+        [$width, $height] = getimagesizefromstring(Storage::disk('public')->get($photo->path));
+        $this->assertSame([1600, 800], [$width, $height]);
+        Storage::disk('local')->assertExists($photo->original_path);
+    }
+
+    public function test_a_script_with_an_image_name_is_refused(): void
+    {
+        $file = UploadedFile::fake()->createWithContent('cat.jpg', '<?php system($_GET["c"]);');
+
+        $this->actingAs(User::factory()->create())
+            ->postJson('/photos', ['photo' => $file])
+            ->assertJsonValidationErrorFor('photo');
+
+        $this->assertSame([], Storage::disk('local')->allFiles());
+    }
+
+    public function test_only_the_owner_reaches_the_photo(): void
+    {
+        $owner = User::factory()->create();
+        Storage::disk('local')->put('originals/a.jpg', 'x');
+        $photo = Photo::create([
+            'user_id' => $owner->id, 'original_name' => 'a.jpg', 'original_path' => 'originals/a.jpg',
+        ]);
+
+        $this->actingAs(User::factory()->create());
+        $this->get("/photos/{$photo->id}/original")->assertNotFound();
+        $this->delete("/photos/{$photo->id}")->assertNotFound();
+
+        $this->actingAs($owner);
+        $this->get("/photos/{$photo->id}/original")->assertRedirect();
+        $this->delete("/photos/{$photo->id}")->assertNoContent();
+        Storage::disk('local')->assertMissing('originals/a.jpg');
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\PhotoUploadTest
+  ✓ a photo is shrunk and converted
+  ✓ a script with an image name is refused
+  ✓ only the owner reaches the photo
+
+  Tests:    3 passed (13 assertions)
+```
+
+`UploadedFile::fake()->image()` draws a real image, so it also needs the GD extension.
+
+---
+
+## Level 4 · Expert / Staff: the file never touches your server
+
+A 500 MB video through PHP-FPM keeps one worker busy for as long as the upload lasts. On a slow mobile connection that is many minutes. Thirty such users can stop your site. The solution: your server gives out *permission* to upload, and the browser sends the bytes to the storage service.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant L as Laravel
+    participant S as S3
+    B->>L: POST /uploads (name, size, type)
+    L->>L: check quota, create row "pending"
+    L-->>B: signed URL, valid 10 minutes
+    B->>S: PUT the bytes
+    B->>L: POST /uploads/41/complete
+    L->>S: does it exist? how big? what is it really?
+    L->>L: dispatch ProcessPhoto
+    L-->>B: 202
+```
+
+```php title="app/Http/Controllers/DirectUploadController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Jobs\ProcessPhoto;
+use App\Models\Photo;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+class DirectUploadController
+{
+    private const DISK = 'local'; // 's3' in production
+
+    private const MAX_BYTES = 20 * 1024 * 1024;
+
+    public function store(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:255'],
+            'size' => ['required', 'integer', 'min:1', 'max:'.self::MAX_BYTES],
+        ]);
+
+        $photo = Photo::create([
+            'user_id' => $request->user()->id,
+            'original_name' => $data['name'],
+            'original_path' => 'originals/'.Str::uuid(), // our name, never theirs
+            'status' => 'uploading',
+        ]);
+
+        ['url' => $url, 'headers' => $headers] = Storage::disk(self::DISK)
+            ->temporaryUploadUrl($photo->original_path, now()->addMinutes(10));
+
+        return response()->json(['id' => $photo->id, 'url' => $url, 'headers' => $headers], 201);
+    }
+
+    public function complete(Request $request, Photo $photo): JsonResponse
+    {
+        abort_unless($photo->user_id === $request->user()->id, 404);
+
+        $disk = Storage::disk(self::DISK);
+        abort_unless($disk->exists($photo->original_path), 409, 'The file has not arrived yet.');
+
+        $acceptable = $disk->size($photo->original_path) <= self::MAX_BYTES
+            && in_array($disk->mimeType($photo->original_path), ['image/jpeg', 'image/png', 'image/webp'], true);
+
+        if (! $acceptable) {
+            $disk->delete($photo->original_path);
+            $photo->update(['status' => 'failed']);
+            abort(422, 'Only JPEG, PNG or WebP up to 20 MB.');
+        }
+
+        // Only one request can move the row from "uploading" to "pending".
+        $won = Photo::whereKey($photo->id)->where('status', 'uploading')->update(['status' => 'pending']);
+
+        if ($won) {
+            ProcessPhoto::dispatch($photo->refresh());
+        }
+
+        return response()->json(['id' => $photo->id, 'status' => $photo->refresh()->status], 202);
+    }
+}
+```
+
+```php title="routes/web.php (add)"
+use App\Http\Controllers\DirectUploadController;
+
+Route::middleware('auth')->group(function () {
+    Route::post('/uploads', [DirectUploadController::class, 'store']);
+    Route::post('/uploads/{photo}/complete', [DirectUploadController::class, 'complete']);
+});
+```
+
+The browser part is a plain `fetch`:
+
+```js
+const { id, url, headers } = await api('/uploads', { name: file.name, size: file.size });
+await fetch(url, { method: 'PUT', headers, body: file });
+await api(`/uploads/${id}/complete`);
+```
+
+Laravel's `local` disk supports upload URLs too, so you can develop this without an Amazon account. For real S3 you also run `composer require league/flysystem-aws-s3-v3 "^3.0"`, fill in the `AWS_*` values in `.env`, and add a CORS rule to the bucket that allows `PUT` from your domain.
+
+Two decisions deserve attention:
+
+- **The first request is a promise. Only `complete` is a fact.** The client can say `size: 100` and then send 4 GB. A signed `PUT` link does not limit the size by itself. So check the real size and type after the upload, and set a cleanup rule in the bucket. S3 also has *presigned POST* policies with a hard size limit.
+- **`mimeType()` differs between disks.** On `local` it reads the bytes. On S3 it returns the `Content-Type` the client sent, which proves nothing. For files that you do not re-encode, download the first bytes and check them yourself. Our photos are safe because `ProcessPhoto` must decode them as images and writes a new file. If decoding fails, the job fails and nothing becomes public.
+
+### What a staff review asks
+
+- **Who removes files that nobody finished?** Every closed tab leaves an `uploading` row and maybe a file. Schedule a daily job that deletes rows older than a day, and set a *lifecycle rule* on the bucket as a second net.
+- **Which domain serves user files?** Large sites use a separate domain (GitHub uses `githubusercontent.com`). If a dangerous HTML or SVG file gets through, it cannot read the cookies of your main site.
+- **Do you scan documents?** For PDFs and Office files that staff will open, put a virus scan (ClamAV, for example) between `pending` and `ready`.
+- **What does deletion mean?** When a user closes the account, the original, all resized copies, CDN copies and backups are all "their photo". List them before a lawyer asks.
+
+> 📖 **Primary source:** [Laravel docs: Temporary URLs](https://laravel.com/docs/13.x/filesystem#temporary-urls), [Image manipulation](https://laravel.com/docs/13.x/images) and the [OWASP File Upload Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html).
+
+---
+
+## Hands-on: build it and try to break it
+
+<Steps>
+
+1. **Copy the Level 3 files** into a Laravel app that has a login (yours from [guide 1](../01-login-and-registration/) works), then run:
+
+   ```bash
+   php artisan migrate
+   php artisan storage:link
+   composer run dev
+   ```
+
+   `composer run dev` starts the web server and a queue worker together.
+
+2. **Upload a photo from your phone.** Compare the size of the file in `storage/app/private/originals` with the one in `storage/app/public/photos`.
+
+3. **Check the GPS data.** On Windows, right-click the original → Properties → Details. Then look at the WebP file. The position is gone.
+
+4. **Stop the worker and upload again.** The status stays `pending`. Start `php artisan queue:work`: the photo becomes `ready`. The upload was never lost.
+
+5. **Attack it.** Rename `routes/web.php` to `cat.jpg` and upload it. You must see a validation error.
+
+6. **Warm-up:** also create a 400 × 400 thumbnail.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   // in ProcessPhoto::handle(), before the update()
+   Storage::disk('local')->image($this->photo->original_path)
+       ->orient()
+       ->cover(400, 400)
+       ->toWebp()
+       ->storePubliclyAs('photos', "{$this->photo->id}-thumb.webp", 'public');
+   ```
+
+   `cover` fills the whole square and cuts the edges. Remember to delete this file in `destroy()` too.
+   </details>
+
+7. **Stretch:** write the cleanup for abandoned uploads.
+
+   <details>
+   <summary>Hint</summary>
+
+   `routes/console.php` can schedule a closure. Select rows with status `uploading` older than one day, delete each file, then the row.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php title="routes/console.php (add)"
+   use App\Models\Photo;
+   use Illuminate\Support\Facades\Schedule;
+   use Illuminate\Support\Facades\Storage;
+
+   Schedule::call(function () {
+       Photo::where('status', 'uploading')
+           ->where('created_at', '<', now()->subDay())
+           ->each(function (Photo $photo) {
+               Storage::disk('local')->delete($photo->original_path);
+               $photo->delete();
+           });
+   })->daily()->name('clean-abandoned-uploads');
+   ```
+
+   Delete the file first. If the job stops halfway, the row is still there and tomorrow's run finishes the work.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Which check really stops a PHP script named cat.jpg?"
+  options={[
+    'accept=image/* on the input',
+    'Checking that the name ends with .jpg',
+    'A server rule that reads the content, plus a generated file name outside public/',
+  ]}
+  answer={2}
+>
+The first two trust the client. The content check refuses most fakes, and the generated name and private folder protect you if one gets through.
+</Quiz>
+
+<Quiz
+  question="Why does ProcessPhoto save to photos/{id}.webp and not to a random name?"
+  options={[
+    'Short names load faster',
+    'If the job is retried, it overwrites the same file and leaves no orphan behind',
+    'WebP files must have numeric names',
+  ]}
+  answer={1}
+>
+Queued jobs can run more than once. A fixed output name makes the second run harmless.
+</Quiz>
+
+<Quiz
+  question="In the direct-to-S3 flow, why does the complete endpoint check the size again?"
+  options={[
+    'Because the first check only read a number that the client typed',
+    'Because S3 changes the size of files',
+    'Because Laravel requires two validations',
+  ]}
+  answer={0}
+>
+The first request happens before any bytes exist. Only the stored file can tell you its size.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-02-teachback" prompt="In 3–4 sentences, follow one photo from the user's click to the public page. Name what you check, where each copy lives, and what a worker crash would change." revealLabel="Compare with a model answer">
+*Model answer:* The controller checks the content type, the size and the dimensions, stores the original under a random name on the private disk, writes a `pending` row, puts a job on the queue and answers 202. A worker turns the photo upright, shrinks it and writes a new WebP file to the public disk, which removes GPS data and any hidden code, and then marks the row `ready`. If the worker crashes, the job runs again and overwrites the same output file, so nothing is lost or duplicated. The owner can open the original through a signed link that expires after five minutes.
+</Think>
+
+**Next:** [3 · Search, Filter & Sort](../03-search-filter-and-sort/): let users find things without letting them write your SQL.

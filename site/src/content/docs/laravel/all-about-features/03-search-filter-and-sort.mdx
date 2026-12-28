@@ -1,0 +1,817 @@
+---
+title: '3 · Search, Filter & Sort'
+description: Build a product search that is safe, fast and pleasant — bindings, whitelisted sorts, a query object, the right indexes, facets, full-text search, Laravel Scout and semantic search.
+sidebar:
+  label: '3 · Search, Filter & Sort'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · Search, Filter & Sort from scratch">
+**text glued into SQL** → **bindings, `when()`, a whitelist of sorts** → **a query object, stable order, the right index** → **facets, full-text, Scout and semantic search**. By the end one small class answers every "find me…" question in your app, for the web page and the API.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-03-recall-1" prompt="What is SQL injection, and how does a prepared statement with a ? placeholder stop it?" revealLabel="Check">
+Injection happens when user text becomes part of the SQL *command*. With a placeholder, the database receives the command first and the value separately. The value can contain quotes or `DROP TABLE`, but it is only ever compared as data. Eloquent uses placeholders for every value you pass to `where()`.
+</Think>
+
+<Think id="laravel-features-03-recall-2" prompt="Why should a search form use GET and not POST?" revealLabel="Check">
+A search changes nothing on the server, so `GET` is correct. The filters then live in the URL: people can bookmark a result, share it, press Back, and reload without a "resubmit form?" warning.
+</Think>
+
+Our example is a small catalog. If you follow ShopStack from Part 2, you already have a `products` table; otherwise use this one:
+
+```php title="database/migrations/2027_01_01_000001_create_products_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('products', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('category');
+            $table->unsignedInteger('price_cents');
+            $table->unsignedInteger('stock')->default(0);
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('products');
+    }
+};
+```
+
+```php title="app/Models/Product.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['name', 'category', 'price_cents', 'stock'])]
+class Product extends Model
+{
+    use HasFactory;
+}
+```
+
+```php title="database/factories/ProductFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use Illuminate\Database\Eloquent\Factories\Factory;
+
+class ProductFactory extends Factory
+{
+    public function definition(): array
+    {
+        return [
+            'name' => fake()->words(3, true),
+            'category' => fake()->randomElement(['audio', 'office', 'kitchen', 'travel']),
+            'price_cents' => fake()->numberBetween(199, 99_999),
+            'stock' => fake()->numberBetween(0, 50),
+        ];
+    }
+}
+```
+
+---
+
+## Level 1 · Basic: glue the text into the query
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Product;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/products', function (Request $request) {
+    $q = $request->input('q', '');
+    $sort = $request->input('sort', 'id');
+
+    return Product::whereRaw("name LIKE '%{$q}%'")
+        ->orderByRaw($sort)
+        ->get();
+});
+```
+
+`/products?q=lamp&sort=price_cents` works, and the demo looks finished.
+
+### Why Level 1 breaks in real apps
+
+1. **SQL injection in the search box.** Open `/products?q=%' OR 1=1 --`. The quote closes your string and the rest becomes SQL.
+2. **SQL injection in the sort.** This one is missed more often, because sort values look harmless. A `?` placeholder works only for *values*. A column name cannot be a placeholder, so `orderByRaw($sort)` runs whatever the visitor writes.
+3. **It returns every row.** Ten products today, two hundred thousand next year.
+4. **An honest typo is a crash.** `?sort=pirce` gives a 500 page.
+
+<Stepper
+  caption="How a search box becomes a command"
+  steps={[
+    {
+      title: '1. A normal visitor',
+      art: "q = lamp\n\nSELECT * FROM products WHERE name LIKE '%lamp%'",
+      note: 'The text stays between the quotes, as you planned.',
+    },
+    {
+      title: '2. The visitor types a quote',
+      art: "q = %' OR 1=1 --\n\nSELECT * FROM products WHERE name LIKE '%%' OR 1=1 --%'\n                                         ▲ string ends here",
+      note: 'Everything after the quote is now SQL. "--" turns the rest of the line into a comment.',
+    },
+    {
+      title: '3. The condition is always true',
+      art: "WHERE name LIKE '%%'  OR  1=1     → every row",
+      note: 'With UNION SELECT, the same hole can read the users table.',
+    },
+    {
+      title: '4. With a placeholder',
+      art: "SQL:    SELECT * FROM products WHERE name LIKE ?\nvalue:  %%' OR 1=1 --%\n\n→ zero products have that name",
+      note: 'The command was fixed before the value arrived.',
+    },
+  ]}
+/>
+
+---
+
+## Level 2 · Intermediate: `when()`, bindings and a whitelist
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\ProductController;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+```
+
+```php title="app/Http/Controllers/ProductController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Product;
+use Illuminate\Http\Request;
+use Illuminate\View\View;
+
+class ProductController
+{
+    private const SORTS = [
+        'newest' => ['id', 'desc'],
+        'price' => ['price_cents', 'asc'],
+        '-price' => ['price_cents', 'desc'],
+        'name' => ['name', 'asc'],
+    ];
+
+    public function index(Request $request): View
+    {
+        [$column, $direction] = self::SORTS[$request->input('sort')] ?? self::SORTS['newest'];
+
+        $products = Product::query()
+            ->when($request->filled('q'), fn ($query) => $query->whereLike('name', '%'.$request->input('q').'%'))
+            ->when($request->filled('category'), fn ($query) => $query->where('category', $request->input('category')))
+            ->when($request->boolean('in_stock'), fn ($query) => $query->where('stock', '>', 0))
+            ->orderBy($column, $direction)
+            ->paginate(12)
+            ->withQueryString();
+
+        return view('products', ['products' => $products, 'sorts' => array_keys(self::SORTS)]);
+    }
+}
+```
+
+```blade title="resources/views/products.blade.php"
+<form method="GET" action="{{ route('products.index') }}" role="search">
+    <input type="search" name="q" value="{{ request('q') }}" placeholder="Search products" aria-label="Search products">
+    <select name="sort" aria-label="Sort by">
+        @foreach ($sorts as $sort)
+            <option value="{{ $sort }}" @selected(request('sort') === $sort)>{{ $sort }}</option>
+        @endforeach
+    </select>
+    <label><input type="checkbox" name="in_stock" value="1" @checked(request()->boolean('in_stock'))> In stock</label>
+    <button>Search</button>
+</form>
+
+<ul>
+    @forelse ($products as $product)
+        <li>{{ $product->name }}, ${{ number_format($product->price_cents / 100, 2) }}</li>
+    @empty
+        <li>Nothing matches “{{ request('q') }}”. <a href="{{ route('products.index') }}">Clear the filters</a></li>
+    @endforelse
+</ul>
+
+{{ $products->links() }}
+```
+
+- **`when(condition, callback)`** adds a filter only if the visitor used it. It replaces a ladder of `if` statements.
+- **`whereLike`** sends the text as a binding and ignores upper and lower case on SQLite, MySQL and PostgreSQL alike. A plain `where('name', 'like', …)` is case-sensitive on PostgreSQL.
+- **The `SORTS` array is a whitelist.** The visitor picks a *key*. The column names come only from your code. `-price` for "descending" is a common API habit, also used by JSON:API.
+- **`withQueryString()`** keeps `?q=lamp&sort=price` in the page links. Without it, page 2 forgets the search.
+
+---
+
+## Level 3 · Production: one query object
+
+Soon the admin page, the public page, the JSON API and the CSV export all need "the same search". Copying ten `when()` lines into four controllers gives you four slightly different searches. We split the work into three small parts:
+
+```mermaid
+flowchart LR
+    W["Web page"] --> R
+    A["JSON API"] --> R
+    R["SearchProductsRequest<br/>is the input valid?"] --> F["ProductFilters<br/>clean, typed values"]
+    E["CSV export / command"] --> F
+    F --> S["ProductSearch<br/>builds the query"]
+    S --> DB[("products + index")]
+```
+
+### 1. The sorts become an enum
+
+```php title="app/Search/ProductSort.php"
+<?php
+
+namespace App\Search;
+
+use Illuminate\Database\Eloquent\Builder;
+
+enum ProductSort: string
+{
+    case Newest = 'newest';
+    case PriceAsc = 'price';
+    case PriceDesc = '-price';
+    case Name = 'name';
+
+    public function apply(Builder $query): Builder
+    {
+        [$column, $direction] = match ($this) {
+            self::Newest => ['id', 'desc'],
+            self::PriceAsc => ['price_cents', 'asc'],
+            self::PriceDesc => ['price_cents', 'desc'],
+            self::Name => ['name', 'asc'],
+        };
+
+        return $query->orderBy($column, $direction)
+            ->when($column !== 'id', fn (Builder $q) => $q->orderBy('id', $direction));
+    }
+}
+```
+
+The second `orderBy('id')` is a **tie-breaker**. Many products cost exactly $9.99, and SQL promises no order among equal rows. A product can then appear on page 1 *and* page 2, while another never appears. Adding a unique column makes the order complete. [Guide 4](../04-pagination-and-large-lists/) builds on this.
+
+### 2. Typed filters
+
+```php title="app/Search/ProductFilters.php"
+<?php
+
+namespace App\Search;
+
+final readonly class ProductFilters
+{
+    public function __construct(
+        public ?string $text = null,
+        public ?string $category = null,
+        public ?int $minCents = null,
+        public ?int $maxCents = null,
+        public bool $inStock = false,
+        public ProductSort $sort = ProductSort::Newest,
+    ) {}
+
+    public function withoutCategory(): self
+    {
+        return clone($this, ['category' => null]);
+    }
+}
+```
+
+`readonly` means that nobody can change the filters by accident after they are built. `withoutCategory()` returns a changed *copy*. PHP 8.5 does that in one line with `clone()`. We use it in Level 4.
+
+```php title="app/Http/Requests/SearchProductsRequest.php"
+<?php
+
+namespace App\Http\Requests;
+
+use App\Search\ProductFilters;
+use App\Search\ProductSort;
+use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
+
+class SearchProductsRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return [
+            'q' => ['nullable', 'string', 'max:100'],
+            'category' => ['nullable', 'string', 'max:50'],
+            'min' => ['nullable', 'integer', 'min:0'],
+            'max' => ['nullable', 'integer', 'min:0', Rule::when($this->filled('min'), 'gte:min')],
+            'in_stock' => ['boolean'],
+            'sort' => ['nullable', Rule::enum(ProductSort::class)],
+            'per_page' => ['integer', 'between:1,100'],
+        ];
+    }
+
+    public function filters(): ProductFilters
+    {
+        return new ProductFilters(
+            text: $this->validated('q'),
+            category: $this->validated('category'),
+            minCents: $this->filled('min') ? $this->integer('min') : null,
+            maxCents: $this->filled('max') ? $this->integer('max') : null,
+            inStock: $this->boolean('in_stock'),
+            sort: $this->enum('sort', ProductSort::class) ?? ProductSort::Newest,
+        );
+    }
+}
+```
+
+`Rule::when` adds the "max must not be below min" rule only when a minimum was sent. Without that condition, `?max=1500` alone is refused, which the test below caught while this page was being written.
+
+`?sort=pirce` is now a clear 422 answer with a message, not a crash and not silence. The `max:100` on the text and `between:1,100` on the page size are cheap protection: nobody can ask for a million rows.
+
+### 3. The query object
+
+```php title="app/Search/ProductSearch.php"
+<?php
+
+namespace App\Search;
+
+use App\Models\Product;
+use Illuminate\Database\Eloquent\Builder;
+
+class ProductSearch
+{
+    public function query(ProductFilters $filters): Builder
+    {
+        $query = Product::query()
+            ->when($filters->category !== null, fn (Builder $q) => $q->where('category', $filters->category))
+            ->when($filters->minCents !== null, fn (Builder $q) => $q->where('price_cents', '>=', $filters->minCents))
+            ->when($filters->maxCents !== null, fn (Builder $q) => $q->where('price_cents', '<=', $filters->maxCents))
+            ->when($filters->inStock, fn (Builder $q) => $q->where('stock', '>', 0));
+
+        foreach ($this->words($filters->text) as $word) {
+            $query->whereRaw("lower(name) like ? escape '!'", ['%'.$this->escapeLike($word).'%']);
+        }
+
+        return $filters->sort->apply($query);
+    }
+
+    /** @return list<string> at most five words */
+    private function words(?string $text): array
+    {
+        $words = preg_split('/\s+/u', mb_strtolower(trim((string) $text)), flags: PREG_SPLIT_NO_EMPTY);
+
+        return array_slice($words, 0, 5);
+    }
+
+    /** In LIKE, % and _ are wildcards. Make them ordinary characters. */
+    private function escapeLike(string $value): string
+    {
+        return strtr($value, ['!' => '!!', '%' => '!%', '_' => '!_']);
+    }
+}
+```
+
+Two improvements hide in here:
+
+- **Every word must match, in any order.** "lamp desk" now finds "Desk lamp, black". Level 2 found nothing, because it looked for that exact piece of text.
+- **Wildcards are escaped.** Searching for `100%` in Level 2 means "100 followed by anything". `escape '!'` tells the database that `!%` is a real percent sign. This is a rare and correct use of `whereRaw`: the SQL text is fixed, and the user's value is still a binding.
+
+The controller has almost nothing left to do:
+
+```php title="app/Http/Controllers/ProductController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\SearchProductsRequest;
+use App\Search\ProductSearch;
+use Illuminate\Pagination\LengthAwarePaginator;
+
+class ProductController
+{
+    public function index(SearchProductsRequest $request, ProductSearch $search): LengthAwarePaginator
+    {
+        return $search->query($request->filters())
+            ->paginate($request->integer('per_page', 12))
+            ->withQueryString();
+    }
+}
+```
+
+### 4. The right index
+
+An **index** is a sorted copy of some columns, like the index at the back of a book. For "category = audio, cheapest first" the ideal index is sorted by category, then price:
+
+```php title="database/migrations/2027_01_01_000002_add_search_index_to_products.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('products', fn (Blueprint $table) => $table->index(['category', 'price_cents', 'id']));
+    }
+
+    public function down(): void
+    {
+        Schema::table('products', fn (Blueprint $table) => $table->dropIndex(['category', 'price_cents', 'id']));
+    }
+};
+```
+
+The order of columns follows one rule: **equality first, then range or sort**. Never guess whether an index is used. Ask the database for its plan:
+
+```php
+$query = $search->query(new ProductFilters(category: 'audio', sort: ProductSort::PriceAsc))->limit(12);
+
+$query->explain();                                                              // MySQL, PostgreSQL
+DB::select('explain query plan '.$query->toSql(), $query->getBindings());       // SQLite
+```
+
+We ran three searches on SQLite with 200,000 generated products, on one laptop. Your numbers will differ. Look at the ratio, not at the milliseconds:
+
+| Search | Plan with the index | Without index | With index |
+|---|---|---|---|
+| Audio, cheapest 12 | `SEARCH … USING INDEX (category=?)` | 69 ms | 1.5 ms |
+| Audio, $10 to $20 | `SEARCH … USING INDEX (category=? AND price_cents>? AND price_cents<?)` | 64 ms | 1.1 ms |
+| Text "zebra" (no match) | `SCAN products` + `USE TEMP B-TREE FOR ORDER BY` | 176 ms | 183 ms |
+
+`SEARCH` means the database jumped to the right place. `SCAN` means it read the whole table. The last row of the table is the important lesson. `LIKE '%lamp%'` starts with a wildcard, so the sorted order is useless, and the database must read every name. No ordinary index can fix that. For some thousands of rows it does not matter. For more, you need Level 4.
+
+### 5. The tests
+
+```php title="tests/Feature/ProductSearchTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Product;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\TestCase;
+
+class ProductSearchTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function names(array $query): array
+    {
+        return $this->getJson('/products?'.http_build_query($query))->assertOk()->json('data.*.name');
+    }
+
+    public function test_words_match_in_any_order_and_filters_combine(): void
+    {
+        Product::factory()->create(['name' => 'Desk lamp, black', 'category' => 'office', 'price_cents' => 3000, 'stock' => 2]);
+        Product::factory()->create(['name' => 'Desk lamp, white', 'category' => 'office', 'price_cents' => 2000, 'stock' => 0]);
+        Product::factory()->create(['name' => 'Camping lamp', 'category' => 'travel', 'price_cents' => 1000, 'stock' => 9]);
+
+        $this->assertSame(['Desk lamp, white', 'Desk lamp, black'], $this->names(['q' => 'LAMP desk', 'sort' => 'price']));
+        $this->assertSame(['Desk lamp, black'], $this->names(['q' => 'lamp', 'category' => 'office', 'in_stock' => 1]));
+        $this->assertSame(['Camping lamp'], $this->names(['max' => 1500]));
+    }
+
+    public function test_wildcards_and_quotes_are_ordinary_text(): void
+    {
+        Product::factory()->create(['name' => '100% cotton towel']);
+        Product::factory()->create(['name' => '100 paper clips']);
+
+        $this->assertSame(['100% cotton towel'], $this->names(['q' => '100%']));
+        $this->assertSame([], $this->names(['q' => "%' OR 1=1 --"]));
+    }
+
+    #[DataProvider('badInput')]
+    public function test_bad_input_is_a_422(array $query, string $field): void
+    {
+        $this->getJson('/products?'.http_build_query($query))
+            ->assertUnprocessable()
+            ->assertJsonValidationErrorFor($field);
+    }
+
+    public static function badInput(): array
+    {
+        return [
+            'SQL in the sort' => [['sort' => 'id; DROP TABLE products'], 'sort'],
+            'a million rows' => [['per_page' => 1_000_000], 'per_page'],
+            'max below min' => [['min' => 500, 'max' => 100], 'max'],
+        ];
+    }
+
+    public function test_equal_prices_never_repeat_across_pages(): void
+    {
+        Product::factory()->count(30)->create(['price_cents' => 999]);
+
+        $seen = [];
+        foreach ([1, 2, 3] as $page) {
+            $seen = [...$seen, ...$this->getJson("/products?sort=price&per_page=10&page={$page}")->json('data.*.id')];
+        }
+
+        $this->assertCount(30, array_unique($seen));
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\ProductSearchTest
+  ✓ words match in any order and filters combine
+  ✓ wildcards and quotes are ordinary text
+  ✓ bad input is a 422 with data set " s q l in the sort"
+  ✓ bad input is a 422 with data set "a million rows"
+  ✓ bad input is a 422 with data set "max below min"
+  ✓ equal prices never repeat across pages
+```
+
+---
+
+## Level 4 · Expert / Staff: facets and real search engines
+
+### Facets: "Audio (12), Office (7)"
+
+Shops show a count beside each category. The rule that people get wrong: the counts for *category* must use every filter **except** category. Otherwise, after the visitor picks Audio, all other categories show zero and they cannot switch. The query object makes this easy:
+
+```php title="app/Search/ProductFacets.php"
+<?php
+
+namespace App\Search;
+
+class ProductFacets
+{
+    public function __construct(private ProductSearch $search) {}
+
+    /** @return array<string, int> category => number of matching products */
+    public function categories(ProductFilters $filters): array
+    {
+        return $this->search
+            ->query($filters->withoutCategory())
+            ->reorder()
+            ->groupBy('category')
+            ->orderBy('category')
+            ->selectRaw('category, count(*) as total')
+            ->pluck('total', 'category')
+            ->all();
+    }
+}
+```
+
+### Four ways to search text
+
+| Method | "running shoes" finds "Shoe for runners"? | "earfone" (typo)? | "something to block noise" finds headphones? | You run |
+|---|---|---|---|---|
+| `LIKE '%…%'` | No | No | No | Nothing new |
+| Database **full-text index** (MySQL, MariaDB, PostgreSQL) | Yes, it knows word stems | No | No | Nothing new |
+| **Search engine** (Meilisearch, Typesense, Algolia) | Yes | Yes | With extra setup | Another service, kept in sync |
+| **Semantic** (vectors) | Yes | Often | Yes | An AI model for embeddings, and a vector index |
+
+**Full-text** is two lines in Laravel. It does not exist for SQLite, so tests that use it must run on your real database:
+
+```php
+$table->fullText(['name', 'description']);                                  // migration
+Product::whereFullText(['name', 'description'], 'wireless headset')->get(); // query
+```
+
+**Laravel Scout** puts one API in front of all of them. You add a trait, and Scout keeps the index in sync when models change. Its `database` driver uses your own MySQL or PostgreSQL, so you can start without a new service and move later:
+
+```php title="app/Models/Product.php (package)"
+use Laravel\Scout\Attributes\SearchUsingFullText;
+use Laravel\Scout\Searchable;
+
+class Product extends Model
+{
+    use HasFactory, Searchable;
+
+    #[SearchUsingFullText(['name', 'description'])]
+    public function toSearchableArray(): array
+    {
+        return ['name' => $this->name, 'description' => $this->description];
+    }
+}
+```
+
+```php
+Product::search('wireless headset')->where('category', 'audio')->paginate(12);
+```
+
+**Semantic search** turns text into a list of numbers (an **embedding**) so that texts with similar *meaning* are close together. "Something to block noise" is near "noise-cancelling headphones", with no word in common. Laravel 13 has the pieces built in: a `vector` column type, `whereVectorSimilarTo()`, and `->semantic()` or `->hybrid()` on a Scout search. They need PostgreSQL with `pgvector` (or another supported store) and an embedding provider through the Laravel AI SDK.
+
+Do not replace word search with it. People also search for exact things: a model number, a brand, an ISBN. Vectors are weak at that. Good systems run both searches and merge the two lists. A simple, strong way to merge is **reciprocal rank fusion**: only the *position* in each list counts, so two scores with different scales never need comparing.
+
+```php title="app/Search/RankFusion.php"
+<?php
+
+namespace App\Search;
+
+final class RankFusion
+{
+    /**
+     * @param  list<list<int>>  $rankings  ids, best first, one list per search method
+     * @return list<int>
+     */
+    public static function merge(array $rankings, int $k = 60): array
+    {
+        $scores = [];
+
+        foreach ($rankings as $ids) {
+            foreach ($ids as $position => $id) {
+                $scores[$id] = ($scores[$id] ?? 0) + 1 / ($k + $position + 1);
+            }
+        }
+
+        arsort($scores);
+
+        return array_keys($scores);
+    }
+}
+```
+
+```php title="tests/Feature/SearchExtrasTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Product;
+use App\Search\ProductFacets;
+use App\Search\ProductFilters;
+use App\Search\RankFusion;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class SearchExtrasTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_facets_ignore_their_own_filter_but_keep_the_others(): void
+    {
+        Product::factory()->count(2)->create(['category' => 'audio', 'stock' => 5]);
+        Product::factory()->count(3)->create(['category' => 'office', 'stock' => 5]);
+        Product::factory()->create(['category' => 'office', 'stock' => 0]);
+
+        $facets = app(ProductFacets::class)->categories(new ProductFilters(category: 'audio', inStock: true));
+
+        $this->assertSame(['audio' => 2, 'office' => 3], $facets);
+    }
+
+    public function test_an_item_found_by_both_methods_wins(): void
+    {
+        $byWords = [7, 3, 9];
+        $byMeaning = [5, 3, 8];
+
+        $this->assertSame(3, RankFusion::merge([$byWords, $byMeaning])[0]);
+    }
+}
+```
+
+> 📖 **Primary source:** [Laravel docs: Search](https://laravel.com/docs/13.x/search) and [Laravel Scout](https://laravel.com/docs/13.x/scout). For how an index is chosen, read [Use The Index, Luke](https://use-the-index-luke.com/).
+
+### What a staff review asks
+
+- **What do people search for and not find?** Store the text and the number of results. The list of searches with zero results is the best free advice a shop can get. Remove personal data first: people paste phone numbers into search boxes.
+- **What happens when the search service is down?** Decide now. Falling back to `LIKE` with a short timeout is usually better than an error page.
+- **Is the index allowed to be late?** Scout updates through a queue, so a new price may take a few seconds to appear. Show the price from the database, never from the index.
+- **Can the filter leak?** If some products are hidden from some users, that rule belongs inside `ProductSearch`. A facet count of "Secret (3)" is also a leak.
+
+---
+
+## Hands-on: build it and measure it
+
+<Steps>
+
+1. **Create the files** from the start of this page and from Level 3, then:
+
+   ```bash
+   php artisan migrate
+   php artisan tinker --execute="App\Models\Product::factory()->count(5000)->create()"
+   php artisan serve
+   ```
+
+2. **Try these URLs** and predict each answer first:
+
+   ```text
+   /products?category=audio&sort=price
+   /products?sort=price;DROP TABLE products
+   /products?max=100&min=500
+   ```
+
+   In a browser, a validation error redirects you. Add the header `Accept: application/json` (for example with `curl -H`) to see the 422 body.
+
+3. **Remove the tie-breaker** in `ProductSort` and run the tests. They probably still pass on SQLite. Think about why that does *not* prove it is safe.
+
+4. **Warm-up:** add a "cheapest in stock first" sort called `deal`.
+
+   <details>
+   <summary>Solution</summary>
+
+   Add `case Deal = 'deal';` to the enum. A `match` without it fails, so PHP reminds you of the second place:
+
+   ```php
+   self::Deal => ['price_cents', 'asc'],
+   ```
+
+   "In stock first" needs one more order in front. Do it in `apply()`, before the return:
+
+   ```php
+   if ($this === self::Deal) {
+       $query->orderByRaw('stock = 0');
+   }
+   ```
+
+   `stock = 0` is false (0) for products in stock, so they sort first. There is no user input in that raw SQL.
+   </details>
+
+5. **Stretch:** log searches without results.
+
+   <details>
+   <summary>Hint</summary>
+
+   Do it in the controller, after `paginate()`: `$page->total() === 0`. Use Laravel's `defer()` helper, so the visitor does not wait for your insert.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   $page = $search->query($filters = $request->filters())
+       ->paginate($request->integer('per_page', 12))
+       ->withQueryString();
+
+   if ($filters->text !== null && $page->total() === 0) {
+       defer(fn () => DB::table('empty_searches')->insert([
+           'text' => mb_strtolower($filters->text),
+           'created_at' => now(),
+       ]));
+   }
+
+   return $page;
+   ```
+
+   You also need a small migration for `empty_searches`. `defer()` runs the closure after the response has been sent.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why is orderBy($request->input('sort')) a problem even though Eloquent uses prepared statements?"
+  options={[
+    'Because sorting is slow',
+    'Because a column name cannot be a placeholder, so the visitor chooses part of the SQL text and can sort by any column',
+    'Because orderBy accepts only integers',
+  ]}
+  answer={1}
+>
+Laravel quotes the name, which blocks the worst attacks, but a visitor can still sort by a hidden column and learn about it, or cause a 500 with a wrong name. Let the visitor pick a key from your list.
+</Quiz>
+
+<Quiz
+  question="Which index serves: WHERE category = 'audio' ORDER BY price_cents?"
+  options={[
+    '(price_cents, category)',
+    '(category, price_cents)',
+    'One index on category and another on price_cents',
+  ]}
+  answer={1}
+>
+Inside the "audio" part of the index, the rows are already sorted by price. The database reads the first twelve and stops.
+</Quiz>
+
+<Quiz
+  question="A visitor filtered by category Audio. How should the category counts be computed?"
+  options={[
+    'With all filters, including category',
+    'With no filters at all',
+    'With all filters except category',
+  ]}
+  answer={2}
+>
+The counts answer the question "how many would I see if I switched to this one?".
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-03-teachback" prompt="In 3–4 sentences, explain to a teammate why the search lives in ProductFilters and ProductSearch and not in the controller, and name two bugs this design prevents." revealLabel="Compare with a model answer">
+*Model answer:* The form request turns raw input into typed, checked values, and the query object is the only place that turns those values into SQL. The page, the API and the export therefore give the same results. It prevents injection through the sort, because an enum allows only known keys. It also prevents rows that repeat or disappear between pages, because the enum always adds the id as a tie-breaker. When `LIKE` becomes too slow, we replace the inside of one class with full-text search or Scout, and no controller changes.
+</Think>
+
+**Next:** [4 · Pagination & Large Lists](../04-pagination-and-large-lists/): what happens when that list has five million rows.

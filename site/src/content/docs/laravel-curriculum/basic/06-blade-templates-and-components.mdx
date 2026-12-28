@@ -1,0 +1,610 @@
+---
+title: '6 · Blade Templates and Components'
+description: Turn InkPost into real pages with Blade. Print values safely, use @if and @foreach, build a shared layout with slots, create reusable components with props, and style everything with Tailwind CSS 4 through Vite.
+sidebar:
+  label: '6 · Blade Templates & Components'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, FileTree, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 6 · From JSON to real pages">
+In Lesson 5, `/posts` showed raw JSON. Now you write HTML with **Blade**, Laravel's template language. Blade is ordinary HTML plus a few short commands. If you know React, a Blade component will feel familiar: it has props, and `$slot` does the job of `children`. The difference is that Blade runs on the server and sends finished HTML.
+</Aside>
+
+## Your First View
+
+A **view** is a file that produces HTML. Views are in `resources/views/` and end with `.blade.php`. Create one:
+
+```blade title="resources/views/about.blade.php (first version)"
+<h1>About {{ $author }}</h1>
+<p>This page was built at {{ now()->format('H:i') }}.</p>
+```
+
+And return it from the controller:
+
+```php title="app/Http/Controllers/PageController.php (example)"
+public function about()
+{
+    return view('about', ['author' => 'Asha Rai']);
+}
+```
+
+`view('about', [...])` finds `resources/views/about.blade.php`. Each key of the array becomes a variable in the view. For files in subfolders use a dot: `view('posts.show')` is `resources/views/posts/show.blade.php`.
+
+### `{{ }}` prints and escapes
+
+`{{ $author }}` prints a value and escapes it, exactly like the `e()` function you wrote [in Lesson 2](../02-arrays-functions-and-web-requests/#escaping-never-trust-text-from-outside). You are protected from XSS by default.
+
+There is a second form, `{!! $html !!}`, which prints **without** escaping. Use it only for HTML that your own code created. Never use it for anything a visitor typed.
+
+```blade title="resources/views/demo.blade.php (example)"
+@php($name = '<b>Asha</b>')
+
+{{ $name }}
+{!! $name !!}
+```
+
+```html
+&lt;b&gt;Asha&lt;/b&gt;
+<b>Asha</b>
+```
+
+<Quiz
+  question="A comment form saves whatever visitors type. How should the comment be printed in a Blade view?"
+  options={[
+    "{!! $comment->body !!} so that the text looks nice",
+    "{{ $comment->body }} because Blade escapes it",
+    "<?php echo $comment->body ?>",
+    "It must be escaped in the controller before it is saved"
+  ]}
+  answer={1}
+>
+  `{{ }}` escapes at the moment of printing, which is the right place. Both `{!! !!}` and a plain `echo` would send a visitor's `<script>` tag to every reader.
+</Quiz>
+
+## Directives: @if, @foreach, and Friends
+
+A command that starts with `@` is called a **directive**. Blade translates it into PHP.
+
+```blade title="resources/views/demo.blade.php (example)"
+@if (count($posts) > 10)
+    <p>That is a lot of reading.</p>
+@elseif (count($posts) > 0)
+    <p>A good start.</p>
+@endif
+
+<ol>
+    @forelse ($posts as $post)
+        <li>
+            {{ $post->title }}
+            @if ($loop->first) <strong>new</strong> @endif
+        </li>
+    @empty
+        <li>No posts yet.</li>
+    @endforelse
+</ol>
+
+{{-- This comment is not sent to the browser. --}}
+```
+
+| Directive | Use |
+|---|---|
+| `@if`, `@elseif`, `@else`, `@endif` | Show something, or something else |
+| `@foreach ... @endforeach` | Repeat for each item |
+| `@forelse ... @empty ... @endforelse` | Like `@foreach`, with a message for an empty list |
+| `$loop->first`, `$loop->iteration` | Where am I in the loop? (`iteration` starts at 1) |
+| `@class(['a', 'b' => $isActive])` | Add a CSS class only when a condition is true |
+| `@auth`, `@guest` | Is somebody logged in? (Lesson 8) |
+| `{{-- text --}}` | A comment that stays on the server |
+
+What happens behind the scenes? The first time a view is used, Blade translates it into a plain PHP file in `storage/framework/views/`. `{{ $x }}` becomes `<?php echo e($x); ?>`. After that, PHP runs the translated file until you change the original. So Blade is not slower than writing PHP by hand.
+
+## Start Vite and Tailwind CSS
+
+A page also needs CSS. A new Laravel project already contains two tools:
+
+- **Vite** builds your CSS and JavaScript files and refreshes the browser when you save.
+- **Tailwind CSS 4** gives you small classes such as `text-lg`, `font-bold`, and `mt-4`, which you combine directly in the HTML.
+
+If you took our React course, these are the same tools. Everything in its lesson on [Tailwind and responsive layouts](../../../react-curriculum/basic/08-styling-tailwind-and-responsive-ui/) works here too.
+
+Install the JavaScript packages once (this needs [Node.js](https://nodejs.org/)):
+
+```bash
+npm install
+```
+
+From now on, use one command instead of `php artisan serve`:
+
+```bash
+composer run dev
+```
+
+It starts several programs together: the PHP server on port 8000, Vite, and a **queue worker**, which does background work (Part 2). On macOS and Linux it also shows the log. Stop everything with `Ctrl+C`.
+
+The file `resources/css/app.css` is ready. Its first line loads Tailwind, and you do not need to change anything:
+
+```css title="resources/css/app.css (already there)"
+@import 'tailwindcss';
+```
+
+<Aside type="caution" title="Error: Vite manifest not found">
+If a page shows `Vite manifest not found at: .../public/build/manifest.json`, Laravel is looking for built CSS and finds none. Either Vite is not running (`composer run dev`), or, if you want to work without it, build the files once with `npm run build`.
+</Aside>
+
+## A Layout for Every Page
+
+Each page needs the same `<head>`, menu, and footer. You write them once in a **component**. A component is a Blade file in `resources/views/components/`. The file `layout.blade.php` becomes the tag `<x-layout>`.
+
+```blade title="resources/views/components/layout.blade.php"
+@props(['title' => null])
+
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ $title ? $title . ' | ' : '' }}{{ config('app.name') }}</title>
+
+    @fonts
+    @vite(['resources/css/app.css', 'resources/js/app.js'])
+</head>
+<body class="flex min-h-screen flex-col bg-stone-50 text-stone-800 antialiased">
+    <header class="border-b border-stone-200 bg-white">
+        <nav class="mx-auto flex max-w-3xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-4">
+            <a href="{{ route('home') }}" class="mr-auto text-lg font-semibold text-stone-900">
+                {{ config('app.name') }}
+            </a>
+            <x-nav-link route="posts.index">Posts</x-nav-link>
+            <x-nav-link route="about">About</x-nav-link>
+        </nav>
+    </header>
+
+    <main class="mx-auto w-full max-w-3xl flex-1 px-4 py-10">
+        {{ $slot }}
+    </main>
+
+    <footer class="border-t border-stone-200 py-6 text-center text-sm text-stone-500">
+        &copy; {{ date('Y') }} {{ config('app.name') }}
+    </footer>
+</body>
+</html>
+```
+
+- `@props([...])` lists the values the component accepts, with defaults. It is the parameter list of the component.
+- `{{ $slot }}` is the place for the content between `<x-layout>` and `</x-layout>`.
+- `@vite([...])` adds the right `<link>` and `<script>` tags. `@fonts` loads the font that is set in `vite.config.js`.
+
+A page now contains only what is special about it:
+
+```blade title="resources/views/about.blade.php"
+<x-layout title="About">
+    <h1 class="text-3xl font-semibold text-stone-900">About me</h1>
+
+    <div class="mt-6 space-y-4 leading-relaxed">
+        <p>I am {{ $author }}, a computer science student in Kathmandu.</p>
+        <p>I write here about PHP, Laravel, and the things I break while learning them.</p>
+    </div>
+</x-layout>
+```
+
+<Stepper
+  caption="How Blade puts a page together"
+  steps={[
+    {
+      title: 'The controller returns the view about',
+      art: `about.blade.php
+┌─────────────────────────────┐
+│ <x-layout title="About">    │
+│    <h1>About me</h1>        │
+│    <p>I am ...</p>          │
+│ </x-layout>                 │
+└─────────────────────────────┘`,
+      note: 'Blade starts with the view of the page, not with the layout.'
+    },
+    {
+      title: 'The inner content becomes $slot',
+      art: `$title = "About"
+
+$slot  = <h1>About me</h1>
+         <p>I am Asha Rai, ...</p>`,
+      note: 'Values such as {{ $author }} are already filled in here.'
+    },
+    {
+      title: 'The layout is filled',
+      art: `components/layout.blade.php
+┌─────────────────────────────┐
+│ <title>About | InkPost      │ <── $title
+│ <header> menu </header>     │
+│ <main>                      │
+│    <h1>About me</h1> ...    │ <── $slot
+│ </main>                     │
+│ <footer> ... </footer>      │
+└─────────────────────────────┘`,
+      note: 'The result is one complete HTML document, and that is what the browser receives.'
+    }
+  ]}
+/>
+
+<Aside type="note" title="You will also see @extends and @section">
+Older projects build layouts with `@extends('layouts.app')`, `@section`, and `@yield`. It still works and does the same job. Components are easier to read, so this course uses them.
+</Aside>
+
+## Components With Props
+
+The layout uses `<x-nav-link>`, which does not exist yet. It is a link that looks different when you are on its page:
+
+```blade title="resources/views/components/nav-link.blade.php"
+@props(['route'])
+
+@php($isActive = request()->routeIs($route))
+
+<a
+    href="{{ route($route) }}"
+    @if ($isActive) aria-current="page" @endif
+    @class([
+        'text-sm hover:text-teal-700',
+        'font-semibold text-teal-700' => $isActive,
+        'text-stone-600' => ! $isActive,
+    ])
+>
+    {{ $slot }}
+</a>
+```
+
+`request()->routeIs('about')` is true when the current page is the route with that name. `aria-current="page"` tells screen readers the same thing.
+
+The next component shows one post in a list. It receives a whole **object**:
+
+```blade title="resources/views/components/post-card.blade.php"
+@props(['post'])
+
+<article {{ $attributes->merge(['class' => 'rounded-lg border border-stone-200 bg-white p-6']) }}>
+    <p class="text-sm text-stone-500">{{ $post->published_at->format('d M Y') }}</p>
+
+    <h2 class="mt-1 text-xl font-semibold text-stone-900">
+        <a href="{{ route('posts.show', $post->slug) }}" class="hover:text-teal-700">
+            {{ $post->title }}
+        </a>
+    </h2>
+
+    <p class="mt-2 text-stone-600">{{ $post->excerpt }}</p>
+</article>
+```
+
+### Text or PHP: the colon
+
+There are two ways to pass a prop, and mixing them up is the most common mistake with components:
+
+```blade title="resources/views/demo.blade.php (example)"
+<x-layout title="About">              {{-- the text "About" --}}
+<x-layout :title="$post->title">      {{-- the VALUE of $post->title --}}
+<x-post-card :post="$post" />         {{-- an object, needs the colon --}}
+```
+
+Without the colon you pass text. With the colon, the part in quotes is PHP. If you write `post="$post"`, the component receives the five letters `$post` as a string and fails with `Attempt to read property "published_at" on string`.
+
+### Extra attributes
+
+`$attributes` holds everything you wrote on the tag that is not listed in `@props`, for example an `id` or more classes. `merge()` adds them to the defaults, so `<x-post-card :post="$post" class="shadow" />` keeps the border and gets a shadow as well.
+
+<Think
+  id="laravel-basic-06-component-or-copy"
+  prompt="The home page and the posts page both show post cards. A classmate copies the HTML into both views because 'it is only ten lines'. When does this start to hurt, and when is copying actually fine?"
+>
+  It hurts with the first change. You add the category to the card, and one page shows it and the other does not. Two copies that must stay the same are a job for a component. Copying is fine when the two pieces only look alike today and will probably develop differently, for example a card for posts and a card for messages in the admin area. Then a shared component would soon need many props and `@if` blocks. Ask: "if I change one, must the other change too?"
+</Think>
+
+## The Pages of InkPost
+
+Now the pages. The home page shows a short introduction and the newest posts:
+
+```blade title="resources/views/home.blade.php"
+<x-layout>
+    <section>
+        <h1 class="text-4xl font-semibold tracking-tight text-stone-900">Hi, I am {{ $author }}.</h1>
+        <p class="mt-4 max-w-xl text-lg text-stone-600">
+            I am learning to build things for the web, and I write down what I find out.
+        </p>
+    </section>
+
+    <section class="mt-12">
+        <div class="flex items-baseline justify-between">
+            <h2 class="text-xl font-semibold text-stone-900">Latest posts</h2>
+            <a href="{{ route('posts.index') }}" class="text-sm text-teal-700 hover:underline">All posts</a>
+        </div>
+
+        <div class="mt-4 space-y-4">
+            @foreach ($posts as $post)
+                <x-post-card :post="$post" />
+            @endforeach
+        </div>
+    </section>
+</x-layout>
+```
+
+```blade title="resources/views/posts/index.blade.php"
+<x-layout title="Posts">
+    <h1 class="text-3xl font-semibold text-stone-900">Posts</h1>
+
+    <div class="mt-6 space-y-4">
+        @forelse ($posts as $post)
+            <x-post-card :post="$post" />
+        @empty
+            <p class="text-stone-600">Nothing here yet. Please come back soon.</p>
+        @endforelse
+    </div>
+</x-layout>
+```
+
+```blade title="resources/views/posts/show.blade.php"
+<x-layout :title="$post->title">
+    <article>
+        <p class="text-sm text-stone-500">{{ $post->published_at->format('d M Y') }}</p>
+        <h1 class="mt-1 text-3xl font-semibold text-stone-900">{{ $post->title }}</h1>
+
+        <div class="mt-6 leading-relaxed whitespace-pre-line">{{ $post->body }}</div>
+    </article>
+
+    <p class="mt-10">
+        <a href="{{ route('posts.index') }}" class="text-teal-700 hover:underline">Back to all posts</a>
+    </p>
+</x-layout>
+```
+
+The class `whitespace-pre-line` keeps the line breaks of the text. This is safer than turning them into `<br>` tags, because `{{ }}` can still escape everything.
+
+The home page needs posts too, so both controllers need the same data. For one lesson, move the list into its own small class:
+
+```php title="app/Support/DemoPosts.php"
+<?php
+
+namespace App\Support;
+
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
+
+class DemoPosts
+{
+    public static function all(): Collection
+    {
+        return collect([
+            (object) [
+                'slug' => 'tea-and-debugging',
+                'title' => 'Tea and debugging',
+                'excerpt' => 'Three habits that help when nothing works.',
+                'body' => "Read the first error.\n\nChange one thing.\n\nMake tea.",
+                'published_at' => Carbon::parse('2026-12-20'),
+            ],
+            (object) [
+                'slug' => 'what-is-a-route',
+                'title' => 'What is a route?',
+                'excerpt' => 'A route connects a URL to a piece of code.',
+                'body' => "A route is a promise.\n\nWhen somebody asks for this URL, run that code.",
+                'published_at' => Carbon::parse('2026-12-10'),
+            ],
+            (object) [
+                'slug' => 'hello-inkpost',
+                'title' => 'Hello, InkPost',
+                'excerpt' => 'Why I started this blog and what you will find here.',
+                'body' => "Welcome.\n\nI am learning Laravel, and this blog is my first project.",
+                'published_at' => Carbon::parse('2026-12-01'),
+            ],
+        ]);
+    }
+}
+```
+
+```php title="app/Http/Controllers/PageController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Support\DemoPosts;
+use Illuminate\View\View;
+
+class PageController extends Controller
+{
+    public function home(): View
+    {
+        return view('home', [
+            'author' => 'Asha Rai',
+            'posts' => DemoPosts::all()->take(2),
+        ]);
+    }
+
+    public function about(): View
+    {
+        return view('about', ['author' => 'Asha Rai']);
+    }
+}
+```
+
+```php title="app/Http/Controllers/PostController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Support\DemoPosts;
+use Illuminate\View\View;
+
+class PostController extends Controller
+{
+    public function index(): View
+    {
+        return view('posts.index', ['posts' => DemoPosts::all()]);
+    }
+
+    public function show(string $slug): View
+    {
+        $post = DemoPosts::all()->firstWhere('slug', $slug);
+
+        abort_if($post === null, 404);
+
+        return view('posts.show', ['post' => $post]);
+    }
+}
+```
+
+The routes from Lesson 5 stay as they are. Open the home page, click through to a post, and look at the menu: the link of the current page is highlighted.
+
+```mermaid
+flowchart TD
+  R["routes/web.php"] --> C["PostController@index"]
+  C -->|"posts"| V["posts/index.blade.php"]
+  V --> L["components/layout.blade.php"]
+  V --> K["components/post-card.blade.php, once per post"]
+  L --> N["components/nav-link.blade.php"]
+```
+
+<FileTree>
+- resources/
+  - css/
+    - app.css
+  - views/
+    - components/
+      - layout.blade.php
+      - nav-link.blade.php
+      - post-card.blade.php
+    - posts/
+      - index.blade.php
+      - show.blade.php
+    - about.blade.php
+    - home.blade.php
+</FileTree>
+
+You can delete `welcome.blade.php` now.
+
+## Your Own 404 Page
+
+Laravel's "not found" page is plain. If a view with the name of the status code exists in `resources/views/errors/`, Laravel uses it:
+
+```blade title="resources/views/errors/404.blade.php"
+<x-layout title="Not found">
+    <h1 class="text-3xl font-semibold text-stone-900">This page does not exist</h1>
+    <p class="mt-4 text-stone-600">
+        The link may be old. Try the <a href="{{ route('posts.index') }}" class="text-teal-700 underline">list of posts</a>.
+    </p>
+</x-layout>
+```
+
+Open `/posts/nothing` to see it. The status code is still 404, so search engines understand it too.
+
+## Keep Views Simple
+
+A view should **show** data, not find or calculate it. These habits keep it that way:
+
+| Put in the controller or model | Put in the view |
+|---|---|
+| Which posts to load, sorting, filtering | The loop over the posts |
+| "Is this post public?" | `@if` around a small piece of HTML |
+| Counting, adding up | `number_format()` or `->format('d M Y')` |
+
+If a view contains a database query, move it to the controller. You will see the reason in Lesson 7, when one innocent line in a loop causes hundreds of queries.
+
+<Quiz
+  question="<x-post-card post='$post' /> gives: Attempt to read property 'published_at' on string. What is missing?"
+  options={[
+    "A closing tag </x-post-card>",
+    "The @props line in the component",
+    "The colon: <x-post-card :post='$post' /> passes the object instead of the text",
+    "A database table"
+  ]}
+  answer={2}
+>
+  Without the colon, Blade treats the attribute as plain text, so the component receives the characters `$post`. The word "on string" in the message is the clue.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [30 Days to Learn Laravel, Ep 03 - Create a Layout File Using Blade Components](https://www.youtube.com/watch?v=H5R3vV38QiM) *(Laracasts)*: builds a layout like ours, step by step.
+- 📖 [Blade Templates](https://laravel.com/docs/13.x/blade): all directives and component features.
+- 📖 [Install Tailwind CSS with Laravel](https://tailwindcss.com/docs/installation/framework-guides/laravel/vite): the setup, if you ever start from an older project.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Reading Time
+
+Show "1 min read" next to the date on each post card. Use 200 words per minute and round up. The minimum is 1.
+
+<details>
+<summary>Hint</summary>
+
+You wrote this calculation in [Lesson 1](../01-from-college-code-to-php/#functions-and-declarestrict_types1). For now you can calculate it in the component with `@php(...)`. In Lesson 7 it moves into the model, where it belongs.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```blade title="resources/views/components/post-card.blade.php (change)"
+@props(['post'])
+
+@php($minutes = max(1, (int) ceil(str_word_count($post->body) / 200)))
+
+<article {{ $attributes->merge(['class' => 'rounded-lg border border-stone-200 bg-white p-6']) }}>
+    <p class="text-sm text-stone-500">
+        {{ $post->published_at->format('d M Y') }} · {{ $minutes }} min read
+    </p>
+
+    {{-- the rest stays the same --}}
+</article>
+```
+</details>
+
+### Stretch: An Alert Component With a Named Slot
+
+Create `<x-alert>`. It has a prop `type` (`info` or `danger`, with `info` as the default), an optional heading, and any content inside:
+
+```blade title="resources/views/demo.blade.php (example)"
+<x-alert type="danger">
+    <x-slot:heading>Careful</x-slot:heading>
+    This action cannot be undone.
+</x-alert>
+```
+
+<details>
+<summary>Hint</summary>
+
+`<x-slot:heading>` arrives in the component as the variable `$heading`. Use `@isset($heading)` because it is optional. Write complete class names in a `match`: Tailwind reads your files as text and cannot find names that are put together, such as `'bg-' . $color . '-50'`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```blade title="resources/views/components/alert.blade.php"
+@props(['type' => 'info'])
+
+@php($colors = match ($type) {
+    'danger' => 'border-red-200 bg-red-50 text-red-800',
+    default => 'border-teal-200 bg-teal-50 text-teal-900',
+})
+
+<div role="status" {{ $attributes->class(['rounded-lg border px-4 py-3 text-sm', $colors]) }}>
+    @isset($heading)
+        <p class="font-semibold">{{ $heading }}</p>
+    @endisset
+
+    {{ $slot }}
+</div>
+```
+
+`$attributes->class([...])` is a short way to merge classes. Keep this file: Lesson 8 uses it to show messages after a form is saved.
+</details>
+
+## Key Takeaways
+
+- `view('posts.show', ['post' => $post])` fills a Blade file with data.
+- `{{ }}` escapes. `{!! !!}` does not, so use it only for HTML that your own code made.
+- Directives such as `@if` and `@forelse` are PHP with a shorter spelling.
+- A file in `resources/views/components/` becomes a tag: `post-card.blade.php` is `<x-post-card>`.
+- `title="..."` passes text, `:post="..."` passes a PHP value.
+- `$slot` is the content between the tags. Write the layout once and use it everywhere.
+- `composer run dev` starts the server and Vite together.
+
+> 📖 **Primary sources:** [Blade templates](https://laravel.com/docs/13.x/blade) · [Views](https://laravel.com/docs/13.x/views) · [Asset bundling with Vite](https://laravel.com/docs/13.x/vite) · [Custom error pages](https://laravel.com/docs/13.x/errors#custom-http-error-pages)
+
+**Next:** [Lesson 7 · Migrations & Eloquent Basics](../07-migrations-and-eloquent-basics/), where the posts move into a real database.

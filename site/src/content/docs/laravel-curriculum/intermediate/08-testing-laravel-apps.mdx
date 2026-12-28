@@ -1,0 +1,993 @@
+---
+title: Testing Laravel Apps
+description: Test ShopStack with Pest. Unit versus feature tests, RefreshDatabase, factories, HTTP and API tests, fakes for mail, queues, events and HTTP, access-control tests, and checkout races within the limits of SQLite.
+sidebar:
+  label: '8 · Testing with Pest'
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+- [Factories and seeders](../01-shopstack-architecture-and-setup/#factories-and-seeders)
+- [PlaceOrder step by step](../06-checkout-transactions-and-validation/#step-6-placeorder)
+- [Events and queued listeners](../07-queues-events-mail-and-caching/#events-announce-it-do-not-micromanage)
+- [The policy that needs a test](../03-authentication-and-authorization/#policies-rules-about-one-model)
+</Aside>
+
+You have probably tested ShopStack by clicking: log in, add to cart, check out, look at the page. It takes two minutes, and you must do it again after every change. So nobody does it. Three weeks later someone "cleans up" `OrderPolicy`, and every customer can read every order.
+
+An **automated test** is a small program that uses your program and complains if the answer is wrong. The suite in this lesson does more than two hundred checks in a few seconds. You will run it before every commit, because it costs nothing.
+
+## Two Kinds of Tests
+
+| | Unit test | Feature test |
+| --- | --- | --- |
+| Tests | One class, alone | A whole path: route, middleware, validation, action, database, response |
+| Needs Laravel | No | Yes, boots the app |
+| Speed | About a millisecond | Some tens of milliseconds |
+| Breaks when | The logic is wrong | The logic is wrong *or* the parts do not fit together |
+| ShopStack | `Money`, `PriceCalculator`, `OrderStatus` | Everything else |
+
+For a web application, **most of your tests should be feature tests**. A unit test of a controller proves little. The bugs live in the wiring: a missing middleware, a wrong column name, a forgotten policy. Use unit tests where there is real calculation with many cases.
+
+We use **Pest**, which came with `--pest` in Lesson 1. Run all tests with:
+
+```bash
+php artisan test
+```
+
+### The setup
+
+`phpunit.xml` already sets safe values for tests: an SQLite database **in memory**, the `array` cache and mailer, and `sync` as the queue, which means that jobs run immediately in the same process. Your development database is never touched.
+
+```php title="tests/TestCase.php"
+<?php
+
+namespace Tests;
+
+use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
+
+abstract class TestCase extends BaseTestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Pages render without a built Vite manifest.
+        $this->withoutVite();
+    }
+}
+```
+
+```php title="tests/Pest.php"
+<?php
+
+use App\Models\Product;
+use App\Support\CheckoutData;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Str;
+use Tests\TestCase;
+
+pest()->extend(TestCase::class)->use(RefreshDatabase::class)->in('Feature');
+
+/** A valid shipping address. Override single fields to break it. */
+function address(array $overrides = []): array
+{
+    return [
+        'name' => 'Maya Customer',
+        'email' => 'maya@example.com',
+        'street' => '12 Lake Road',
+        'city' => 'Pokhara',
+        'postal_code' => '33700',
+        'country' => 'NP',
+        ...$overrides,
+    ];
+}
+
+/** What PlaceOrder receives when someone buys one product. */
+function checkoutOf(Product $product, int $quantity = 1, string $token = 'tok_visa', ?string $key = null, ?string $coupon = null): CheckoutData
+{
+    return new CheckoutData([$product->id => $quantity], address(), $token, $key ?? (string) Str::uuid(), $coupon);
+}
+```
+
+**`RefreshDatabase`** runs your migrations once, then wraps each test in a transaction and rolls it back at the end. So every test starts with empty tables, in any order, without cleaning up.
+
+## Unit Tests: Money and Totals
+
+A good test reads like a sentence: *given* this, *when* I do that, *then* I expect this. For calculations with many cases, Pest has **datasets**: one test, many rows.
+
+```php title="tests/Unit/MoneyTest.php"
+<?php
+
+use App\Support\Money;
+
+it('parses form input without floats', function (string $input, int $cents) {
+    expect(Money::fromDecimal($input)->cents)->toBe($cents);
+})->with([
+    ['149', 14900],
+    ['149.5', 14950],
+    ['19.99', 1999],
+    ['0.07', 7],
+]);
+
+it('refuses input that is not an amount', function (string $input) {
+    Money::fromDecimal($input);
+})->with(['', '-5', '1.999', 'abc', '1,50'])->throws(InvalidArgumentException::class);
+
+it('rounds percentages half up', function () {
+    expect(Money::fromCents(13410)->percent(8)->cents)->toBe(1073)  // 1072.8
+        ->and(Money::fromCents(50)->percent(1)->cents)->toBe(1);    // 0.5
+});
+
+it('never goes below zero', function () {
+    expect(Money::fromCents(500)->minus(Money::fromCents(900))->cents)->toBe(0);
+});
+
+it('formats for humans', function () {
+    expect((string) Money::fromCents(123456))->toBe('$1,234.56');
+});
+```
+
+```php title="tests/Unit/PriceCalculatorTest.php"
+<?php
+
+use App\Enums\CouponType;
+use App\Models\Coupon;
+use App\Services\PriceCalculator;
+use App\Support\Money;
+
+function totalsFor(int $subtotalCents, ?Coupon $coupon = null): array
+{
+    // 8% tax, $9.99 shipping, free from $150. No container, no config file.
+    $totals = (new PriceCalculator(8, 999, 15000))->totals(Money::fromCents($subtotalCents), $coupon);
+
+    return [$totals->discount->cents, $totals->shipping->cents, $totals->tax->cents, $totals->total->cents];
+}
+
+it('adds shipping and tax to a small order', function () {
+    expect(totalsFor(10000))->toBe([0, 999, 800, 11799]);
+});
+
+it('ships for free from exactly 150 dollars', function () {
+    expect(totalsFor(14999)[1])->toBe(999)
+        ->and(totalsFor(15000)[1])->toBe(0);
+});
+
+it('takes a percentage off before tax and shipping', function () {
+    $coupon = new Coupon(['type' => CouponType::Percent, 'value' => 10]);
+
+    expect(totalsFor(14900, $coupon))->toBe([1490, 999, 1073, 15482]);
+});
+
+it('never discounts more than the subtotal', function () {
+    $coupon = new Coupon(['type' => CouponType::Fixed, 'value' => 2000]);
+
+    expect(totalsFor(1500, $coupon))->toBe([1500, 0, 0, 0]);
+});
+```
+
+Look at the second test. The rule says "from $150", so the interesting inputs are 14999 and 15000, not 20000. Bugs live **at the edges**, where someone wrote `>` instead of `>=`.
+
+The number 15482 is the checkpoint from [Lesson 4](../04-service-container-actions-and-cart/#checkpoint): $154.82.
+
+## Feature Tests: Talk to the App Like a Browser
+
+`$this->get()` and `$this->post()` send a fake request through the *real* application, including routes, middleware and database, without a web server.
+
+```php title="tests/Feature/CatalogTest.php"
+<?php
+
+use App\Models\Category;
+use App\Models\Product;
+
+it('shows active products and hides the others', function () {
+    Product::factory()->create(['name' => 'Visible Keyboard']);
+    Product::factory()->inactive()->create(['name' => 'Secret Prototype']);
+
+    $this->get('/products')
+        ->assertOk()
+        ->assertSee('Visible Keyboard')
+        ->assertDontSee('Secret Prototype');
+});
+
+it('filters by category, price and search text', function () {
+    $audio = Category::factory()->create(['slug' => 'audio']);
+    Product::factory()->for($audio)->create(['name' => 'Cheap Earbuds', 'price_cents' => 2000]);
+    Product::factory()->for($audio)->create(['name' => 'Studio Headphones', 'price_cents' => 22900]);
+    Product::factory()->create(['name' => 'Cheap Keyboard', 'price_cents' => 2500]);
+
+    $this->get('/products?category=audio&max_price_cents=5000&search=cheap')
+        ->assertSee('Cheap Earbuds')
+        ->assertDontSee('Studio Headphones')
+        ->assertDontSee('Cheap Keyboard');
+});
+
+it('never shows a hidden product, even when its description matches the search', function () {
+    Product::factory()->inactive()->create(['name' => 'Ghost', 'description' => 'with usb port']);
+
+    $this->get('/products?search=usb')->assertDontSee('Ghost');
+});
+
+it('sorts by price', function () {
+    Product::factory()->create(['name' => 'Expensive', 'price_cents' => 9000]);
+    Product::factory()->create(['name' => 'Affordable', 'price_cents' => 1000]);
+
+    $this->get('/products?sort=price-asc')->assertSeeInOrder(['Affordable', 'Expensive']);
+});
+
+it('survives nonsense in the query string', function (string $query) {
+    Product::factory()->create();
+
+    $this->get("/products?{$query}")->assertOk();
+})->with(['sort=banana', 'search[]=x', 'max_price_cents=-1', 'page=abc']);
+
+it('answers 404 for a hidden product', function () {
+    $this->get(route('products.show', Product::factory()->inactive()->create()))->assertNotFound();
+});
+```
+
+Notice that every test creates exactly the data it talks about. If a reader must open a seeder to understand a test, the test is badly written.
+
+`preventLazyLoading()` works here for free: it is active outside production, so a forgotten `with('category')` makes `CatalogTest` fail with a clear message.
+
+## Testing Login and Access Control
+
+`actingAs($user)` logs a user in without the form. Use the real form only in the tests that are *about* the form.
+
+```php title="tests/Feature/AuthTest.php"
+<?php
+
+use App\Models\Product;
+use App\Models\User;
+
+it('registers a customer and hashes the password', function () {
+    $this->post('/register', [
+        'name' => 'Asha',
+        'email' => 'asha@example.com',
+        'password' => 'correct-horse',
+        'password_confirmation' => 'correct-horse',
+        'is_admin' => true, // an attacker tries mass assignment
+    ])->assertRedirect(route('orders.index'));
+
+    $user = User::sole();
+
+    $this->assertAuthenticatedAs($user);
+    expect($user->is_admin)->toBeFalse()
+        ->and($user->password)->not->toBe('correct-horse');
+});
+
+it('logs in with the right password only', function () {
+    $user = User::factory()->create();
+
+    $this->post('/login', ['email' => $user->email, 'password' => 'wrong'])->assertSessionHasErrors('email');
+    $this->assertGuest();
+
+    $this->post('/login', ['email' => $user->email, 'password' => 'password'])->assertRedirect(route('orders.index'));
+    $this->assertAuthenticatedAs($user);
+});
+
+it('blocks the sixth login attempt in a minute', function () {
+    foreach (range(1, 5) as $i) {
+        $this->post('/login', ['email' => 'maya@example.com', 'password' => 'wrong'])->assertRedirect();
+    }
+
+    $this->post('/login', ['email' => 'maya@example.com', 'password' => 'wrong'])->assertTooManyRequests();
+});
+
+it('keeps customers out of the admin area', function () {
+    $this->get('/admin/products')->assertRedirect('/login');
+    $this->actingAs(User::factory()->create())->get('/admin/products')->assertForbidden();
+    $this->actingAs(User::factory()->admin()->create())->get('/admin/products')->assertOk();
+});
+
+it('lets an admin change a price in dollars and stores cents', function () {
+    $product = Product::factory()->create();
+
+    $this->actingAs(User::factory()->admin()->create())
+        ->put(route('admin.products.update', $product), [
+            'name' => 'New name', 'price' => '149.5', 'stock' => 3, 'is_active' => '0',
+        ])
+        ->assertRedirect(route('admin.products.index'));
+
+    expect($product->refresh())
+        ->price_cents->toBe(14950)
+        ->stock->toBe(3)
+        ->is_active->toBeFalse();
+});
+```
+
+And the test that no error message will ever replace:
+
+```php title="tests/Feature/OrderAccessTest.php"
+<?php
+
+use App\Models\Order;
+use App\Models\User;
+
+beforeEach(function () {
+    $this->order = Order::factory()->withItems()->create();
+});
+
+it('shows an order to its owner and to staff', function () {
+    $this->actingAs($this->order->user)->get(route('orders.show', $this->order))->assertOk();
+    $this->actingAs(User::factory()->admin()->create())->get(route('orders.show', $this->order))->assertOk();
+});
+
+it('hides an order from other customers, on the web and in the API', function () {
+    $stranger = User::factory()->create();
+
+    $this->actingAs($stranger)->get(route('orders.show', $this->order))->assertNotFound();
+    $this->actingAs($stranger)->getJson(route('api.v1.orders.show', $this->order))->assertNotFound();
+});
+
+it('lists only my own orders', function () {
+    $this->actingAs(User::factory()->create())
+        ->get('/orders')
+        ->assertOk()
+        ->assertDontSee($this->order->number);
+});
+```
+
+**Make this a habit: for every page that shows somebody's data, write one test in which a stranger asks for it.** Broken access control is the most common serious bug in web apps, and it is this easy to catch.
+
+## Cart Tests
+
+```php title="tests/Feature/CartTest.php"
+<?php
+
+use App\Enums\CouponType;
+use App\Models\Coupon;
+use App\Models\Product;
+use App\Models\User;
+use App\Services\DatabaseCartStore;
+
+it('keeps a guest cart and merges it at login', function () {
+    $user = User::factory()->create();
+    $product = Product::factory()->create(['stock' => 3]);
+
+    // Last week, logged in on her laptop
+    (new DatabaseCartStore($user))->put($product->id, 2);
+
+    // Today, as a guest on her phone
+    $this->post(route('cart.store', $product), ['quantity' => 2])->assertRedirect(route('cart.index'));
+    $this->post('/login', ['email' => $user->email, 'password' => 'password']);
+
+    // 2 + 2 = 4, but only 3 exist
+    $this->assertDatabaseHas('cart_items', ['product_id' => $product->id, 'quantity' => 3]);
+    $this->assertDatabaseCount('cart_items', 1);
+});
+
+it('refuses more than the stock', function () {
+    $product = Product::factory()->create(['name' => 'Rare Lamp', 'stock' => 2]);
+
+    $this->from('/cart')
+        ->post(route('cart.store', $product), ['quantity' => 3])
+        ->assertRedirect('/cart')
+        ->assertSessionHasErrors(['shop' => 'Only 2 of Rare Lamp left.']);
+});
+
+it('drops a coupon when the cart falls below its minimum', function () {
+    $product = Product::factory()->create(['price_cents' => 6000, 'stock' => 5]);
+    Coupon::factory()->create(['code' => 'WELCOME20', 'type' => CouponType::Fixed, 'value' => 2000, 'min_subtotal_cents' => 10000]);
+
+    $this->post(route('cart.store', $product), ['quantity' => 2]);
+    $this->post('/cart/coupon', ['code' => ' welcome20 '])->assertSessionHasNoErrors();
+    $this->get('/cart')->assertSee('-$20.00');
+
+    $this->patch(route('cart.update', $product), ['quantity' => 1]);
+    $this->get('/cart')->assertDontSee('-$20.00');
+});
+```
+
+The first test writes last week's cart directly into the database instead of logging in, shopping and logging out. One test should play **one visitor**. All requests of a test share one application object, and Laravel keeps the controller of a route once it is built. If you log in, call `/cart`, log out and call `/cart` again in the same test, the controller still holds the cart of the logged-in user. On a real server each request starts fresh.
+
+## Fakes: Stop at the Border
+
+Tests must not send real email or call real servers. Laravel's **fakes** replace the service with a recorder. Your code runs normally, nothing leaves the process, and afterwards you ask what *would* have been sent.
+
+| Fake | Replaces | Then you can ask |
+| --- | --- | --- |
+| `Mail::fake()` | Mailables | `Mail::assertSent(OrderConfirmation::class, …)` |
+| `Notification::fake()` | Notifications | `Notification::assertSentTo($user, …)` |
+| `Queue::fake()` | Jobs, which are then **not** run | `Queue::assertPushed(…)` |
+| `Event::fake([X::class])` | Events, so listeners do not run | `Event::assertDispatched(…)` |
+| `Http::fake([...])` | Outgoing HTTP calls | `Http::assertSent(fn ($request) => …)` |
+
+```php title="tests/Feature/OrderPaidTest.php"
+<?php
+
+use App\Actions\PlaceOrder;
+use App\Events\OrderPaid;
+use App\Jobs\SyncOrderToWarehouse;
+use App\Mail\OrderConfirmation;
+use App\Models\Order;
+use App\Models\Product;
+use App\Models\User;
+use Illuminate\Http\Client\Request;
+use Illuminate\Http\Client\RequestException;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
+
+it('announces a paid order exactly once', function () {
+    Event::fake([OrderPaid::class]);
+    $user = User::factory()->create();
+    $checkout = checkoutOf(Product::factory()->create());
+
+    app(PlaceOrder::class)->handle($user, $checkout);
+    app(PlaceOrder::class)->handle($user, $checkout); // an impatient double click
+
+    Event::assertDispatchedTimes(OrderPaid::class, 1);
+});
+
+it('sends the confirmation to the customer', function () {
+    Mail::fake();
+    $order = Order::factory()->withItems()->create();
+
+    OrderPaid::dispatch($order);
+
+    Mail::assertSent(OrderConfirmation::class, fn (OrderConfirmation $mail) => $mail->hasTo($order->user->email)
+        && $mail->order->is($order));
+});
+
+it('writes the products and the total into the mail', function () {
+    $order = Order::factory()->withItems(1)->create()->load('items');
+
+    (new OrderConfirmation($order))
+        ->assertHasSubject("Your ShopStack order {$order->number}")
+        ->assertSeeInHtml($order->items->first()->product_name)
+        ->assertSeeInHtml((string) $order->total());
+});
+
+it('queues the warehouse sync instead of doing it in the request', function () {
+    Queue::fake();
+    $order = Order::factory()->create();
+
+    OrderPaid::dispatch($order);
+
+    Queue::assertPushed(SyncOrderToWarehouse::class, fn (SyncOrderToWarehouse $job) => $job->order->is($order));
+});
+
+it('puts the order to the warehouse API', function () {
+    config(['services.warehouse' => ['url' => 'https://warehouse.test', 'key' => 'secret']]);
+    Http::fake(['warehouse.test/*' => Http::response(status: 200)]);
+    $order = Order::factory()->withItems(2)->create();
+
+    (new SyncOrderToWarehouse($order))->handle();
+
+    Http::assertSent(fn (Request $request) => $request->method() === 'PUT'
+        && $request->url() === "https://warehouse.test/orders/{$order->number}"
+        && $request->hasHeader('Authorization', 'Bearer secret')
+        && count($request['items']) === 2);
+});
+
+it('fails loudly when the warehouse is down, so that the queue retries', function () {
+    config(['services.warehouse' => ['url' => 'https://warehouse.test', 'key' => 'secret']]);
+    Http::fake(['warehouse.test/*' => Http::response(status: 503)]);
+
+    (new SyncOrderToWarehouse(Order::factory()->create()))->handle();
+})->throws(RequestException::class);
+```
+
+A warning about fakes: with `Queue::fake()` the job never runs, so a bug *inside* the job stays invisible. That is why the last two tests call `handle()` directly. Test "it was dispatched" and "it does the right thing" separately.
+
+## Testing Checkout
+
+These are the most valuable tests in the project. We call the action directly for the business rules and through HTTP for the wiring.
+
+```php title="tests/Feature/CheckoutTest.php"
+<?php
+
+use App\Actions\PlaceOrder;
+use App\Contracts\PaymentGateway;
+use App\Enums\CouponType;
+use App\Enums\OrderStatus;
+use App\Exceptions\ShopException;
+use App\Models\Coupon;
+use App\Models\Order;
+use App\Models\Product;
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+beforeEach(function () {
+    $this->user = User::factory()->create();
+    $this->product = Product::factory()->create(['name' => 'Keyboard', 'price_cents' => 14900, 'stock' => 5]);
+});
+
+it('takes a customer from the cart to a paid order', function () {
+    $this->actingAs($this->user);
+    $this->post(route('cart.store', $this->product), ['quantity' => 2]);
+
+    $response = $this->post('/checkout', [
+        'shipping' => address(),
+        'payment_token' => 'tok_visa',
+        'idempotency_key' => (string) Str::uuid(),
+        'total_cents' => 1, // nice try
+    ]);
+
+    $order = Order::sole();
+
+    $response->assertRedirect(route('orders.show', $order));
+    expect($order)
+        ->status->toBe(OrderStatus::Paid)
+        ->total_cents->toBe(29800 + 2384) // free shipping, 8% tax
+        ->and($this->product->refresh()->stock)->toBe(3);
+    $this->assertDatabaseCount('cart_items', 0);
+});
+
+it('keeps the old price on the order when the product changes', function () {
+    $order = app(PlaceOrder::class)->handle($this->user, checkoutOf($this->product));
+
+    $this->product->update(['name' => 'Keyboard v2', 'price_cents' => 99900]);
+
+    expect($order->items()->sole())
+        ->product_name->toBe('Keyboard')
+        ->unit_price_cents->toBe(14900);
+});
+
+it('creates one order for the same idempotency key', function () {
+    $checkout = checkoutOf($this->product);
+
+    $first = app(PlaceOrder::class)->handle($this->user, $checkout);
+    $second = app(PlaceOrder::class)->handle($this->user, $checkout);
+
+    expect($second->is($first))->toBeTrue()
+        ->and(Order::count())->toBe(1)
+        ->and($this->product->refresh()->stock)->toBe(4);
+});
+
+it('returns the stock and the coupon when the card is declined', function () {
+    $coupon = Coupon::factory()->create(['code' => 'SAVE10', 'type' => CouponType::Percent, 'value' => 10]);
+
+    expect(fn () => app(PlaceOrder::class)->handle(
+        $this->user,
+        checkoutOf($this->product, token: 'tok_declined', coupon: 'SAVE10'),
+    ))->toThrow(ShopException::class, 'declined');
+
+    expect(Order::sole()->status)->toBe(OrderStatus::Cancelled)
+        ->and($this->product->refresh()->stock)->toBe(5)
+        ->and($coupon->refresh()->used_count)->toBe(0);
+});
+
+it('keeps the order pending when the payment provider times out, and a retry finishes it', function () {
+    $checkout = checkoutOf($this->product);
+
+    $gateway = $this->mock(PaymentGateway::class);
+    $gateway->shouldReceive('charge')->once()->andThrow(new RuntimeException('timeout'));
+
+    expect(fn () => app(PlaceOrder::class)->handle($this->user, $checkout))->toThrow(RuntimeException::class);
+    expect(Order::sole()->status)->toBe(OrderStatus::Pending);
+
+    $gateway->shouldReceive('charge')->once()->andReturn('ref_123');
+
+    expect(app(PlaceOrder::class)->handle($this->user, $checkout))
+        ->status->toBe(OrderStatus::Paid)
+        ->payment_reference->toBe('ref_123')
+        ->and($this->product->refresh()->stock)->toBe(4);
+});
+
+it('does not oversell when the stock changes between reading and writing', function () {
+    $this->product->update(['stock' => 1]);
+
+    // The moment PlaceOrder has read the product, somebody else buys the last one.
+    Product::retrieved(fn (Product $product) => DB::table('products')
+        ->where('id', $product->id)
+        ->update(['stock' => 0]));
+
+    expect(fn () => app(PlaceOrder::class)->handle($this->user, checkoutOf($this->product)))
+        ->toThrow(ShopException::class, 'Keyboard is sold out.');
+
+    $this->assertDatabaseCount('orders', 0);
+    $this->assertDatabaseCount('order_items', 0);
+});
+
+it('rejects a bad address', function (array $overrides, string $field) {
+    $this->actingAs($this->user)
+        ->post('/checkout', [
+            'shipping' => address($overrides),
+            'payment_token' => 'tok_visa',
+            'idempotency_key' => (string) Str::uuid(),
+        ])
+        ->assertSessionHasErrors($field);
+})->with([
+    'no name' => [['name' => ''], 'shipping.name'],
+    'bad email' => [['email' => 'nope'], 'shipping.email'],
+    'unknown country' => [['country' => 'XX'], 'shipping.country'],
+    'an extra key' => [['is_admin' => 1], 'shipping'],
+]);
+```
+
+### Testing a race, honestly
+
+A real race needs two database connections at the same time. An in-memory SQLite database belongs to **one** connection, and one PHP process does one thing at a time. So a normal test cannot have a real race. What can we do?
+
+<Stepper
+  caption="How the 'does not oversell' test puts a second customer into the gap"
+  steps={[
+    {
+      title: '1. Prepare the ambush',
+      art: `Product::retrieved(fn ($p) => set stock to 0 with a raw query)\n\nThis callback runs each time Eloquent has loaded a product.`,
+      note: 'It uses DB::table(), so the model in memory does not notice the change.',
+    },
+    {
+      title: '2. PlaceOrder reads',
+      art: `select … for update   → model says stock = 1\n                      → callback: database now says 0`,
+      note: 'This is exactly the state from the overselling Stepper in Lesson 6: an old copy in memory.',
+    },
+    {
+      title: '3. The friendly check is fooled',
+      art: `if ($product->stock < $quantity)     1 < 1?  no, go on`,
+      note: 'A version without the guard would sell the item now.',
+    },
+    {
+      title: '4. The guarded update is not',
+      art: `update products set stock = stock - 1\nwhere id = 1 and stock >= 1          → 0 rows\n→ ShopException, and everything is rolled back`,
+      note: 'Delete the where("stock", ">=", …) line and run the test: it goes red.',
+    },
+  ]}
+/>
+
+What this proves: the *guard* works. What it does not prove: that `lockForUpdate()` makes the second customer wait. For that you need MySQL or PostgreSQL and two processes. The `shop:race` command from [Lesson 6](../06-checkout-transactions-and-validation/#stretch-see-the-race-with-your-own-eyes) is a start, and in CI you can run the suite against a real MySQL service. Know the limits of your tests, and write them down.
+
+**Break it on purpose.** A test that has never failed proves nothing. Remove the guard, see red, put it back, see green.
+
+## API Tests
+
+`getJson()` and `postJson()` send and expect JSON. `assertJsonPath()` checks one value, and `assertExactJsonStructure()` pins the promised shape:
+
+```php title="tests/Feature/ApiTest.php"
+<?php
+
+use App\Models\Order;
+use App\Models\Product;
+use App\Models\User;
+use Illuminate\Support\Str;
+use Laravel\Sanctum\Sanctum;
+
+it('promises a stable product shape', function () {
+    Product::factory(3)->create();
+
+    $this->getJson('/api/v1/products?per_page=2')
+        ->assertOk()
+        ->assertJsonCount(2, 'data')
+        ->assertJsonPath('meta.total', 3)
+        ->assertExactJsonStructure([
+            'data' => ['*' => [
+                'id', 'slug', 'name', 'description', 'image_url', 'price_cents',
+                'compare_at_price_cents', 'stock', 'is_featured', 'category' => ['name', 'slug'], 'tags',
+            ]],
+            'links' => ['first', 'last', 'prev', 'next'],
+            'meta' => ['current_page', 'from', 'last_page', 'links', 'path', 'per_page', 'to', 'total'],
+        ]);
+});
+
+it('does not reveal class names in a 404', function () {
+    $this->getJson('/api/v1/products/nope')
+        ->assertNotFound()
+        ->assertExactJson(['message' => 'Not found.', 'code' => 'NOT_FOUND']);
+});
+
+it('issues a token that works, and revokes it', function () {
+    $user = User::factory()->create();
+
+    $token = $this->postJson('/api/v1/tokens', [
+        'email' => $user->email, 'password' => 'password', 'device_name' => 'Pixel 9',
+    ])->assertCreated()->json('token');
+
+    $this->withToken($token)->getJson('/api/v1/orders')->assertOk();
+    $this->withToken($token)->deleteJson('/api/v1/tokens/current')->assertNoContent();
+
+    expect($user->tokens()->count())->toBe(0);
+});
+
+it('asks guests to log in', function () {
+    $this->getJson('/api/v1/orders')->assertUnauthorized();
+    $this->postJson('/api/v1/orders')->assertUnauthorized();
+});
+
+it('places an order once per idempotency key', function () {
+    Sanctum::actingAs(User::factory()->create());
+    $product = Product::factory()->create(['price_cents' => 5900, 'stock' => 2]);
+    $body = [
+        'items' => [['product_id' => $product->id, 'quantity' => 1]],
+        'shipping' => address(),
+        'payment_token' => 'tok_visa',
+    ];
+    $headers = ['Idempotency-Key' => (string) Str::uuid()];
+
+    $first = $this->postJson('/api/v1/orders', $body, $headers)
+        ->assertCreated()
+        ->assertJsonPath('data.status', 'paid')
+        ->assertJsonPath('data.total_cents', 5900 + 999 + 472);
+
+    $this->postJson('/api/v1/orders', $body, $headers)
+        ->assertOk()
+        ->assertJsonPath('data.number', $first->json('data.number'));
+
+    expect(Order::count())->toBe(1);
+});
+
+it('explains why an order is not possible', function () {
+    Sanctum::actingAs(User::factory()->create());
+    $product = Product::factory()->create(['name' => 'Lamp', 'stock' => 1]);
+
+    $this->postJson('/api/v1/orders', [
+        'items' => [['product_id' => $product->id, 'quantity' => 2]],
+        'shipping' => address(),
+        'payment_token' => 'tok_visa',
+    ], ['Idempotency-Key' => (string) Str::uuid()])
+        ->assertConflict()
+        ->assertExactJson(['message' => 'Only 1 of Lamp left.', 'code' => 'OUT_OF_STOCK']);
+});
+```
+
+The first test is a **contract test**. If a colleague renames `price_cents`, the suite goes red before the React app and the mobile app do.
+
+## Time Travel and Architecture
+
+Two more tools that are fun and useful. Testing "after 30 minutes" does not require waiting 30 minutes:
+
+```php title="tests/Feature/AbandonedOrdersTest.php"
+<?php
+
+use App\Enums\OrderStatus;
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\Product;
+
+it('cancels old pending orders and returns their stock', function () {
+    $product = Product::factory()->create(['stock' => 0]);
+    $order = Order::factory()->create();
+    OrderItem::factory()->for($order)->for($product)->create(['quantity' => 2]);
+
+    $this->artisan('orders:cancel-abandoned')->expectsOutput('Cancelled 0 abandoned orders.');
+
+    $this->travel(31)->minutes();
+
+    $this->artisan('orders:cancel-abandoned')->expectsOutput('Cancelled 1 abandoned orders.');
+    expect($order->refresh()->status)->toBe(OrderStatus::Cancelled)
+        ->and($product->refresh()->stock)->toBe(2);
+});
+
+it('leaves paid orders alone', function () {
+    $order = Order::factory()->status(OrderStatus::Paid)->create();
+
+    $this->travel(2)->days();
+    $this->artisan('orders:cancel-abandoned');
+
+    expect($order->refresh()->status)->toBe(OrderStatus::Paid);
+});
+```
+
+And Pest can test the *rules of your code base* themselves:
+
+```php title="tests/Unit/ArchTest.php"
+<?php
+
+arch('no debugging calls are left behind')
+    ->expect(['dd', 'dump', 'ray', 'var_dump'])
+    ->not->toBeUsed();
+
+arch('env() is only read in config files')
+    ->expect('env')
+    ->not->toBeUsedIn('App');
+
+arch('actions and services know nothing about HTTP')
+    ->expect(['App\Actions', 'App\Services'])
+    ->not->toUse(['Illuminate\Http\Request', 'request', 'App\Http']);
+
+arch('actions have one public method')
+    ->expect('App\Actions')
+    ->toHaveMethod('handle');
+```
+
+These are the architecture decisions of Lesson 1, written so that a machine defends them.
+
+## Run Everything
+
+```text
+$ php artisan test
+
+   PASS  Tests\Feature\CheckoutTest
+  ✓ it takes a customer from the cart to a paid order                               0.15s
+  ✓ it keeps the old price on the order when the product changes                    0.07s
+  ✓ it creates one order for the same idempotency key                               0.08s
+  ✓ it returns the stock and the coupon when the card is declined                   0.04s
+  ✓ it does not oversell when the stock changes between reading and writing         0.07s
+  …
+
+  Tests:    64 passed (219 assertions)
+  Duration: 7.53s
+```
+
+That is less time than logging in by hand once.
+
+Useful while you work:
+
+```bash
+php artisan test --filter=oversell       # only tests whose name contains this
+php artisan test --stop-on-failure       # stop at the first red one
+php artisan test --parallel              # one process per CPU core
+php artisan test --coverage --min=80     # needs the Xdebug or PCOV extension
+```
+
+### And the browser?
+
+None of these tests executes JavaScript. If a page only works with JavaScript, you need a real browser. **Pest's browser plugin** (built on Playwright) and **Laravel Dusk** both drive one. Such tests are slow, and they fail for reasons that have nothing to do with your code. Write two or three, for the paths that earn money: search, cart, checkout. The [React course](../../../react-curriculum/intermediate/08-testing-react-apps/#5-end-to-end-checkout-test-with-playwright) shows a complete Playwright checkout test.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Laravel 11 Testing for Beginners: Pest-first Course](https://www.youtube.com/watch?v=UkodVBJrp70) (*Laravel Daily*). Shows the same tests in Pest and PHPUnit. Everything still applies.
+- **Video:** [Testing PHP: Feature Tests with Pest in Laravel](https://www.youtube.com/watch?v=itYd_Jg57iE) (*Gary Clarke*). First feature tests, at a slow pace.
+- **Article:** [Pest documentation](https://pestphp.com/docs/writing-tests). Expectations, datasets, architecture tests.
+</Aside>
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| Testing only the happy path | The declined card breaks in production | One test per "no": sold out, declined, stranger, guest |
+| `Event::fake()` without a list | Model events stop too, so some model logic silently does not run | `Event::fake([OrderPaid::class])` |
+| Random factory data in assertions | The test fails once a week | Set every value that you assert on |
+| Asserting on whole HTML pages | A changed CSS class breaks 40 tests | `assertSee` for the words that matter |
+| Tests that depend on each other | They pass alone and fail together | `RefreshDatabase`, and own data in each test |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Test the Coupon Limits
+
+A coupon with `max_uses = 1` must work once and then be refused. Write the test with `PlaceOrder`. Then write one for an expired coupon.
+
+<details>
+<summary>Hint</summary>
+
+Place two orders with two different users, or with two different keys. `toThrow(ShopException::class, 'used up')` also checks a part of the message.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="tests/Feature/CouponLimitTest.php"
+<?php
+
+use App\Actions\PlaceOrder;
+use App\Exceptions\ShopException;
+use App\Models\Coupon;
+use App\Models\Order;
+use App\Models\Product;
+use App\Models\User;
+
+it('stops a coupon after its last use', function () {
+    Coupon::factory()->create(['code' => 'ONCE', 'max_uses' => 1]);
+    $product = Product::factory()->create(['stock' => 5]);
+    $placeOrder = app(PlaceOrder::class);
+
+    $placeOrder->handle(User::factory()->create(), checkoutOf($product, coupon: 'ONCE'));
+
+    expect(fn () => $placeOrder->handle(User::factory()->create(), checkoutOf($product, coupon: 'ONCE')))
+        ->toThrow(ShopException::class, 'used up');
+
+    expect(Order::count())->toBe(1)
+        ->and($product->refresh()->stock)->toBe(4);
+});
+
+it('refuses an expired coupon', function () {
+    Coupon::factory()->create(['code' => 'OLD', 'expires_at' => now()->subDay()]);
+
+    app(PlaceOrder::class)->handle(
+        User::factory()->create(),
+        checkoutOf(Product::factory()->create(), coupon: 'OLD'),
+    );
+})->throws(ShopException::class, 'expired');
+```
+</details>
+
+### Stretch: Tell the Customer When the Price Changed
+
+Between opening checkout and pressing the button, a price can rise. Today the customer simply pays the new total. Write the **test first**: the form sends `expected_total_cents`. If it differs from the total the server computed, the order is refused with the code `PRICE_CHANGED`, and no stock is taken. Then make it pass.
+
+<details>
+<summary>Hint</summary>
+
+The client's number is not trusted as a *price*. It is used as a question: "is this still what you agreed to?". Add an optional `?int $expectedTotalCents` to `CheckoutData`, and compare inside `createPendingOrder()`, right after the totals are known.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+The test:
+
+```php title="tests/Feature/PriceChangedTest.php"
+<?php
+
+use App\Actions\PlaceOrder;
+use App\Exceptions\ShopException;
+use App\Models\Product;
+use App\Models\User;
+use App\Support\CheckoutData;
+use Illuminate\Support\Str;
+
+it('refuses to charge a total that the customer has not seen', function () {
+    $product = Product::factory()->create(['price_cents' => 20000, 'stock' => 1]);
+    $checkout = new CheckoutData(
+        [$product->id => 1], address(), 'tok_visa', (string) Str::uuid(), expectedTotalCents: 21600,
+    );
+    $product->update(['price_cents' => 25000]);
+
+    expect(fn () => app(PlaceOrder::class)->handle(User::factory()->create(), $checkout))
+        ->toThrow(ShopException::class, 'price');
+
+    expect($product->refresh()->stock)->toBe(1);
+});
+```
+
+In `CheckoutData`, add a last constructor parameter `public ?int $expectedTotalCents = null`. In `ShopException` (import `App\Support\Money`):
+
+```php
+public static function priceChanged(Money $newTotal): self
+{
+    return new self("The price has changed. The new total is {$newTotal}.", 'PRICE_CHANGED', 409);
+}
+```
+
+In `PlaceOrder::createPendingOrder()`, after `$totals` is computed:
+
+```php
+if ($checkout->expectedTotalCents !== null && $checkout->expectedTotalCents !== $totals->total->cents) {
+    throw ShopException::priceChanged($totals->total);
+}
+```
+
+Finally, add `'expected_total_cents' => ['nullable', 'integer']` to `CheckoutRequest`, pass it on in `checkoutData()`, and add a hidden input with `$totals->total->cents` to the form. Because the parameter is optional, old API clients keep working.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="You use Queue::fake() and Queue::assertPushed(SyncOrderToWarehouse::class). The test is green. What do you know?"
+  options={[
+    "The warehouse received the order",
+    "The job was dispatched. Whether the job itself works is still untested, because the fake does not run it",
+    "The queue worker is configured correctly",
+    "The job will be retried five times",
+  ]}
+  answer={1}
+>
+  A fake records and does nothing else. Test the job separately by calling `handle()` with `Http::fake()`, as in this lesson.
+</Quiz>
+
+<Quiz
+  question="Why can a normal feature test with SQLite in memory not prove that lockForUpdate() works?"
+  options={[
+    "Because Pest does not support transactions",
+    "Because there is only one connection and one process, so nobody else can wait for the lock, and SQLite ignores row locks anyway",
+    "Because RefreshDatabase removes all locks",
+    "Because lockForUpdate() only works in production",
+  ]}
+  answer={1}
+>
+  A lock is about two parties. With one connection you can test the guard, by changing the row in the gap. To test waiting you need two processes and a database with row locks.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-08-first-five"
+  prompt="You inherit a Laravel shop without a single test, and you may write only five this week. Which five, and why these?"
+>
+  Go where a bug costs the most and stays hidden the longest. A good answer: (1) checkout from cart to paid order, because it is the money path and touches almost every class. (2) A declined payment returns the stock. (3) A stranger cannot open someone else's order. (4) A customer cannot enter the admin area. (5) The price calculation at its edges, or the double-click test. Notice what is not on the list: getters, controllers in isolation, or "100% coverage". Coverage tells you which lines *ran*, not whether anyone checked the result.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Testing](https://laravel.com/docs/13.x/testing) and [HTTP tests](https://laravel.com/docs/13.x/http-tests)
+- [Laravel: Database testing](https://laravel.com/docs/13.x/database-testing)
+- [Laravel: Mocking and fakes](https://laravel.com/docs/13.x/mocking)
+- [Pest: Architecture testing](https://pestphp.com/docs/arch-testing)
+- [Pest: Browser testing](https://pestphp.com/docs/browser-testing)
+
+**Next: [Lesson 9 · Capstone: build and deploy ShopStack](../09-capstone-shopstack-build-and-deploy/)**

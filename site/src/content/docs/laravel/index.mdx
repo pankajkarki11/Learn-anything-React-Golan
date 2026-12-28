@@ -1,0 +1,98 @@
+---
+title: 'Maths Duel in Laravel'
+description: 'An optional hands-on track: build the backend of the two-player Maths Duel in Laravel, with a JSON API, plain PHP game rules, row locks, live updates through Reverb, and the React client from the React track.'
+sidebar:
+  label: Start here
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="The mission">
+Build the server for **maths**, the two-player speed-maths duel, in **Laravel**. It is the same game that the [Maths track](../maths/) builds in Go and that the [React track](../react/) draws in the browser. After these **6 lessons** you can explain how a request becomes a saved move, why two moves at the same instant can break a game, and how the server tells the other player about it.
+</Aside>
+
+<Aside type="note" title="This track is optional">
+This is **Part 6** of the PHP & Laravel section: 8 pages (this one, the [knowledge map](./map/), and lessons `0001` to `0006`). Nothing in the other parts depends on it. Do it when you want one small, complete project that has the hard things in it: two users, one record, live updates.
+
+You need PHP basics first: [Part 1](../laravel-curriculum/basic/00-zero-to-ready-tools-and-debugging/), lessons 0 to 4. You do **not** need to know Go.
+</Aside>
+
+## Who should read what
+
+| You are… | Do this |
+|---|---|
+| New to Laravel, but Part 1 lessons 0-4 are done | All six lessons, in order |
+| Done with all of Part 1 (InkPost) | Skim lesson 1 (read bricks 4 and 5), then lessons 2-6 |
+| Done with Part 2 (ShopStack) | Skip lesson 1. In lesson 2 read only brick 4 (player tokens). Start properly at lesson 3 |
+| Not interested in React | Lessons 1-5. A small Node script plays the game for you, so you never need a browser |
+| Coming from the [Go version](../maths/) | All six. Look for the "In Go" notes: the interesting parts are where the two differ |
+| Short of time | Lessons 3 and 4: pure rules, and two players at the same moment |
+
+## What you're building
+
+<CardGrid>
+  <Card title="The rules" icon="puzzle">
+    Two players get the same five questions in the same order. They have 60 seconds. The most correct answers wins. The server checks every answer and keeps the clock.
+  </Card>
+</CardGrid>
+
+```text
+ ┌───────────────────────┐   HTTP: create, join, answer   ┌──────────────────────┐
+ │ React in the browser  │ ─────────────────────────────▶ │ Laravel (:8000)      │
+ │ or a Node script      │ ◀───────────────────────────── │ rules + SQLite       │
+ │                       │                                └──────────┬───────────┘
+ │  7 x 8 = ▢            │                                           │ "duel changed"
+ │  Hari 4 · Sita 3      │     WebSocket: the new duel    ┌──────────▼───────────┐
+ │                       │ ◀───────────────────────────── │ Reverb (:8080)       │
+ └───────────────────────┘                                └──────────────────────┘
+```
+
+## The same game, two backends
+
+The [API contract](../maths/0028-api-contract/) of the Go server is our starting point, so you can put the two side by side.
+
+| | Go server | Laravel server |
+|---|---|---|
+| Paths | `/duels`, `/duels/{code}/join`, `/duels/{code}/answers`… | the same, under `/api` |
+| The duel JSON | `code`, `status`, `scores`, `secondsLeft`, `version`… | the same fields |
+| Error names | `ALREADY_ANSWERED`, `WRONG_QUESTION`… | the same names, plus `UNAUTHENTICATED`, `NAME_TAKEN` and `STALE_DUEL` |
+| Who are you? | `playerName` in the body (anybody can type any name) | a secret **player token**, sent in a header |
+| Where duels live | a map in the memory of one process | tables in a database |
+| Two moves at once | a mutex per duel | a transaction with a row lock |
+| Live updates | the Go server holds the WebSockets itself | a second program, **Reverb**, holds them |
+
+The last four rows are what this track teaches. They all come from one fact about PHP that you meet in lesson 1: a PHP script normally forgets everything when the response is sent.
+
+## How the lessons work
+
+- **Short.** 30 to 50 minutes each. Every lesson ends with something you ran.
+- **You type the whole game.** Every file of the Laravel app is on these pages. Copy along in order and you finish with a working duel and 23 passing tests.
+- **Recall first.** Lessons 2-6 open with questions about the lesson before. Try to answer before you reveal.
+- **Real output.** Terminal output on these pages was copied from a real run on Windows, with PHP 8.5 and Laravel 13. Long lines are shortened with `…`, and the ports are changed to the standard ones.
+
+## The road
+
+| Lesson | You'll learn | You'll have |
+|---|---|---|
+| **1 · Routes and JSON** | routes, status codes, reading input, one error shape, why PHP forgets | an API that answers `curl` |
+| **2 · Modelling the duel** | migrations, unique constraints, enums, Eloquent relations, player tokens | three tables that refuse nonsense |
+| **3 · Game rules and tests** | plain PHP classes, seeds, immutable state, tests first | the whole game, with no database |
+| **4 · The duel HTTP API** | token guard, validation, transactions, row locks, version guard, safe retries | a duel that is playable and fair under pressure |
+| **5 · Live updates** | polling, broadcasting, Reverb, private channels, delayed jobs | scores that arrive without asking |
+| **6 · React client and shipping** | Echo in a custom hook, polling fallback, Vite proxy, going to production | a real duel in two browser tabs |
+
+## Lessons
+
+Every concept, what it is built on, and where it is taught: **[the knowledge map](./map/)**.
+
+1. [Routes and JSON responses](./0001-routes-and-json-responses/)
+2. [Modelling the duel](./0002-modelling-the-duel/)
+3. [Game rules and testing](./0003-game-rules-and-testing/)
+4. [The duel HTTP API](./0004-duel-http-api/)
+5. [Live updates with Reverb](./0005-live-updates-with-reverb/)
+6. [The React client and shipping](./0006-react-client-and-shipping/)
+
+---
+
+More Laravel after this: the [course overview](../laravel-curriculum/), or [Part 5 · All about features](./all-about-features/) for the everyday jobs of a backend, such as login, uploads and payments.

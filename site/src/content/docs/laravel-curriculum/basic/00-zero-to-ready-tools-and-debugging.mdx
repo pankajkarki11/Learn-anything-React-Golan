@@ -1,0 +1,488 @@
+---
+title: '0 · Before Day 1: Tools & Debugging'
+description: Start from zero. See how a PHP website turns a request into a page, learn the 10 terminal commands you need, install PHP 8.5 and Composer on Windows, macOS, or Linux, switch on SQLite, set up VS Code, and read PHP error messages calmly.
+sidebar:
+  label: '0 · Before Day 1: Tools & Debugging'
+  order: 0
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 0 · Zero experience required">
+You do not need to know servers, databases, or the command line to start here. By the end of this page PHP will run on your computer, your editor will be ready, and an error message will look like a clue instead of a disaster. Then [Lesson 1](../01-from-college-code-to-php/) starts the language.
+</Aside>
+
+## How a Server Website Works
+
+Open a web page and two computers have a short conversation.
+
+- Your **browser** (Chrome, Edge, Firefox, Safari) sends a **request**: "please give me the page `/posts`".
+- A **server** (a computer that is always on and waiting for requests) sends back a **response**: usually some **HTML**, the text that describes a page.
+
+Some websites answer every request with the same ready-made file. That is a **static** site. It is fast and simple, but every visitor sees the same thing.
+
+A blog, a shop, or your college portal is different. The page depends on *who* is asking and *what is in the database right now*. So the server runs a program for each request, and that program **builds the HTML on the spot**. PHP is a language made for writing exactly that kind of program.
+
+<Stepper
+  caption="One request to a PHP website"
+  steps={[
+    {
+      title: 'The browser sends a request',
+      art: `Browser                              Server
+┌──────────┐   GET /posts            ┌─────────────────┐
+│ you click│ ──────────────────────> │ web server      │
+│ "Posts"  │                         │ (nginx, Apache) │
+└──────────┘                         └─────────────────┘`,
+      note: 'GET means "give me something". The web server is the program that listens for requests.'
+    },
+    {
+      title: 'The web server hands the request to PHP',
+      art: `Server
+┌─────────────┐  run the program   ┌──────────┐
+│ web server  │ ─────────────────> │   PHP    │
+└─────────────┘                    └──────────┘`,
+      note: 'The web server itself does not understand PHP code. It passes the request to PHP and waits.'
+    },
+    {
+      title: 'PHP collects data and builds HTML',
+      art: `┌──────────┐  "latest 10 posts?"  ┌──────────┐
+│   PHP    │ ───────────────────> │ database │
+│          │ <─────────────────── │          │
+└──────────┘      10 rows         └──────────┘
+     │
+     └─> "<h1>Posts</h1><ul><li>Hello</li>...</ul>"`,
+      note: 'PHP turns rows of data into a string of HTML. The database is where the data lives between requests.'
+    },
+    {
+      title: 'The browser receives plain HTML',
+      art: `Browser                              Server
+┌──────────┐   200 OK + HTML         ┌─────────────────┐
+│  Posts   │ <────────────────────── │ web server      │
+│  - Hello │                         │                 │
+└──────────┘                         └─────────────────┘
+                                      PHP forgets everything`,
+      note: 'The visitor never sees your PHP code, only its result. Every variable is gone when the response is sent.'
+    }
+  ]}
+/>
+
+Remember two facts from that last frame:
+
+1. **Your PHP code stays on the server.** "View source" in the browser shows only the HTML that PHP produced.
+2. **Each request starts fresh.** A variable you set while answering one request does not exist in the next one. Anything worth keeping goes into a database, a file, or a session (Lesson 2).
+
+### PHP on the server, JavaScript in the browser
+
+If you have seen our React course, here is how the two worlds fit together:
+
+| Question | PHP / Laravel | React / JavaScript |
+|---|---|---|
+| Where does the code run? | On the server | Mostly in the visitor's browser |
+| Can the visitor read it? | No, only its output | Yes, it is downloaded |
+| Can it talk to the database? | Yes, directly | No, it must ask a server |
+| Good place for passwords and business rules? | Yes | Never |
+| What happens on a click? | A new request, a new page | The page changes in place |
+
+Many real products use both: Laravel for data and rules, React for a rich interface. In this course you learn the server side.
+
+### Where Laravel fits in
+
+**PHP** is the language. **Laravel** is a **framework** written in PHP: a large set of ready-made, tested code for the jobs every website needs, such as matching URLs, talking to a database, checking forms, and logging users in. You write the parts that are special to your app.
+
+Lessons 1 to 4 teach the PHP you need. From Lesson 5 you use Laravel to build **InkPost**, a personal blog and portfolio with an admin area, and in Lesson 10 you prepare it for the internet.
+
+<Aside type="note" title="What does localhost mean?">
+`localhost` is a nickname for "this computer". While you learn, your own laptop plays both roles: the browser and the server. A page at `http://localhost:8000` is visible only to you. The number after the colon is the **port**, like a room number in a building, so that several programs can listen on the same computer.
+</Aside>
+
+<Aside type="note" title="New to HTML?">
+You need only a handful of tags for this course. Read [HTML & CSS in 5 Minutes](../../../react-curriculum/basic/00-zero-to-ready-tools-and-debugging/#html--css-in-5-minutes-just-enough-to-start-react) in the React course, then come back.
+</Aside>
+
+<Quiz
+  question="A visitor opens your PHP page and chooses 'View page source'. What do they see?"
+  options={[
+    "Your PHP code, including the database password",
+    "Only the HTML that PHP produced",
+    "Nothing, because PHP pages are encrypted",
+    "The HTML and the SQL queries"
+  ]}
+  answer={1}
+>
+  PHP runs on the server and sends only its output. If you ever *do* see raw PHP code in the browser, the server is not running PHP at all: it is handing out your file as plain text.
+</Quiz>
+
+## The 10 Terminal Commands You Actually Need
+
+The **terminal** is a window where you type commands instead of clicking. On Windows use **PowerShell**; on macOS and Linux use **Terminal**. These ten cover almost everything in Part 1.
+
+| # | Goal | Windows (PowerShell) | macOS / Linux | Plain meaning |
+|---|---|---|---|---|
+| 1 | Where am I? | `pwd` | `pwd` | Print the current folder |
+| 2 | What is here? | `ls` | `ls` | List files and folders |
+| 3 | Go into a folder | `cd inkpost` | `cd inkpost` | Change directory |
+| 4 | Go up one level | `cd ..` | `cd ..` | Back to the parent folder |
+| 5 | Make a folder | `mkdir php-basics` | `mkdir php-basics` | Create a directory |
+| 6 | Clear the screen | `clear` | `clear` | Only tidies the window |
+| 7 | Stop a running program | `Ctrl+C` | `Ctrl+C` | Needed to stop a server |
+| 8 | Check PHP | `php -v` | `php -v` | Print the PHP version |
+| 9 | Run a PHP file | `php hello.php` | `php hello.php` | Execute it and print the result |
+| 10 | Start a small web server | `php -S localhost:8000` | `php -S localhost:8000` | Serve this folder in the browser |
+
+Three habits save a lot of typing: press **Tab** to complete a file name, press the **up arrow** to repeat an earlier command, and put quotes around names with spaces (`cd "My Projects"`).
+
+<Quiz
+  question="You ran php -S localhost:8000 and the terminal no longer accepts commands. What happened?"
+  options={[
+    "The terminal crashed, restart the computer",
+    "PHP is broken and must be reinstalled",
+    "The server is running in this window. Press Ctrl+C to stop it, or open a second terminal",
+    "You must wait until the server finishes"
+  ]}
+  answer={2}
+>
+  A server keeps running until you stop it, because its job is to wait for requests. In VS Code, the `+` icon in the terminal panel opens a second terminal so you can keep the server running in the first.
+</Quiz>
+
+## Installing PHP 8.5 and Composer
+
+You need two tools now and one later:
+
+- **PHP**: runs your code. We use version 8.5. Laravel 13 needs 8.3 or newer, so 8.4 and 8.6 also work.
+- **Composer**: PHP's package manager. It downloads libraries (including Laravel) into your project, as `npm` does for JavaScript and `pip` for Python.
+- **Node.js** (used from Lesson 6): builds the CSS. Download the **LTS** version from [nodejs.org](https://nodejs.org/).
+
+### The quick way: one command from the Laravel team
+
+The site `php.new` installs PHP, Composer, and the `laravel` command together. Open a terminal and run the line for your system:
+
+<Tabs>
+  <TabItem label="Windows">
+Open PowerShell with **Run as administrator**, then paste this as one line:
+
+```powershell
+Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex ((New-Object System.Net.WebClient).DownloadString('https://php.new/install/windows/8.5'))
+```
+  </TabItem>
+  <TabItem label="macOS">
+```bash
+/bin/bash -c "$(curl -fsSL https://php.new/install/mac/8.5)"
+```
+  </TabItem>
+  <TabItem label="Linux">
+```bash
+/bin/bash -c "$(curl -fsSL https://php.new/install/linux/8.5)"
+```
+  </TabItem>
+</Tabs>
+
+<Aside type="caution" title="Be careful with commands copied from the internet">
+A line like this downloads a script and runs it immediately. That is fine from a source you trust, and `php.new` is the address given in Laravel's own installation guide. Do not run such a line from a random blog or video comment.
+</Aside>
+
+### Other good ways
+
+| Way | Best for | Notes |
+|---|---|---|
+| [Laravel Herd](https://herd.laravel.com) | Windows and macOS users who prefer a normal app with buttons | Free. Includes PHP, Composer, Node, and a web server |
+| Manual download | Windows users who want to understand every piece | See the steps in the next section |
+| Homebrew | macOS users who already use it | `brew install php composer` installs the newest PHP |
+| `apt` | Ubuntu and Debian | `sudo apt install php-cli php-sqlite3 php-curl php-mbstring php-xml php-zip composer unzip`, then check that the version is 8.3 or newer |
+
+Pick **one** way. Two copies of PHP on one computer is a common reason for "I changed the setting but nothing happened".
+
+### Check that it works
+
+Close the terminal, open a new one (it must re-read your settings), and run:
+
+```bash
+php -v
+composer -V
+```
+
+You should see something like this. Your numbers may be a little higher:
+
+```text
+PHP 8.5.12 (cli) (built: Oct 26 2026 09:51:07) (NTS Visual C++ 2022 x64)
+Composer version 2.11.1 2026-10-30 14:52:10
+```
+
+If the terminal says that `php` is **not recognized** or **command not found**, PHP is either not installed or its folder is not on the **PATH**. PATH is the list of folders your system searches when you type a command name. Open a new terminal first. If that does not help, add the folder that contains `php.exe` to PATH (Windows: search for "environment variables" in the Start menu).
+
+## "could not find driver": Switching On SQLite in Windows
+
+A **database** stores your data between requests. In this course we use **SQLite**, a small database that keeps everything in one file and needs no separate server. PHP talks to it through two **extensions**, `pdo_sqlite` and `sqlite3`. An extension is an optional part of PHP that can be switched on or off.
+
+If you downloaded PHP for Windows by hand, these two are **switched off**. Then the first Laravel command that touches the database stops with this message:
+
+```text
+PDOException: could not find driver
+```
+
+Nothing is wrong with your code. PHP is telling you: "you asked for SQLite, but I was not told to load that part." First check what is loaded:
+
+<Tabs>
+  <TabItem label="Windows">
+```powershell
+php -m | Select-String sqlite
+```
+  </TabItem>
+  <TabItem label="macOS / Linux">
+```bash
+php -m | grep sqlite
+```
+  </TabItem>
+</Tabs>
+
+If you see `pdo_sqlite` and `sqlite3`, you are finished with this section. If you see nothing, do this:
+
+<Steps>
+1. **Find the settings file.** PHP reads its settings from a file called `php.ini`.
+
+   ```bash
+   php --ini
+   ```
+
+   Look at the line `Loaded Configuration File`. If it says `(none)`, open your PHP folder (for example `C:\php`), copy `php.ini-development`, and name the copy `php.ini`.
+
+2. **Open `php.ini` in your editor** and find the lines below with `Ctrl+F`. A `;` at the start of a line means "this line is switched off". Remove the `;` so they look like this:
+
+   ```ini title="php.ini"
+   extension_dir = "ext"
+   extension=curl
+   extension=fileinfo
+   extension=mbstring
+   extension=openssl
+   extension=pdo_sqlite
+   extension=sqlite3
+   extension=zip
+   ```
+
+   The two sqlite lines fix the driver error. Composer and Laravel need the others.
+
+3. **Save, open a new terminal, and check again** with `php -m`. Then ask PHP to open a small database in memory:
+
+   ```powershell
+   php -r "var_dump((new PDO('sqlite::memory:'))->query('select 1+1')->fetchColumn());"
+   ```
+
+   ```text
+   int(2)
+   ```
+
+   `int(2)` means PHP opened a SQLite database and it answered correctly.
+</Steps>
+
+On Linux the same error usually means that the package `php-sqlite3` is missing. The `php.new` and Herd versions are made for Laravel, so check them with `php -m`, but you normally have nothing to change.
+
+<Think
+  id="laravel-basic-00-wrong-ini"
+  prompt="You remove the semicolon in C:\php\php.ini, save the file, and open a new terminal. php -m still does not list pdo_sqlite. What are two possible reasons, and which command helps you decide between them?"
+>
+  Either you edited a file that PHP does not read, or a different copy of PHP is running. `php --ini` answers both: it prints the path of the `php.ini` that is really loaded. If that path is not the file you edited, edit the one it names. To see which PHP runs, use `Get-Command php` in PowerShell or `which php` on macOS and Linux.
+</Think>
+
+## VS Code Setup
+
+Any editor works. We suggest **Visual Studio Code** because it is free and has good PHP and Laravel support.
+
+<Steps>
+1. **Install it** from [code.visualstudio.com](https://code.visualstudio.com/).
+
+2. **Open the built-in terminal** with `` Ctrl+` `` (the key below `Esc`). Now the code and the terminal are in one window.
+
+3. **Add these extensions** from the Extensions panel (`Ctrl+Shift+X`):
+
+   | Extension | What it does |
+   |---|---|
+   | [PHP Intelephense](https://marketplace.visualstudio.com/items?itemName=bmewburn.vscode-intelephense-client) | Completes PHP code and underlines mistakes before you run it |
+   | [Laravel](https://marketplace.visualstudio.com/items?itemName=laravel.vscode-laravel) (official) | Understands routes, views, and Blade templates |
+   | Tailwind CSS IntelliSense | Completes CSS class names (used from Lesson 6) |
+
+4. **Turn on Format On Save**: open Settings (`Ctrl+,`), search for `format on save`, and tick the box.
+</Steps>
+
+<Aside type="caution" title="Open the project folder, not one file">
+Use **File → Open Folder…** and choose the folder that contains `composer.json`. If you open a single file, the extensions cannot see the rest of the project and will report mistakes that do not exist.
+</Aside>
+
+## How to Read PHP Error Messages
+
+Everyone sees errors all day, including people with twenty years of experience. The skill is not avoiding them. It is reading them. A PHP error almost always contains three answers: **what** went wrong, **which file**, and **which line**.
+
+### 1. Parse error: PHP cannot read the code
+
+This file has a small mistake on line 3:
+
+```php title="parse.php"
+<?php
+
+$name = "Asha"
+echo "Hello, $name";
+```
+
+```text
+Parse error: syntax error, unexpected token "echo" in C:\Users\You\php-basics\parse.php on line 4
+```
+
+- **What:** a *syntax error*. The punctuation is wrong, so nothing ran at all.
+- **Where:** `parse.php`, line 4.
+
+But line 4 is fine. The missing `;` is at the end of line 3. PHP noticed the problem only when it reached the next word, `echo`. So for parse errors, **look at the reported line and the line before it**.
+
+### 2. Warning and Fatal error: the code ran, then hit a problem
+
+```php title="names.php"
+<?php
+
+function greet(string $name): string
+{
+    return "Hello, $name";
+}
+
+echo greet("Asha"), PHP_EOL;
+echo $nmae, PHP_EOL;
+echo gret("Bikash");
+```
+
+```text
+Hello, Asha
+
+Warning: Undefined variable $nmae in C:\Users\You\php-basics\names.php on line 9
+
+Fatal error: Uncaught Error: Call to undefined function gret() in C:\Users\You\php-basics\names.php:10
+Stack trace:
+#0 {main}
+  thrown in C:\Users\You\php-basics\names.php on line 10
+```
+
+Three things happened in order:
+
+1. Line 8 worked and printed `Hello, Asha`.
+2. Line 9 used `$nmae` (a typing mistake). A **Warning** means "this looks wrong, but I will continue".
+3. Line 10 called `gret()`, which does not exist. A **Fatal error** means "I cannot continue". Everything after it is skipped.
+
+The **stack trace** lists which function called which, with the newest call at the top. In a small file it is short. In Laravel it can be sixty lines long, and most of them are framework code. Look for the first line that points to **your** file, usually in the `app/`, `routes/`, or `resources/` folder.
+
+### 3. Six common messages
+
+| Message contains | Plain meaning | Check first |
+|---|---|---|
+| `syntax error, unexpected ...` | Punctuation is missing or extra | A missing `;`, `)`, or `}` on this line or the one above |
+| `Undefined variable $x` | You read a variable that was never set | Spelling, and whether you are inside a function |
+| `Undefined array key "x"` | The array has no such key | Spelling of the key, or whether the form field was sent |
+| `Call to undefined function` | No function with that name | Spelling, a missing `require`, or a missing extension |
+| `Call to a member function ... on null` | You used `->` on nothing | The step before it returned `null`, for example no row was found |
+| `could not find driver` | A database extension is off | [The SQLite section above](#could-not-find-driver-switching-on-sqlite-in-windows) |
+
+When the page in the browser is **blank white**, PHP may be hiding the error from visitors. Read the terminal where the server is running. In Laravel, open the log file `storage/logs/laravel.log`.
+
+<Aside type="tip" title="The calm debugging loop">
+1. Read the **first** error only. Later errors are often caused by it.
+2. Go to the file and line it names.
+3. Change **one** thing and run again. A new, different error is progress.
+</Aside>
+
+### 4. Look inside a value with var_dump()
+
+When the code runs but the result is wrong, ask PHP what a value really is:
+
+```php title="look.php"
+<?php
+
+$price = "250";
+var_dump($price);
+var_dump($price + 50);
+```
+
+```text title="Output"
+string(3) "250"
+int(300)
+```
+
+`var_dump()` prints the **type** and the value. Here it shows that `$price` is a piece of text (`string`) with three characters, not a number. PHP converted it when we added 50. That difference is the main topic of Lesson 1.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [PHP in 100 Seconds](https://www.youtube.com/watch?v=a7_WFUlFS94) *(Fireship)*: a very short picture of what PHP is and where it runs.
+- 🎥 [PHP For Beginners | 3+ Hour Crash Course](https://www.youtube.com/watch?v=BUCiSSyIGGU) *(Traversy Media)*: watch the first part if you want to see an installation and a first page done on screen.
+- 📖 [An overview of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Overview) *(MDN)*: more about requests and responses.
+</Aside>
+
+## How to Learn From This Course
+
+1. **Type the code yourself.** Copying teaches your clipboard, not you. The capstone in Lesson 9 is the exception.
+2. **Break it on purpose.** Remove a `;` and read the message while you still know the cause.
+3. **Try the exercise before the solution.** Five minutes of honest effort is enough. Then open the Hint.
+4. **Keep the [Glossary](../../glossary/) open** in a second tab for words you forgot.
+5. **Stop after 20 minutes on one bug.** Take a walk, then read the first error again.
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: Your First PHP Page
+
+1. Make a folder `php-basics` and open it in VS Code.
+2. Create `index.php` that prints a heading with your name and today's date.
+3. Run it in the terminal, then open it in the browser with PHP's small web server.
+
+<details>
+<summary>Hint</summary>
+
+PHP code goes between `<?php` and `?>`. Everything outside those marks is sent to the browser as it is. `date('d M Y')` returns today's date as text. Start the server **inside** the folder with command 10 from the table.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="index.php"
+<h1>Hello, I am Asha</h1>
+<p>Today is <?php echo date('d M Y'); ?></p>
+```
+
+```bash
+mkdir php-basics
+cd php-basics
+php index.php
+php -S localhost:8000
+```
+
+`php index.php` prints the HTML as text in the terminal. With the server running, open `http://localhost:8000` and the browser draws the same HTML as a page. Now choose **View page source**: the PHP part is gone and only the date is left. Press `Ctrl+C` to stop the server.
+</details>
+
+### Stretch: Read Three Errors Without Running Anything
+
+For each message, name the file, the line, and the most likely fix.
+
+```text
+A) Parse error: Unclosed '{' on line 5 in /home/asha/shop/cart.php on line 21
+B) Warning: Undefined array key "email" in /home/asha/shop/contact.php on line 7
+C) Fatal error: Uncaught Error: Call to a member function format() on null in /home/asha/shop/post.php:12
+```
+
+<details>
+<summary>Hint</summary>
+
+Message A gives two line numbers. One is where the problem starts, the other is where PHP gave up. For C, ask: what is on the left side of `->format()`?
+</details>
+
+<details>
+<summary>Solution</summary>
+
+- **A:** `cart.php`. A `{` was opened on line 5 and never closed. PHP reached the end of the file (line 21) still waiting for the `}`. Add it where the block should end.
+- **B:** `contact.php`, line 7. The code reads `$something["email"]`, but there is no such key. Perhaps the form field has a different name, or the form was not sent yet.
+- **C:** `post.php`, line 12. The code calls `->format()` on a variable that is `null`. The mistake is earlier: whatever should have given a date gave nothing. Use `var_dump()` on the variable one line above to confirm.
+</details>
+
+## Key Takeaways
+
+- A PHP site builds its HTML **on the server, for each request**. The visitor receives only the result.
+- Each request starts fresh. Data that must survive goes into a database, a file, or a session.
+- `php -v`, `php -m`, and `php --ini` tell you which PHP runs, which extensions are loaded, and which settings file is used.
+- `could not find driver` means a database extension is switched off in `php.ini`. It is not a bug in your code.
+- Every error message contains **what**, **which file**, and **which line**. Read the first one, change one thing, run again.
+
+> 📖 **Primary sources:** [PHP manual: Installation on Windows](https://www.php.net/manual/en/install.windows.php) · [Laravel docs: Installation](https://laravel.com/docs/13.x/installation) · [PHP manual: Built-in web server](https://www.php.net/manual/en/features.commandline.webserver.php)
+
+**Next:** [Lesson 1 · From College Code to PHP](../01-from-college-code-to-php/), where you translate what you know from C, Java, or Python into modern PHP.

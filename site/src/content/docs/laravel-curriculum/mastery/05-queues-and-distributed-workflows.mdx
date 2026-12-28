@@ -1,0 +1,583 @@
+---
+title: "Queues & Distributed Workflows"
+description: "Treat Laravel queues as the distributed system they are: at-least-once delivery, timeout vs retry_after, idempotent jobs, the outbox pattern, unique and overlapping jobs, middleware, batches and chains, sagas with compensation, failed jobs, Horizon and queue routing."
+sidebar:
+  label: "05 · Queues & Workflows"
+  order: 5
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You should have written and run a job before: [queues, events, mail and caching](../../intermediate/07-queues-events-mail-and-caching/). You also need [races and atomic updates](../03-database-performance-and-locking/#races-two-requests-one-row) and [why scoped services matter in workers](../02-request-lifecycle-and-container-internals/#singleton-scoped-or-new-every-time).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+A queue is a **post office**. You hand over a letter and go home. The post office promises that the letter will arrive, but it does **not** promise that it arrives only once. If the postman does not come back to confirm, a second postman is sent with a copy. So the *receiver* must be able to say "I have already handled this letter". Being able to receive the same message twice with the same result as once is called **idempotency**, and it is the most important word in this lesson.
+</Aside>
+
+`dispatch()` looks like a function call that happens later. It is really a message between two programs that can crash independently. Everything below follows from that.
+
+---
+
+## At-Least-Once Delivery
+
+A worker does this for every job:
+
+1. **Reserve**: mark the job as taken and increase `attempts`.
+2. **Run** `handle()`.
+3. **Delete** the job.
+
+If the worker dies between 2 and 3, nobody knows whether the work was done. The queue has two choices: forget the job (it may be lost) or run it again (it may happen twice). Laravel, like nearly every queue, chooses to run it again. This is **at-least-once delivery**. "Exactly once" does not exist as a delivery guarantee. You build the effect of it yourself.
+
+### `timeout` and `retry_after` are different clocks
+
+- **`timeout`** (job or `--timeout`): the *worker* kills a job that runs longer than this. It needs the `pcntl` extension, so it works on Linux and macOS, not on Windows.
+- **`retry_after`** (in `config/queue.php`): the *queue* assumes that a job reserved for longer than this is lost, and gives it to another worker. SQS calls this the **visibility timeout**.
+
+If `retry_after` is shorter than the job really takes, two workers run the same job at the same time. Here is that mistake, made on purpose. The job "charges a card" and needs 20 seconds. `retry_after` is 5.
+
+```php title="app/Jobs/ChargeCard.php"
+class ChargeCard implements ShouldQueue
+{
+    use Queueable;
+
+    public $tries = 3;
+
+    public function __construct(public int $orderId) {}
+
+    public function handle(): void
+    {
+        $this->log('start');
+        sleep(20);                       // the payment API is slow today
+        $this->log('CHARGED');
+    }
+    // log() writes the time, the worker's process id and the attempt to a file
+}
+```
+
+```text title="lab/charge.log, with one dispatch and two workers"
+06:48:15  worker 51976  attempt 1  order 77  start
+06:48:29  worker 12996  attempt 2  order 77  start
+06:48:35  worker 51976  attempt 1  order 77  CHARGED
+06:48:49  worker 12996  attempt 2  order 77  CHARGED
+```
+
+One order, two charges, no exception, no failed job. The rule:
+
+> job's real duration < `timeout` < `retry_after`, with several seconds between each.
+
+The defaults are 60 and 90 seconds. If one job needs 10 minutes, do not raise the numbers for all jobs. Give it its own connection and worker. But remember that the rule only makes double runs *rare*. A crashed worker still causes them, so the job itself must be safe.
+
+---
+
+## Idempotent Jobs
+
+Three ways to make "twice" equal "once", from simplest to most general:
+
+1. **Write the job so that repeating it changes nothing.** `update(['status' => 'paid'])` is safe. `increment('balance')` is not. `updateOrCreate` and `upsert` with a unique index are safe.
+2. **Pass an idempotency key to the other system.** Payment providers accept one, for example [Stripe's `Idempotency-Key`](https://docs.stripe.com/api/idempotent_requests). Use something stable such as `order-77-charge`. Never a random value created inside `handle()`, because it would be different on the second run.
+3. **Remember which messages you have processed**, in the same transaction as the work:
+
+```php title="app/Jobs/ReserveStock.php"
+#[Tries(5)]
+#[Backoff([10, 60, 300])]
+#[Timeout(30)]
+class ReserveStock implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public string $messageId, public int $orderId) {}
+
+    public function handle(): void
+    {
+        DB::transaction(function () {
+            $firstTime = DB::table('processed_messages')->insertOrIgnore([
+                'consumer' => self::class,
+                'message_id' => $this->messageId,
+                'processed_at' => now(),
+            ]);
+
+            if ($firstTime === 0) {
+                return;                 // a duplicate delivery: the work is already done
+            }
+
+            DB::table('stock_reservations')->insert(['order_id' => $this->orderId]);
+        });
+    }
+}
+```
+
+The primary key on `(consumer, message_id)` makes the decision, so two workers at the same moment are also safe. The transaction matters just as much: if the work fails, the "already processed" mark is rolled back with it.
+
+This works when the effect is in **your** database. For an email or a payment, the transaction cannot include the outside world, and you need way 2.
+
+---
+
+## The Outbox: Saving and Sending Together
+
+This common code has a hole:
+
+```php
+DB::transaction(fn () => $order->save());
+ReserveStock::dispatch($order->id);          // what if the server dies here?
+```
+
+The order exists and nobody will ever reserve the stock. Moving `dispatch()` inside the transaction creates the opposite problem on Redis or SQS: the job can run before the commit, or run although the transaction was rolled back. Laravel's `after_commit` option solves that second problem, but not the first. Two systems cannot be changed atomically. This is the **dual write problem**.
+
+The **transactional outbox** writes the message into *your own database*, in the same transaction as the order. A separate process sends it later:
+
+```mermaid
+flowchart LR
+  A["PlaceOrder"] -->|"one transaction"| B[("orders")]
+  A -->|"same transaction"| C[("outbox_messages")]
+  D["outbox:relay<br/>every few seconds"] -->|"reads unpublished"| C
+  D --> E["Queue"]
+  E --> F["ReserveStock<br/>idempotent"]
+  D -->|"marks published"| C
+```
+
+```php title="app/Actions/PlaceOrder.php"
+return DB::transaction(function () use ($totalCents) {
+    $order = Order::create(['total_cents' => $totalCents, 'status' => 'pending']);
+
+    OutboxMessage::create([
+        'type' => 'order.placed',
+        'payload' => ['order_id' => $order->id, 'total_cents' => $totalCents],
+    ]);
+
+    return $order;
+}, attempts: 3);
+```
+
+```php title="app/Console/Commands/RelayOutbox.php (handle)"
+OutboxMessage::whereNull('published_at')->lazyById(100)->each(function (OutboxMessage $message) use (&$sent) {
+    match ($message->type) {
+        'order.placed' => ReserveStock::dispatch($message->id, $message->payload['order_id']),
+    };
+
+    // A crash between these two lines sends the message again. That is fine: consumers are idempotent.
+    $message->update(['published_at' => now()]);
+    $sent++;
+});
+```
+
+The test script places one good order, places one inside a transaction that fails, runs the relay, and then delivers the same message a second time:
+
+```text title="Output of lab/outbox.php"
+orders: 1  outbox: 1
+Relayed 1 message(s).
+jobs in queue: 2
+reservations: 1
+```
+
+The failed order left no message. Two deliveries made one reservation. Those are the two halves of reliable messaging: **outbox at the sender, idempotency at the receiver**.
+
+Schedule the relay with `Schedule::command('outbox:relay')->everyFiveSeconds()->withoutOverlapping()`, and delete old published rows every night.
+
+<Aside type="note" title="Do you always need an outbox?">
+No. If your queue driver is `database` on the **same connection** as your data, the job row is part of the transaction already, and you have an outbox for free. For a welcome email, `after_commit` is enough. Use the pattern when a lost message costs money and the queue lives somewhere else.
+</Aside>
+
+---
+
+## Controlling Jobs That Meet Each Other
+
+| Need | Tool | What it really does |
+| :--- | :--- | :--- |
+| "Do not queue it twice" | `ShouldBeUnique` + `#[UniqueFor(300)]` | Takes a cache lock at **dispatch**. A second dispatch is dropped |
+| "Only the last one matters" | `#[DebounceFor(30)]` | Many dispatches in 30 seconds run once, with the latest data |
+| "Not two at the same time" | `WithoutOverlapping($id)` middleware | Takes a lock when the job **runs**. The other one is released back |
+| "Not more than 60 per minute" | `RateLimited('khalti')` middleware | Uses a named rate limiter |
+| "The API is down, slow down" | `ThrottlesExceptions(10, 300)` middleware | After 10 errors, waits 5 minutes. A circuit breaker for jobs |
+
+```php title="app/Jobs/SyncProductToSearch.php"
+#[UniqueFor(300)]
+class SyncProductToSearch implements ShouldBeUnique, ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public int $productId) {}
+
+    public function uniqueId(): string
+    {
+        return (string) $this->productId;
+    }
+}
+```
+
+Dispatching it for products 7, 7, 7 and 8 leaves **2** jobs in the queue.
+
+Two warnings that cost teams days:
+
+- **Unique is not idempotent.** `ShouldBeUnique` stops duplicate *dispatches*. The retry after a crashed worker is the same dispatch, so it still runs twice.
+- **Always give locks an expiry.** Without `#[UniqueFor]` or `->expireAfter(180)`, a worker that is killed can leave the lock behind, and that product is never synchronised again. No error appears anywhere.
+
+Released jobs also count as attempts. A job with `#[Tries(1)]` and `WithoutOverlapping` fails on its first collision. For those jobs use `#[RetryFor(hours: 2)]` together with `#[MaxExceptions(3)]`: many attempts are allowed, but only three real errors.
+
+---
+
+## Chains and Batches
+
+A **chain** runs jobs one after another and stops at the first failure. A **batch** runs jobs in parallel and tells you when all are finished.
+
+```php title="lab/queue.php"
+$batch = Bus::batch(array_map(fn ($row) => new ImportRow($row), range(1, 5)))
+    ->name('price import')
+    ->allowFailures()
+    ->then(fn (Batch $b) => print("then: every job succeeded\n"))
+    ->catch(fn (Batch $b, Throwable $e) => print("catch: {$e->getMessage()}\n"))
+    ->finally(fn (Batch $b) => print("finally: {$b->processedJobs()} processed, {$b->failedJobs} failed\n"))
+    ->dispatch();
+```
+
+Row 3 has no price and throws:
+
+```text title="Output"
+catch: row 3 has no price
+finally: 4 processed, 1 failed
+progress 80%  pending 1  failed 1
+```
+
+Notice what did **not** happen. `then` never ran, although `allowFailures()` was set. `allowFailures()` only stops the batch from cancelling the remaining jobs. Put "tell the user it is finished" into `finally`. After you fix the data, `php artisan queue:retry-batch <id>` runs the failed rows, and then `then` fires.
+
+For big imports, do not create 100,000 jobs in the request. Dispatch one job that reads the file with `lazy()` and adds jobs to the batch in groups of 500 or 1,000.
+
+---
+
+## Sagas: Undoing Work Across Services
+
+Checkout touches stock, payment and a courier. No database transaction can cover all three. A **saga** is a series of local steps, where every step has a **compensation**: an action that cancels its effect. You do not roll back a payment. You refund it.
+
+```mermaid
+stateDiagram-v2
+  [*] --> StockReserved: reserve stock
+  StockReserved --> Paid: take payment
+  Paid --> CourierBooked: book courier
+  CourierBooked --> [*]: completed
+  Paid --> Refunded: courier failed
+  Refunded --> StockReturned: return stock
+  StockReserved --> StockReturned: payment failed
+  StockReturned --> [*]: cancelled
+```
+
+With Laravel, a chain is enough for a short saga:
+
+```php
+Bus::chain([
+    new ReserveStockStep($id),
+    new TakePayment($id),
+    new BookCourier($id),
+    new CompleteCheckout($id),
+])->catch(function (Throwable $e) use ($id) {
+    UndoCheckout::dispatch($id);
+})->dispatch();
+```
+
+Each step records what it did in the `checkouts` row. The undo job reads **that row**, not its memory, so it can be repeated after any crash:
+
+```php title="UndoCheckout::handle(), simplified"
+$checkout = $this->row()->first();
+
+if ($checkout->payment_id && ! $checkout->refunded_at) {
+    $gateway->refund($checkout->payment_id, idempotencyKey: "refund-{$checkout->id}");
+    $this->row()->update(['refunded_at' => now()]);
+}
+
+if ($checkout->stock_reserved_at) {
+    // return the stock and clear the column in one transaction
+}
+
+$this->row()->update(['status' => 'cancelled']);
+```
+
+```text title="Output of lab/saga.php (the courier always fails)"
+stock reserved
+payment taken
+courier attempt 1: no riders today
+courier attempt 2: no riders today
+refund pay_1
+stock returned
+```
+
+<Stepper
+  caption="State of the checkout row after each step"
+  steps={[
+    { title: '1. Reserve stock', art: `status      started
+stock       reserved
+payment     -
+refunded    -`, note: 'Do the step that is easiest to undo first.' },
+    { title: '2. Take payment', art: `status      started
+stock       reserved
+payment     pay_1
+refunded    -`, note: 'Money has moved. From here on, a failure costs a refund.' },
+    { title: '3. Book courier fails twice', art: `status      started
+stock       reserved
+payment     pay_1
+refunded    -
+attempt 1   no riders
+attempt 2   no riders   -> catch()`, note: 'Retries come first. Compensation starts only when all tries are used.' },
+    { title: '4. Undo, in reverse order', art: `status      cancelled
+stock       returned
+payment     pay_1
+refunded    07:11:02`, note: 'The history stays visible. The row shows that a payment was taken and returned.' }
+  ]}
+/>
+
+Two design rules. Put steps that cannot be undone (sending an email, printing a label) **last**. And give the undo job many retries and an alert, because a failed compensation needs a human.
+
+When a workflow has many branches or waits for days, look at a dedicated workflow engine or package instead of building your own.
+
+---
+
+## Failed Jobs Are Your Dead Letter Queue
+
+When a job has used all its tries, Laravel writes it with the exception into `failed_jobs`. Other systems call this a **dead letter queue**. It is only useful if somebody looks at it:
+
+```bash
+php artisan queue:failed                 # list
+php artisan queue:retry 42f59867-...     # one job
+php artisan queue:retry --queue=payments # one queue, after the fix is deployed
+php artisan queue:prune-failed --hours=336
+```
+
+- **Classify errors.** A network timeout deserves a retry. "Card declined" does not: call `$this->fail($e)`, or add the `FailOnException([CardDeclined::class])` middleware.
+- **Use backoff with growth**, such as `#[Backoff([10, 60, 300])]`. Retrying at once hits a service that is already in trouble.
+- **Write `failed(Throwable $e)`** for jobs where a user is waiting for something.
+- **Alert on age, not only on count.** The most useful number is *how old is the oldest waiting job?* `php artisan queue:monitor` watches queue size, and Horizon watches waiting time.
+
+---
+
+## Workers in Production: Priorities, Routing & Horizon
+
+Separate queues by **how long somebody may wait**, not by feature. If a 10-minute export sits in the same queue as password reset mails, users will wait 10 minutes for a mail.
+
+```bash
+php artisan queue:work redis --queue=critical,default --timeout=60 --max-time=3600 --memory=256
+php artisan queue:work redis --queue=long --timeout=900
+```
+
+`--queue=critical,default` is strict: `default` gets a turn only when `critical` is empty. `--max-time` lets the worker exit every hour, and Supervisor starts a new one, which limits memory leaks.
+
+Laravel 13 can set the queue in one central place, instead of in every job class:
+
+```php title="app/Providers/AppServiceProvider.php"
+public function boot(): void
+{
+    Queue::route(ReserveStock::class, queue: 'warehouse');
+    Queue::route(LongRunning::class, connection: 'redis-long', queue: 'long');   // an interface works too
+}
+```
+
+After that, a plain `ReserveStock::dispatch(...)` was stored with `queue = warehouse`. A value set on the job itself still wins.
+
+**Horizon** adds a dashboard, metrics and automatic scaling for Redis queues. The part you will edit:
+
+```php title="config/horizon.php"
+'environments' => [
+    'production' => [
+        'fast' => [
+            'connection' => 'redis',
+            'queue' => ['critical', 'default'],
+            'balance' => 'auto',
+            'autoScalingStrategy' => 'time',     // give workers to the queue with the longest wait
+            'minProcesses' => 2,
+            'maxProcesses' => 12,
+            'tries' => 3,
+            'timeout' => 60,                     // must be below retry_after of the connection
+        ],
+        'long' => [
+            'connection' => 'redis-long',        // its own connection, with retry_after 1000
+            'queue' => ['long'],
+            'maxProcesses' => 2,
+            'timeout' => 900,
+        ],
+    ],
+],
+
+'waits' => ['redis:critical' => 15, 'redis:default' => 60],   // seconds, then notify
+```
+
+With `balance => auto`, Horizon does not follow the order of the queue list. If you need strict priority, set `balance` to `false`.
+
+Two notes about deploys. Workers keep old code in memory, so run `php artisan queue:restart` (or `horizon:terminate`, or `php artisan reload` for everything). And queued jobs may be older than your new code: if you add a constructor argument, jobs that are already waiting do not have it. Give it a default value, and remove old fields only one deploy later.
+
+### How many workers?
+
+```text
+workers needed = jobs per second x seconds per job
+
+50 mails/s x 0.4 s = 20 workers just to keep up
+backlog of 60,000 mails with 30 workers: (30/0.4 - 50) = 25 extra per second -> 40 minutes to clear
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Audio/Video:** [Queues, with Mohamed Said](https://www.youtube.com/watch?v=5KIrjPmCFqw) (Laravel Podcast), a conversation with the author of *Laravel Queues in Action*.
+- **Video:** [Laravel Queues: 11 Must-Know Advanced Tips](https://www.youtube.com/watch?v=PeDiswbjLq8) (Laravel Daily).
+- **Patterns:** [Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html) and [Saga](https://microservices.io/patterns/data/saga.html) (Chris Richardson).
+</Aside>
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Twice is normal" icon="warning">
+    Every job can run twice. Decide what then happens before you write `handle()`.
+  </Card>
+  <Card title="Duration < timeout < retry_after" icon="setting">
+    The wrong order runs one job on two workers, without any error message.
+  </Card>
+  <Card title="Outbox + idempotent consumer" icon="rocket">
+    The sender never loses a message, the receiver never does the work twice.
+  </Card>
+  <Card title="Compensate, do not roll back" icon="puzzle">
+    Across services you undo with a new action. Save progress in the database so that undo survives a crash.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-05-unique" prompt="A teammate says: SendInvoiceEmail implements ShouldBeUnique, so a customer can never get the invoice twice. Give two realistic ways the customer still gets two emails, and describe a design that reduces the risk as far as possible.">
+1. The worker sends the email and dies before it deletes the job. After `retry_after` the same job runs again. Unique only checked the dispatch.
+2. The job finishes, the lock is released, and an admin clicks "send again" or an event fires a second time. The new dispatch is allowed.
+
+Better: a unique row per invoice and purpose, for example `invoice_emails(invoice_id, kind)`. The job claims it atomically (`sending`), sends, then marks it `sent`. A second run sees `sent` and stops.
+
+One small gap remains: a crash after sending and before marking. Then you must choose. For an invoice, send again, because twice is better than never. For an SMS that costs money, stop and let a person decide. If the mail provider supports idempotency keys, use them and the gap closes.
+</Think>
+
+<Quiz
+  question="A job usually needs 70 seconds. timeout is 120 and retry_after is 90. What can go wrong?"
+  options={[
+    "Nothing, because timeout is higher than the duration",
+    "On a slow day the job passes 90 seconds, and a second worker starts it while the first is still running",
+    "The job is killed after 70 seconds",
+    "The job never retries"
+  ]}
+  answer={1}
+>
+The queue thinks the job is lost after 90 seconds, but the worker would let it run until 120. `retry_after` must be the larger one.
+</Quiz>
+
+<Quiz
+  question="What does the transactional outbox guarantee?"
+  options={[
+    "The message is delivered exactly once",
+    "The message is saved if and only if the business data is saved",
+    "Jobs run in the order they were dispatched",
+    "The queue server cannot go down"
+  ]}
+  answer={1}
+>
+Both are written in one local transaction. Delivery is still at least once, so the consumer must be idempotent.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Repair a dangerous job
+
+```php
+class RenewSubscription implements ShouldQueue
+{
+    use Queueable;
+
+    public $tries = 5;
+
+    public function __construct(public Subscription $subscription) {}
+
+    public function handle(PaymentGateway $gateway): void
+    {
+        $gateway->charge($this->subscription->user, $this->subscription->price_cents, (string) Str::uuid());
+        $this->subscription->update(['renews_at' => $this->subscription->renews_at->addMonth()]);
+        Mail::to($this->subscription->user)->send(new Renewed($this->subscription));
+    }
+}
+```
+
+List what happens if each line fails and the job is retried. Then rewrite it.
+
+<details>
+<summary>Hint</summary>
+
+Which value identifies *this month's* renewal, no matter how often the job runs?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+- If `update()` fails after the charge, the retry creates a new UUID and charges again: up to five charges.
+- If the mail fails, the retry charges again **and** moves `renews_at` one more month.
+
+```php
+#[Tries(5)]
+#[Backoff([60, 300, 1800])]
+class RenewSubscription implements ShouldQueue
+{
+    use Queueable;
+
+    // The period is fixed at dispatch time. It is part of the job's identity.
+    public function __construct(public int $subscriptionId, public string $periodStart) {}
+
+    public function handle(PaymentGateway $gateway): void
+    {
+        $subscription = Subscription::findOrFail($this->subscriptionId);
+
+        if ($subscription->renews_at->toDateString() !== $this->periodStart) {
+            return;                                             // this period is already renewed
+        }
+
+        $gateway->charge(
+            $subscription->user,
+            $subscription->price_cents,
+            "renew-{$subscription->id}-{$this->periodStart}",   // the same key on every attempt
+        );
+
+        $moved = Subscription::whereKey($subscription->id)
+            ->where('renews_at', $subscription->renews_at)      // only one attempt can win
+            ->update(['renews_at' => $subscription->renews_at->addMonthNoOverflow()]);
+
+        if ($moved === 1) {
+            SendRenewalMail::dispatch($subscription->id);       // its own job, with its own retries
+        }
+    }
+}
+```
+
+`addMonthNoOverflow()` also fixes a date bug: 31 January plus one month becomes 28 February, not 3 March. If the crash happens between the update and the mail dispatch, the mail is lost. If that matters, write it to the outbox in the same transaction as the update.
+</details>
+
+### Drill 2: Plan the queues
+
+An app has: OTP messages (must arrive in 5 seconds), order mails, image resizing (3 seconds, 20 per second at peak), and a monthly report (15 minutes). Design queues, workers, timeouts and alerts.
+
+<details>
+<summary>Hint</summary>
+
+Group by acceptable waiting time and by duration. Use the workers formula for the images.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+| Queue | Jobs | Workers | timeout / retry_after | Alert when oldest job is older than |
+| :--- | :--- | :--- | :--- | :--- |
+| `critical` | OTP | 2 dedicated, always running | 10 / 90 | 5 s |
+| `default` | Mails | 2 to 8, auto | 60 / 90 | 2 min |
+| `images` | Resizing | 20 × 3 = 60 at peak, auto from 5 | 60 / 90 | 10 min |
+| `long` | Report | 1, own connection | 1200 / 1300 | 1 hour |
+
+The image workers need CPU, so put them on their own machine. Otherwise 60 busy processes slow down the OTP workers. Also ask whether 60 is really needed: users may accept a two-minute delay at peak, and then 20 workers with a backlog are enough and much cheaper.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: Queues](https://laravel.com/docs/13.x/queues) and [Horizon](https://laravel.com/docs/13.x/horizon)
+- [`Queue/Worker.php` on the 13.x branch](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Queue/Worker.php): read `process()` and `daemon()`
+- [Timeouts, retries and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) (Amazon Builders' Library)
+- Next: [06 · Caching & Performance Engineering →](../06-caching-and-performance-engineering/)

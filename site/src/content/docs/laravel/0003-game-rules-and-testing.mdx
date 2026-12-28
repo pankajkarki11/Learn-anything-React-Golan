@@ -1,0 +1,658 @@
+---
+title: '3 · Game rules and testing'
+description: Write the whole Maths Duel as plain PHP classes that know nothing about databases or HTTP, starting from the tests. Seeds, an immutable state machine, typed refusals, and a 60-second rule that is tested without waiting.
+sidebar:
+  label: '3 · Game rules & tests'
+  order: 3
+---
+
+import Quiz from '../../../components/Quiz.astro';
+import Think from '../../../components/Think.astro';
+import Stepper from '../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 5 bricks · ≈45 min · 6 small classes, 8 tests">
+**pure rules, tests first** → **seed** → **immutable state** → **typed refusals** → **time as a parameter**. Win: the complete game runs inside a test in milliseconds, with no server, no database and no waiting for the clock.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-duel-03-recall-1" prompt="Lesson 2: name three things about a duel that we do not store, and say how we get them." revealLabel="Check">
+The questions, the scores and the winner. The questions are made from the seed; the scores come from comparing the answers with the questions; the winner is the higher score of a finished duel.
+</Think>
+
+<Think id="laravel-duel-03-recall-2" prompt="Lesson 2: what are the three states of a duel, and which two events can finish it?" revealLabel="Check">
+`WAITING`, `PLAYING`, `FINISHED`. It finishes when both players have answered all questions, or when 60 seconds are over.
+</Think>
+
+## The problem: rules hidden between other things
+
+The quick way is to write the rules inside the controller: read the row, check the status, compare the answer, save, build JSON. It works on the first day. Then you want to check one rule, "no answers after 60 seconds", and you need a running server, a database with a duel in it, and a minute of patience.
+
+So we split the work. **Deciding** is one job. Reading, saving and sending are other jobs. Today we write only the deciding part, in the folder `app/Duel`, with one strict rule:
+
+> Nothing in `app/Duel` may use the database, HTTP, or the clock.
+
+```mermaid
+flowchart LR
+    I["the duel now<br/>+ one move<br/>+ the time"] --> R["app/Duel<br/>the rules"]
+    R --> O["the next duel"]
+    R --> N["or: no, because…"]
+```
+
+If you did the Go track, this is its [pure domain](../../maths/0030-skeleton-and-domain/), in PHP.
+
+## Brick 1 · Tests first
+
+Because the rules need nothing around them, we can write down what we expect **before** the code exists. That is easier than it sounds: every test is a sentence about the game.
+
+PHPUnit comes with a new Laravel project. A test is a method whose name starts with `test_`, and `assertSame(expected, actual)` compares. Tests in `tests/Unit` that extend PHPUnit's own `TestCase` do not even start Laravel, so they are very fast.
+
+```php title="tests/Unit/DuelStateTest.php"
+<?php
+
+namespace Tests\Unit;
+
+use App\Duel\DuelRefused;
+use App\Duel\DuelState;
+use App\Duel\DuelStatus;
+use App\Duel\Question;
+use App\Duel\Refusal;
+use DateTimeImmutable;
+use PHPUnit\Framework\TestCase;
+
+class DuelStateTest extends TestCase
+{
+    private DateTimeImmutable $start;
+
+    protected function setUp(): void
+    {
+        $this->start = new DateTimeImmutable('2026-12-28 10:00:00');
+    }
+
+    /** Hari made the duel, Sita joined it at 10:00:00, and it lasts 60 seconds. */
+    private function playing(): DuelState
+    {
+        return DuelState::open('JHVE', 7, 'Hari')->join('Sita', $this->start, 60);
+    }
+
+    private function assertRefused(Refusal $expected, callable $action): void
+    {
+        try {
+            $action();
+        } catch (DuelRefused $e) {
+            $this->assertSame($expected, $e->refusal);
+
+            return;
+        }
+        $this->fail("Expected {$expected->value}, but the game said yes");
+    }
+
+    public function test_the_same_seed_gives_the_same_questions(): void
+    {
+        $this->assertEquals(Question::fromSeed(7), Question::fromSeed(7));
+        $this->assertNotEquals(Question::fromSeed(7), Question::fromSeed(8));
+        $this->assertCount(5, Question::fromSeed(7));
+    }
+
+    public function test_a_join_starts_the_duel_and_the_clock(): void
+    {
+        $waiting = DuelState::open('JHVE', 7, 'Hari');
+        $playing = $waiting->join('Sita', $this->start, 60);
+
+        $this->assertSame(DuelStatus::Playing, $playing->status);
+        $this->assertSame(2, $playing->version);
+        $this->assertEquals(new DateTimeImmutable('2026-12-28 10:01:00'), $playing->endsAt);
+        $this->assertSame(DuelStatus::Waiting, $waiting->status); // the old value did not change
+    }
+
+    public function test_joins_that_are_refused(): void
+    {
+        $waiting = DuelState::open('JHVE', 7, 'Hari');
+
+        $this->assertRefused(Refusal::NameTaken, fn () => $waiting->join('Hari', $this->start, 60));
+        $this->assertRefused(Refusal::NotWaiting, fn () => $this->playing()->join('Zen', $this->start, 60));
+    }
+
+    public function test_only_right_answers_score(): void
+    {
+        $duel = $this->playing();
+        [$first, $second] = $duel->questions();
+
+        $one = $duel->answer(1, 0, $first->answer());
+        $two = $one->duel->answer(1, 1, $second->answer() + 1);
+
+        $this->assertTrue($one->correct);
+        $this->assertFalse($two->correct);
+        $this->assertSame(1, $two->duel->score(1));
+        $this->assertSame(4, $two->duel->version); // a wrong answer is still a change
+    }
+
+    public function test_a_repeated_answer_changes_nothing(): void
+    {
+        $once = $this->playing()->answer(1, 0, 99)->duel;
+        $again = $once->answer(1, 0, 99);
+
+        $this->assertSame($once, $again->duel);
+        $this->assertRefused(Refusal::AlreadyAnswered, fn () => $once->answer(1, 0, 98));
+    }
+
+    public function test_answers_that_are_refused(): void
+    {
+        $waiting = DuelState::open('JHVE', 7, 'Hari');
+        $hariDone = $this->answerAll($this->playing(), 1);
+
+        $this->assertRefused(Refusal::NotPlaying, fn () => $waiting->answer(1, 0, 1));
+        $this->assertRefused(Refusal::WrongQuestion, fn () => $this->playing()->answer(1, 3, 1));
+        $this->assertRefused(Refusal::NoQuestionsLeft, fn () => $hariDone->answer(1, 5, 1));
+    }
+
+    public function test_the_duel_ends_when_both_players_are_done(): void
+    {
+        $hariDone = $this->answerAll($this->playing(), 1);
+        $this->assertSame(DuelStatus::Playing, $hariDone->status);
+        $this->assertNull($hariDone->winner());
+
+        $bothDone = $this->answerAll($hariDone, 2, wrong: true);
+        $this->assertSame(DuelStatus::Finished, $bothDone->status);
+        $this->assertSame('Hari', $bothDone->winner());
+        $this->assertSame(12, $bothDone->version); // 1 create + 1 join + 10 answers
+    }
+
+    public function test_the_duel_ends_at_the_deadline(): void
+    {
+        $duel = $this->playing();
+
+        $this->assertSame($duel, $duel->finishIfTimeUp($this->start->modify('+59 seconds')));
+
+        $late = $duel->finishIfTimeUp($this->start->modify('+60 seconds'));
+        $this->assertSame(DuelStatus::Finished, $late->status);
+        $this->assertNull($late->winner()); // 0 to 0 is a draw
+        $this->assertRefused(Refusal::NotPlaying, fn () => $late->answer(1, 0, 1));
+    }
+
+    private function answerAll(DuelState $duel, int $seat, bool $wrong = false): DuelState
+    {
+        foreach ($duel->questions() as $index => $question) {
+            $duel = $duel->answer($seat, $index, $question->answer() + ($wrong ? 1 : 0))->duel;
+        }
+
+        return $duel;
+    }
+}
+```
+
+Read the test names from top to bottom: they are the rules of the game. `playing()` and `answerAll()` are helpers that build a situation, and `assertRefused()` checks that a move is refused *for the right reason*.
+
+```bash
+php artisan test --testsuite=Unit
+```
+
+Everything fails: `Class "App\Duel\DuelState" not found`. Good. A test you have never seen fail might be a test that can't fail.
+
+*(Prefer Pest? Laravel supports both. The idea is the same, only the syntax differs: [Pest docs](https://pestphp.com/docs/installation).)*
+
+> 📖 **Primary source:** [Laravel docs: Testing](https://laravel.com/docs/13.x/testing) and [PHPUnit: Writing tests](https://docs.phpunit.de/en/12.5/writing-tests-for-phpunit.html).
+
+## Brick 2 · Questions from a seed
+
+Both players must get the same questions in the same order. We could store five questions per duel. Instead we store one number, the **seed**. A random generator started with the same seed always produces the same numbers, so the seed *is* the five questions.
+
+```php title="app/Duel/Question.php"
+<?php
+
+namespace App\Duel;
+
+use Random\Engine\PcgOneseq128XslRr64;
+use Random\Randomizer;
+
+final readonly class Question
+{
+    public const int PER_DUEL = 5;
+
+    public function __construct(public int $a, public int $b) {}
+
+    public function text(): string
+    {
+        return "{$this->a} x {$this->b}";
+    }
+
+    public function answer(): int
+    {
+        return $this->a * $this->b;
+    }
+
+    /**
+     * The same seed always gives the same questions in the same order.
+     *
+     * @return list<Question>
+     */
+    public static function fromSeed(int $seed): array
+    {
+        $random = new Randomizer(new PcgOneseq128XslRr64($seed));
+        $questions = [];
+
+        for ($i = 0; $i < self::PER_DUEL; $i++) {
+            $questions[] = new self($random->getInt(2, 12), $random->getInt(2, 12));
+        }
+
+        return $questions;
+    }
+}
+```
+
+PHP separates two jobs here: the **engine** (`PcgOneseq128XslRr64`) produces random bits from the seed, and the **Randomizer** turns bits into useful things such as "an integer from 2 to 12". Go's `math/rand/v2` also offers a PCG generator, but don't expect the same questions from the same seed in both languages: they are different versions, and they are started differently.
+
+<Aside type="caution" title="The seed is as secret as the answers">
+Anyone who knows the seed can run `fromSeed()` and read all the answers. That is why the client gets only `text()`, never the seed, and why `Duel` hides it. For the same reason we never use this generator for tokens: it is repeatable by design. `random_int()` and `Str::random()` are not.
+</Aside>
+
+> 📖 **Primary source:** [PHP manual: Random\Randomizer](https://www.php.net/manual/en/class.random-randomizer.php).
+
+## Brick 3 · Every "no" has a name
+
+Before the rules themselves, list the ways they can say no. An enum again, and its values are the error names of the [API contract](../../maths/0028-api-contract/):
+
+```php title="app/Duel/Refusal.php"
+<?php
+
+namespace App\Duel;
+
+/** Every way the game can say no. The values are the names in the API contract. */
+enum Refusal: string
+{
+    case DuelNotFound = 'DUEL_NOT_FOUND';
+    case NotWaiting = 'DUEL_NOT_WAITING';
+    case NotPlaying = 'DUEL_NOT_PLAYING';
+    case NotInDuel = 'NOT_IN_DUEL';
+    case NameTaken = 'NAME_TAKEN';
+    case AlreadyAnswered = 'ALREADY_ANSWERED';
+    case WrongQuestion = 'WRONG_QUESTION';
+    case NoQuestionsLeft = 'NO_QUESTIONS_LEFT';
+}
+```
+
+And one exception that carries the name and a sentence for humans:
+
+```php title="app/Duel/DuelRefused.php"
+<?php
+
+namespace App\Duel;
+
+use DomainException;
+
+final class DuelRefused extends DomainException
+{
+    public function __construct(public readonly Refusal $refusal, string $message)
+    {
+        parent::__construct($message);
+    }
+}
+```
+
+There are no status codes here. Whether "wrong question" is a `409` is a question about HTTP, and this folder doesn't know HTTP. Lesson 4 adds that table.
+
+## Brick 4 · A duel that never changes
+
+Two tiny classes first. One player's side of the duel:
+
+```php title="app/Duel/PlayerState.php"
+<?php
+
+namespace App\Duel;
+
+final readonly class PlayerState
+{
+    /** @param list<int> $answers position 0 is the answer to question 0 */
+    public function __construct(public string $name, public array $answers = []) {}
+}
+```
+
+And what an accepted answer gives back:
+
+```php title="app/Duel/AnswerResult.php"
+<?php
+
+namespace App\Duel;
+
+final readonly class AnswerResult
+{
+    public function __construct(public DuelState $duel, public bool $correct) {}
+}
+```
+
+Now the heart of the game. A `DuelState` is **immutable**: once created, it can't be changed (`readonly`). A rule does not modify the duel. It returns a **new** one.
+
+```php title="app/Duel/DuelState.php"
+<?php
+
+namespace App\Duel;
+
+use DateTimeImmutable;
+
+/**
+ * One duel at one moment. No database, no HTTP, no clock.
+ * Every rule returns the next DuelState, or throws DuelRefused.
+ */
+final readonly class DuelState
+{
+    /** @param array<int, PlayerState> $players keyed by seat: 1 made the duel, 2 joined it */
+    public function __construct(
+        public string $code,
+        public int $seed,
+        public DuelStatus $status,
+        public array $players,
+        public ?DateTimeImmutable $endsAt = null,
+        public int $version = 1,
+    ) {}
+
+    public static function open(string $code, int $seed, string $playerName): self
+    {
+        return new self($code, $seed, DuelStatus::Waiting, [1 => new PlayerState($playerName)]);
+    }
+
+    public function join(string $name, DateTimeImmutable $now, int $seconds): self
+    {
+        if ($this->status !== DuelStatus::Waiting) {
+            throw new DuelRefused(
+                Refusal::NotWaiting,
+                "Duel {$this->code} is {$this->status->value}, so nobody can join it",
+            );
+        }
+        if ($this->players[1]->name === $name) {
+            throw new DuelRefused(Refusal::NameTaken, "{$name} is already in duel {$this->code}");
+        }
+
+        return $this->next([
+            'status' => DuelStatus::Playing,
+            'players' => $this->players + [2 => new PlayerState($name)],
+            'endsAt' => $now->modify("+{$seconds} seconds"),
+        ]);
+    }
+
+    public function answer(int $seat, int $questionIndex, int $value): AnswerResult
+    {
+        $player = $this->players[$seat];
+        $given = $player->answers;
+        $questions = $this->questions();
+
+        // 1. A repeat of an answer we already saved. This check comes first on purpose.
+        if (array_key_exists($questionIndex, $given)) {
+            if ($given[$questionIndex] !== $value) {
+                throw new DuelRefused(
+                    Refusal::AlreadyAnswered,
+                    "{$player->name} already answered question {$questionIndex} with {$given[$questionIndex]}",
+                );
+            }
+
+            return new AnswerResult($this, $value === $questions[$questionIndex]->answer());
+        }
+
+        // 2. The usual refusals.
+        if ($this->status !== DuelStatus::Playing) {
+            throw new DuelRefused(
+                Refusal::NotPlaying,
+                "Duel {$this->code} is {$this->status->value}, so it takes no answers",
+            );
+        }
+        if (count($given) === Question::PER_DUEL) {
+            throw new DuelRefused(
+                Refusal::NoQuestionsLeft,
+                "{$player->name} has answered all ".Question::PER_DUEL.' questions',
+            );
+        }
+        if ($questionIndex !== count($given)) {
+            throw new DuelRefused(
+                Refusal::WrongQuestion,
+                "{$player->name} is on question ".count($given).", not {$questionIndex}",
+            );
+        }
+
+        // 3. Accepted: a new duel with one more answer in it.
+        $players = $this->players;
+        $players[$seat] = new PlayerState($player->name, [...$given, $value]);
+
+        $everyoneDone = array_all(
+            $players,
+            fn (PlayerState $p) => count($p->answers) === Question::PER_DUEL,
+        );
+
+        return new AnswerResult(
+            $this->next([
+                'players' => $players,
+                'status' => $everyoneDone ? DuelStatus::Finished : DuelStatus::Playing,
+            ]),
+            $value === $questions[$questionIndex]->answer(),
+        );
+    }
+
+    public function isTimeUp(DateTimeImmutable $now): bool
+    {
+        return $this->status === DuelStatus::Playing && $now >= $this->endsAt;
+    }
+
+    public function finishIfTimeUp(DateTimeImmutable $now): self
+    {
+        return $this->isTimeUp($now) ? $this->next(['status' => DuelStatus::Finished]) : $this;
+    }
+
+    /** @return list<Question> */
+    public function questions(): array
+    {
+        return Question::fromSeed($this->seed);
+    }
+
+    public function score(int $seat): int
+    {
+        $questions = $this->questions();
+        $score = 0;
+
+        foreach ($this->players[$seat]->answers as $index => $value) {
+            if ($value === $questions[$index]->answer()) {
+                $score++;
+            }
+        }
+
+        return $score;
+    }
+
+    /** The winner's name, or null while playing and after a draw. */
+    public function winner(): ?string
+    {
+        if ($this->status !== DuelStatus::Finished) {
+            return null;
+        }
+
+        return match ($this->score(1) <=> $this->score(2)) {
+            1 => $this->players[1]->name,
+            -1 => $this->players[2]->name,
+            0 => null,
+        };
+    }
+
+    /** A copy with some fields changed and the version one higher. */
+    private function next(array $changes): self
+    {
+        return clone($this, [...$changes, 'version' => $this->version + 1]);
+    }
+}
+```
+
+Take it in pieces.
+
+**`next()`** makes the copy. `clone($this, [...])` copies the object and replaces some of its properties, which is the PHP 8.5 way to "change" a readonly object. The version goes up here and nowhere else, so "the version is higher" and "the duel changed" always mean the same thing. The React client will depend on that. *(On PHP 8.4 or older, call `new self(...)` with all six values instead.)*
+
+**`answer()`** has an order, and the order is a decision:
+
+| # | Check | Result | Why here |
+|---|---|---|---|
+| 1 | same question, same value | the saved result, nothing changes | a phone that lost the response sends the answer again. This must work even after the duel has finished |
+| 2 | same question, other value | `ALREADY_ANSWERED` | the first answer counts |
+| 3 | not `PLAYING` | `DUEL_NOT_PLAYING` | |
+| 4 | all five answered | `NO_QUESTIONS_LEFT` | |
+| 5 | not the next question | `WRONG_QUESTION` | questions are answered in order |
+| 6 | otherwise | a new duel, version + 1 | finished, if both players are done |
+
+<Think id="laravel-duel-03-order" prompt="Suppose check 3 (not PLAYING) came first. Hari sends his fifth answer, which ends the duel, but the response is lost on the way. His phone sends the same answer again. What does he see?" revealLabel="Check">
+"Duel JHVE is FINISHED, so it takes no answers", for an answer that was accepted and may have won the game. A lost response is most likely to hurt on the last answer, so the repeat check comes first. The Go track lost a real response this way in [its lesson on retries](../../maths/0021-retries/).
+</Think>
+
+**`winner()`** uses `<=>`, the *spaceship operator*: it gives `1`, `-1` or `0` when the left side is bigger, smaller or equal. `match` turns that into a name.
+
+> 📖 **Primary source:** [PHP manual: Object cloning](https://www.php.net/manual/en/language.oop5.cloning.php).
+
+## Brick 5 · Time comes in from outside
+
+Look at who asks for the time: nobody. `join()` and `finishIfTimeUp()` receive `$now` as a parameter. If the class called `new DateTimeImmutable()` itself, the test for the deadline would have to wait 60 real seconds. Now the test simply says what time it is:
+
+```php
+$late = $duel->finishIfTimeUp($this->start->modify('+60 seconds'));
+```
+
+<Stepper
+  caption="One duel, moved through time by a test"
+  steps={[
+    {
+      title: '10:00:00, Sita joins',
+      art: `join('Sita', 10:00:00, 60)\n  status  PLAYING\n  endsAt  10:01:00\n  version 2`,
+      note: 'The deadline is computed once and stored in the duel.',
+    },
+    {
+      title: '10:00:59, is time up?',
+      art: `finishIfTimeUp(10:00:59)\n  10:00:59 >= 10:01:00 ?  no\n  returns the SAME object`,
+      note: 'Same object means: nothing changed, nothing to save.',
+    },
+    {
+      title: '10:01:00, is time up?',
+      art: `finishIfTimeUp(10:01:00)\n  10:01:00 >= 10:01:00 ?  yes\n  status  FINISHED\n  version 3`,
+      note: 'Exactly 60 seconds counts as too late.',
+    },
+    {
+      title: 'An answer after the end',
+      art: `answer(1, 0, 56)\n  -> DuelRefused(NotPlaying)`,
+      note: 'All of this ran in a few milliseconds.',
+    },
+  ]}
+/>
+
+## Hands-on
+
+<Steps>
+
+1. **Run the tests again.**
+
+   ```bash
+   php artisan test --testsuite=Unit
+   ```
+
+   ```text
+   PASS  Tests\Unit\DuelStateTest
+   ✓ the same seed gives the same questions
+   ✓ a join starts the duel and the clock
+   ✓ joins that are refused
+   ✓ only right answers score
+   ✓ a repeated answer changes nothing
+   ✓ answers that are refused
+   ✓ the duel ends when both players are done
+   ✓ the duel ends at the deadline
+
+   PASS  Tests\Unit\ExampleTest
+   ✓ that true is true
+
+   Tests:    9 passed (28 assertions)
+   ```
+
+2. **Break a rule on purpose.** In `isTimeUp()`, change `>=` to `>`. Which test catches it? Then put it back.
+
+   <Think id="laravel-duel-03-break" prompt="With > instead of >=, which test fails, and what does that say about the time 10:01:00 exactly?" revealLabel="Check">
+   `the duel ends at the deadline` fails, because it checks at exactly 60 seconds. With `>`, an answer at 10:01:00 would still count. The test pins down which side of the border that moment belongs to.
+   </Think>
+
+3. **Stretch: no question twice.** `fromSeed()` can ask `2 x 2` twice in one duel. Change it so that the five questions are different, and the same seed still gives the same list. Write the test first.
+
+   <details>
+   <summary>Hint</summary>
+
+   Keep drawing from the same generator until you have five different ones. Use the question's text as an array key to notice a repeat.
+
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   public static function fromSeed(int $seed): array
+   {
+       $random = new Randomizer(new PcgOneseq128XslRr64($seed));
+       $questions = [];
+
+       while (count($questions) < self::PER_DUEL) {
+           $question = new self($random->getInt(2, 12), $random->getInt(2, 12));
+           $questions[$question->text()] = $question; // a repeat lands on the same key
+       }
+
+       return array_values($questions);
+   }
+   ```
+
+   ```php
+   public function test_a_duel_never_repeats_a_question(): void
+   {
+       foreach (range(1, 500) as $seed) {
+           $texts = array_map(fn (Question $q) => $q->text(), Question::fromSeed($seed));
+           $this->assertSame($texts, array_unique($texts), "seed {$seed}");
+       }
+   }
+   ```
+
+   Do this before real duels are stored. Afterwards, the same seed gives a different list, and old answers would be compared with new questions.
+
+   </details>
+
+</Steps>
+
+## Check yourself
+
+<Quiz
+  question="What do we gain by keeping the database out of app/Duel?"
+  options={[
+    'The classes use less memory',
+    'Every rule can be tested alone, fast, and in any situation we can write down',
+    'Laravel requires it',
+  ]}
+  answer={1}
+>
+A test builds exactly the situation it needs, such as "Hari is done, Sita is not, it is 10:00:59", without rows, requests or waiting.
+</Quiz>
+
+<Quiz
+  question="A wrong answer raises the version by one. Why?"
+  options={[
+    'It is a bug',
+    'So the client can count the mistakes',
+    'The duel did change: the player has one more answer and is on the next question',
+  ]}
+  answer={2}
+>
+The score stays the same, but the list of answers grew. Version means "the duel changed", not "somebody scored".
+</Quiz>
+
+<Quiz
+  question="answer() returns the same object when an answer is repeated. How will lesson 4 use this?"
+  options={[
+    'If the object after is the object before, there is nothing to save and nobody to tell',
+    'It will throw an error for the repeat',
+    'It will save the answer a second time',
+  ]}
+  answer={0}
+>
+Because a change always creates a new object, `===` answers the question "did anything happen?".
+</Quiz>
+
+## Your turn
+
+<Think id="laravel-duel-03-teachback" prompt="In 3-4 sentences, explain why DuelState gets the time as a parameter and returns a new object instead of changing itself." revealLabel="Compare with a model answer">
+*Model answer:* The rules take the current time as a parameter, so a test can say 'it is 10:01:00 now' and check the deadline at once, and in production the server's clock is passed in. Every rule returns a new `DuelState` with a higher version and leaves the old one as it was, so I can compare before and after, and nobody is surprised by an object that changed behind their back. If the move is not allowed, the rule throws a `DuelRefused` that names the exact reason.
+</Think>
+
+**Next:** [Lesson 4 · The duel HTTP API](../0004-duel-http-api/). The rules are right. Now two real players use them at the same moment.

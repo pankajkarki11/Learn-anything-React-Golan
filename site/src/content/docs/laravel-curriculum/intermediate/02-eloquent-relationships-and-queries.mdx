@@ -1,0 +1,877 @@
+---
+title: Eloquent Relationships & Queries
+description: Connect ShopStack's models with hasMany, belongsTo and belongsToMany, find and kill N+1 queries, and build a catalog with search, filters, sorting and pagination driven by the query string.
+sidebar:
+  label: '2 · Relationships & Queries'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+- [Designing the tables](../01-shopstack-architecture-and-setup/#designing-the-tables): the foreign keys used in this lesson
+- [Models: fillable and casts](../01-shopstack-architecture-and-setup/#models-fillable-and-casts)
+- [Tinker: a REPL for your app](../00-debugging-and-typed-php-bridge/#tinker-try-code-without-a-route)
+- [Eloquent basics](../../basic/07-migrations-and-eloquent-basics/) and [Blade components](../../basic/06-blade-templates-and-components/)
+</Aside>
+
+The tables from Lesson 1 already know who belongs to whom, through foreign keys. Your PHP code does not know it yet. In this lesson you teach the models their relationships, then build the page every shop needs: a product list with search, filters, sorting and pages.
+
+You will also meet the most common performance bug in Laravel apps, the **N+1 query**, and set a trap so that it can never hide from you again.
+
+## Relationships: Teaching Models About Foreign Keys
+
+A relationship is a method on a model that returns a description of how two tables join. You only need to answer one question: **which table holds the foreign key?**
+
+- The model whose table **has** the `..._id` column says **`belongsTo`**.
+- The other side says **`hasMany`** (or `hasOne`).
+
+`products` has `category_id`, so a product *belongs to* a category and a category *has many* products.
+
+```php title="app/Models/Category.php (add these methods)"
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasManyThrough;
+
+/** @return HasMany<Product, $this> */
+public function products(): HasMany
+{
+    return $this->hasMany(Product::class);
+}
+
+/**
+ * Every sale in this category, reached through its products.
+ *
+ * @return HasManyThrough<OrderItem, Product, $this>
+ */
+public function orderItems(): HasManyThrough
+{
+    return $this->hasManyThrough(OrderItem::class, Product::class);
+}
+```
+
+```php title="app/Models/OrderItem.php (add these methods)"
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+/** @return BelongsTo<Order, $this> */
+public function order(): BelongsTo
+{
+    return $this->belongsTo(Order::class);
+}
+
+/** @return BelongsTo<Product, $this> */
+public function product(): BelongsTo
+{
+    return $this->belongsTo(Product::class);
+}
+```
+
+```php title="app/Models/Order.php (add these methods)"
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+/** @return BelongsTo<User, $this> */
+public function user(): BelongsTo
+{
+    return $this->belongsTo(User::class);
+}
+
+/** @return HasMany<OrderItem, $this> */
+public function items(): HasMany
+{
+    return $this->hasMany(OrderItem::class);
+}
+```
+
+```php title="app/Models/User.php (add this method)"
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+/** @return HasMany<Order, $this> */
+public function orders(): HasMany
+{
+    return $this->hasMany(Order::class);
+}
+```
+
+The `@return` lines are PHPDoc generics from [Lesson 0](../00-debugging-and-typed-php-bridge/#phpdoc-generics-telling-tools-what-is-inside-the-box). With them, your editor and Larastan know that `$category->products` contains `Product` objects.
+
+`orderItems()` is a **hasManyThrough**: a shortcut across two hops (category → products → order items). You will use it less often than the others, mostly for reports.
+
+### Property or method?
+
+This difference confuses everyone once:
+
+```php
+$category->products;     // Collection. The query has run, all rows are in memory.
+$category->products();   // A query builder. Nothing has run yet, you can add conditions.
+
+$category->products()->where('stock', '>', 0)->count();   // good: the database counts
+$category->products->where('stock', '>', 0)->count();     // loads every product, then counts in PHP
+```
+
+Both of the last two lines print the same number. On a category with 20,000 products only one of them is fast.
+
+## Many-to-Many: Products and Tags
+
+A product can have many tags ("wireless", "USB-C"), and a tag belongs to many products. Neither table can hold the foreign key, so a third table, the **pivot table**, holds pairs. By convention its name is both singular names in alphabetical order: `product_tag`.
+
+```bash
+php artisan make:model Tag -m
+php artisan make:migration create_product_tag_table
+```
+
+```php title="database/migrations/xxxx_create_tags_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('tags', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('slug')->unique();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('tags');
+    }
+};
+```
+
+```php title="database/migrations/xxxx_create_product_tag_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('product_tag', function (Blueprint $table) {
+            $table->foreignId('product_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('tag_id')->constrained()->cascadeOnDelete();
+
+            $table->primary(['product_id', 'tag_id']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('product_tag');
+    }
+};
+```
+
+The primary key on both columns means the same tag cannot be attached to a product twice.
+
+```php title="app/Models/Tag.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+
+#[Fillable(['name', 'slug'])]
+class Tag extends Model
+{
+    /** @return BelongsToMany<Product, $this> */
+    public function products(): BelongsToMany
+    {
+        return $this->belongsToMany(Product::class);
+    }
+}
+```
+
+You change the pivot table through the relationship, never by hand:
+
+```php
+$product->tags()->attach($tagId);        // add one
+$product->tags()->detach($tagId);        // remove one
+$product->tags()->sync([1, 4, 7]);       // make it exactly this list
+```
+
+`sync()` is what an edit form with checkboxes needs.
+
+| Relationship | Read it as | ShopStack example |
+| --- | --- | --- |
+| `belongsTo` | "I hold the foreign key" | product → category |
+| `hasMany` | "They hold my key" | order → items |
+| `belongsToMany` | "A pivot table holds pairs" | product ↔ tag |
+| `hasManyThrough` | "Two hops, one call" | category → order items |
+
+## The N+1 Problem
+
+Here is an innocent Blade loop:
+
+```blade
+@foreach ($products as $product)
+    <p>{{ $product->name }} in {{ $product->category->name }}</p>
+@endforeach
+```
+
+Reading `$product->category` for the first time runs a query. This is **lazy loading**: convenient for one model, terrible inside a loop. For 12 products you get 1 query for the list plus 12 queries for the categories. That is "N + 1".
+
+Measure it yourself. In tinker:
+
+```php
+> use App\Models\Product;
+> DB::enableQueryLog();
+> Product::limit(12)->get()->each(fn ($p) => $p->category->name);
+> count(DB::getQueryLog())
+= 13
+
+> DB::flushQueryLog();
+> Product::with('category')->limit(12)->get()->each(fn ($p) => $p->category->name);
+> count(DB::getQueryLog())
+= 2
+```
+
+`with('category')` is **eager loading**. Eloquent collects all the category ids first, and fetches them together.
+
+<Stepper
+  caption="The same page, first lazy and then eager"
+  steps={[
+    {
+      title: 'Lazy: query 1 loads the list',
+      art: `select * from products limit 12\n→ 12 products, no categories yet`,
+      note: 'Everything looks fine so far.',
+    },
+    {
+      title: 'Lazy: the loop asks again, and again',
+      art: `product 1  → select * from categories where id = 3\nproduct 2  → select * from categories where id = 1\nproduct 3  → select * from categories where id = 3   (again!)\n…\nproduct 12 → select * from categories where id = 2\n                                        total: 13 queries`,
+      note: 'On your laptop each query takes well under a millisecond, so you do not notice. In production every one of them also crosses the network.',
+    },
+    {
+      title: 'Eager: query 1 is the same',
+      art: `select * from products limit 12\n→ category ids seen: 3, 1, 4, 2`,
+      note: 'Product::with("category") remembers which categories are needed.',
+    },
+    {
+      title: 'Eager: query 2 fetches all of them',
+      art: `select * from categories where id in (1, 2, 3, 4)\n→ matched to the products in memory\n                                        total: 2 queries`,
+      note: 'With 12, 100 or 1,000 products on the page it stays at 2 queries.',
+    },
+  ]}
+/>
+
+### Set a trap for lazy loading
+
+You will forget `with()` one day. So will everyone else in your team. Tell Eloquent to throw an exception when it happens on a developer machine:
+
+```php title="app/Providers/AppServiceProvider.php (replace the boot method)"
+use Illuminate\Database\Eloquent\Model;
+
+public function boot(): void
+{
+    // Loud on a laptop and in tests, quiet for real customers.
+    Model::preventLazyLoading(! $this->app->isProduction());
+    Model::preventSilentlyDiscardingAttributes(! $this->app->isProduction());
+}
+```
+
+Run the lazy loop again in a **new** tinker session:
+
+```text
+Illuminate\Database\LazyLoadingViolationException
+Attempted to lazy load [category] on model [App\Models\Product] but lazy loading is disabled.
+```
+
+The message names the model and the relationship. The fix is always the same: add that relationship to `with()`. The second line in `boot()` does the same for `create()` calls with a column you forgot in `#[Fillable]`, which Laravel otherwise drops without a word.
+
+<Aside type="note" title="Laravel can also eager load for you">
+`Model::automaticallyEagerLoadRelationships()` watches for lazy loading on a collection and then loads the relationship for all models in it at once. It is a good safety net for an old codebase. For learning, and for code where you want to see the queries in the controller, the exception teaches more.
+</Aside>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [30 Days to Learn Laravel, Ep 13: Eager Loading and the N+1 Problem](https://www.youtube.com/watch?v=gaW9KODumUg) (*Laracasts*). A short, slow introduction.
+- **Video:** [Eloquent N+1 Query: All You Need to Know](https://www.youtube.com/watch?v=-oN4ry0b_io) (*Laravel Daily*). The less obvious places where N+1 hides.
+- **Article:** [Laravel: Eager loading](https://laravel.com/docs/13.x/eloquent-relationships#eager-loading). Nested, constrained and lazy eager loading.
+</Aside>
+
+## Scopes: Giving Names to Conditions
+
+"Active products" will be needed in the storefront, the API and the cart. If each place writes `where('is_active', true)`, one of them will forget it and sell a hidden product. A **local scope** is a named, reusable piece of a query.
+
+First, a small enum for the sort options. The values match what the React catalog sends:
+
+```php title="app/Enums/ProductSort.php"
+<?php
+
+namespace App\Enums;
+
+enum ProductSort: string
+{
+    case Featured = 'featured';
+    case Newest = 'newest';
+    case PriceAsc = 'price-asc';
+    case PriceDesc = 'price-desc';
+
+    public function label(): string
+    {
+        return match ($this) {
+            self::Featured => 'Featured',
+            self::Newest => 'Newest',
+            self::PriceAsc => 'Price: low to high',
+            self::PriceDesc => 'Price: high to low',
+        };
+    }
+
+    /** @return array{0: string, 1: 'asc'|'desc'} */
+    public function column(): array
+    {
+        return match ($this) {
+            self::Featured => ['is_featured', 'desc'],
+            self::Newest => ['created_at', 'desc'],
+            self::PriceAsc => ['price_cents', 'asc'],
+            self::PriceDesc => ['price_cents', 'desc'],
+        };
+    }
+}
+```
+
+Next, one object that holds every filter. It turns an untrusted query string into clean, typed values:
+
+```php title="app/Support/CatalogFilters.php"
+<?php
+
+namespace App\Support;
+
+use App\Enums\ProductSort;
+use Illuminate\Http\Request;
+
+final readonly class CatalogFilters
+{
+    public function __construct(
+        public ?string $search = null,
+        public ?string $category = null,
+        public ?string $tag = null,
+        public ?int $maxPriceCents = null,
+        public bool $inStock = false,
+        public ProductSort $sort = ProductSort::Featured,
+    ) {}
+
+    public static function fromRequest(Request $request): self
+    {
+        // Strings only: "?search[]=x" would otherwise arrive as an array.
+        $text = fn (string $key): ?string => is_string($request->query($key))
+            ? (trim($request->query($key)) ?: null)
+            : null;
+
+        return new self(
+            search: $text('search'),
+            category: $text('category'),
+            tag: $text('tag'),
+            maxPriceCents: ctype_digit($text('max_price_cents') ?? '') ? (int) $text('max_price_cents') : null,
+            inStock: $request->boolean('in_stock'),
+            sort: ProductSort::tryFrom($text('sort') ?? '') ?? ProductSort::Featured,
+        );
+    }
+}
+```
+
+`tryFrom()` returns `null` for an unknown value instead of throwing. A visitor with `?sort=banana` gets the default order, not an error page. It is also a security measure: the text from the URL never reaches `orderBy()`. Column names cannot be protected by query bindings the way values are, so **never pass user input as a column name**.
+
+Now the full `Product` model with its relationships and scopes:
+
+```php title="app/Models/Product.php"
+<?php
+
+namespace App\Models;
+
+use App\Support\CatalogFilters;
+use App\Support\Money;
+use Database\Factories\ProductFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\RouteKey;
+use Illuminate\Database\Eloquent\Attributes\Scope;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+#[Fillable([
+    'category_id', 'name', 'slug', 'description', 'image_url', 'price_cents',
+    'compare_at_price_cents', 'stock', 'is_active', 'is_featured',
+])]
+#[RouteKey('slug')]
+class Product extends Model
+{
+    /** @use HasFactory<ProductFactory> */
+    use HasFactory;
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'is_active' => 'boolean',
+            'is_featured' => 'boolean',
+        ];
+    }
+
+    /** @return BelongsTo<Category, $this> */
+    public function category(): BelongsTo
+    {
+        return $this->belongsTo(Category::class);
+    }
+
+    /** @return BelongsToMany<Tag, $this> */
+    public function tags(): BelongsToMany
+    {
+        return $this->belongsToMany(Tag::class);
+    }
+
+    /** @return HasMany<OrderItem, $this> */
+    public function orderItems(): HasMany
+    {
+        return $this->hasMany(OrderItem::class);
+    }
+
+    /** @param Builder<self> $query */
+    #[Scope]
+    protected function active(Builder $query): void
+    {
+        $query->where('is_active', true);
+    }
+
+    /** @param Builder<self> $query */
+    #[Scope]
+    protected function inStock(Builder $query): void
+    {
+        $query->where('stock', '>', 0);
+    }
+
+    /** @param Builder<self> $query */
+    #[Scope]
+    protected function matching(Builder $query, CatalogFilters $filters): void
+    {
+        $query
+            ->when($filters->search, fn (Builder $q, string $term) => $q
+                ->whereAny(['name', 'description'], 'like', "%{$term}%"))
+            ->when($filters->category, fn (Builder $q, string $slug) => $q
+                ->whereRelation('category', 'slug', $slug))
+            ->when($filters->tag, fn (Builder $q, string $slug) => $q
+                ->whereRelation('tags', 'slug', $slug))
+            ->when($filters->maxPriceCents !== null, fn (Builder $q) => $q
+                ->where('price_cents', '<=', $filters->maxPriceCents))
+            ->when($filters->inStock, fn (Builder $q) => $q->where('stock', '>', 0))
+            ->orderBy(...$filters->sort->column())
+            ->orderBy('id');
+    }
+
+    public function price(): Money
+    {
+        return Money::fromCents($this->price_cents);
+    }
+}
+```
+
+Reading guide:
+
+- You call a **`#[Scope]`** method on the query: `Product::query()->active()`. Laravel passes `$query` in for you, so you never write that argument.
+- **`when(condition, callback)`** adds the condition only if the first argument is truthy. It replaces a staircase of `if` statements.
+- **`whereAny`** wraps its `or` conditions in brackets. If you write `where(...)->orWhere(...)` by hand, the `or` escapes, and inactive products appear in search results.
+- The final **`orderBy('id')`** is a tie-breaker. Without it, two products with the same price have no fixed order, and one of them can appear on page 1 and again on page 2.
+
+## The Catalog Page
+
+The controller has nothing clever left to do, which is the goal:
+
+```php title="app/Http/Controllers/ProductController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Category;
+use App\Models\Product;
+use App\Support\CatalogFilters;
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\Request;
+
+class ProductController extends Controller
+{
+    public function index(Request $request): View
+    {
+        $filters = CatalogFilters::fromRequest($request);
+
+        return view('products.index', [
+            'filters' => $filters,
+            'categories' => Category::query()->orderBy('name')->get(),
+            'products' => Product::query()
+                ->active()
+                ->matching($filters)
+                ->with('category')
+                ->paginate(12)
+                ->withQueryString(),
+        ]);
+    }
+
+    public function show(Product $product): View
+    {
+        abort_unless($product->is_active, 404);
+
+        return view('products.show', [
+            'product' => $product->load('category', 'tags'),
+        ]);
+    }
+}
+```
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\ProductController;
+use Illuminate\Support\Facades\Route;
+
+Route::redirect('/', '/products')->name('home');
+
+Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+Route::get('/products/{product}', [ProductController::class, 'show'])->name('products.show');
+```
+
+`paginate(12)` runs two queries: one counts all matches, one fetches 12 rows. `withQueryString()` keeps `?category=audio&sort=price-asc` in the links to page 2. Forgetting it is why filters "reset" on the next page in so many student projects.
+
+| Method | Knows the total? | Use it for |
+| --- | --- | --- |
+| `paginate()` | Yes (extra `count` query) | Catalogs with page numbers |
+| `simplePaginate()` | No | Only "Previous / Next" |
+| `cursorPaginate()` | No, but stays fast on page 5,000 | Infinite scroll, big APIs. See [large lists](../../../laravel/all-about-features/04-pagination-and-large-lists/) |
+
+### The views
+
+One layout, one card component and two pages:
+
+```blade title="resources/views/components/layout.blade.php"
+@props(['title' => 'ShopStack'])
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ $title }}</title>
+    @vite(['resources/css/app.css', 'resources/js/app.js'])
+</head>
+<body class="min-h-screen bg-slate-50 text-slate-900">
+    <header class="border-b border-slate-200 bg-white">
+        <nav class="mx-auto flex max-w-6xl items-center gap-6 px-4 py-4">
+            <a href="{{ route('home') }}" class="text-lg font-bold">ShopStack</a>
+            <a href="{{ route('products.index') }}">Catalog</a>
+        </nav>
+    </header>
+
+    <main class="mx-auto max-w-6xl px-4 py-8">
+        @if (session('status'))
+            <p class="mb-6 rounded-lg bg-emerald-100 px-4 py-3 text-emerald-900">{{ session('status') }}</p>
+        @endif
+
+        {{ $slot }}
+    </main>
+</body>
+</html>
+```
+
+```blade title="resources/views/components/product-card.blade.php"
+@props(['product'])
+<article class="flex flex-col rounded-xl border border-slate-200 bg-white p-4">
+    <p class="text-sm text-slate-500">{{ $product->category->name }}</p>
+    <h2 class="mt-1 font-semibold">
+        <a href="{{ route('products.show', $product) }}" class="hover:underline">{{ $product->name }}</a>
+    </h2>
+    <p class="mt-auto pt-4 text-lg font-bold">{{ $product->price() }}</p>
+
+    @if ($product->stock === 0)
+        <p class="text-sm text-red-700">Sold out</p>
+    @elseif ($product->stock <= config('shop.low_stock'))
+        <p class="text-sm text-amber-700">Only {{ $product->stock }} left</p>
+    @endif
+</article>
+```
+
+```blade title="resources/views/products/index.blade.php"
+<x-layout title="Catalog · ShopStack">
+    <form method="GET" action="{{ route('products.index') }}" class="mb-8 flex flex-wrap items-end gap-3">
+        <label class="text-sm">Search
+            <input name="search" value="{{ $filters->search }}" class="mt-1 block rounded-lg border border-slate-300 bg-white px-3 py-2">
+        </label>
+        <label class="text-sm">Category
+            <select name="category" class="mt-1 block rounded-lg border border-slate-300 bg-white px-3 py-2">
+                <option value="">All</option>
+                @foreach ($categories as $category)
+                    <option value="{{ $category->slug }}" @selected($filters->category === $category->slug)>{{ $category->name }}</option>
+                @endforeach
+            </select>
+        </label>
+        <label class="text-sm">Sort
+            <select name="sort" class="mt-1 block rounded-lg border border-slate-300 bg-white px-3 py-2">
+                @foreach (App\Enums\ProductSort::cases() as $sort)
+                    <option value="{{ $sort->value }}" @selected($filters->sort === $sort)>{{ $sort->label() }}</option>
+                @endforeach
+            </select>
+        </label>
+        <label class="flex items-center gap-2 py-2 text-sm">
+            <input type="checkbox" name="in_stock" value="1" @checked($filters->inStock)> In stock only
+        </label>
+        <button class="rounded-lg bg-slate-900 px-4 py-2 font-medium text-white">Apply</button>
+    </form>
+
+    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        @forelse ($products as $product)
+            <x-product-card :product="$product" />
+        @empty
+            <p class="text-slate-600">No products match these filters.</p>
+        @endforelse
+    </div>
+
+    <div class="mt-8">{{ $products->links() }}</div>
+</x-layout>
+```
+
+```blade title="resources/views/products/show.blade.php"
+<x-layout :title="$product->name">
+    <p class="text-sm text-slate-500">{{ $product->category->name }}</p>
+    <h1 class="text-3xl font-bold">{{ $product->name }}</h1>
+
+    <p class="mt-4 text-2xl font-bold">{{ $product->price() }}</p>
+    <p class="mt-4 max-w-prose">{{ $product->description }}</p>
+
+    <ul class="mt-4 flex gap-2">
+        @foreach ($product->tags as $tag)
+            <li>
+                <a href="{{ route('products.index', ['tag' => $tag->slug]) }}" class="rounded-full bg-slate-200 px-3 py-1 text-sm">{{ $tag->name }}</a>
+            </li>
+        @endforeach
+    </ul>
+</x-layout>
+```
+
+The form uses `method="GET"`, so every filter lands in the URL. A customer can bookmark or share "keyboards, cheapest first". It is the same idea as [filter state in the URL](../../../react-curriculum/intermediate/02-client-side-routing/#storing-filter-state-in-the-url-with-usesearchparams) in the React course.
+
+Give the hero products some tags. In `CatalogSeeder`, replace the `foreach` loop with this version:
+
+```php title="database/seeders/CatalogSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Category;
+use App\Models\Product;
+use App\Models\Tag;
+use Illuminate\Database\Seeder;
+
+class CatalogSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $categories = collect(['Keyboards', 'Audio', 'Monitors', 'Accessories'])
+            ->mapWithKeys(fn (string $name) => [
+                $name => Category::create(['name' => $name, 'slug' => strtolower($name)]),
+            ]);
+
+        $wireless = Tag::create(['name' => 'Wireless', 'slug' => 'wireless']);
+        $usbC = Tag::create(['name' => 'USB-C', 'slug' => 'usb-c']);
+
+        $heroes = [
+            ['Keyboards', 'tactile-75-mechanical-keyboard', 'Tactile 75 Mechanical Keyboard', 14900, 17900, 18, 'Hot-swappable 75% aluminum board with a gasket mount and PBT keycaps.', [$wireless, $usbC]],
+            ['Audio', 'studio-anc-headphones', 'Studio ANC Headphones', 22900, null, 9, 'Wireless over-ear headphones tuned for focus and clear calls.', [$wireless]],
+            ['Monitors', 'ultrawide-34-ips-monitor', 'UltraWide 34" IPS Monitor', 49900, 56900, 4, 'A 3440×1440 IPS display with 90W USB-C power delivery.', [$usbC]],
+            ['Accessories', 'braided-usb-c-hub-dock', 'Braided USB-C 8-in-1 Hub', 5900, null, 35, 'A compact dock with HDMI, Ethernet, an SD reader and pass-through power.', [$usbC]],
+        ];
+
+        foreach ($heroes as [$category, $slug, $name, $price, $compareAt, $stock, $description, $tags]) {
+            $product = Product::create([
+                'category_id' => $categories[$category]->id,
+                'slug' => $slug,
+                'name' => $name,
+                'description' => $description,
+                'price_cents' => $price,
+                'compare_at_price_cents' => $compareAt,
+                'stock' => $stock,
+                'is_featured' => true,
+            ]);
+
+            $product->tags()->attach(array_column($tags, 'id'));
+        }
+
+        Product::factory(40)
+            ->recycle($categories->values())
+            ->create();
+    }
+}
+```
+
+Run `php artisan migrate:fresh --seed`, open `http://localhost:8000/products`, and try `?category=audio&sort=price-asc`.
+
+## Aggregates: Let the Database Count
+
+"How many products are in each category, and how many pieces did we sell?" Do not load the products just to count them. Ask for the numbers:
+
+```php
+> App\Models\Category::withCount('products')->withSum('orderItems', 'quantity')->get()->toArray()
+= [
+    [
+      "id" => 1,
+      "name" => "Keyboards",
+      …
+      "products_count" => 15,
+      "order_items_sum_quantity" => null,
+    ],
+    …
+```
+
+`withCount('products')` adds a `products_count` attribute, `withSum('orderItems', 'quantity')` adds `order_items_sum_quantity`. The sum is `null`, not `0`, when there are no rows. SQL does that, so write `?? 0` when you display it.
+
+There is also `withExists`, `withAvg`, `withMin` and `withMax`. All of them run in the same query as the list, so there is no N+1.
+
+To have something to sum, teach the order factory to create orders with real items:
+
+```php title="database/factories/OrderFactory.php (add this method)"
+use App\Models\OrderItem;
+
+/** Add items and make the order's totals match them. */
+public function withItems(int $count = 2): static
+{
+    return $this->afterCreating(function (Order $order) use ($count) {
+        $subtotal = OrderItem::factory($count)->for($order)->create()
+            ->sum(fn (OrderItem $item) => $item->lineTotal()->cents);
+
+        $order->update(['subtotal_cents' => $subtotal, 'total_cents' => $subtotal]);
+    });
+}
+```
+
+```php
+> $order = App\Models\Order::factory()->withItems(3)->create();
+> $order->items()->count()
+= 3
+
+> $order->total_cents === $order->items->sum(fn ($i) => $i->lineTotal()->cents)
+= true
+```
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| `Product::all()` in a controller | Loads the whole table into memory | `paginate()` |
+| `$user->orders->count()` | Loads all orders to count them | `$user->orders()->count()` or `withCount` |
+| `->where(a)->orWhere(b)` next to other filters | The `or` cancels your `is_active` check | `whereAny([...])`, or a closure inside `where` |
+| `orderBy($request->sort)` | Users can sort by any column, or break the SQL | A backed enum with `tryFrom` |
+| Sorting without a unique tie-breaker | Rows repeat or vanish between pages | End with `->orderBy('id')` |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Best Sellers
+
+Write a scope `bestSelling()` on `Product` that adds the number of sold pieces as `units_sold` and sorts by it, highest first. Products that never sold should come last, not crash.
+
+<details>
+<summary>Hint</summary>
+
+`withSum` accepts an alias: `withSum('orderItems as units_sold', 'quantity')`. You can then `orderByDesc('units_sold')`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Models/Product.php (add this method)"
+/** @param Builder<self> $query */
+#[Scope]
+protected function bestSelling(Builder $query): void
+{
+    $query->withSum('orderItems as units_sold', 'quantity')->orderByDesc('units_sold');
+}
+```
+
+`Product::query()->active()->bestSelling()->limit(4)->get()` gives the four best sellers. SQLite and MySQL treat `null` as smaller than any number, so unsold products come last. PostgreSQL does the opposite when sorting descending: there you would sort by `coalesce(units_sold, 0)`.
+</details>
+
+### Stretch: Search Must Not Break the Other Filters
+
+A teammate "simplified" the search to `->where('name', 'like', …)->orWhere('description', 'like', …)`. Prove with `toRawSql()` that hidden products now appear in the results, then fix it without `whereAny`.
+
+<details>
+<summary>Hint</summary>
+
+Compare the brackets in `Product::query()->active()->where(...)->orWhere(...)->toRawSql()`. In SQL, `and` is evaluated before `or`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php
+> echo Product::query()->active()->where('name', 'like', '%usb%')->orWhere('description', 'like', '%usb%')->toRawSql();
+select * from "products" where "is_active" = 1 and "name" like '%usb%' or "description" like '%usb%'
+```
+
+This means "(active **and** name matches) **or** description matches". A hidden product with "usb" in its description gets through. Group the two conditions with a closure:
+
+```php
+Product::query()->active()->where(function (Builder $q) {
+    $q->where('name', 'like', '%usb%')
+        ->orWhere('description', 'like', '%usb%');
+});
+```
+
+Now the SQL ends in `and ("name" like … or "description" like …)`. `whereAny` writes these brackets for you.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="A page lists 25 orders and prints the customer name of each. The query log shows 26 queries. What is the smallest correct fix?"
+  options={[
+    "Add an index on orders.user_id",
+    "Load the orders with Order::with('user')",
+    "Cache the page for one minute",
+    "Replace Eloquent with raw SQL",
+  ]}
+  answer={1}
+>
+  26 = 1 + 25 is the signature of N+1. `with('user')` loads all customers in one extra query, so the page needs 2. An index makes each of the 25 queries faster, but they should not exist at all.
+</Quiz>
+
+<Quiz
+  question="What is the difference between $category->products and $category->products()?"
+  options={[
+    "None, the parentheses are optional in PHP",
+    "The first is a loaded Collection, the second is a query you can still change before it runs",
+    "The first works only in Blade",
+    "The second one always runs an extra count query",
+  ]}
+  answer={1}
+>
+  The property runs the query (once) and gives you the rows. The method gives you the relationship, which behaves like a query builder, so `->where()`, `->count()` or `->create()` happen in the database.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-02-trap-in-production"
+  prompt="preventLazyLoading() is switched off in production in our code. Why would it be a bad idea to leave it on for real customers, when N+1 is clearly bad?"
+>
+  An N+1 query makes a page slow. An exception makes it an error page. For a customer who is trying to pay, slow is much better than broken. The trap belongs where a developer can act on it: on the laptop and in the test suite. If you want to know about violations in production too, use `Model::handleLazyLoadingViolationUsing()` to write a log line instead of throwing.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Eloquent relationships](https://laravel.com/docs/13.x/eloquent-relationships)
+- [Laravel: Preventing lazy loading](https://laravel.com/docs/13.x/eloquent-relationships#preventing-lazy-loading)
+- [Laravel: Local scopes](https://laravel.com/docs/13.x/eloquent#local-scopes)
+- [Laravel: Pagination](https://laravel.com/docs/13.x/pagination)
+
+**Next: [Lesson 3 · Authentication and authorization](../03-authentication-and-authorization/)**

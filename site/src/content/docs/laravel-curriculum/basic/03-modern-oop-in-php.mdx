@@ -1,0 +1,711 @@
+---
+title: '3 · Modern OOP in PHP'
+description: Write classes the modern way with constructor promotion, private state, and readonly properties. Use interfaces, traits, and enums, throw and catch exceptions, build a Money value object, and take a first look at property hooks.
+sidebar:
+  label: '3 · Modern OOP in PHP'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Lesson 3 · Laravel is made of objects">
+In Laravel almost everything you write is a **class**: a controller, a model, a test. You do not need advanced theory. You need to read a class without fear and know why each keyword is there. If you know Java, this lesson is mostly new spelling.
+</Aside>
+
+## Why Not Just Use Arrays?
+
+In Lesson 2 a blog post was an array: `['title' => 'Hello', 'views' => 120]`. That is fine for a small script, but an array accepts anything. Nothing stops you from writing `$post['veiws'] = -5`, with a spelling mistake and an impossible number.
+
+A **class** is a plan for a kind of thing. It says which data belongs to it (**properties**), and which actions are allowed (**methods**). An **object** is one thing built from that plan.
+
+```php title="post-class.php"
+<?php
+
+declare(strict_types=1);
+
+class Post
+{
+    private int $views = 0;
+
+    public function __construct(
+        public string $title,
+        private string $body,
+    ) {
+    }
+
+    public function recordView(): void
+    {
+        $this->views++;
+    }
+
+    public function summary(): string
+    {
+        return "{$this->title} ({$this->views} views, " . str_word_count($this->body) . ' words)';
+    }
+}
+
+$post = new Post('Hello', 'My very first post');
+$post->recordView();
+$post->recordView();
+
+echo $post->summary(), PHP_EOL;
+echo $post->title, PHP_EOL;
+
+$post->views = 5000;
+```
+
+```text title="Output"
+Hello (2 views, 4 words)
+Hello
+
+Fatal error: Uncaught Error: Cannot access private property Post::$views in post-class.php:33
+Stack trace:
+#0 {main}
+  thrown in post-class.php on line 33
+```
+
+Read it piece by piece:
+
+- `new Post(...)` creates an object and calls `__construct()`, the **constructor**.
+- `$this` means "the object I am inside". You always write it; PHP does not guess as Java does.
+- `public string $title` **inside the constructor's brackets** declares the property and fills it in one step. This is **constructor promotion**. Without it you would declare `$title`, take a parameter, and write `$this->title = $title;`.
+- The last line fails, and that is the point. `$views` can change only through `recordView()`, so the number can never be wrong.
+
+### Visibility
+
+| Keyword | Who can use it | When |
+|---|---|---|
+| `private` | Only this class | Your normal choice for data |
+| `protected` | This class and classes that extend it | When a parent class shares something with its children |
+| `public` | Everyone | The methods others should call |
+
+Start with `private`. Making something public later is easy. Making it private later may break code that already uses it.
+
+### Two variables, one object
+
+Arrays are copied when you assign them. Objects are not:
+
+```php title="handles.php"
+<?php
+
+$a = ['views' => 1];
+$b = $a;
+$b['views'] = 99;
+echo 'array:  ', $a['views'], PHP_EOL;
+
+$x = new stdClass();
+$x->views = 1;
+$y = $x;
+$y->views = 99;
+echo 'object: ', $x->views, PHP_EOL;
+
+$z = clone $x;
+$z->views = 5;
+echo 'clone:  ', $x->views, PHP_EOL;
+```
+
+```text title="Output"
+array:  1
+object: 99
+clone:  99
+```
+
+<Stepper
+  caption="Why changing $y also changes $x"
+  steps={[
+    {
+      title: '$x = new stdClass(); $x->views = 1;',
+      art: `$x ──────> ┌───────────┐
+           │ views: 1  │
+           └───────────┘`,
+      note: 'The variable does not hold the object. It holds a handle, a sort of remote control for it.'
+    },
+    {
+      title: '$y = $x;',
+      art: `$x ──────> ┌───────────┐
+           │ views: 1  │
+$y ──────> └───────────┘`,
+      note: 'Only the handle was copied. There is still one object.'
+    },
+    {
+      title: '$y->views = 99;',
+      art: `$x ──────> ┌───────────┐
+           │ views: 99 │
+$y ──────> └───────────┘`,
+      note: 'Both variables see the change. This is the same as in Java, Python, and JavaScript.'
+    },
+    {
+      title: '$z = clone $x; $z->views = 5;',
+      art: `$x ──┬───> ┌───────────┐
+$y ──┘     │ views: 99 │
+           └───────────┘
+$z ──────> ┌───────────┐
+           │ views: 5  │
+           └───────────┘`,
+      note: 'clone makes a second object, so the first is not affected.'
+    }
+  ]}
+/>
+
+## readonly and Value Objects
+
+If two parts of a program share one object, either can change it and surprise the other. One solution is an object that **cannot change** after it is built. Add the word `readonly`:
+
+```php title="money.php"
+<?php
+
+declare(strict_types=1);
+
+final readonly class Money
+{
+    public function __construct(public int $paisa)
+    {
+        if ($paisa < 0) {
+            throw new InvalidArgumentException('Money cannot be negative.');
+        }
+    }
+
+    public static function rupees(int $rupees): self
+    {
+        return new self($rupees * 100);
+    }
+
+    public function plus(Money $other): self
+    {
+        return new self($this->paisa + $other->paisa);
+    }
+
+    public function times(int $quantity): self
+    {
+        return new self($this->paisa * $quantity);
+    }
+
+    public function format(): string
+    {
+        return 'Rs ' . number_format($this->paisa / 100, 2);
+    }
+}
+
+$momo = Money::rupees(180);
+$tea = new Money(3550);
+$bill = $momo->times(2)->plus($tea);
+
+echo $bill->format(), PHP_EOL;
+echo $momo->format(), PHP_EOL;
+var_dump($momo == Money::rupees(180));
+
+$momo->paisa = 1;
+```
+
+```text title="Output"
+Rs 395.50
+Rs 180.00
+bool(true)
+
+Fatal error: Uncaught Error: Cannot modify readonly property Money::$paisa in money.php:43
+Stack trace:
+#0 {main}
+  thrown in money.php on line 43
+```
+
+An object like this is called a **value object**. It stands for a value, such as an amount of money, a date, or an email address. It has three habits:
+
+1. **It is checked once, in the constructor.** If you hold a `Money`, it is valid. No other code has to check again.
+2. **It never changes.** `plus()` returns a new `Money`, and `$momo` stays the same.
+3. **It is compared by content.** For objects, `==` means "same class and same values", and `===` means "the very same object". Value objects are the one place where `==` is right.
+
+Three new words here:
+
+- `final`: nobody may extend this class.
+- `static`: the method belongs to the class, not to one object. You call it with `::`, as in `Money::rupees(180)`. It is a good way to give a constructor a clear name.
+- `self`: "this class".
+
+<Aside type="note" title="Changing one field of a readonly object">
+Since PHP 8.5 you can copy an object and replace some properties in one step: `return clone($this, ['paisa' => 500]);`. Use it inside the class. In older code you will see `new self(...)` with every field repeated. Remember that `clone` does not run the constructor, so the check for negative amounts is skipped.
+</Aside>
+
+<Quiz
+  question="Money is readonly. What does $momo->plus($tea); do when you write it on its own line, without using the result?"
+  options={[
+    "It increases $momo by the price of the tea",
+    "Nothing useful: it creates a new Money object that is thrown away, and $momo is unchanged",
+    "It throws an error because $momo is readonly",
+    "It changes $tea instead"
+  ]}
+  answer={1}
+>
+  Methods of an immutable object return a new object. You must keep it: `$total = $momo->plus($tea);`. Dates in Laravel can behave the same way, so this is a common surprise.
+</Quiz>
+
+## Interfaces: A Promise Without Code
+
+An **interface** lists methods that a class promises to have. It does not say how they work.
+
+```php title="notify.php"
+<?php
+
+declare(strict_types=1);
+
+interface Notifier
+{
+    public function send(string $to, string $message): void;
+}
+
+class EmailNotifier implements Notifier
+{
+    public function send(string $to, string $message): void
+    {
+        echo "Email to $to: $message", PHP_EOL;
+    }
+}
+
+class SmsNotifier implements Notifier
+{
+    public function send(string $to, string $message): void
+    {
+        echo "SMS to $to: ", mb_substr($message, 0, 20), PHP_EOL;
+    }
+}
+
+class ContactForm
+{
+    public function __construct(private Notifier $notifier)
+    {
+    }
+
+    public function submit(string $from): void
+    {
+        $this->notifier->send('admin', "New message from $from");
+    }
+}
+
+(new ContactForm(new EmailNotifier()))->submit('Asha');
+(new ContactForm(new SmsNotifier()))->submit('Bikash');
+```
+
+```text title="Output"
+Email to admin: New message from Asha
+SMS to admin: New message from Bik
+```
+
+`ContactForm` does not know whether it sends email or SMS. It knows only that it received *some* `Notifier`. You can add a third kind without touching `ContactForm`, and in a test you can pass a fake one that sends nothing.
+
+Notice also that `ContactForm` does not create its notifier. It **receives** it through the constructor. This is **dependency injection**: "give me what I need" instead of "I will build it myself". Laravel does this for you in every controller, so the pattern is worth recognizing now.
+
+### Inheritance
+
+`class Admin extends User` gives `Admin` everything that `User` has, and lets it replace or add methods. A class can extend **one** parent but implement **many** interfaces. An `abstract` class is a parent that is not complete and cannot be created directly.
+
+You will use inheritance mainly to connect to the framework: your controllers extend `Controller`, and your models extend `Model`. In your own code, prefer passing objects in, as above. Deep family trees of classes are hard to change.
+
+## Traits: Reusable Pieces
+
+PHP allows only one parent class. A **trait** is a set of methods that can be added to any class with `use`, as if you had typed them there:
+
+```php title="trait.php"
+<?php
+
+declare(strict_types=1);
+
+trait HasSlug
+{
+    public function slug(): string
+    {
+        $slug = preg_replace('/[^a-z0-9]+/', '-', strtolower($this->title));
+
+        return trim($slug, '-');
+    }
+}
+
+class Post
+{
+    use HasSlug;
+
+    public function __construct(public string $title)
+    {
+    }
+}
+
+class Project
+{
+    use HasSlug;
+
+    public function __construct(public string $title)
+    {
+    }
+}
+
+echo (new Post('Hello, PHP 8.5!'))->slug(), PHP_EOL;
+echo (new Project('Campus Bus Tracker'))->slug(), PHP_EOL;
+```
+
+```text title="Output"
+hello-php-8-5
+campus-bus-tracker
+```
+
+A **slug** is the readable part of a URL, as in `/posts/hello-php-8-5`. InkPost uses slugs for its posts.
+
+In Laravel you will write `use HasFactory;` inside your models. That is a trait. Do not confuse it with the `use` at the top of a file, which imports a class name (Lesson 4), or the `use` of a closure. PHP has one word for three jobs.
+
+## Enums: A Fixed List of Choices
+
+A post is a draft, scheduled, or published. With plain strings, one typing mistake (`'publshed'`) creates a fourth status that nobody notices. An **enum** is a type with a fixed set of values:
+
+```php title="enum.php"
+<?php
+
+declare(strict_types=1);
+
+enum PostStatus: string
+{
+    case Draft = 'draft';
+    case Scheduled = 'scheduled';
+    case Published = 'published';
+
+    public function label(): string
+    {
+        return match ($this) {
+            self::Draft => 'Only you can see this',
+            self::Scheduled => 'Waiting for its date',
+            self::Published => 'Visible to everyone',
+        };
+    }
+}
+
+$status = PostStatus::from('published');
+echo $status->name, ' / ', $status->value, ' / ', $status->label(), PHP_EOL;
+var_dump($status === PostStatus::Published);
+
+var_dump(PostStatus::tryFrom('publshed'));
+
+foreach (PostStatus::cases() as $case) {
+    echo '- ', $case->value, PHP_EOL;
+}
+```
+
+```text title="Output"
+Published / published / Visible to everyone
+bool(true)
+NULL
+- draft
+- scheduled
+- published
+```
+
+- `enum PostStatus: string` is a **backed enum**: each case has a value that can be stored in a database.
+- `from()` turns stored text back into a case and throws an error for unknown text. `tryFrom()` returns `null` instead.
+- Enums can have methods, and `match ($this)` fits them well.
+
+A function that takes a `PostStatus` can never receive a wrong word. PHP checks it for you.
+
+## Exceptions: When Something Goes Wrong
+
+An **exception** stops the normal flow and jumps up to the nearest `catch` that can handle it. Use one when a method cannot do its job.
+
+```php title="exceptions.php"
+<?php
+
+declare(strict_types=1);
+
+class InsufficientBalance extends RuntimeException
+{
+    public static function forAmount(int $needed, int $available): self
+    {
+        return new self("Needed Rs $needed but only Rs $available is available.");
+    }
+}
+
+class Wallet
+{
+    public function __construct(private int $balance)
+    {
+    }
+
+    public function pay(int $amount): void
+    {
+        if ($amount <= 0) {
+            throw new InvalidArgumentException('Amount must be positive.');
+        }
+        if ($amount > $this->balance) {
+            throw InsufficientBalance::forAmount($amount, $this->balance);
+        }
+
+        $this->balance -= $amount;
+    }
+}
+
+$wallet = new Wallet(500);
+
+foreach ([200, 900] as $amount) {
+    try {
+        $wallet->pay($amount);
+        echo "Paid Rs $amount", PHP_EOL;
+    } catch (InsufficientBalance $e) {
+        echo 'Please top up. ', $e->getMessage(), PHP_EOL;
+    } finally {
+        echo '-- attempt finished', PHP_EOL;
+    }
+}
+
+$wallet->pay(-5);
+```
+
+```text title="Output"
+Paid Rs 200
+-- attempt finished
+Please top up. Needed Rs 900 but only Rs 300 is available.
+-- attempt finished
+
+Fatal error: Uncaught InvalidArgumentException: Amount must be positive. in exceptions.php:22
+Stack trace:
+#0 exceptions.php(45): Wallet->pay(-5)
+#1 {main}
+  thrown in exceptions.php on line 22
+```
+
+- `throw` starts the jump, and `catch` receives the exception. `finally` runs in both cases.
+- We catch **only** `InsufficientBalance`, because we know what to tell the user about it. The negative amount is a programming mistake, so we let it stop the program.
+- Your own exception class needs almost no code. Its **name** is what makes it useful.
+
+```mermaid
+flowchart TD
+  T["Throwable"] --> E["Error: mistakes in the code"]
+  T --> X["Exception: problems while running"]
+  E --> TE["TypeError"]
+  E --> VE["ValueError"]
+  X --> R["RuntimeException"]
+  X --> L["LogicException"]
+  L --> IA["InvalidArgumentException"]
+  R --> IB["InsufficientBalance (yours)"]
+```
+
+<Aside type="caution" title="Do not swallow exceptions">
+An empty `catch (Exception $e) {}` hides the problem and leaves you with a wrong result and no message. Catch an exception only if you can do something useful with it. Laravel catches everything else, writes it to the log, and shows an error page.
+</Aside>
+
+<Think
+  id="laravel-basic-03-exception-or-null"
+  prompt="A method findPost(string $slug) finds nothing. Should it return null or throw an exception? Describe one situation for each answer."
+>
+  Ask whether "nothing found" is **normal** for the caller. A search box or a check such as "is this slug free?" expects it, so `?Post` with `null` is right, and the return type reminds the caller to handle it. On a page such as `/posts/{slug}`, the page cannot exist without the post, so an exception is better: the code after the call never has to think about `null`. Laravel offers both, `first()` and `firstOrFail()`, and turns the exception of the second into a 404 page.
+</Think>
+
+## Property Hooks (Read Now, Use Later)
+
+Java programmers write `getName()` and `setName()` for every field, in case they need a check some day. Since PHP 8.4 this is not necessary. You can start with a public property and add a **hook** when you need one:
+
+```php title="hooks.php"
+<?php
+
+declare(strict_types=1);
+
+class Author
+{
+    public string $email {
+        set => strtolower(trim($value));
+    }
+
+    public string $initials {
+        get => mb_substr($this->first, 0, 1) . mb_substr($this->last, 0, 1);
+    }
+
+    public private(set) int $postCount = 0;
+
+    public function __construct(public string $first, public string $last, string $email)
+    {
+        $this->email = $email;
+    }
+
+    public function addPost(): void
+    {
+        $this->postCount++;
+    }
+}
+
+$author = new Author('Asha', 'Rai', '  ASHA@Example.com ');
+$author->addPost();
+
+echo $author->email, ' ', $author->initials, ' ', $author->postCount, PHP_EOL;
+
+$author->postCount = 100;
+```
+
+```text title="Output"
+asha@example.com AR 1
+
+Fatal error: Uncaught Error: Cannot modify private(set) property Author::$postCount from global scope in hooks.php:33
+Stack trace:
+#0 {main}
+  thrown in hooks.php on line 33
+```
+
+- The `set` hook cleans the value each time someone assigns to `$email`.
+- `$initials` is calculated when you read it and is not stored.
+- `public private(set)` means that everyone may read the property but only the class may change it.
+
+You will not need hooks to use Laravel, whose models have their own system for this. It is enough to recognize the syntax.
+
+<Quiz
+  question="You want the rest of the app to read $order->total but never to assign it. Which declaration does exactly that?"
+  options={[
+    "private int $total",
+    "public int $total",
+    "public private(set) int $total",
+    "static int $total"
+  ]}
+  answer={2}
+>
+  `private` would block reading as well, and `public` would allow writing. `public private(set)` separates the two. If the value never changes after construction, `public readonly int $total` is even simpler.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- 🎥 [Full PHP 8 Tutorial - Learn PHP The Right Way](https://www.youtube.com/watch?v=sVbEyFZKgqk) *(Program With Gio)*: continues into classes, interfaces, and exceptions in later parts of the series.
+- 📖 [Classes and Objects](https://www.php.net/manual/en/language.oop5.php) and [Enumerations](https://www.php.net/manual/en/language.enumerations.php) in the PHP manual: short pages with examples.
+- 📖 [PHP: The Right Way](https://phptherightway.com/): a free guide to modern habits.
+</Aside>
+
+## Hands-On Practice (Try It Yourself)
+
+### Warm-up: An Email Value Object
+
+Write a `final readonly class Email`. Its constructor receives a string, removes spaces, makes it lowercase, and throws an `InvalidArgumentException` if it is not an email address. Add a method `domain()` that returns the part after `@`.
+
+<details>
+<summary>Hint</summary>
+
+`filter_var($text, FILTER_VALIDATE_EMAIL)` returns `false` for a bad address. Because you change the value before storing it, do not use constructor promotion here. Declare `public string $value;` and assign it in the constructor.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="email.php"
+<?php
+
+declare(strict_types=1);
+
+final readonly class Email
+{
+    public string $value;
+
+    public function __construct(string $value)
+    {
+        $value = strtolower(trim($value));
+
+        if (filter_var($value, FILTER_VALIDATE_EMAIL) === false) {
+            throw new InvalidArgumentException("'$value' is not a valid email address.");
+        }
+
+        $this->value = $value;
+    }
+
+    public function domain(): string
+    {
+        return substr($this->value, strpos($this->value, '@') + 1);
+    }
+}
+
+$email = new Email('  Asha@Example.COM ');
+echo $email->value, ' at ', $email->domain(), PHP_EOL;
+
+try {
+    new Email('not-an-email');
+} catch (InvalidArgumentException $e) {
+    echo $e->getMessage(), PHP_EOL;
+}
+```
+
+```text title="Output"
+asha@example.com at example.com
+'not-an-email' is not a valid email address.
+```
+</details>
+
+### Stretch: Order Status With Rules
+
+Create a backed enum `OrderStatus` with the cases pending, paid, shipped, delivered, and cancelled. Add a method `canBecome(OrderStatus $next): bool` with these rules: pending can become paid or cancelled, paid can become shipped or cancelled, shipped can become delivered, and the last two are final. Then write a class `Order` whose status everyone can read, but which changes only through `moveTo()`. A forbidden move throws a `DomainException`.
+
+<details>
+<summary>Hint</summary>
+
+Inside the enum, build the list of allowed next cases with `match ($this)` and check it with `in_array($next, [...], true)`. In `Order`, use `public private(set) OrderStatus $status`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="order.php"
+<?php
+
+declare(strict_types=1);
+
+enum OrderStatus: string
+{
+    case Pending = 'pending';
+    case Paid = 'paid';
+    case Shipped = 'shipped';
+    case Delivered = 'delivered';
+    case Cancelled = 'cancelled';
+
+    public function canBecome(OrderStatus $next): bool
+    {
+        $allowed = match ($this) {
+            self::Pending => [self::Paid, self::Cancelled],
+            self::Paid => [self::Shipped, self::Cancelled],
+            self::Shipped => [self::Delivered],
+            self::Delivered, self::Cancelled => [],
+        };
+
+        return in_array($next, $allowed, true);
+    }
+}
+
+class Order
+{
+    public private(set) OrderStatus $status = OrderStatus::Pending;
+
+    public function moveTo(OrderStatus $next): void
+    {
+        if (! $this->status->canBecome($next)) {
+            throw new DomainException("Cannot go from {$this->status->value} to {$next->value}.");
+        }
+
+        $this->status = $next;
+    }
+}
+
+$order = new Order();
+$order->moveTo(OrderStatus::Paid);
+echo $order->status->value, PHP_EOL;
+
+try {
+    $order->moveTo(OrderStatus::Delivered);
+} catch (DomainException $e) {
+    echo $e->getMessage(), PHP_EOL;
+}
+```
+
+```text title="Output"
+paid
+Cannot go from paid to delivered.
+```
+
+The rules are in one place, and no code anywhere can put an order into an impossible state. Part 2 uses the same enum idea in the ShopStack project.
+</details>
+
+## Key Takeaways
+
+- A class protects its data. Keep properties `private` and offer methods for the allowed actions.
+- Constructor promotion declares and fills properties in one line.
+- Assigning an object copies the handle, not the object. `readonly` objects are safe to share.
+- An interface is a promise. Ask for the interface in the constructor, and let the caller decide which class to pass.
+- Traits add shared methods. Enums replace "magic strings". Exceptions report failure loudly.
+- `public private(set)` means readable by all, writable only inside.
+
+> 📖 **Primary sources:** [PHP manual: Classes and Objects](https://www.php.net/manual/en/language.oop5.php) · [Enumerations](https://www.php.net/manual/en/language.enumerations.php) · [Property hooks](https://www.php.net/manual/en/language.oop5.property-hooks.php) · [Throwable](https://www.php.net/manual/en/class.throwable.php)
+
+**Next:** [Lesson 4 · Composer, PDO & Why Frameworks](../04-composer-pdo-and-why-frameworks/), where your classes move into their own files and start talking to a database.

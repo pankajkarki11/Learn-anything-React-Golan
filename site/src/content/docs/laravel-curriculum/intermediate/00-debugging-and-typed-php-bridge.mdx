@@ -1,0 +1,551 @@
+---
+title: 'Bridge: Zero-Stress Debugging & Typed PHP'
+description: The bridge from beginner to professional Laravel work. Read typed PHP and PHPDoc generics, let Larastan and Pint review your code, read stack traces, use dd, logs, Pail, tinker and Telescope, and decode eight scary Laravel errors.
+sidebar:
+  label: '0 · Debugging & Typed PHP Bridge'
+  order: 0
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+This part continues where Part 1 stopped. If one of these feels new, read it first:
+- [Modern OOP in PHP](../../basic/03-modern-oop-in-php/): classes, constructor promotion, enums, interfaces
+- [Your first Laravel app](../../basic/05-laravel-setup-routes-and-controllers/): routes, controllers, artisan
+- [Eloquent basics](../../basic/07-migrations-and-eloquent-basics/): models, migrations, one relationship
+- [Deploying](../../basic/10-deploy-to-production/): only for Lesson 9
+</Aside>
+
+In Part 1 you built InkPost. In this part you build **ShopStack**, an online shop with money, stock, payments and other people's data. In a blog, a bug is embarrassing. In a shop, a bug costs money.
+
+So before we start, you get the tools that keep professionals calm. None of them makes you type faster. They make sure that when something is wrong, you find out **early**, and that you know **where to look**.
+
+| Question | Tool | When it speaks |
+| --- | --- | --- |
+| Does this code make sense at all? | Types + **Larastan** | Before you run anything |
+| Is it formatted like the rest? | **Pint** | Before you commit |
+| What happened in this request? | Error page, stack trace, log, **Telescope** | After it broke |
+| What does this one line do? | **tinker** | Whenever you are curious |
+
+Use InkPost, or any fresh Laravel app, to try everything on this page.
+
+## Typed PHP in Ten Minutes
+
+PHP lets you leave out types. This course does not. A type is a promise that a tool can check, and it is documentation that cannot become outdated.
+
+```php
+function readingMinutes(int $words): int
+{
+    return (int) ceil($words / 200);
+}
+```
+
+If you know TypeScript or Java, most of it is familiar:
+
+| You want to say | PHP | TypeScript |
+| --- | --- | --- |
+| A whole number | `int` (and `float` for decimals) | `number` |
+| Text, true or false | `string`, `bool` | `string`, `boolean` |
+| Maybe nothing | `?Post` or `Post\|null` | `Post \| null` |
+| One of two types | `int\|string` | `number \| string` |
+| Gives nothing back | `void` | `void` |
+| A fixed set of values | `enum OrderStatus: string` | `'pending' \| 'paid'` |
+| Cannot change later | `readonly` property | `readonly` |
+| A list of posts | `array` + a comment (see below) | `Post[]` |
+
+One difference matters a lot. TypeScript's types disappear before the program runs. **PHP checks its types while the program runs.** Pass text where a number is needed, and PHP stops:
+
+```php
+var_dump(readingMinutes('900'));
+var_dump(readingMinutes('many'));
+```
+
+```text
+int(5)
+PHP Fatal error:  Uncaught TypeError: readingMinutes(): Argument #1 ($words)
+must be of type int, string given, called in …
+```
+
+Look at the first line. `'900'` is a string, but PHP quietly turned it into the number 900, because it *looks like* a number. This is called **coercion**. If you want PHP to be strict, write `declare(strict_types=1);` as the first line of a file. Then the first call fails too:
+
+```text
+PHP Fatal error:  Uncaught TypeError: readingMinutes(): Argument #1 ($words)
+must be of type int, string given, called in …
+```
+
+Laravel's own skeleton does not use `strict_types`, because request data and `.env` values arrive as text. We follow the skeleton, and we let a different tool find the mistakes, which you meet in a moment.
+
+### null, the most expensive value
+
+`?Post` means "a `Post`, or `null`". Three small operators handle the `null` case:
+
+```php
+$name = $post?->category?->name;        // null if one step is null, no error
+$name = $post->category->name ?? 'None'; // a default value
+$post = Post::findOrFail($id);          // no null possible: Laravel answers 404
+```
+
+Do not sprinkle `?->` everywhere to make errors go away. Ask first: *may* this be null? If an order without a customer is impossible, an error is the correct answer, and `?->` would only hide the real bug.
+
+## PHPDoc Generics: Telling Tools What Is Inside the Box
+
+PHP has one type for all arrays: `array`. It cannot say "a list of strings". The same is true for a `Collection`: a collection of *what?*
+
+The PHP world solves this with a special comment above the function, called **PHPDoc**. PHP itself ignores it. Your editor and Larastan read it.
+
+```php
+/**
+ * @param  Collection<int, Product>  $products
+ */
+function cheapest(Collection $products): ?Product
+{
+    return $products->sortBy('price_cents')->first();
+}
+```
+
+Read `Collection<int, Product>` as "a collection whose keys are `int` and whose values are `Product`". This is what other languages call a **generic**: a box with a label that says what is inside. These five forms cover almost everything in this course:
+
+| PHPDoc | Meaning |
+| --- | --- |
+| `list<string>` | An array with keys 0, 1, 2, … and string values |
+| `array<string, int>` | String keys, int values, like `['audio' => 12]` |
+| `array{title: string, words: int}` | Exactly these keys: an **array shape** |
+| `Collection<int, Product>` | A collection of products |
+| `BelongsTo<Category, $this>` | A relationship from this model to a `Category` |
+
+You will see the last one in every model of ShopStack:
+
+```php
+/** @return BelongsTo<Category, $this> */
+public function category(): BelongsTo
+{
+    return $this->belongsTo(Category::class);
+}
+```
+
+It looks like noise until you see what it buys. Because of this comment, your editor knows that `$product->category->` should suggest `name` and `slug`.
+
+## Larastan: A Reviewer That Never Sleeps
+
+**PHPStan** reads your code without running it and reports what cannot work. This is called **static analysis**. **Larastan** is PHPStan plus knowledge about Laravel: it knows your migrations, so it knows that `$product->price_cents` is an `int`.
+
+```bash
+composer require larastan/larastan --dev
+```
+
+```yaml title="phpstan.neon"
+includes:
+    - vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: 6
+    paths:
+        - app
+    parseModelCastsMethod: true
+```
+
+```bash
+vendor/bin/phpstan analyse --memory-limit=1G
+```
+
+Here is a small file with typical mistakes:
+
+```php
+/** @param array{title: string, tags: list<string>} $data */
+function describe(array $data): string
+{
+    return $data['titel'].': '.implode(', ', $data['tags']);   // line 15
+}
+
+$names = Product::query()->active()->get()->map(fn (Product $p) => $p->name);
+$names->first()->price_cents;                                   // line 21
+```
+
+And the real answer:
+
+```text
+ ------ ----------------------------------------------------------------------------
+  Line   b.php
+ ------ ----------------------------------------------------------------------------
+  15     Offset 'titel' does not exist on array{title: string, tags: list<string>}.
+         🪪  offsetAccess.notFound
+  21     Cannot access property $price_cents on string.
+         🪪  property.nonObject
+ ------ ----------------------------------------------------------------------------
+```
+
+It found a typing error in an array key. It also followed the types through `map()`: after `map(fn … => $p->name)` the collection contains strings, and a string has no price. Nobody ran the program.
+
+**Levels** go from 0 (relaxed) to 10 (very strict). This course uses **6**: every parameter, return value and array needs a type. Level 8 adds a question that is worth hearing now and then: "this can be `null`, did you think of that?"
+
+<Aside type="tip" title="An old project with 900 errors?">
+Run `vendor/bin/phpstan analyse --generate-baseline`. It writes all existing errors into a file and ignores them from then on. New code must be clean, old code gets better when you touch it.
+</Aside>
+
+## Pint: End of Every Style Debate
+
+**Pint** formats PHP code, like Prettier does for JavaScript. It is part of every new Laravel app and needs no settings.
+
+<Tabs>
+<TabItem label="Before">
+
+```php
+<?php
+namespace App;
+use Illuminate\Support\Str;
+use App\Models\Post;
+class  Slug {
+  public function make( string $t ) :string { return Str::slug($t) ; }
+}
+```
+
+</TabItem>
+<TabItem label="After vendor/bin/pint">
+
+```php
+<?php
+
+namespace App;
+
+use Illuminate\Support\Str;
+
+class Slug
+{
+    public function make(string $t): string
+    {
+        return Str::slug($t);
+    }
+}
+```
+
+</TabItem>
+</Tabs>
+
+It also removed the `use` line that nobody needed. Two commands are enough: `vendor/bin/pint` fixes the files, `vendor/bin/pint --test` only checks them and fails if something is wrong. The second one is for the robot that you build in Lesson 9.
+
+## Reading a Stack Trace
+
+When an exception is thrown, PHP writes down how it got there: which function called which. That list is the **stack trace**. Beginners scroll past it. It is the most useful text on the page.
+
+This is the start of a real one from `storage/logs/laravel.log`, with shortened paths:
+
+```text
+local.ERROR: Attempt to read property "category" on null
+[stacktrace]
+#0 vendor/laravel/framework/…/HandleExceptions.php(267): …
+#1 app/Http/Controllers/PostController.php(18): …
+#2 app/Http/Controllers/PostController.php(13): …PostController->byline(NULL)
+#3 vendor/laravel/framework/…/ControllerDispatcher.php(43): …PostController->show('nope')
+#4 vendor/laravel/framework/…/Route.php(283): …
+… 40 more lines from vendor/
+```
+
+<Stepper
+  caption="How to read it in 20 seconds"
+  steps={[
+    {
+      title: '1. Read the message, slowly',
+      art: `Attempt to read property "category" on null\n\n"I should read ->category, but the thing before the arrow is null."`,
+      note: 'Most people search the web before they finish this sentence.',
+    },
+    {
+      title: '2. Skip vendor/, find the first line in app/',
+      art: `#0 vendor/…            skip\n#1 app/…/PostController.php(18)   ← the error is HERE\n#2 app/…/PostController.php(13)`,
+      note: 'The framework is almost never wrong. The first line of YOUR code is where to open the editor.',
+    },
+    {
+      title: '3. Go one line further: who called it?',
+      art: `#2 PostController.php(13): byline(NULL)\n                                  ^^^^\n   line 18 broke, but line 13 handed over the null`,
+      note: 'The place of the crash and the place of the mistake are often different.',
+    },
+    {
+      title: '4. And where did the null come from?',
+      art: `#3 …PostController->show('nope')\n\n$post = Post::firstWhere('slug', 'nope');   // no such post → null`,
+      note: 'The arguments in the trace tell the story. Fix: firstOrFail(), or route model binding.',
+    },
+  ]}
+/>
+
+In the browser, Laravel's error page shows the same information with your code highlighted. Vendor frames are folded, and the SQL queries of the request are listed below. **Never let visitors see this page.** That is what `APP_DEBUG=false` is for in production.
+
+## Decoding 8 Scary Laravel Errors
+
+The messages are real. Read the middle column as a translation.
+
+| Message | In plain English | What to do |
+| --- | --- | --- |
+| `Target class [PostController] does not exist.` | A route points to a class name that PHP cannot find | Import the controller with `use` in `routes/web.php`, and check the spelling |
+| `Route [posts.show] not defined.` | `route('posts.show')` asks for a name that no route has | Look at `php artisan route:list`, then add `->name('posts.show')` |
+| `The POST method is not supported for route posts. Supported methods: GET, HEAD.` (405) | The URL exists, but not for this HTTP method | Add the `Route::post`, or the missing `@method('PUT')` in the form |
+| `419 Page Expired` | The form had no valid CSRF token, or the session is gone | Put `@csrf` in the form. If it is there, reload the page |
+| `SQLSTATE[HY000]: General error: 1 no such table: posts` | You ask a table that was never created in *this* database | `php artisan migrate`, and check `DB_CONNECTION` in `.env` |
+| `SQLSTATE[23000]: … NOT NULL constraint failed: posts.slug` | You saved a row and left a required column empty | Give it a value. If you did pass one, `slug` is missing in `#[Fillable]` |
+| `Add [title] to fillable property to allow mass assignment on [App\Models\Post].` | `create()` refuses, because the model has no list of allowed fields | Add `#[Fillable(['title', …])]` above the model |
+| `Attempt to read property "category" on null` | The value before the arrow is `null` | Find out *why* it is null. Use `findOrFail()`, or handle the empty case |
+
+Two patterns are hidden in this table. Errors with **SQLSTATE** come from the database, not from PHP: read the part after the last colon. And errors with **"does not exist"** or **"not defined"** are almost always spelling, a missing `use`, or a cached file. For the last case there is one command: `php artisan optimize:clear`.
+
+## Looking Inside a Running Program
+
+### dump() and dd()
+
+```php
+dump($request->all());          // print and continue
+dd($product, $filters);         // print and stop: "dump and die"
+$query->dd();                   // print the SQL of a query and stop
+Product::query()->active()->ddRawSql();   // the same, with the values filled in
+```
+
+Fast and honest. Two rules: never commit them (Lesson 8 has a test that forbids it), and do not use them for things that happen in the background, because there is no page to print to.
+
+### Log: the diary of your app
+
+```php
+use Illuminate\Support\Facades\Log;
+
+Log::info('Contact message received.', ['post_id' => $post->id, 'length' => strlen($body)]);
+```
+
+This line lands in `storage/logs/laravel.log`:
+
+```text
+[2026-12-28 07:12:12] local.INFO: Contact message received. {"post_id":12,"length":240}
+```
+
+Give the facts as an array, not glued into the sentence. You can search for `"post_id":12` later. And never log passwords, tokens or card data: logs are copied, mailed and kept for years.
+
+To watch the log live while you click:
+
+<Tabs syncKey="os">
+<TabItem label="macOS / Linux / WSL">
+
+```bash
+php artisan pail
+php artisan pail --filter="Contact"
+```
+
+**Pail** shows log entries in color and can filter them. It needs PHP's `pcntl` extension, which does not exist on native Windows.
+
+</TabItem>
+<TabItem label="Windows">
+
+```powershell
+Get-Content storage/logs/laravel.log -Wait -Tail 50
+```
+
+Pail does not run on native Windows, because the `pcntl` extension is missing there. This PowerShell command follows the file in the same way.
+
+</TabItem>
+</Tabs>
+
+## Tinker: Try Code Without a Route
+
+`php artisan tinker` starts your whole application and waits for one line of PHP at a time. It is the fastest way to answer "what does this return?".
+
+```bash
+php artisan tinker
+```
+
+```php
+> App\Models\Post::count()
+> App\Models\Post::latest()->first()->category->name
+> route('posts.index')
+> config('app.timezone')
+> now()->subDays(3)->diffForHumans()
+```
+
+Three things to know:
+
+- Tinker uses your **real local database**. `delete()` deletes.
+- It loads your classes once. After you change a file, leave with `exit` and start again.
+- It shows values *as PHP code*. Text with a dollar sign appears as `"\$59.97"`. Use `echo` if you want to see it as a human does.
+
+### Telescope and Debugbar: what did this request do?
+
+A page is slow, or an email did not arrive. Where do you look? Two free tools record each request:
+
+| | Laravel Debugbar | Laravel Telescope |
+| --- | --- | --- |
+| Where | A bar at the bottom of the page | An own dashboard at `/telescope` |
+| Best for | Queries of *this* page, duplicates, timing | API calls, queued jobs, mails, exceptions, the past hour |
+| Install | `composer require fruitcake/laravel-debugbar --dev` | `composer require laravel/telescope --dev`, then `php artisan telescope:install` and `php artisan migrate` |
+
+Install one of them in ShopStack, whichever you like. In Lesson 2 you will use it to see a page that runs 13 queries instead of 2.
+
+<Aside type="caution" title="Keep both off the public server">
+They show queries, request data and sessions. With `--dev` they are not installed by `composer install --no-dev`. Telescope also needs a small change in its service provider for this. Follow [Local only installation](https://laravel.com/docs/13.x/telescope#local-only-installation) step by step.
+</Aside>
+
+## A Calm Debugging Routine
+
+```mermaid
+flowchart TD
+  A["Something is wrong"] --> B["Read the whole message"]
+  B --> C{"Is there a stack trace?"}
+  C -->|"yes"| D["First line in app/, then who called it"]
+  C -->|"no, just a wrong result"| E["Say what you expected, and what you got"]
+  D --> F["Make it happen again, as small as possible: tinker or one URL"]
+  E --> F
+  F --> G["Guess ONE cause, check it with dd or Log"]
+  G -->|"wrong guess"| G
+  G -->|"found"| H["Fix it, remove the dd, write a test"]
+```
+
+The most important word is **one**. If you change three things at once and it works, you do not know why, and you keep two changes that you did not need.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Laravel Pint and Larastan](https://www.youtube.com/watch?v=iVhOVxEyjFE) (*Laravel Daily*). Both tools set up in a real project.
+- **Video:** [Testing PHP: How to Set Up PHPStan](https://www.youtube.com/watch?v=pAbZihwhvAM) (*Gary Clarke*). Levels and first errors, explained slowly.
+- **Article:** [PHPStan: PHPDoc types](https://phpstan.org/writing-php-code/phpdoc-types). The complete list of forms such as `list<…>` and array shapes.
+</Aside>
+
+## Hands-On Practice
+
+### Warm-up: Type an Untyped Function
+
+Larastan reports two problems for this function: no return type, and an array without a value type. Add everything that is missing. A post here is an array with a `title` and a number of `words`.
+
+```php
+/**
+ * @param  array  $posts
+ */
+function titles($posts)
+{
+    return array_map(fn ($post) => $post['title'], $posts);
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+The parameter is a *list* of *array shapes*. The function returns a list of strings. Both need PHPDoc, and both also get the native type `array`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php
+/**
+ * @param  list<array{title: string, words: int}>  $posts
+ * @return list<string>
+ */
+function titles(array $posts): array
+{
+    return array_map(fn (array $post) => $post['title'], $posts);
+}
+```
+
+Now a typing error such as `$post['titel']` is reported before you run anything.
+</details>
+
+### Stretch: Satisfy the Strict Reviewer
+
+Put this class into `app/Support/AuthorStats.php`, set `level: 8`, and make Larastan happy. There are four problems. Fix the code, do not silence the messages.
+
+```php
+class AuthorStats
+{
+    public function names(Collection $users): array
+    {
+        return $users->map(fn ($user) => $user->name)->all();
+    }
+
+    public function greeting(int $id): string
+    {
+        return 'Hello '.User::find($id)->name;
+    }
+
+    public function initials(User $user): string
+    {
+        if ($user->name !== '') {
+            return mb_substr($user->name, 0, 1);
+        }
+    }
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+The messages are: `$users` "does not specify its types: TKey, TValue", the return type "has no value type specified in iterable type array", "Cannot access property $name on App\Models\User|null", and "should return string but return statement is missing". Which of these could crash in production?
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php
+class AuthorStats
+{
+    /**
+     * @param  Collection<int, User>  $users
+     * @return array<int, string>
+     */
+    public function names(Collection $users): array
+    {
+        return $users->map(fn (User $user) => $user->name)->all();
+    }
+
+    public function greeting(int $id): string
+    {
+        $user = User::find($id);
+
+        return $user === null ? 'Hello guest' : "Hello {$user->name}";
+    }
+
+    public function initials(User $user): string
+    {
+        return $user->name === '' ? '?' : mb_substr($user->name, 0, 1);
+    }
+}
+```
+
+The first two are missing information. The last two are **real bugs**: a user who does not exist, and a user with an empty name. A test with a normal user would never have found them.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="A stack trace starts with three lines in vendor/laravel, followed by app/Services/CartService.php(48). Where do you look first?"
+  options={[
+    "In the vendor file, because it is at the top",
+    "In CartService.php at line 48, the first line of your own code",
+    "In the last line of the trace, because that is where the program started",
+    "In storage/logs, because the trace is not reliable",
+  ]}
+  answer={1}
+>
+  The framework threw the exception, but your code called it with something it could not handle. Start at the first line in `app/`, then look at who called it.
+</Quiz>
+
+<Quiz
+  question="What does the comment `/** @return Collection<int, Order> */` do when the program runs?"
+  options={[
+    "PHP checks each element and throws a TypeError if one is not an Order",
+    "Nothing. PHP ignores it. Your editor and Larastan use it before the program runs",
+    "It converts arrays into Order objects",
+    "It makes the collection read-only",
+  ]}
+  answer={1}
+>
+  PHPDoc is for tools. The native types (`array`, `Collection`, `int`) are checked at runtime. The generic part is checked by static analysis only.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-00-null-safe"
+  prompt="A page crashes with 'Attempt to read property name on null' at $order->user->name. A teammate changes it to $order->user?->name and the crash is gone. When is this a good fix, and when does it make things worse?"
+>
+  It is good if "an order without a user" is a **normal, planned** state, for example because customers may delete their account. Then the page should also show something sensible, such as "Deleted customer". It makes things worse if every order **must** have a user. Then the null is a symptom of a damaged row or a wrong query, and the operator hides it: the page shows an empty name, nobody notices, and the invoice goes out without a customer. First answer "may this be null?". A foreign key in the database can turn that answer into a guarantee, as you will see in the next lesson.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [PHP manual: Type declarations](https://www.php.net/manual/en/language.types.declarations.php)
+- [PHPStan: Rule levels](https://phpstan.org/user-guide/rule-levels)
+- [Larastan on GitHub](https://github.com/larastan/larastan)
+- [Laravel: Error handling](https://laravel.com/docs/13.x/errors) and [Logging](https://laravel.com/docs/13.x/logging)
+- [Laravel: Artisan and tinker](https://laravel.com/docs/13.x/artisan#tinker)
+
+**Next: [Lesson 1 · ShopStack architecture and setup](../01-shopstack-architecture-and-setup/)**

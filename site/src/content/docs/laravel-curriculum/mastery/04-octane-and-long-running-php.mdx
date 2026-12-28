@@ -1,0 +1,448 @@
+---
+title: "Octane & Long-Running PHP"
+description: "Keep Laravel in memory between requests: how Octane's worker loop and sandbox really work, FrankenPHP vs RoadRunner vs Swoole, reproducing state leaks and fixing them with scoped bindings, memory growth, the Concurrency facade, fibers, and when not to use any of this."
+sidebar:
+  label: "04 · Octane & Long-Running PHP"
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+This lesson builds directly on [the path of one request](../02-request-lifecycle-and-container-internals/#the-path-of-one-request), on [singleton and scoped lifetimes](../02-request-lifecycle-and-container-internals/#singleton-scoped-or-new-every-time), and on [the FPM process model](../01-php-engine-opcache-and-fpm/#php-fpm-processes-not-threads).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+PHP-FPM is a **food stall that is built and taken down for every customer**. Nothing can be left over from the previous customer, because there is no stall any more. **Octane** is a permanent restaurant. The kitchen is ready when you walk in, so service is far faster. But now somebody has to wash the plates. If a waiter keeps the last guest's order in his pocket, the next guest gets it. Those forgotten orders are called **state leaks**, and avoiding them is most of what you need to learn here.
+</Aside>
+
+In Lesson 02 we saw that about 80% of a small request was bootstrapping. Octane's idea is simple: do that once, keep the application object, and run a loop.
+
+---
+
+## What Octane Changes
+
+```mermaid
+flowchart TB
+  subgraph FPM["PHP-FPM"]
+    A1["request 1"] --> B1["boot Laravel"] --> C1["your code"] --> D1["throw everything away"]
+    A2["request 2"] --> B2["boot Laravel"] --> C2["your code"] --> D2["throw everything away"]
+  end
+  subgraph OCT["Octane worker"]
+    B3["boot Laravel once"] --> L["wait for a request"]
+    L --> S["clone the app: sandbox"] --> C3["your code"] --> F["flush the sandbox"] --> L
+  end
+```
+
+Octane is one package that can run on three application servers. They differ in how they work, not in how you write Laravel code.
+
+| | FrankenPHP | RoadRunner | Swoole / Open Swoole |
+| :--- | :--- | :--- | :--- |
+| What it is | Web server written in Go with PHP inside, built on Caddy | Go server that talks to PHP worker processes | C extension for PHP |
+| Installation | One binary, no extension | One binary plus Composer packages | PECL extension |
+| Automatic HTTPS, HTTP/2, HTTP/3 | Yes | Usually behind Nginx | Usually behind Nginx |
+| Extras in Octane | Built-in Mercure hub for server-sent events | - | `Octane::concurrently()`, ticks, shared tables, in-memory cache |
+| Good default for | New projects | Teams that already use it | Apps that need those extras |
+
+```bash
+composer require laravel/octane
+php artisan octane:install --server=frankenphp
+php artisan octane:start --workers=8 --max-requests=500
+```
+
+The worker loop itself is short. This is `Laravel\Octane\Worker::handle()` with the error handling removed:
+
+```php
+$sandbox = clone $this->app;                 // a copy of the booted application
+CurrentApplication::set($sandbox);           // app() now returns the copy
+
+$response = $gateway->handle($request);      // events: about 40 listeners reset framework state
+$this->client->respond($context, new OctaneResponse($response, $output));
+$gateway->terminate($request, $response);
+
+$sandbox->flush();                           // forget everything resolved in this request
+CurrentApplication::set($this->app);
+```
+
+Octane ships a fake server client for its own tests, so you can run the real worker class from a script. On the same busy laptop as before:
+
+```text title="Output of lab/octane-time.php"
+boot:                  412.4 ms (once per worker)
+first request:          59.8 ms (loads the last classes)
+next 299, average:       2.1 ms
+```
+
+This is an almost empty route, so it shows the best case. If your page spends 150 ms in SQL, Octane saves the boot time and not one millisecond of the SQL.
+
+---
+
+## State Leaks, Reproduced
+
+Here is a service that holds data about one request, and a route that sets it only sometimes:
+
+```php
+class CurrentShop { public ?string $name = null; }
+
+Route::get('/shop', function (Request $request, CurrentShop $shop) {
+    if ($request->has('shop')) {
+        $shop->name = $request->query('shop');
+    }
+
+    return $shop->name ?? '(no shop)';
+});
+```
+
+Four requests go through one Octane worker. The only difference between the runs is how `CurrentShop` was registered and *when it was first built*:
+
+```text title="Output of lab/octane.php"
+singleton, first resolved during request
+  /shop?shop=anita-books   -> anita-books
+  /shop                    -> (no shop)
+  /shop?shop=ram-shoes     -> ram-shoes
+  /shop                    -> (no shop)
+
+singleton, first resolved during boot
+  /shop?shop=anita-books   -> anita-books
+  /shop                    -> anita-books      <- another shop's data
+  /shop?shop=ram-shoes     -> ram-shoes
+  /shop                    -> ram-shoes        <- again
+
+scoped, first resolved during boot
+  /shop?shop=anita-books   -> anita-books
+  /shop                    -> (no shop)
+  /shop?shop=ram-shoes     -> ram-shoes
+  /shop                    -> (no shop)
+```
+
+<Stepper
+  caption="Why the moment of building matters"
+  steps={[
+    {
+      title: '1. The worker boots',
+      art: `base app
+  instances: config, db, router, CurrentShop #1
+             ^ built by some provider's boot()`,
+      note: 'Anything resolved now lives in the base application.'
+    },
+    {
+      title: '2. Request A: clone',
+      art: `base app   instances: [ ..., CurrentShop #1 ]
+                                   ▲
+sandbox A  instances: [ ..., ──────┘ ]   same object!`,
+      note: 'clone copies the array of instances, but the objects in it are handles. Both arrays point at the same CurrentShop.'
+    },
+    {
+      title: '3. Request A writes',
+      art: `sandbox A:  $shop->name = 'anita-books'
+base app :  CurrentShop #1 { name: 'anita-books' }`,
+      note: 'Flushing sandbox A later forgets the pointer. It does not undo the change inside the object.'
+    },
+    {
+      title: '4. Request B reads',
+      art: `sandbox B = clone base
+$shop->name  ->  'anita-books'     LEAK`,
+      note: 'With scoped(), Octane also removes the object from the base app after each request, so B gets a new one.'
+    }
+  ]}
+/>
+
+This is what makes such bugs hard to find. The first version is accidentally safe. Then a teammate injects `CurrentShop` into something that a provider builds at boot, and customers see each other's data although nobody touched the route.
+
+The rule that avoids the whole problem:
+
+> If an object contains anything about the current user, tenant, request or job, register it with `scoped()` or `#[Scoped]`. Never `singleton()`.
+
+### The leaks Octane cannot see
+
+Octane resets **its own framework**: config, session, auth guards, locale, URL generator, query log. It knows nothing about these:
+
+| Leak | Why it survives | Fix |
+| :--- | :--- | :--- |
+| `static` properties | They belong to the class, not to the container | Avoid, or key and limit them; `once()` is flushed for you |
+| Singleton that stores `Request`, `Application` or `config` in its constructor | It keeps the first one it saw | Pass the values as method arguments |
+| `Event::listen()`, `DB::listen()` or macros registered during a request | One more listener per request | Register in `boot()` only |
+| `ini_set()`, `setlocale()`, `date_default_timezone_set()` | Process-wide PHP settings | Set back in `finally` |
+| Open transaction after a crash | The database connection is reused | Use `DB::transaction()`, never a lone `beginTransaction()` |
+
+Memory is the quiet version of the same problem. A harmless-looking static cache keyed by user:
+
+```php
+class ExchangeRateCache
+{
+    private static array $rates = [];
+
+    public static function get(string $key): array
+    {
+        return self::$rates[$key] ??= range(1, 50);
+    }
+}
+```
+
+```text title="Memory in one process"
+after 1000 requests:   1.8 MB
+after 2000 requests:   3.2 MB
+after 3000 requests:   4.6 MB
+after 4000 requests:   5.9 MB
+```
+
+Under FPM this class is fine. Here it grows until the worker dies. Octane replaces each worker after 500 requests by default (`--max-requests`), which hides slow leaks. Treat that as a safety net, not as a fix.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Laravel Octane & FrankenPHP](https://www.youtube.com/watch?v=s5mTa8df6rY) (Laravel), a short official introduction.
+- **Video:** [Laravel Octane: supercharge your Laravel applications](https://www.youtube.com/watch?v=YGBvdAWt0W8) (Aaron Francis).
+- **Docs:** [Octane: Dependency Injection and Octane](https://laravel.com/docs/13.x/octane#dependency-injection-and-octane) lists the injection mistakes with examples.
+</Aside>
+
+---
+
+## Running It in Production
+
+- **Workers.** One worker still handles one request at a time. Requests that wait for I/O occupy it exactly as in FPM, so [Little's law](../01-php-engine-opcache-and-fpm/#sizing-pmmax_children) still decides the number. Octane makes requests shorter. It does not make them non-blocking.
+- **Deploys.** The code is in memory. Run `php artisan octane:reload` (or `php artisan reload`, which also covers queue workers and Reverb), or users keep the old version.
+- **Process manager.** Supervisor or systemd must restart the server if it exits.
+- **PHP updates.** The FrankenPHP binary contains its own PHP. Updating the system's PHP does not patch it. Check with `./frankenphp version`.
+- **Database connections** stay open. Eight workers hold eight connections all day. Usually good, but count them.
+
+```ini title="/etc/supervisor/conf.d/octane.conf"
+[program:octane]
+command=php /var/www/app/artisan octane:start --server=frankenphp --host=127.0.0.1 --port=8000 --workers=8 --max-requests=500
+user=www-data
+autostart=true
+autorestart=true
+stopwaitsecs=60
+redirect_stderr=true
+stdout_logfile=/var/log/octane.log
+```
+
+How to find leaks before your users do: run your feature tests, then send the **same two requests from two users alternately** through one worker (`--workers=1`), and compare each response with the first one. `lab/octane.php` above is that test in its smallest form.
+
+---
+
+## Doing Several Things at Once
+
+PHP runs your code line by line. When a page needs three slow and *independent* things, there are several ways to overlap them:
+
+| Tool | How it works | Use it for |
+| :--- | :--- | :--- |
+| `Http::pool()` | One process, many open HTTP connections | Several API calls. The best choice for HTTP |
+| `Concurrency::run()` | Starts one new PHP process per task | Slow tasks (seconds) that are not HTTP |
+| `Octane::concurrently()` | Sends tasks to waiting Swoole workers | The same, but fast. Swoole only |
+| Queue job, `defer()` | Does it after the response | Anything the user does not wait for |
+
+```php title="lab/concurrency.php"
+$tasks = [
+    'orders' => function () { sleep(4); return 41; },
+    'users' => function () { sleep(4); return 7; },
+    'stock' => function () { sleep(4); return 120; },
+];
+
+$results = Concurrency::run($tasks);
+```
+
+```text title="Output"
+sync     12.1 s  {"orders":41,"users":7,"stock":120}
+process   5.7 s  {"orders":41,"users":7,"stock":120}
+two tasks that do nothing: 1.6 s
+```
+
+Three tasks of 4 seconds took 5.7 seconds together. The last line shows the price: each task boots a complete Laravel in a new process. For two 30 ms queries this makes the page **slower**.
+
+<Aside type="caution" title="Do not write the closures on one line">
+In an earlier version of this test all three closures were on a single source line. The result was `{"orders":41,"users":41,"stock":41}`: the wrong numbers and no error. To send a closure to another process, Laravel must find its source code, and it searches by **line number**. Several closures with the same signature on one line cannot be told apart. One closure per line, always. The same applies to queued closures and `Bus::chain([...])`.
+</Aside>
+
+---
+
+## Fibers: Pausing a Function
+
+A **fiber** is a function that can pause itself and continue later. It is the building block of PHP's async libraries (Revolt, AMPHP, ReactPHP).
+
+```php title="fiber.php"
+<?php
+$downloads = ['menu.json' => 3, 'prices.json' => 1, 'photos.zip' => 2];
+
+$fibers = [];
+foreach ($downloads as $file => $waits) {
+    $fibers[$file] = new Fiber(function () use ($file, $waits) {
+        for ($i = 1; $i <= $waits; $i++) {
+            echo "$file: waiting for network ($i/$waits)\n";
+            Fiber::suspend();                    // give control back
+        }
+        return "$file: done";
+    });
+}
+
+foreach ($fibers as $fiber) $fiber->start();
+
+while ($fibers) {                                // a tiny scheduler
+    foreach ($fibers as $file => $fiber) {
+        $fiber->resume();
+        if ($fiber->isTerminated()) {
+            echo $fiber->getReturn(), "\n";
+            unset($fibers[$file]);
+        }
+    }
+}
+```
+
+```text title="Output"
+menu.json: waiting for network (1/3)
+prices.json: waiting for network (1/1)
+photos.zip: waiting for network (1/2)
+menu.json: waiting for network (2/3)
+prices.json: done
+photos.zip: waiting for network (2/2)
+menu.json: waiting for network (3/3)
+photos.zip: done
+menu.json: done
+```
+
+The three jobs overlap in one thread. But fibers are not threads, and they do not make ordinary PHP functions asynchronous. Two fibers that each call `sleep(1)` take **2.0 seconds**, because `sleep()` blocks the whole process. PDO queries, `file_get_contents()` and cURL calls block in the same way. The benefit comes only when every waiting operation cooperates, which means using a library that is written for it. In a Laravel app you will rarely create a fiber yourself.
+
+---
+
+## When Not to Use Octane
+
+Stay with PHP-FPM when any of these is true:
+
+- **Your time goes to SQL or other APIs.** Fix those first. Octane removes only the framework boot, which you can measure for your app with the script from Lesson 02.
+- **Your packages are old.** One package that stores a request in a static property can leak user data.
+- **You need PHP's natural safety.** Shared hosting, many small sites, or a team that has never worked with long-running processes.
+- **You cannot measure.** Without load tests and memory graphs you will not know whether it helped.
+
+Use it when bootstrapping is a real share of your response time (many fast API endpoints, high traffic), your code is clean, and you can test with a production-like load.
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Boot once, clone per request" icon="rocket">
+    The sandbox forgets what was resolved during a request. Objects built at boot are shared by all requests.
+  </Card>
+  <Card title="Scoped by default for request data" icon="warning">
+    A singleton can look safe for months and start leaking when somebody resolves it earlier.
+  </Card>
+  <Card title="Static means forever" icon="setting">
+    In a long-running process a static array is a memory leak with a nice name.
+  </Card>
+  <Card title="Concurrency has a start cost" icon="puzzle">
+    A new process per task pays off for seconds of work, not for milliseconds.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-04-static" prompt="An API on Octane has a helper with a static ?User $user property that is filled on first use: self::$user ??= auth()->user(). Everything worked for a year on FPM. Describe what the second user of a worker sees, why the bug appears only sometimes, and how you would fix and test it.">
+The static property belongs to the class in this worker process. The first request fills it with user A. Because of `??=`, every later request in the same worker gets user A, although the session belongs to B. B can read and change A's data.
+
+It appears only sometimes because there are many workers. B gets the right data when a fresh worker answers, and after `--max-requests` the worker is replaced, which "repairs" it.
+
+Fix: remove the static and call `auth()->user()` (the guard already remembers the user, and Octane resets it), or put the value in a `#[Scoped]` service. Test: one worker, request as A, request as B, assert that B receives B's data. Then search the code base for `static` properties and `static $` variables.
+</Think>
+
+<Quiz
+  question="Which of these does Octane clean up for you between requests?"
+  options={[
+    "A static array in your own service class",
+    "Objects registered with scoped()",
+    "A singleton that a provider resolved in boot()",
+    "A listener added with DB::listen() in a controller"
+  ]}
+  answer={1}
+>
+Scoped instances are forgotten after every request. The other three live as long as the worker.
+</Quiz>
+
+<Quiz
+  question="A page makes four calls to external HTTP APIs, 300 ms each, one after another. What is the simplest good improvement?"
+  options={[
+    "Install Octane",
+    "Wrap every call in a Fiber",
+    "Http::pool(), so all four wait at the same time in one process",
+    "Concurrency::run() with four closures"
+  ]}
+  answer={2}
+>
+The waiting is network time, so one process can hold four open connections. A plain fiber around a blocking call changes nothing, and four new PHP processes cost more than they save here.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Review this provider
+
+The team wants to move to Octane. Find every problem in this provider and rewrite it.
+
+```php
+public function register(): void
+{
+    $this->app->singleton(ReportBuilder::class, fn ($app) => new ReportBuilder($app['request'], $app['config']));
+}
+
+public function boot(): void
+{
+    $this->app->make(ReportBuilder::class)->useCurrency(session('currency', 'NPR'));
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+When does `boot()` run under Octane? What do the session and the request contain at that moment?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. The singleton keeps the request that existed at boot. Every report would use that request.
+2. `config` is replaced by a copy for each request, and the builder keeps the old one.
+3. `boot()` runs once per worker. The session is not even started, so the currency is always the default, for everybody.
+4. Because `boot()` resolves the builder, it sits in the base application and is shared by all requests.
+
+```php
+public function register(): void
+{
+    $this->app->scoped(ReportBuilder::class);      // no request, no config in the constructor
+}
+
+// in the controller, where the request is known
+$report = $builder->build(
+    filters: $request->validated(),
+    currency: $request->session()->get('currency', 'NPR'),
+);
+```
+
+The builder is now easier to test on any server, which is a good sign that the change was right.
+</details>
+
+### Drill 2: Decide with numbers
+
+An API endpoint takes 95 ms: 35 ms framework boot, 45 ms for three queries, 15 ms your PHP code. The team asks for Octane. Estimate the result and give a recommendation.
+
+<details>
+<summary>Hint</summary>
+
+Which of the three parts does Octane change? Which other work would change the other parts?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Octane removes most of the 35 ms, so expect about 60 ms: a 37% shorter request, and roughly 1.6 times the throughput per worker.
+
+Compare that with the alternatives. If one query is missing an index, the 45 ms could become 10 without any new risk, and the result is the same 60 ms. Run `php artisan optimize` and check OPcache first too, because 35 ms for booting is high.
+
+Recommendation: fix the queries and the deploy steps this week. Then try Octane on this API alone, behind the load balancer, with 5% of the traffic, and compare p95 latency and memory. Both changes together would give about 25 ms.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: Octane](https://laravel.com/docs/13.x/octane) and [Concurrency](https://laravel.com/docs/13.x/concurrency)
+- [laravel/octane source](https://github.com/laravel/octane): `src/Worker.php` and `src/ApplicationGateway.php`
+- [FrankenPHP: worker mode](https://frankenphp.dev/docs/worker/), [RoadRunner docs](https://docs.roadrunner.dev/), [Open Swoole](https://openswoole.com/)
+- Next: [05 · Queues & Distributed Workflows →](../05-queues-and-distributed-workflows/)

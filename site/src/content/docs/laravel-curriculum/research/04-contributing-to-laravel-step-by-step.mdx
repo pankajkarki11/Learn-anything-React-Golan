@@ -1,0 +1,533 @@
+---
+title: Contributing to Laravel, Step by Step
+description: A practical path to your first merged pull request in Laravel. Fork and branch rules, local setup on Windows too, regression tests, Pint and PHPStan, a pull request text that gets read, why PRs are closed, and the entry points for docs and php-src.
+sidebar:
+  label: '4 · Contributing to Laravel'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+You have seen [who decides](../02-php-rfcs-governance-and-foundation/) and [where the code lives](../03-inside-the-laravel-framework-source/). Now you will change it. The aim of this lesson is one small, correct, well-tested pull request. Every command in the practice sections was run on a Windows 11 machine with PHP 8.5, so the output you see is real.
+
+<Aside type="tip" title="Plain-English Intuition First">
+A **pull request** (PR) is like handing a corrected page to the owner of a cookbook. "Page 41 says two spoons of salt. I cooked it, it is too salty, here is the photo. With one spoon it works, here is the second photo." The owner can agree in one minute, because you brought the **proof**.
+
+Most rejected pull requests are not bad code. They are pages without photos.
+</Aside>
+
+<Aside type="note" title="What you need first">
+- Git basics: clone, branch, commit, push. A free GitHub account.
+- PHP 8.3 or newer and Composer, as set up in [Basic Lesson 0](../../basic/00-zero-to-ready-tools-and-debugging/).
+- Some experience with tests, from [Testing Laravel Apps](../../intermediate/08-testing-laravel-apps/).
+</Aside>
+
+## The whole trip at a glance
+
+```mermaid
+flowchart TB
+  A["Find a real problem"] --> B["Search old PRs and discussions"]
+  B --> C["Fork, clone, composer install"]
+  C --> D["Write a test that fails"]
+  D --> E["Fix the code until it passes"]
+  E --> F["Pint and PHPStan"]
+  F --> G["Open the PR against the right branch"]
+  G --> H{"Decision"}
+  H -->|"merged"| I["In a release, often within a week or so"]
+  H -->|"changes requested"| E
+  H -->|"closed"| J["Learn why, or publish it as a package"]
+```
+
+## 1. Choose the right door
+
+| You want to… | Go to | Good to know |
+| --- | --- | --- |
+| Ask "how do I…?" | [Discussions](https://github.com/laravel/framework/discussions), Laracasts, Laravel.io | The repository is not a help desk |
+| Report a bug you **can** fix | A pull request to `laravel/framework` | Preferred over a report |
+| Report a bug you **cannot** fix | Try a PR anyway, or write in Discussions with a minimal example | GitHub issues are switched off on `laravel/framework` and most first-party packages |
+| Suggest an idea | Discussions, or a small PR | Code speaks louder than a wish |
+| Fix the documentation | [`laravel/docs`](https://github.com/laravel/docs) | The easiest first PR |
+| Report a **security** hole | Email `security@laravel.com` | Never in public. A public report helps attackers first |
+
+That third row surprises people who come from other projects. Laravel's guide says clearly that it prefers pull requests that solve a problem over issues that describe one.
+
+## 2. The branch rules
+
+Laravel 13 is the current version, so its branch is `13.x`. The next version, Laravel 14, is developed on `master`.
+
+| Kind of change | Target branch |
+| --- | --- |
+| Bug fix | `13.x`, the newest version that still gets bug fixes |
+| Small new feature that breaks nothing | `13.x` |
+| Large feature, or anything that breaks existing code | `master` |
+| Fix for a feature that exists only in the next version | `master` |
+
+When Laravel 14 is released, replace `13.x` with `14.x`. The [support policy](https://laravel.com/docs/13.x/releases) always shows which versions get fixes.
+
+What counts as "breaks existing code"? More than you may think:
+
+- Adding a **required** parameter, or changing the type of an existing one.
+- Adding a method to an **interface** in `Illuminate\Contracts`. Every class outside Laravel that implements it stops working.
+- Changing a default value, an exception class or the order of events.
+- Adding a parameter to a method that people **override** in their own classes.
+
+<Quiz
+  question="You want to add a new method to the interface Illuminate\Contracts\Cache\Store. All framework tests pass. Which branch is right?"
+  options={[
+    "13.x, because no existing test fails",
+    "13.x, because a new method is a minor feature",
+    "master, because every custom cache store outside the framework would break",
+    "Neither, because contracts can never change"
+  ]}
+  answer={2}
+>
+  A class that implements an interface must have all of its methods. A package with its own cache store would crash with a fatal error after <code>composer update</code>. The framework tests cannot show this, because that class lives in somebody else's project. This is a breaking change, so it goes to <code>master</code>.
+</Quiz>
+
+## 3. Set up the framework locally
+
+First press **Fork** on the [laravel/framework](https://github.com/laravel/framework) page. A **fork** is your own copy of the repository on GitHub, where you may push. Then:
+
+```bash
+git clone -c core.autocrlf=input https://github.com/YOUR-NAME/framework.git laravel-framework
+cd laravel-framework
+git remote add upstream https://github.com/laravel/framework.git
+git fetch upstream
+git switch -c fix-something upstream/13.x
+composer install
+```
+
+- `origin` is your fork, where you push.
+- `upstream` is the real Laravel repository, where you only read.
+- The branch starts from `upstream/13.x`, so it contains only your change.
+- `core.autocrlf=input` stops Git on Windows from changing line endings. Without it Pint reported ten style problems in a file where we had added one clean test. On Linux and macOS it changes nothing.
+
+<Aside type="caution" title="Windows: the first error you will meet">
+On our machine `composer install` stopped with these two problems:
+
+```text
+- Root composer.json requires PHP extension ext-gmp * but it is missing from your system.
+- league/flysystem-ftp[3.25.1, ..., 3.x-dev] require ext-ftp * -> it is missing from your system.
+```
+
+PHP for Windows already contains both files. Open the `php.ini` that `php --ini` shows and remove the semicolon in front of these lines (add them if they are missing):
+
+```ini title="php.ini"
+extension=ftp
+extension=gd
+extension=gmp
+```
+
+Composer does not ask for `gd`, but more than a hundred tests draw small test images with it. Without it they end with "GD extension is not installed".
+
+Close the terminal, open a new one, and run `composer install` again. On Ubuntu the same fix is `sudo apt install php8.5-gmp php8.5-gd`.
+</Aside>
+
+Check that it works with one small folder of tests:
+
+```bash
+vendor/bin/phpunit tests/Container
+```
+
+```text title="Output"
+Runtime:       PHP 8.5.12
+
+...............................................................  63 / 217 ( 29%)
+............................................................... 126 / 217 ( 58%)
+............................................................... 189 / 217 ( 87%)
+............................                                    217 / 217 (100%)
+
+OK (217 tests, 502 assertions)
+```
+
+In PowerShell write `vendor\bin\phpunit` or `php vendor/bin/phpunit`; both work.
+
+### The commands you will use every day
+
+| Command | What it does |
+| --- | --- |
+| `vendor/bin/phpunit tests/Support` | Runs the tests of one component |
+| `vendor/bin/phpunit --filter testLimit tests/Support/SupportStrTest.php` | Runs one test |
+| `vendor/bin/pint --dirty` | Formats only the files you changed |
+| `vendor/bin/pint --test --dirty` | Only checks, changes nothing |
+| `vendor/bin/phpstan --configuration=phpstan.src.neon.dist` | Static analysis: finds type mistakes without running the code |
+| `./bin/test.sh` | Starts Redis, MySQL and other services in Docker, then runs the tests |
+
+You do not need Docker for most pull requests. Tests that need a service you do not have are normally skipped. On our laptop the whole suite (17,189 tests, 772 of them skipped) took a little more than seven minutes, so run only the folder you change. GitHub runs everything after you push. There the tests run on Linux and Windows, with several PHP and PHPUnit versions, and with both the oldest and the newest allowed dependencies.
+
+One difference from your own apps: the framework uses **PHPUnit classes**, not Pest. Follow the style of the file you are in.
+
+## 4. Find a realistic first change
+
+Do not start with "I want to contribute, what can I do?". Start from something that annoyed you.
+
+- **Your own bug.** You read the framework code in the debugger because something behaved strangely. That is the best source by far.
+- **A wrong PHPDoc type.** Your editor or Larastan complains about correct code. Such fixes are small and easy to check.
+- **An error message that does not help.** If you lost twenty minutes because of it, others will too.
+- **A missing test.** Rare as a stand-alone PR, but useful to learn a component.
+- **The documentation.** A step that confused you, an example that does not run.
+
+Then search before you write. Type the method name into the [pull request search](https://github.com/laravel/framework/pulls?q=is%3Apr) and include **closed** ones. A closed PR with a maintainer's comment is worth more than ten blog posts, because it tells you why the obvious solution was not taken.
+
+## 5. The minimal reproduction
+
+A **minimal reproduction** is the shortest code that shows the bug and nothing else. It helps the maintainer, and it helps you more. While you remove unrelated parts, you often find that the bug was in your own code.
+
+<Stepper
+  caption="Shrinking a bug until only the bug is left"
+  steps={[
+    {
+      title: '1. The report from real life',
+      art: `  My shop, 140 files, custom package, queue, Redis
+     |
+     v
+  "Validation is broken when I import products"`,
+      note: 'Nobody can debug this. It could be anything, including your own code.'
+    },
+    {
+      title: '2. A fresh application',
+      art: `  laravel new bug-report
+     |
+  1 route, 1 validator, no package
+     |
+     v
+  still fails?  yes -> continue
+                no  -> it was your code or a package`,
+      note: 'The fresh app removes your packages and your configuration from the list of suspects.'
+    },
+    {
+      title: '3. A few lines',
+      art: `  Validator::make(
+      ['foo', 'bar'],
+      ['*' => 'required']
+  )->passes();      // false, expected true`,
+      note: 'Now the problem is visible to everybody: a valid list is rejected.'
+    },
+    {
+      title: '4. A test in the framework',
+      art: `  tests/Validation/ValidationValidatorTest.php
+
+  [FAIL]  <-- proves the bug exists
+     |  your fix
+     v
+  [PASS]  <-- proves the fix works, forever`,
+      note: 'The reproduction becomes a regression test. This is the photo of the salty dish.'
+    }
+  ]}
+/>
+
+A **regression test** is a test that fails on the old code and passes on the new code. If your test also passes without your fix, it proves nothing.
+
+## 6. A real fix, read closely
+
+The example in the Stepper is not invented. It is pull request [#63117](https://github.com/laravel/framework/pull/63117), merged on 27 December 2026. The bug: when you validate a plain list with the rule key `*`, Laravel also created rules for items that do not exist.
+
+The complete fix is one word:
+
+```diff title="src/Illuminate/Validation/ValidationData.php"
+-        return array_merge($data, static::extractValuesForWildcards(
++        return array_replace($data, static::extractValuesForWildcards(
+             $masterData, $data, $attribute
+         ));
+```
+
+Why does that matter? You met `array_merge()` in [Basic Lesson 2](../../basic/02-arrays-functions-and-web-requests/). It gives integer keys new numbers. `array_replace()` keeps them:
+
+```php title="merge.php"
+<?php
+
+$data = [0 => 'foo', 1 => 'bar'];
+
+print_r(array_keys(array_merge($data, $data)));     // 0, 1, 2, 3
+print_r(array_keys(array_replace($data, $data)));   // 0, 1
+```
+
+The list had two items, but the merged result had four, so `required` was also checked for the items 2 and 3. They do not exist, and validation failed.
+
+The author added a test with 21 lines for a fix of one word. That is a normal ratio in a good pull request. The commit message explains the cause in four lines and does not need to praise itself.
+
+## 7. Style, types and small rules
+
+- PSR-2 style and PSR-4 autoloading. Pint does it for you, and a bot corrects small style problems after the merge.
+- In framework PHPDoc, `@param` is followed by **two spaces**, then the type, two more spaces, and the name: `@param  string  $value`.
+- Leave out PHPDoc that only repeats the native types. Write it when it adds something, such as `array<int, string>`.
+- Do not send changes to compiled CSS or JavaScript files. Nobody can review them, so maintainers build them.
+- One pull request solves one problem. Never format a file you did not change.
+
+## 8. Write the pull request
+
+Push your branch and open the PR **against `laravel/framework`, base branch `13.x`**. GitHub sometimes suggests another base branch, so check it.
+
+```bash
+git add src/Illuminate/Validation/ValidationData.php tests/Validation/ValidationValidatorTest.php
+git commit -m "Fix root wildcard rules on integer keys"
+git push -u origin fix-something
+```
+
+A title starts with the branch: `[13.x] Fix root wildcard validation rules on integer keys`. The description answers four questions:
+
+```markdown title="Pull request description"
+## The problem
+What happens now? 3 to 6 lines of code that show it.
+
+## The cause
+One or two sentences. Which line, and why.
+
+## The fix
+What you changed, and which other solution you decided against.
+
+## Why it breaks nothing
+Who could depend on the old behaviour? Which tests cover it?
+For a feature: who needs this, and how do they do it today?
+```
+
+<Aside type="caution" title="AI tools: the current rules">
+You may use AI tools for the code. The contribution guide has three conditions:
+
+1. You must have reviewed, tested and **understood** the code yourself.
+2. The pull request **description must be written by you**. PRs with an AI-generated description are closed.
+3. Sending many AI-generated PRs can get your account blocked from the repository.
+
+A good test: could you explain every line to a colleague without opening the chat? If not, it is not ready. And if English is not your first language, do not worry. Short, simple and honest sentences are what maintainers like to read.
+</Aside>
+
+Mark the PR as **ready for review**. Drafts are not reviewed, and an idle draft is closed after a few days.
+
+## 9. What happens next, in real numbers
+
+We asked the GitHub search API about pull requests to `laravel/framework` that were opened after 1 September 2026. On 28 December, **934 had been merged and 696 had been closed without a merge**. So roughly four in ten finished pull requests are not accepted, and that number includes experienced contributors. A closed PR is a normal day, not a judgement about you.
+
+These are the reasons you see again and again:
+
+| Reason | What it means | What you can do |
+| --- | --- | --- |
+| No test or an empty description | The template says such PRs are closed | Never skip them |
+| "We have to be careful about how much code we include" | Useful, but the team must maintain it for years | Publish it as a package |
+| Breaks something for somebody | You found one user, they think of a million | Send it to `master`, or make it optional |
+| Tried before | An older PR had side effects | Read it, then explain in one line what is different now |
+| Wrong branch | A feature that belongs to the next version | Open it again for the right branch |
+| Too large | Nobody can review 40 files in ten minutes | Split it, and start with the most useful part |
+| Micro-optimisation without numbers | "Faster" is only a claim | Add an honest benchmark ([Lesson 6](../06-build-a-mini-laravel-and-roadmap/)) |
+
+### If it is closed
+
+<Steps>
+
+1. Wait an hour before you answer. Really.
+
+2. Read the comment twice. "No plans to add this right now" is a decision about maintenance work, not about your skills.
+
+3. If you did not understand the reason, ask **one** short question. Do not open the same PR again without a change.
+
+4. Decide: improve it, turn it into a [macro](../../mastery/09-modular-monoliths-packages-and-multi-tenancy/) or package, or let it go.
+
+</Steps>
+
+If changes are requested, push new commits to the same branch. The pull request updates by itself. Maintainers sometimes edit your branch directly and rename things. That usually means that they want to merge it.
+
+<Quiz
+  question="Your PR adds a helper method with tests and a clear text. It is closed with the comment that the team must be careful about the amount of code in the framework and that you could release it as a package. What is the best next step?"
+  options={[
+    "Open the same PR again next week, when another maintainer is online",
+    "Argue that your code is only 12 lines long",
+    "Release it as a small package and look for the next real bug",
+    "Rewrite it with better formatting and ask for another review"
+  ]}
+  answer={2}
+>
+  The code was not the problem. The team does not want the long-term duty of maintaining it. A package gives your users the method today, and if many people install it, you have the evidence that was missing.
+</Quiz>
+
+<Think id="laravel-research-04-twelve-lines" prompt="You find a slow method in Collection. Your version is twice as fast in your test, but it is 25 lines instead of 6. Would you send it? What would you check first?">
+
+Check three things. First, does it matter? If the method takes one microsecond and is called once per request, nobody will ever notice. Second, is it the same? Test empty collections, string keys, `null` values, lazy collections and objects that compare in unusual ways. Third, what is the cost? Nineteen more lines must be read and maintained by others for years.
+
+If the method runs thousands of times in ordinary requests, send it, with the benchmark script and the real case in the description. If not, a good engineer smiles and leaves the six lines alone.
+</Think>
+
+## 10. Two other doors: docs and php-src
+
+<Tabs>
+  <TabItem label="laravel/docs">
+    The documentation is a set of Markdown files, one per page, in [`laravel/docs`](https://github.com/laravel/docs).
+
+    - Branch `13.x` for the current version, `master` for the next one. The same rule as in the framework.
+    - You can edit in the browser: open the file on GitHub and press the pencil button. GitHub creates the fork for you.
+    - Good first PRs: a wrong method name, a missing `use` line, an example that no longer runs, a sentence with two meanings.
+    - Less good: rewriting a page in your personal style.
+
+    This is the best place to learn the process, because there is nothing to install.
+  </TabItem>
+  <TabItem label="PHP manual">
+    The PHP manual lives in [`php/doc-en`](https://github.com/php/doc-en) and is written in DocBook, an XML format. Every page on php.net also has an "Improve This Page" area that leads to the source file.
+
+    - Read the [contribution guide](https://doc.php.net/guide/) first.
+    - Missing notes about PHP 8.5 and 8.6 are a good search target: "Changelog" tables, new parameters, examples.
+    - There are translation teams for many languages too.
+  </TabItem>
+  <TabItem label="php/php-src">
+    PHP itself is written in C. You can still help without being a C expert.
+
+    - Issues with the label [Good first issue](https://github.com/php/php-src/labels/Good%20first%20issue).
+    - Tests in the `.phpt` format, which is mostly PHP. The guide is [Writing tests](https://qa.php.net/write-test.php).
+    - Bug fixes go to the **lowest** actively supported branch that has the bug, and are then merged upwards. This is the opposite direction from Laravel's rule.
+    - New features go to `master` and normally need an [RFC](../02-php-rfcs-governance-and-foundation/).
+    - Without write access you can have five open pull requests at a time. If two people send the same correct fix, the first one wins, so search before you start.
+    - Use `git rebase`, not `git merge`, when your branch is behind.
+  </TabItem>
+</Tabs>
+
+A `.phpt` test is one file with a few sections. PHP runs the middle part and compares the output:
+
+```text title="Zend/tests/pipe_trim.phpt"
+--TEST--
+Pipe operator passes the left side as the only argument
+--FILE--
+<?php
+echo "  hi  " |> trim(...) |> strtoupper(...), "\n";
+?>
+--EXPECT--
+HI
+```
+
+The build on Linux, from the project's README, is `./buildconf`, then `./configure --enable-debug`, then `make -j4`, and `make TEST_PHP_ARGS=-j4 test` for the tests. On Windows, WSL is the comfortable way. We did not build PHP for this lesson, so follow the [README](https://github.com/php/php-src#readme) for the packages your system needs.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [How to Contribute to the Laravel Framework](https://www.youtube.com/watch?v=MOKyuwIPBkk) (nunomaduro): a Laravel team member shows the whole process. It is older, so trust the current guide for branch names.
+- **Video:** [From Idea to Merged Laravel Pull Request](https://www.youtube.com/watch?v=NJvln2cj1a0) (Laravel): one real change from start to merge.
+- **Read:** [Contribution Guide](https://laravel.com/docs/13.x/contributions): ten minutes, and it is the text that maintainers will refer to.
+</Aside>
+
+## Hands-On OSS Exercise
+
+You will not send anything in these exercises. You practise on a real, already merged fix, so you can check your work.
+
+### Warm-up: prove that a test tests something
+
+1. Clone the framework (`git clone -c core.autocrlf=input --branch 13.x https://github.com/laravel/framework.git`), run `composer install`, and run the single test `testLimit` in `tests/Support/SupportStrTest.php`.
+2. Break `Str::limit()` on purpose: change `<=` into `<` in its first `if`.
+3. Run the test again. Does it notice?
+4. Restore the file with Git.
+
+<details>
+<summary>Hint</summary>
+
+The method is in `src/Illuminate/Support/Str.php`; search for `function limit`. To throw away your change to one file, use `git restore <file>`. If the test still passes, think about which input would reach the difference between `<=` and `<`: a string whose length is exactly the limit.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+vendor/bin/phpunit --filter testLimit tests/Support/SupportStrTest.php
+git restore src/Illuminate/Support/Str.php
+```
+
+The test stays green:
+
+```text title="Output, with the bug inside"
+.                                                                   1 / 1 (100%)
+
+OK (1 test, 14 assertions)
+```
+
+Fourteen assertions, and none of them uses a string that is **exactly** as long as the limit. That is where `<` and `<=` differ. This line closes the gap:
+
+```php
+$this->assertSame('Laravel', Str::limit('Laravel', 7));
+```
+
+With the broken code it fails, because the result is `Laravel...`:
+
+```text title="Output"
+Failed asserting that two strings are identical.
+--- Expected
++++ Actual
+@@ @@
+-'Laravel'
++'Laravel...'
+```
+
+This technique has a name: **mutation testing**. You change the code on purpose and see whether a test complains. It shows more than a coverage percentage, because the line was "covered" the whole time.
+</details>
+
+### Stretch: replay a merged pull request
+
+Take the fix from section 6. Go back to the code **before** the fix, write the test yourself, watch it fail, apply the fix, and compare your test with the author's.
+
+1. Find the commit of #63117 with `git log`.
+2. Restore the old version of the source file and of the test file.
+3. Write a test: the data `['foo', 'bar']` with the rules `['*' => 'required|string']` must pass.
+4. Fix the source and run the whole test file `ValidationValidatorTest.php`.
+5. Which cases did the author test that you did not?
+
+<details>
+<summary>Hint</summary>
+
+`git log --oneline --grep="63117"` prints the commit. In Git, `abc123^` means "the commit before abc123", and `git restore --source=abc123^ <file>` brings back a file from there. In the test class, `$this->getIlluminateArrayTranslator()` gives you the translator that `new Validator(...)` needs. Look at the tests around line 4776 for the pattern.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```bash
+git log --oneline --grep="63117"
+# 8e91ee1 [13.x] Fix root wildcard validation rules on integer keys (#63117)
+
+git restore --source=8e91ee1^ src/Illuminate/Validation/ValidationData.php tests/Validation/ValidationValidatorTest.php
+```
+
+Add your own test to `ValidationValidatorTest`:
+
+```php
+public function testRootWildcardAcceptsAPlainList()
+{
+    $trans = $this->getIlluminateArrayTranslator();
+
+    $v = new Validator($trans, ['foo', 'bar'], ['*' => 'required|string']);
+
+    $this->assertTrue($v->passes());
+}
+```
+
+Run it with the old source:
+
+```text title="Output"
+1) Illuminate\Tests\Validation\ValidationValidatorTest::testRootWildcardAcceptsAPlainList
+Failed asserting that false is true.
+
+Tests: 1, Assertions: 1, Failures: 1.
+```
+
+Then change `array_merge` to `array_replace` in `ValidationData.php` and run the whole file:
+
+```text title="Output"
+OK (810 tests, 2689 assertions)
+```
+
+The author also tested lists with gaps in the keys (`[5 => 'foo', 9 => 1]`), a mix of integer and string keys, a negative key, and a case that **must fail**. That last one is easy to forget. A test that only checks "valid data passes" would also be happy with a validator that accepts everything.
+
+Finish with `git restore --source=HEAD .` to clean up.
+</details>
+
+## Key Takeaways
+
+- Laravel wants **pull requests**, not issues. Bug fixes and small features go to `13.x`, breaking changes to `master`.
+- The test comes first. It must fail without your fix.
+- Search closed pull requests before you write code.
+- Write the description yourself: problem, cause, fix, and why it breaks nothing.
+- About four in ten finished PRs are closed without a merge. Read the reason and move on, or publish a package.
+- Documentation is a real contribution and the gentlest way to learn the process.
+
+## Key Primary Sources
+
+- [Laravel contribution guide](https://laravel.com/docs/13.x/contributions)
+- [laravel/framework pull requests](https://github.com/laravel/framework/pulls)
+- [Contributing to php-src](https://github.com/php/php-src/blob/master/CONTRIBUTING.md)
+- [PHP documentation guide](https://doc.php.net/guide/)
+- [PHP Internals Book](https://www.phpinternalsbook.com/), for the day you want to read the C code
+
+Next up: [Lesson 5: Open-Source Ecosystem Directory](../05-laravel-open-source-ecosystem-directory/), to find the repository where your first PR fits best.

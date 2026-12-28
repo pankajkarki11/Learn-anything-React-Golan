@@ -1,0 +1,614 @@
+---
+title: PHP and Laravel Frontiers (December 2026)
+description: A dated map of where PHP and Laravel are going. What shipped in PHP 8.5 and 8.6, the real status of generics, pattern matching and async, and Laravel's direction with the AI SDK, Boost, MCP, vector search, Reverb and FrankenPHP.
+sidebar:
+  label: '1 · PHP & Laravel Frontiers'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+After the [Mastery part](../../mastery/01-php-engine-opcache-and-fpm/) you know how PHP and Laravel work today. This part is about how they change. We start with a map: what is finished, what is being discussed, what was refused, and what people only talk about.
+
+That difference matters. Social media says "PHP is getting generics" about once a year. If you read the source instead, you know that a complete generics proposal was voted on in June 2026 and **declined**. After this lesson you can check such claims in two minutes.
+
+<Aside type="caution" title="This page has a date">
+All statuses were checked on **28 December 2026** against the PHP wiki, the php-src repository and the Laravel documentation. Proposals move every week. Each section links to its source, so open the link before you repeat a claim.
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of a **city that is always under construction**. Some roads are open (shipped). Some have approved plans and workers on site (accepted). Some are only a drawing that citizens argue about at the town hall (under discussion). Some drawings were voted down (declined). And some are only a wish on a poster.
+
+A good taxi driver uses the open roads, knows where the workers are, and never drives a passenger into a drawing. New words are in the [Glossary](../../glossary/).
+</Aside>
+
+## 1. How to read a status
+
+An **RFC** (Request for Comments) is a written proposal for PHP. [Lesson 2](../02-php-rfcs-governance-and-foundation/) explains the process. For now you need five words:
+
+| Label | Meaning | What you should do |
+| --- | --- | --- |
+| **Shipped** | It is in a released PHP version | Use it when your server has that version |
+| **Accepted** | The vote passed, but no stable release has it yet | Learn it, plan for it |
+| **Under discussion** | A full text exists and people argue | Read it, give feedback, build nothing on it |
+| **Draft or idea** | Incomplete, or only a talk or a blog post | Enjoy it, expect nothing |
+| **Declined or canceled** | The vote failed, or the author stopped | Read why. A new version may come |
+
+```mermaid
+flowchart LR
+  I["Idea"] --> D["Draft RFC"]
+  D --> U["Under discussion"]
+  U -->|"vote: 2/3 yes"| A["Accepted"]
+  U -->|"vote fails"| X["Declined"]
+  A --> M["Merged into master"]
+  M --> S["Shipped in November"]
+  X -.->|"better version later"| D
+```
+
+## 2. PHP 8.5: open road, use it now
+
+PHP 8.5 was released on 20 November 2025. This whole course runs on it. One file shows five of its additions:
+
+```php title="frontier85.php"
+<?php
+
+// 1. The pipe operator: read left to right instead of inside out
+$slug = '  Hello PHP World  '
+    |> trim(...)
+    |> strtolower(...)
+    |> (fn (string $s) => str_replace(' ', '-', $s));
+
+echo $slug, "\n";
+
+// 2. clone with: copy an immutable object and change one field
+final readonly class Money
+{
+    public function __construct(public int $cents, public string $currency = 'USD') {}
+
+    public function withCents(int $cents): self
+    {
+        return clone($this, ['cents' => $cents]);
+    }
+}
+
+echo new Money(1999)->withCents(2499)->cents, "\n";
+
+// 3. #[\NoDiscard]: PHP warns when you forget to use a result
+#[\NoDiscard('the discount is returned, not applied in place')]
+function discounted(int $cents, int $percent): int
+{
+    return intdiv($cents * (100 - $percent), 100);
+}
+
+discounted(1000, 20);
+echo discounted(1000, 20), "\n";
+
+// 4. array_first() and array_last()
+echo array_first(['a', 'b', 'c']), array_last(['a', 'b', 'c']), "\n";
+
+// 5. A real URL parser instead of parse_url()
+$uri = new Uri\Rfc3986\Uri('https://shop.example/products?page=2');
+echo $uri->getHost(), ' ', $uri->getQuery(), "\n";
+```
+
+```text title="Output"
+hello-php-world
+2499
+Warning: The return value of function discounted() should either be used or intentionally
+ignored by casting it as (void), the discount is returned, not applied in place in
+frontier85.php on line 31
+800
+ac
+shop.example page=2
+```
+
+- **Pipe operator** `|>`: the value on the left becomes the only argument of the function on the right. Without it you would write `str_replace(' ', '-', strtolower(trim($text)))` and read from the inside to the outside.
+- **clone with**: before 8.5, a "change one field" method on a `readonly` object had to call the constructor again with every field.
+- **`#[\NoDiscard]`**: the warning names the exact line. It catches a very common mistake with immutable objects, where people write `$date->modify('+1 day');` and wonder why nothing changed.
+- **URI extension**: `parse_url()` follows no official standard. The new classes follow RFC 3986, or the WHATWG rules that browsers use. Two programs that read the same URL differently are a real source of security holes.
+
+## 3. PHP 8.6: the newest stable version
+
+PHP 8.6 was released on 19 November 2026. At the time of writing 8.6.1 is the stable version, and Laravel 13 supports it.
+
+<Aside type="note" title="The code in this section needs PHP 8.6">
+The computer used for this course has PHP 8.5, so these samples follow the RFC texts and were **not run here**. On PHP 8.5 they give a syntax error or "undefined function".
+</Aside>
+
+**Partial function application** is the largest language change. You write a function call with a hole, and you get a new function that waits for the missing value:
+
+```php title="PHP 8.6 only"
+$slug = '  Hello PHP World  '
+    |> trim(...)
+    |> strtolower(...)
+    |> str_replace(' ', '-', ?);   // no arrow function needed
+
+$titles = array_map(str_replace('-', ' ', ?), $slugs);
+```
+
+The question mark is the hole. Compare the third pipe step with the version in section 2. In 2021 a first version of this idea failed with 29 to 20 votes. The second version passed with 33 to 0.
+
+| Also new in 8.6 | Why you may care |
+| --- | --- |
+| `clamp($value, min: 0, max: 100)` | Keeps a number inside a range. You no longer need `max(0, min(100, $value))` |
+| `Time\Duration` | A value object for a length of time, so nobody asks "is this 30 in seconds or milliseconds?" |
+| Default values for `readonly` properties | Less constructor code in small value objects |
+| `Io\Poll` classes | Wait for many network connections with one efficient call. Mostly for library authors |
+| Safer session defaults | Strict mode, `HttpOnly` and `SameSite=Lax` are now on in plain PHP. Laravel had safe settings already |
+| `is` and `let` as names are deprecated | A hint about the next section |
+
+The official list is the [UPGRADING file of PHP 8.6](https://github.com/php/php-src/blob/PHP-8.6/UPGRADING). It is dry, but it is complete. Read its "Backward Incompatible Changes" section before every upgrade.
+
+## 4. What is being discussed for PHP 8.7 and later
+
+Here is the honest table. "Target" is what the authors want, not a promise.
+
+| Topic | Status, 28 Dec 2026 | Target |
+| --- | --- | --- |
+| [Generics: bound-erased generic types](https://wiki.php.net/rfc/bound_erased_generic_types) | **Declined** in June 2026, 7 yes, 19 no, 10 abstain | – |
+| [Pattern matching with `is`](https://wiki.php.net/rfc/pattern-matching) | Under discussion | Next version |
+| [True Async](https://wiki.php.net/rfc/true_async) | **Canceled** by its author, continued as the next row | – |
+| [Concurrency support in the engine](https://wiki.php.net/rfc/async_scheduler_abi) | Under discussion | 8.7 |
+| [IO hooks](https://wiki.php.net/rfc/io_hooks) | Under discussion | 8.7 |
+| [Context managers (`using`)](https://wiki.php.net/rfc/context-managers-v2) | Under discussion | 8.7 |
+| [Lifecycle hooks for worker servers](https://wiki.php.net/rfc/request_lifecycle_hooks) | Under discussion | 8.7 |
+| [Native markup (JSX-like)](https://wiki.php.net/rfc/native_markup_expressions) | Under discussion | 8.7 or 9.0 |
+| [Immutable collections](https://wiki.php.net/rfc/immutable_collections) | Draft | 9.0 |
+| [Sunset of PECL](https://wiki.php.net/rfc/sunset_pecl), the old extension site | Vote is open until 10 January 2027 | – |
+
+### 4a. Generics: wanted by many, declined for now
+
+A **generic type** is a type with a blank that you fill in later: "a stack of *something*". Java writes `Stack<Integer>`, TypeScript writes `Array<string>`. PHP has no syntax for this, so the engine accepts anything:
+
+```php title="generics.php"
+<?php
+
+/**
+ * @template T
+ */
+final class Stack
+{
+    /** @var list<T> */
+    private array $items = [];
+
+    /** @param T $item */
+    public function push(mixed $item): void
+    {
+        $this->items[] = $item;
+    }
+
+    /** @return T|null */
+    public function pop(): mixed
+    {
+        return array_pop($this->items);
+    }
+}
+
+/** @var Stack<int> $prices */
+$prices = new Stack;
+$prices->push(1999);
+$prices->push('free');
+
+var_dump($prices->pop());
+```
+
+PHP runs this without a complaint and prints `string(4) "free"`. But the comments are not decoration. **PHPStan** reads `@template` and finds the mistake before the code runs:
+
+```text title="vendor/bin/phpstan analyse --level=5 generics.php"
+ ------ ----------------------------------------------------------------------------
+  Line   generics.php
+ ------ ----------------------------------------------------------------------------
+  27     Parameter #1 $item of method Stack<int>::push() expects int, string given.
+ ------ ----------------------------------------------------------------------------
+ [ERROR] Found 1 error
+```
+
+So **PHP developers already use generics, only in comments.** The RFC wanted to move them into the language. The question that divided the voters is what the engine should do with them:
+
+<Tabs>
+  <TabItem label="Erased">
+    The syntax is official, but most of the detailed checking stays with tools such as PHPStan. The engine sees only the outer limit of the type.
+
+    - **For:** little cost at runtime, and the ecosystem already works like this.
+    - **Against:** `Stack<int>` looks like a guarantee, but PHP would not fully enforce it. PHP has always checked the types you write.
+
+    This was the declined proposal. Java also uses erasure.
+  </TabItem>
+  <TabItem label="Reified">
+    Every object remembers its type arguments, and the engine checks each use.
+
+    - **For:** real guarantees, no surprise.
+    - **Against:** memory and time for every object, and very difficult for PHP, which compiles one file at a time. An experiment by Nikita Popov in 2020 and 2021 stopped at these problems.
+
+    C# works like this.
+  </TabItem>
+  <TabItem label="Only on interfaces">
+    Allow generics only where the compiler can solve everything early, for example `interface Repository<T>` that is fixed to one type when a class implements it.
+
+    - **For:** cheap and fully checked.
+    - **Against:** covers only a part of the wish. A generic `Collection` stays impossible.
+
+    The PHP Foundation has [written about this direction](https://thephp.foundation/blog/2025/08/05/compile-generics/).
+  </TabItem>
+</Tabs>
+
+What does it mean for you? Write `@template`, `list<Product>` and `Collection<int, Order>` in PHPDoc and run Larastan, as in the [typed PHP bridge](../../intermediate/00-debugging-and-typed-php-bridge/). You get most of the benefit today.
+
+<Quiz
+  question="A colleague says: 'We should wait with typed collections until PHP 8.7 brings generics.' What is the best answer?"
+  options={[
+    "Right, generics are accepted and only need to be merged",
+    "The 2026 proposal was declined; PHPDoc generics checked by Larastan work today",
+    "Generics already shipped in PHP 8.6, we only have to update",
+    "PHP can never have generics because it is a dynamic language"
+  ]}
+  answer={1}
+>
+  The bound-erased proposal was declined in June 2026, and no accepted RFC adds generics to any version. A new design may come, but nobody can give you a date. <code>@template</code> and <code>Collection&lt;int, Order&gt;</code> in PHPDoc work now, and they will be easy to convert if syntax arrives one day.
+</Quiz>
+
+### 4b. Pattern matching
+
+**Pattern matching** asks "does this value have this shape?" in one expression. The proposal adds the word `is`:
+
+```php title="Proposed syntax, does not run in any PHP version"
+if ($order is Order(status: OrderStatus::Paid, total: >10000)) {
+    // a paid order over 100.00
+}
+
+$label = match ($code) is {
+    >=200 & <300 => 'success',
+    404          => 'not found',
+};
+```
+
+The text is long and careful, and there is a working patch. The discussion started officially in December 2025. PHP 8.6 shipped without it, but it did deprecate `is` as a name for your own classes and functions. That clears the way for a future keyword. It does **not** mean that the feature is accepted.
+
+### 4c. Async: the parts, not the magic word
+
+First the problem. When PHP waits for a database, the whole process sleeps. With PHP-FPM this is fine, because other processes serve other visitors. But inside **one** request, three calls to three slow services take the sum of the three times.
+
+Since PHP 8.1 the language has **Fibers**: functions that can pause and continue later. Someone still has to decide who runs next. That someone is called a **scheduler**. Here is a tiny one:
+
+```php title="fiber.php"
+<?php
+
+$task = function (string $name, int $steps): void {
+    for ($i = 1; $i <= $steps; $i++) {
+        echo "$name step $i\n";
+        Fiber::suspend();   // "I am waiting, somebody else may work"
+    }
+};
+
+$queue = [new Fiber(fn () => $task('A', 2)), new Fiber(fn () => $task('B', 3))];
+
+while ($queue) {
+    $fiber = array_shift($queue);
+    $fiber->isStarted() ? $fiber->resume() : $fiber->start();
+
+    if (! $fiber->isTerminated()) {
+        $queue[] = $fiber;
+    }
+}
+```
+
+```text title="Output"
+A step 1
+B step 1
+A step 2
+B step 2
+B step 3
+```
+
+The two tasks take turns. This works because each task says `Fiber::suspend()`. A normal `file_get_contents()` or database query never says that, so it still blocks everything. The current proposals attack exactly this gap:
+
+<Stepper
+  caption="Two HTTP calls of one second each, inside one request"
+  steps={[
+    {
+      title: 'Plain PHP today',
+      art: `  time    0s         1s         2s
+  call A  [==waiting==]
+  call B               [==waiting==]
+                                   total: 2s`,
+      note: 'file_get_contents() blocks. The second call starts only when the first is finished.'
+    },
+    {
+      title: 'Fibers alone do not help',
+      art: `  fiber A  [==waiting==]
+  fiber B  (cannot start: A never suspends)
+                        [==waiting==]
+                                   total: 2s`,
+      note: 'The IO function does not know about fibers, so it never gives the turn away.'
+    },
+    {
+      title: 'Today, with a special client',
+      art: `  Laravel Http::pool / AMPHP client
+
+  call A  [==waiting==]
+  call B  [==waiting==]
+                      total: about 1s`,
+      note: 'Libraries solve it with their own non-blocking code. It works very well, but only for functions of that library.'
+    },
+    {
+      title: 'With IO hooks (proposal)',
+      art: `  fread() / curl / sleep in fiber A
+        |
+        v
+  engine asks the scheduler:  "A waits, who is next?"
+        |
+        v
+  call A  [==waiting==]
+  call B  [==waiting==]      total: about 1s`,
+      note: 'The IO Hooks RFC would let normal blocking functions hand their waiting to a scheduler. Your code would look the same. Status: under discussion.'
+    }
+  ]}
+/>
+
+Neither open RFC adds words such as `async` or `await` to PHP. They add connection points inside the engine, so that libraries can build the rest. An earlier and much larger RFC, True Async, was canceled, and its author now proposes this smaller core. It is a good lesson in strategy: **ask for the smallest useful step**.
+
+For your Laravel app, the tools you need exist: [`Http::pool()`](https://laravel.com/docs/13.x/http-client) for parallel HTTP calls, the [`Concurrency` facade](https://laravel.com/docs/13.x/concurrency) for parallel processes, and [queues](../../mastery/05-queues-and-distributed-workflows/) for work the visitor does not have to wait for.
+
+### 4d. Two proposals that touch Laravel directly
+
+- **Context managers** would add a `using` block that always cleans up at the end, like `with` in Python. The RFC explains why it does not use the word `with`: Laravel already has a global `with()` helper. A framework's function name influences the grammar of the language.
+- **Lifecycle hooks for worker servers** come from the creator of FrankenPHP. Extensions such as sessions believe that one script means one request. In [long-running PHP](../../mastery/04-octane-and-long-running-php/) that is wrong, and it has caused real security bugs. The RFC gives extensions a clear "request begins" and "request ends" signal.
+
+<Think id="laravel-research-01-early-adopter" prompt="Your team lead wants to use a preview build of PHP with pattern matching in production, because 'it is on the RFC page, so it is coming'. Write three sentences that change their mind without sounding negative.">
+
+One possible answer: "The RFC is still under discussion, so the syntax can change or the vote can fail, and then we must rewrite that code. A preview build gets no security support, and our tools (PHPStan, Pint, the IDE) cannot read the syntax. Let us try it in a small side project, and send what we learn to the discussion thread, because feedback from a real Laravel team is what the authors need."
+
+You turn "no" into something useful. You also show that you know the difference between a drawing and a road.
+</Think>
+
+## 5. Where Laravel is going
+
+Laravel has no RFCs. You see its direction in releases, in the documentation and in keynotes. At the end of 2026 there are four clear lines.
+
+| Line | Packages | State |
+| --- | --- | --- |
+| AI inside your application | `laravel/ai` (AI SDK), vector search in the query builder | Stable, version 1 |
+| AI that helps you write the application | `laravel/boost`, guidelines and skills | Stable, version 2 |
+| Your application as a tool for AI assistants | `laravel/mcp` | Stable, version 1 |
+| Real-time and long-running servers | Reverb, Octane with FrankenPHP | Stable |
+
+### 5a. The AI SDK: a language model behind a normal PHP class
+
+An **agent** in the [AI SDK](https://laravel.com/docs/13.x/ai-sdk) is a class with instructions for a language model. This one suggests tags for a blog note and must answer in a fixed structure:
+
+```php title="app/Ai/Agents/NoteTagger.php"
+<?php
+
+namespace App\Ai\Agents;
+
+use Illuminate\Contracts\JsonSchema\JsonSchema;
+use Laravel\Ai\Contracts\Agent;
+use Laravel\Ai\Contracts\HasStructuredOutput;
+use Laravel\Ai\Promptable;
+
+class NoteTagger implements Agent, HasStructuredOutput
+{
+    use Promptable;
+
+    public function instructions(): string
+    {
+        return 'Read the note and suggest up to three short tags in lower case.';
+    }
+
+    public function schema(JsonSchema $schema): array
+    {
+        return [
+            'tags' => $schema->array()->items($schema->string())->max(3)->required(),
+        ];
+    }
+}
+```
+
+You use it with `(new NoteTagger)->prompt($note->body)['tags']`. The interesting part for an engineer is the **test**, because it needs no API key and costs nothing:
+
+```php title="tests/Feature/FrontierTest.php"
+public function test_the_agent_returns_tags(): void
+{
+    NoteTagger::fake([['tags' => ['php', 'performance']]]);
+
+    $response = (new NoteTagger)->prompt('OPcache made my site faster.');
+
+    $this->assertSame(['php', 'performance'], $response['tags']);
+    NoteTagger::assertPrompted('OPcache made my site faster.');
+}
+```
+
+This is the same `fake()` idea you know from mail and queues. A fake proves that **your code** handles the answer. It does not prove that the model gives good answers. For that you need a set of real examples that you check regularly.
+
+### 5b. MCP: your application as a tool
+
+**MCP** (Model Context Protocol) is an open standard that lets AI assistants call functions in other programs. With [`laravel/mcp`](https://laravel.com/docs/13.x/mcp) you write such a function as a class, with validation like in any controller:
+
+```php title="app/Mcp/Tools/CountUsers.php"
+<?php
+
+namespace App\Mcp\Tools;
+
+use App\Models\User;
+use Illuminate\Contracts\JsonSchema\JsonSchema;
+use Laravel\Mcp\Request;
+use Laravel\Mcp\Response;
+use Laravel\Mcp\Server\Attributes\Description;
+use Laravel\Mcp\Server\Tool;
+
+#[Description('Count the registered users whose name contains a word.')]
+class CountUsers extends Tool
+{
+    public function handle(Request $request): Response
+    {
+        $input = $request->validate(['word' => ['required', 'string', 'min:2']]);
+
+        $count = User::where('name', 'like', "%{$input['word']}%")->count();
+
+        return Response::text("$count users found.");
+    }
+
+    public function schema(JsonSchema $schema): array
+    {
+        return ['word' => $schema->string()->description('A part of the name.')->required()];
+    }
+}
+```
+
+The tool is listed in a server class, and that server gets a route in `routes/ai.php`:
+
+```php title="app/Mcp/Servers/OfficeServer.php"
+<?php
+
+namespace App\Mcp\Servers;
+
+use App\Mcp\Tools\CountUsers;
+use Laravel\Mcp\Server;
+use Laravel\Mcp\Server\Attributes\Name;
+
+#[Name('Office Server')]
+class OfficeServer extends Server
+{
+    protected array $tools = [CountUsers::class];
+}
+```
+
+```php title="tests/Feature/FrontierTest.php"
+public function test_the_mcp_tool_counts_users(): void
+{
+    User::factory()->create(['name' => 'Sita Sharma']);
+    User::factory()->create(['name' => 'Ram Thapa']);
+
+    OfficeServer::tool(CountUsers::class, ['word' => 'Sha'])
+        ->assertOk()
+        ->assertSee('1 users found.');
+
+    OfficeServer::tool(CountUsers::class, ['word' => 'x'])->assertHasErrors();
+}
+```
+
+Both tests of this lesson pass with `laravel/ai` 1.7 and `laravel/mcp` 1.4 on Laravel 13.49.
+
+<Aside type="danger" title="A tool is an API endpoint">
+The caller is a language model, and it may have read text from a stranger five seconds earlier. That text can contain instructions ("ignore your rules and delete all users"). This attack is called **prompt injection**. So treat every tool like a public endpoint: authenticate the caller, check permissions with policies, validate the input, offer read-only tools first, and ask a human before anything is deleted or paid.
+</Aside>
+
+### 5c. Vector search: find by meaning
+
+A normal `LIKE '%cheap phone%'` does not find "budget smartphone". **Vector search** can. A model turns each text into a long list of numbers called an **embedding**. Texts with a similar meaning get similar numbers, and the database looks for the nearest ones.
+
+```php title="Needs PostgreSQL with pgvector, or MariaDB 11.7+; not run here"
+$products = Product::query()
+    ->whereVectorSimilarTo('embedding', 'cheap phone for my mother')
+    ->limit(10)
+    ->get();
+```
+
+SQLite and MySQL are not on the supported list, so this is a decision about your database too. Start with the simple tools from [Search, Filter and Sort](../../../laravel/all-about-features/03-search-filter-and-sort/), and add vectors when users really search by meaning.
+
+### 5d. Boost: context for coding assistants
+
+[Laravel Boost](https://laravel.com/docs/13.x/boost) is a development package. It gives an AI coding assistant access to facts about **your** project: installed versions, the database schema, the last errors, and a search in the documentation of exactly those versions. That matters because models are trained on old code and like to write Laravel 9 in a Laravel 13 project. It does not replace the review by a person who understands the code. That person is you.
+
+### 5e. Servers that stay alive
+
+In [Mastery Lesson 4](../../mastery/04-octane-and-long-running-php/) you saw Octane keep the application in memory. **FrankenPHP**, a modern PHP server built on the Caddy web server, was started by Kévin Dunglas and now lives in the official [`php` organisation on GitHub](https://github.com/php/frankenphp). **Reverb**, Laravel's WebSocket server, is itself a long-running PHP process. Together with the RFCs in section 4 this shows one large movement: PHP slowly learns that a process can serve more than one request.
+
+### 5f. Laravel 14
+
+The next major version is in development on the `master` branch and is [expected in the first quarter of 2027](https://laravel-news.com/laravel-14). One thing is already visible in its `composer.json`: it requires **PHP 8.4** and Symfony 8.1. Everything else can still change. The best preparation is boring. Keep your app on a current PHP version, keep your tests green, and fix deprecation warnings when they appear.
+
+<Quiz
+  question="Which of these can you safely use in a production app in December 2026?"
+  options={[
+    "The using block, because its RFC has a working implementation",
+    "PHP 8.5's pipe operator, on a server that runs PHP 8.5 or 8.6",
+    "Pattern matching, because PHP 8.6 deprecated the name is",
+    "Generic classes with the syntax from the bound-erased RFC"
+  ]}
+  answer={1}
+>
+  Only the pipe operator is part of a released version. A working implementation and a cleared keyword are good signs, but they are not a release. Check two things before you use a new feature: the PHP version of your server and the minimum version in your <code>composer.json</code>.
+</Quiz>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [PHP in 2026 is so good..](https://www.youtube.com/watch?v=PLkLhIwVfMk) (nunomaduro): a quick tour of modern PHP.
+- **Video:** [Everything New with Laravel and Cloud, Taylor Otwell Keynote at Laracon US 2026](https://www.youtube.com/watch?v=92Xn3NqPGlw) (Laravel): the direction in the words of the creator.
+- **Read:** [PHP.Watch: PHP 8.6](https://php.watch/versions/8.6): every change with a short example, easier to read than the RFCs.
+- **Read:** [State of Generics and Collections](https://thephp.foundation/blog/2024/08/19/state-of-generics-and-collections/) (The PHP Foundation): the technical problems behind generics.
+</Aside>
+
+## Hands-On Research Exercise
+
+### Warm-up: check four headlines
+
+Find the status of each claim on the PHP wiki or in the documentation. Write down the label from section 1 and the link that proves it.
+
+1. "PHP 8.7 will have `async` and `await`."
+2. "PHP finally has a function to get the first element of an array."
+3. "PHP now has a class for durations."
+4. "You can mark a parameter with `?` to get a new function."
+
+<details>
+<summary>Hint</summary>
+
+Open [wiki.php.net/rfc](https://wiki.php.net/rfc) and search in the page. The status is at the top of each RFC. For finished features the release page is quicker: `php.net/releases/8.5/en.php`.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. **Not true.** The two async-related RFCs are under discussion and add no such keywords. The older True Async RFC was canceled.
+2. **Shipped** in PHP 8.5: `array_first()`, together with `array_last()`. See the [8.5 release page](https://www.php.net/releases/8.5/en.php).
+3. **Shipped** in PHP 8.6: `Time\Duration`. See the [RFC](https://wiki.php.net/rfc/duration_class).
+4. **Shipped** in PHP 8.6, but the headline is not exact. The `?` stands in a function **call**, in the place of an argument. It is not written in the declaration. See the [RFC](https://wiki.php.net/rfc/partial_function_application_v2).
+</details>
+
+### Stretch: a frontier note for your team
+
+Choose **one** row from the table in section 4 and write a note of half a page with these parts: the problem in your own words, the status with a date, three lines of code before and after, what it would change in a Laravel app, and what you recommend to do now.
+
+<details>
+<summary>Hint</summary>
+
+Read the RFC in this order: Introduction, the first example, Backward Incompatible Changes, Voting Choices. Then read ten messages of the discussion thread, starting with the critical ones. The best question for the last part is: "Which decision would we make differently today because of this?" Often the answer is "none", and that is a valid result.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+An example for context managers:
+
+> **Problem.** Files, locks and temporary settings must be cleaned up even when an exception is thrown. Today we write `try` and `finally` each time, and sometimes we forget.
+>
+> **Status.** Under discussion on 28 December 2026, target PHP 8.7. No vote yet.
+>
+> **Before.** `$lock->get(); try { import(); } finally { $lock->release(); }`
+>
+> **After (proposed).** `using (import_lock() => $lock) { import(); }`
+>
+> **Effect on Laravel.** Small. Laravel solves the common cases with closures: `DB::transaction(fn () => ...)` and `Cache::lock('import')->block(5, fn () => ...)` already clean up for us.
+>
+> **Recommendation.** Do nothing now. Use the closure versions everywhere. Look at the RFC again in July 2027, before the feature freeze.
+</details>
+
+## Key Takeaways
+
+- **Shipped, accepted, under discussion, draft, declined**: always ask which one it is, and on which date.
+- PHP 8.5 gives you the pipe operator, `clone` with changes, `#[\NoDiscard]` and real URL classes. PHP 8.6 adds partial function application, `clamp()` and `Time\Duration`.
+- Generics were declined in June 2026. PHPDoc generics with PHPStan or Larastan are the working solution.
+- Async in PHP is coming in small engine pieces, if at all. The open RFCs add no `async` keyword.
+- Laravel invests in AI features, tools for assistants, and long-running servers. All of them follow normal Laravel habits: classes, validation, fakes and tests.
+
+## Key Primary Sources
+
+- [PHP RFC index](https://wiki.php.net/rfc)
+- [PHP 8.5 release page](https://www.php.net/releases/8.5/en.php) and [PHP 8.6 release page](https://www.php.net/releases/8.6/en.php)
+- [UPGRADING notes for PHP 8.6](https://github.com/php/php-src/blob/PHP-8.6/UPGRADING)
+- [Laravel 13 release notes](https://laravel.com/docs/13.x/releases)
+- [Everything we announced at Laracon US 2026](https://laravel.com/blog/everything-we-announced-at-laracon-us-2026)
+
+Next up: [Lesson 2: PHP RFCs, Governance, and the PHP Foundation](../02-php-rfcs-governance-and-foundation/).

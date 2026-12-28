@@ -1,0 +1,1055 @@
+---
+title: '7 · Payments & Webhooks'
+description: Take money safely with a fake gateway you can run at home — server-side amounts, idempotency, signed webhooks, late and repeated events, and a nightly reconciliation.
+sidebar:
+  label: '7 · Payments & Webhooks'
+  order: 7
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈60 min · Payments & Webhooks from scratch">
+**believe the "success" page** → **ask the gateway on the server** → **signed webhooks that may come twice, late or never** → **reconciliation, refunds and real gateways**. By the end one small class decides when an order is paid, and three different paths lead to it.
+</Aside>
+
+<Aside type="caution" title="No real money in this guide">
+We build a **fake gateway** that behaves like a real one: a payment page, a lookup API and webhooks. You need no account and no keys. Real gateways such as Khalti, eSewa and Stripe come at the end of Level 4. Never put a real card number or a live key into a learning project.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-07-recall-1" prompt="Why should money be stored as an integer number of cents (or paisa) and not as a decimal like 19.99 in a float?" revealLabel="Check">
+Floats cannot store most decimal fractions exactly: `0.1 + 0.2` gives `0.30000000000000004` in PHP too. Small errors appear when you add and compare. Integers are exact. $19.99 is `1999`, and Rs 500 is `50000` paisa. Gateways also expect the smallest unit.
+</Think>
+
+<Think id="laravel-features-07-recall-2" prompt="What does idempotent mean? Give one everyday example." revealLabel="Check">
+Doing it twice has the same effect as doing it once. A lift button is idempotent: pressing it five times calls one lift. "Add Rs 100" is not idempotent. "Set the balance to Rs 100" is.
+</Think>
+
+A few words first:
+
+- A **payment gateway** is the company that moves the money. The customer types the card number or wallet PIN on *its* page, never on yours.
+- A **webhook** is a request in the other direction: the gateway calls *your* server to tell you that something happened.
+
+---
+
+## Level 1 · Basic: believe the browser
+
+Most first attempts look like this. The customer pays on the gateway's page, and the gateway sends the browser back to a "success" URL:
+
+```php
+Route::get('/payment/success', function (Request $request) {
+    $order = Order::findOrFail($request->input('order'));
+    $order->update(['status' => 'paid']);
+
+    return 'Thank you!';
+});
+```
+
+### Why Level 1 breaks in real apps
+
+1. **Anybody can open that URL.** `/payment/success?order=41` in the address bar, and order 41 is free. This is the most common payment bug in student projects, and it exists in real shops too.
+2. **An honest customer may never come back.** They pay, then the battery dies. The money is gone, and your shop says "unpaid".
+3. **Nobody compares the amount.** If the price came from a hidden form field, the customer can pay $1 for a laptop.
+4. **Refresh runs it again.** If the page also sends an email or adds credit, F5 repeats it.
+
+The rule for the rest of this guide: **the browser may bring news, but only the gateway can confirm it.**
+
+---
+
+## Level 2 · Intermediate: ask the gateway on the server
+
+Real gateways have a **lookup** call: "what is the state of payment X?". You call it from your server, with your secret key. The browser cannot fake that.
+
+### The tables
+
+```php title="database/migrations/2027_01_01_000001_create_payment_tables.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('orders', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained();
+            $table->unsignedInteger('total_cents');
+            $table->string('status')->default('pending'); // pending, paid, cancelled
+            $table->timestamps();
+        });
+
+        Schema::create('payments', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('order_id')->constrained();
+            $table->uuid('reference')->unique();             // our id, sent to the gateway
+            $table->string('gateway_id')->nullable()->unique(); // their id
+            $table->unsignedInteger('amount_cents');
+            $table->char('currency', 3);
+            $table->string('status')->default('pending');
+            $table->boolean('needs_review')->default(false);
+            $table->timestamps();
+        });
+
+        Schema::create('webhook_events', function (Blueprint $table) {
+            $table->id();
+            $table->string('event_id')->unique();
+            $table->string('type');
+            $table->json('payload');
+            $table->timestamp('processed_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('webhook_events');
+        Schema::dropIfExists('payments');
+        Schema::dropIfExists('orders');
+    }
+};
+```
+
+Why a separate `payments` table? One order can have several attempts: a declined card, then a wallet. Each attempt is a row, and rows are never deleted. When a customer calls, you can see the whole story.
+
+### The gateway behind an interface
+
+```php title="app/Payments/PaymentGateway.php"
+<?php
+
+namespace App\Payments;
+
+interface PaymentGateway
+{
+    /** Calling this twice with the same reference must return the same checkout. */
+    public function createCheckout(string $reference, int $amountCents, string $currency, string $returnUrl): Checkout;
+
+    /** The current truth about one payment. */
+    public function fetch(string $gatewayId): RemotePayment;
+}
+```
+
+```php title="app/Payments/Checkout.php"
+<?php
+
+namespace App\Payments;
+
+final readonly class Checkout
+{
+    public function __construct(public string $gatewayId, public string $url) {}
+}
+```
+
+```php title="app/Payments/RemotePayment.php"
+<?php
+
+namespace App\Payments;
+
+use App\Enums\PaymentStatus;
+
+final readonly class RemotePayment
+{
+    public function __construct(
+        public string $gatewayId,
+        public string $reference,
+        public PaymentStatus $status,
+        public int $amountCents,
+        public string $currency,
+    ) {}
+}
+```
+
+```php title="app/Enums/PaymentStatus.php"
+<?php
+
+namespace App\Enums;
+
+enum PaymentStatus: string
+{
+    case Pending = 'pending';
+    case Succeeded = 'succeeded';
+    case Failed = 'failed';
+    case Refunded = 'refunded';
+
+    /** Payments only move forward. */
+    public function canBecome(self $next): bool
+    {
+        return match ($this) {
+            self::Pending => in_array($next, [self::Succeeded, self::Failed, self::Refunded], true),
+            self::Succeeded => $next === self::Refunded,
+            self::Failed, self::Refunded => false,
+        };
+    }
+}
+```
+
+The fake gateway keeps its "remote" payments in the cache. Pretend that this class talks to another company over HTTPS:
+
+```php title="app/Payments/FakeGateway.php"
+<?php
+
+namespace App\Payments;
+
+use App\Enums\PaymentStatus;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Str;
+
+class FakeGateway implements PaymentGateway
+{
+    public function createCheckout(string $reference, int $amountCents, string $currency, string $returnUrl): Checkout
+    {
+        // The reference is the idempotency key: the same reference gives the same payment.
+        $id = Cache::rememberForever("fake-ref:{$reference}", fn () => 'fake_'.Str::lower(Str::random(20)));
+
+        Cache::add("fake-pay:{$id}", [
+            'id' => $id, 'reference' => $reference, 'status' => 'pending',
+            'amount' => $amountCents, 'currency' => $currency, 'return_url' => $returnUrl,
+        ], now()->addDays(30));
+
+        return new Checkout($id, url("/fake-gateway/{$id}"));
+    }
+
+    public function fetch(string $gatewayId): RemotePayment
+    {
+        $data = $this->raw($gatewayId);
+
+        return new RemotePayment(
+            $data['id'], $data['reference'], PaymentStatus::from($data['status']), $data['amount'], $data['currency'],
+        );
+    }
+
+    /** @return array{id: string, reference: string, status: string, amount: int, currency: string, return_url: string} */
+    public function raw(string $gatewayId): array
+    {
+        return Cache::get("fake-pay:{$gatewayId}") ?? throw new \RuntimeException("Unknown payment {$gatewayId}");
+    }
+
+    /** What happens on the gateway's side when the customer presses a button there. */
+    public function setStatus(string $gatewayId, string $status): void
+    {
+        Cache::put("fake-pay:{$gatewayId}", [...$this->raw($gatewayId), 'status' => $status], now()->addDays(30));
+    }
+}
+```
+
+```php title="app/Providers/AppServiceProvider.php (in register)"
+use App\Payments\FakeGateway;
+use App\Payments\PaymentGateway;
+
+        $this->app->bind(PaymentGateway::class, FakeGateway::class);
+```
+
+### The models
+
+```php title="app/Models/Order.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+#[Fillable(['user_id', 'total_cents', 'status'])]
+class Order extends Model
+{
+    public function payments(): HasMany
+    {
+        return $this->hasMany(Payment::class);
+    }
+}
+```
+
+```php title="app/Models/Payment.php"
+<?php
+
+namespace App\Models;
+
+use App\Enums\PaymentStatus;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+#[Fillable(['reference', 'gateway_id', 'amount_cents', 'currency', 'status', 'needs_review'])]
+class Payment extends Model
+{
+    public function order(): BelongsTo
+    {
+        return $this->belongsTo(Order::class);
+    }
+
+    protected function casts(): array
+    {
+        return ['status' => PaymentStatus::class, 'needs_review' => 'boolean'];
+    }
+}
+```
+
+### Starting a payment
+
+```php title="app/Actions/StartPayment.php"
+<?php
+
+namespace App\Actions;
+
+use App\Enums\PaymentStatus;
+use App\Models\Order;
+use App\Payments\PaymentGateway;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class StartPayment
+{
+    public function __construct(private PaymentGateway $gateway) {}
+
+    /** @return string the URL of the gateway's payment page */
+    public function handle(Order $order): string
+    {
+        // 1. Our own row first, in a short transaction.
+        $payment = DB::transaction(function () use ($order) {
+            $order = Order::lockForUpdate()->findOrFail($order->id);
+            abort_unless($order->status === 'pending', 409, 'This order cannot be paid any more.');
+
+            return $order->payments()->where('status', PaymentStatus::Pending)->first()
+                ?? $order->payments()->create([
+                    'reference' => (string) Str::uuid(),
+                    'amount_cents' => $order->total_cents, // from our database, never from the form
+                    'currency' => 'USD',
+                    'status' => PaymentStatus::Pending,
+                ]);
+        });
+
+        // 2. Then the network call, outside the transaction.
+        $checkout = $this->gateway->createCheckout(
+            $payment->reference, $payment->amount_cents, $payment->currency,
+            route('payments.return', $payment->reference),
+        );
+        $payment->update(['gateway_id' => $checkout->gatewayId]);
+
+        return $checkout->url;
+    }
+}
+```
+
+Two decisions to notice:
+
+- **The row exists before the call.** If the network breaks in the middle, you do not know whether the gateway created a payment. You still have the reference, so you can ask again. The same reference returns the same checkout, not a second charge. This is the **idempotency key**.
+- **No network call inside a transaction.** A gateway that takes 20 seconds would keep the order row locked for 20 seconds.
+
+### One class decides that an order is paid
+
+```php title="app/Actions/SettlePayment.php"
+<?php
+
+namespace App\Actions;
+
+use App\Enums\PaymentStatus;
+use App\Models\Order;
+use App\Models\Payment;
+use App\Payments\PaymentGateway;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+
+class SettlePayment
+{
+    public function __construct(private PaymentGateway $gateway) {}
+
+    /** Safe to call at any time, any number of times. */
+    public function handle(Payment $payment): Payment
+    {
+        if ($payment->gateway_id === null) {
+            return $payment;
+        }
+
+        $remote = $this->gateway->fetch($payment->gateway_id);
+
+        return DB::transaction(function () use ($payment, $remote) {
+            $payment = Payment::lockForUpdate()->findOrFail($payment->id);
+
+            if (! $payment->status->canBecome($remote->status)) {
+                return $payment; // nothing new, or old news
+            }
+
+            $matches = $remote->reference === $payment->reference
+                && $remote->amountCents === $payment->amount_cents
+                && $remote->currency === $payment->currency;
+
+            if (! $matches) {
+                Log::critical('Payment does not match', ['payment' => $payment->id]);
+                $payment->update(['needs_review' => true]);
+
+                return $payment;
+            }
+
+            $payment->update(['status' => $remote->status]);
+
+            if ($remote->status === PaymentStatus::Succeeded) {
+                $paid = Order::whereKey($payment->order_id)->where('status', 'pending')->update(['status' => 'paid']);
+
+                if ($paid === 0) {
+                    // Cancelled meanwhile, or paid by another attempt. The money must go back.
+                    $payment->update(['needs_review' => true]);
+                }
+            }
+
+            return $payment;
+        });
+    }
+}
+```
+
+Everything important is here: the lock, the forward-only rule, the comparison of the amount, and the one `UPDATE` that makes an order `paid`. "Send the receipt" would go here too, with `afterCommit()`, as in [guide 6](../06-notifications-and-email/).
+
+### Routes, and the fake payment page
+
+```php title="routes/web.php"
+<?php
+
+use App\Actions\SettlePayment;
+use App\Actions\StartPayment;
+use App\Jobs\SendFakeWebhook;
+use App\Models\Order;
+use App\Models\Payment;
+use App\Payments\FakeGateway;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Blade;
+use Illuminate\Support\Facades\Route;
+
+Route::middleware('auth')->group(function () {
+    Route::post('/orders/{order}/pay', function (Request $request, Order $order, StartPayment $start) {
+        abort_unless($order->user_id === $request->user()->id, 404);
+
+        return redirect()->away($start->handle($order));
+    });
+
+    Route::get('/payments/{payment:reference}/return', function (Request $request, Payment $payment, SettlePayment $settle) {
+        abort_unless($payment->order->user_id === $request->user()->id, 404);
+
+        return match ($settle->handle($payment)->status->value) {
+            'succeeded' => 'Thank you. Your order is paid.',
+            'failed' => 'The payment was declined. Please try again.',
+            default => 'We are waiting for the gateway. This page is safe to reload.',
+        };
+    })->name('payments.return');
+});
+
+// The "other company". It must never exist in production.
+if (app()->environment('local', 'testing')) {
+    Route::get('/fake-gateway/{id}', fn (string $id, FakeGateway $gateway) => Blade::render(
+        '<h1>Fake Pay</h1><p>Pay ${{ number_format($p["amount"] / 100, 2) }}</p>
+         <form method="POST">@csrf <button name="status" value="succeeded">Pay</button>
+         <button name="status" value="failed">Decline</button></form>',
+        ['p' => $gateway->raw($id)],
+    ));
+
+    Route::post('/fake-gateway/{id}', function (Request $request, string $id, FakeGateway $gateway) {
+        $gateway->setStatus($id, $request->validate(['status' => 'required|in:succeeded,failed'])['status']);
+        SendFakeWebhook::dispatch($id)->delay(now()->addSeconds(3)); // written in Level 3
+
+        return redirect()->away($gateway->raw($id)['return_url']);
+    });
+}
+```
+
+The return page now *asks the gateway* before it says thank you. Opening the URL by hand changes nothing, because the lookup answers `pending`.
+
+> 📖 **Primary source:** Khalti describes exactly this flow, with a lookup after the redirect: [Khalti ePayment documentation](https://docs.khalti.com/khalti-epayment/).
+
+---
+
+## Level 3 · Production: webhooks
+
+One problem is left: the customer who pays and never comes back. The gateway solves it by calling *you*. But this request comes from the open internet to a public URL, so it has its own rules:
+
+| Webhooks… | So you must… |
+|---|---|
+| can be forged by anyone who knows the URL | check a **signature** |
+| can be recorded and sent again by an attacker | check the **time** inside the signature |
+| arrive **more than once** | remember the event id |
+| arrive **in the wrong order** | not trust the event's story, but look up the current state |
+| are given up after a short time limit | answer fast and work in a queue |
+| sometimes never arrive | reconcile (Level 4) |
+
+```mermaid
+sequenceDiagram
+    participant G as Gateway
+    participant C as WebhookController
+    participant Q as Queue
+    participant S as SettlePayment
+    G->>C: POST /webhooks/fake + signature
+    C->>C: signature and time valid?
+    C->>C: save event (unique event_id)
+    C->>Q: ProcessWebhookEvent
+    C-->>G: 204, within milliseconds
+    Q->>S: run
+    S->>G: fetch(payment): what is true now?
+    S->>S: lock, compare, move forward
+```
+
+### The signature
+
+Both sides know a secret. The gateway computes an **HMAC**, a fingerprint of the message that needs the secret to produce. You compute it again and compare.
+
+```php title="config/payments.php"
+<?php
+
+return [
+    'webhook_secret' => env('PAYMENT_WEBHOOK_SECRET', 'local-only-secret'),
+    'webhook_tolerance' => 300, // seconds
+];
+```
+
+```php title="app/Payments/WebhookSignature.php"
+<?php
+
+namespace App\Payments;
+
+final class WebhookSignature
+{
+    public static function make(string $body, int $timestamp): string
+    {
+        $hash = hash_hmac('sha256', "{$timestamp}.{$body}", config('payments.webhook_secret'));
+
+        return "t={$timestamp},v1={$hash}";
+    }
+
+    public static function isValid(string $body, ?string $header): bool
+    {
+        if (! preg_match('/^t=(\d+),v1=[0-9a-f]{64}$/', (string) $header, $match)) {
+            return false;
+        }
+
+        $timestamp = (int) $match[1];
+
+        return abs(now()->timestamp - $timestamp) <= config('payments.webhook_tolerance')
+            && hash_equals(self::make($body, $timestamp), $header);
+    }
+}
+```
+
+Three details matter:
+
+- **Sign the raw body.** Use `$request->getContent()`, not `json_encode($request->all())`. One changed space gives a different hash.
+- **The timestamp is part of what is signed.** An attacker who recorded a request cannot change its time, and after five minutes the request is useless.
+- **`hash_equals`, not `===`.** A normal comparison stops at the first different character. The tiny time difference can help an attacker guess. `hash_equals` always takes the same time.
+
+### Save, answer, then work
+
+```php title="app/Http/Controllers/WebhookController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Jobs\ProcessWebhookEvent;
+use App\Payments\WebhookSignature;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\DB;
+
+class WebhookController
+{
+    public function __invoke(Request $request): Response
+    {
+        abort_unless(WebhookSignature::isValid($request->getContent(), $request->header('Fake-Signature')), 400);
+
+        $event = $request->validate([
+            'id' => ['required', 'string', 'max:100'],
+            'type' => ['required', 'string', 'max:100'],
+            'payment_id' => ['required', 'string', 'max:100'],
+        ]);
+
+        DB::table('webhook_events')->insertOrIgnore([
+            'event_id' => $event['id'],
+            'type' => $event['type'],
+            'payload' => $request->getContent(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $row = DB::table('webhook_events')->where('event_id', $event['id'])->first();
+
+        if ($row->processed_at === null) {
+            ProcessWebhookEvent::dispatch($row->id);
+        }
+
+        return response()->noContent();
+    }
+}
+```
+
+The unique index on `event_id` makes a repeated event harmless. If the first delivery was saved but its job was lost, `processed_at` is still `null`, and the next delivery starts the work again.
+
+```php title="app/Jobs/ProcessWebhookEvent.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Actions\SettlePayment;
+use App\Models\Payment;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Facades\DB;
+
+#[Tries(8)]
+#[Backoff(5, 30, 120, 600, 3600)]
+class ProcessWebhookEvent implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public int $eventRowId) {}
+
+    public function handle(SettlePayment $settle): void
+    {
+        $row = DB::table('webhook_events')->find($this->eventRowId);
+        $gatewayId = json_decode($row->payload, true)['payment_id'];
+
+        // May throw when our own row is not ready yet. Then the job is tried again later.
+        $settle->handle(Payment::where('gateway_id', $gatewayId)->firstOrFail());
+
+        DB::table('webhook_events')->where('id', $row->id)->update(['processed_at' => now()]);
+    }
+}
+```
+
+The job uses the event only to learn *which* payment changed. It takes the new state from `fetch()`. That one choice removes the ordering problem:
+
+<Stepper
+  caption="Two events arrive in the wrong order"
+  steps={[
+    {
+      title: '1. What really happened at the gateway',
+      art: '10:00  payment succeeded   → event A\n10:01  payment refunded    → event B\n\nnetwork: A is delayed',
+      note: 'The state at the gateway is now "refunded".',
+    },
+    {
+      title: '2. Event B arrives first',
+      art: 'B says: refunded\nfetch() says: refunded\n\nour payment: pending ──▶ refunded',
+      note: 'A jump over "succeeded" is allowed. The order stays unpaid, so nothing is shipped.',
+    },
+    {
+      title: '3. Event A arrives, five minutes late',
+      art: 'A says: succeeded      ← an old story\nfetch() says: refunded\n\nrefunded cannot become refunded → nothing to do',
+      note: 'Code that trusts the event would now mark the order as paid and send the goods for free.',
+    },
+    {
+      title: '4. Event A arrives again',
+      art: 'event_id A already exists, processed_at is set\n\n→ 204, no job',
+      note: 'Repeated deliveries cost one small query.',
+    },
+  ]}
+/>
+
+```php title="routes/web.php (add)"
+use App\Http\Controllers\WebhookController;
+
+Route::post('/webhooks/fake', WebhookController::class);
+```
+
+```php title="bootstrap/app.php (in withMiddleware)"
+        $middleware->preventRequestForgery(except: ['webhooks/*']);
+```
+
+The gateway has no session and no CSRF token. The signature does that job. (In `routes/api.php` you do not need this exception.)
+
+Last, the job that plays the gateway's sender. If your server does not answer with 2xx, `throw()` fails the job and the queue delivers it again, like a real gateway:
+
+```php title="app/Jobs/SendFakeWebhook.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Payments\FakeGateway;
+use App\Payments\WebhookSignature;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+
+#[Tries(3)]
+#[Backoff(10)]
+class SendFakeWebhook implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public string $gatewayId) {}
+
+    public function handle(FakeGateway $gateway): void
+    {
+        $body = json_encode([
+            'id' => 'evt_'.Str::lower(Str::random(16)),
+            'type' => 'payment.'.$gateway->raw($this->gatewayId)['status'],
+            'payment_id' => $this->gatewayId,
+        ]);
+
+        Http::withHeaders(['Fake-Signature' => WebhookSignature::make($body, now()->timestamp)])
+            ->withBody($body, 'application/json')
+            ->timeout(5)
+            ->post(config('app.url').'/webhooks/fake')
+            ->throw();
+    }
+}
+```
+
+### Tests
+
+```php title="tests/Feature/PaymentTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Actions\StartPayment;
+use App\Enums\PaymentStatus;
+use App\Models\Order;
+use App\Models\Payment;
+use App\Models\User;
+use App\Payments\FakeGateway;
+use App\Payments\WebhookSignature;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
+use Tests\TestCase;
+
+class PaymentTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private Order $order;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->order = Order::create(['user_id' => User::factory()->create()->id, 'total_cents' => 4999]);
+    }
+
+    private function start(): Payment
+    {
+        app(StartPayment::class)->handle($this->order);
+
+        return $this->order->payments()->latest('id')->first();
+    }
+
+    private function webhook(string $eventId, string $type, Payment $payment, ?string $signature = null)
+    {
+        $body = json_encode(['id' => $eventId, 'type' => $type, 'payment_id' => $payment->gateway_id]);
+
+        return $this->call('POST', '/webhooks/fake', server: [
+            'HTTP_FAKE_SIGNATURE' => $signature ?? WebhookSignature::make($body, now()->timestamp),
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_ACCEPT' => 'application/json',
+        ], content: $body);
+    }
+
+    public function test_opening_the_return_page_does_not_pay_the_order(): void
+    {
+        $payment = $this->start();
+
+        $this->actingAs(User::find($this->order->user_id))
+            ->get("/payments/{$payment->reference}/return")
+            ->assertSee('waiting');
+
+        $this->assertSame('pending', $this->order->refresh()->status);
+    }
+
+    public function test_a_webhook_pays_the_order_once(): void
+    {
+        $payment = $this->start();
+        app(FakeGateway::class)->setStatus($payment->gateway_id, 'succeeded');
+
+        $this->webhook('evt_1', 'payment.succeeded', $payment)->assertNoContent();
+        $this->webhook('evt_1', 'payment.succeeded', $payment)->assertNoContent();
+        $this->webhook('evt_2', 'payment.succeeded', $payment)->assertNoContent();
+
+        $this->assertSame('paid', $this->order->refresh()->status);
+        $this->assertDatabaseCount('webhook_events', 2);
+        $this->assertDatabaseMissing('webhook_events', ['processed_at' => null]);
+    }
+
+    public function test_forged_and_old_requests_are_refused(): void
+    {
+        $payment = $this->start();
+        app(FakeGateway::class)->setStatus($payment->gateway_id, 'succeeded');
+        $body = json_encode(['id' => 'evt_1', 'type' => 'payment.succeeded', 'payment_id' => $payment->gateway_id]);
+
+        $this->webhook('evt_1', 'payment.succeeded', $payment, 't=1,v1='.str_repeat('a', 64))->assertBadRequest();
+        $old = WebhookSignature::make($body, now()->subMinutes(10)->timestamp);
+        $this->webhook('evt_1', 'payment.succeeded', $payment, $old)->assertBadRequest();
+
+        $this->assertSame('pending', $this->order->refresh()->status);
+        $this->assertDatabaseCount('webhook_events', 0);
+    }
+
+    public function test_a_late_success_event_cannot_undo_a_refund(): void
+    {
+        $payment = $this->start();
+        app(FakeGateway::class)->setStatus($payment->gateway_id, 'refunded');
+
+        $this->webhook('evt_B', 'payment.refunded', $payment)->assertNoContent();
+        $this->webhook('evt_A', 'payment.succeeded', $payment)->assertNoContent();
+
+        $this->assertSame(PaymentStatus::Refunded, $payment->refresh()->status);
+        $this->assertSame('pending', $this->order->refresh()->status);
+    }
+
+    public function test_a_wrong_amount_goes_to_a_human(): void
+    {
+        $payment = $this->start();
+        $key = "fake-pay:{$payment->gateway_id}";
+        Cache::put($key, [...Cache::get($key), 'status' => 'succeeded', 'amount' => 100]);
+
+        $this->webhook('evt_1', 'payment.succeeded', $payment)->assertNoContent();
+
+        $this->assertSame('pending', $this->order->refresh()->status);
+        $this->assertTrue($payment->refresh()->needs_review);
+    }
+
+    public function test_pressing_pay_twice_reuses_the_same_checkout(): void
+    {
+        $first = app(StartPayment::class)->handle($this->order);
+        $second = app(StartPayment::class)->handle($this->order);
+
+        $this->assertSame($first, $second);
+        $this->assertDatabaseCount('payments', 1);
+    }
+
+    public function test_reconciliation_finds_a_payment_without_a_webhook(): void
+    {
+        $payment = $this->start();
+        app(FakeGateway::class)->setStatus($payment->gateway_id, 'succeeded');
+
+        $this->travel(20)->minutes();
+        $this->artisan('payments:reconcile')->assertSuccessful();
+
+        $this->assertSame('paid', $this->order->refresh()->status);
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\PaymentTest
+  ✓ opening the return page does not pay the order
+  ✓ a webhook pays the order once
+  ✓ forged and old requests are refused
+  ✓ a late success event cannot undo a refund
+  ✓ a wrong amount goes to a human
+  ✓ pressing pay twice reuses the same checkout
+  ✓ reconciliation finds a payment without a webhook
+
+  Tests:    7 passed (29 assertions)
+```
+
+The last test belongs to Level 4. Notice what most of these tests check: not that paying works, but that *not paying* does not.
+
+---
+
+## Level 4 · Expert / Staff: reconcile, refund, and choose a real gateway
+
+### The safety net
+
+Your server was down for an hour. A firewall rule blocked the gateway. Someone rotated a secret. Webhooks *will* be missed. **Reconciliation** compares your books with the gateway's, on a schedule. Because `SettlePayment` is safe to repeat, the command is short:
+
+```php title="app/Console/Commands/ReconcilePayments.php"
+<?php
+
+namespace App\Console\Commands;
+
+use App\Actions\SettlePayment;
+use App\Enums\PaymentStatus;
+use App\Models\Payment;
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
+use Illuminate\Console\Command;
+use Throwable;
+
+#[Signature('payments:reconcile')]
+#[Description('Ask the gateway about payments that are still pending')]
+class ReconcilePayments extends Command
+{
+    public function handle(SettlePayment $settle): int
+    {
+        $changed = $failed = 0;
+
+        Payment::where('status', PaymentStatus::Pending)
+            ->whereNotNull('gateway_id')
+            ->whereBetween('created_at', [now()->subDays(7), now()->subMinutes(15)])
+            ->eachById(function (Payment $payment) use ($settle, &$changed, &$failed) {
+                try {
+                    $changed += $settle->handle($payment)->status !== PaymentStatus::Pending ? 1 : 0;
+                } catch (Throwable $e) {
+                    report($e); // one broken payment must not stop the others
+                    $failed++;
+                }
+            });
+
+        $this->info("{$changed} settled, {$failed} failed.");
+
+        return self::SUCCESS;
+    }
+}
+```
+
+```php title="routes/console.php (add)"
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::command('payments:reconcile')->everyTenMinutes()->withoutOverlapping();
+```
+
+`eachById` and not `each`: we change the column that we filter on, which is the skipping bug from [guide 4](../04-pagination-and-large-lists/).
+
+Watch the number it prints. In a healthy system it is close to zero, because webhooks do the work. When it rises, your webhooks are broken, and this number tells you before a customer does.
+
+### Refunds
+
+A refund is a new action with its own row and its own idempotency key. Never edit the old payment. Ask the gateway, wait for its confirmation, and let `SettlePayment` move the state to `refunded`. Payments with `needs_review = true` belong on a page that a person checks every day. The common one is "paid after the order was cancelled".
+
+### Real gateways
+
+| Gateway | How you confirm a payment | Notes |
+|---|---|---|
+| [Khalti](https://docs.khalti.com/khalti-epayment/) | Redirect back, then a server-side **lookup** call | Amounts in paisa. It has a test environment. |
+| [eSewa](https://esewa.com.np/) | A signed payment form, then a server-side status check | Get the current developer documentation when you register as a merchant. |
+| [Stripe](https://docs.stripe.com/webhooks) | Signed webhooks, plus an API to fetch the object | Accepts an [idempotency key](https://docs.stripe.com/api/idempotent_requests) on every `POST`. Not available for businesses in every country. Laravel's official package is [Cashier](https://laravel.com/docs/13.x/billing). |
+
+To add one, write a class that implements `PaymentGateway`, bind it in the service provider, and add its signature check. Orders, payments and tests do not change. Keep the keys in `.env`. If a key is ever committed to Git, treat it as stolen and replace it.
+
+### What a staff review asks
+
+- **What do we do when the answer is unknown?** A timeout is not a failure. Never show "payment failed, try again" after a timeout, because the customer may pay twice. Say "we are checking", and let the reconciliation decide.
+- **Can we change the webhook secret without downtime?** Accept two secrets for a day: check the new one first, then the old one.
+- **Do the totals agree?** Once a day, compare the sum of your succeeded payments with the gateway's settlement report. A state machine can be correct and the money still wrong, for example because of fees or currency.
+- **How little card data do we touch?** None. The customer types it on the gateway's page. The moment a card number passes through your server, a long security standard (PCI DSS) applies to all of it.
+- **Who can see `payload`?** Webhook bodies contain names and emails. Give them a retention time, for example 90 days.
+
+> 📖 **Primary source:** [Stripe: Webhooks](https://docs.stripe.com/webhooks) explains signatures, repeated events and event order well, even if you never use Stripe. [Standard Webhooks](https://www.standardwebhooks.com/) is a shared format for sending your own.
+
+---
+
+## Hands-on: pay, cheat, and disappear
+
+<Steps>
+
+1. **Create the files**, set the address that the fake gateway calls, and start everything:
+
+   ```ini title=".env (add)"
+   APP_URL=http://localhost:8000
+   PAYMENT_WEBHOOK_SECRET=any-long-random-text
+   ```
+
+   ```bash
+   php artisan migrate
+   composer run dev
+   ```
+
+2. **Make an order** in `php artisan tinker`, and log in as its owner (with the login from [guide 1](../01-login-and-registration/)):
+
+   ```php
+   App\Models\Order::create(['user_id' => 1, 'total_cents' => 4999]);
+   ```
+
+   Put a small form on any page: a `POST` to `/orders/1/pay` with `@csrf`.
+
+   Note: `php artisan serve` handles one request at a time on Windows. That is why the fake gateway sends its webhook from the queue worker and not from inside its own page, where the server would wait for itself.
+
+3. **Cheat.** Press Pay, but do not press anything on the fake page. Copy the reference from the `payments` table and open `/payments/{reference}/return` yourself. The order stays pending.
+
+4. **Disappear.** Start another payment. On the fake page press Pay, and close the tab immediately. Three seconds later the webhook arrives and the order is paid without you.
+
+5. **Break the webhook.** Stop the queue worker, pay again, close the tab. Now run `php artisan payments:reconcile` (after 15 minutes, or lower the number). It finds the payment.
+
+6. **Warm-up:** accept two webhook secrets, for a rotation.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   // config: 'webhook_secrets' => array_filter([env('PAYMENT_WEBHOOK_SECRET'), env('PAYMENT_WEBHOOK_SECRET_OLD')]),
+   foreach (config('payments.webhook_secrets') as $secret) {
+       if (hash_equals(self::make($body, $timestamp, $secret), $header)) {
+           return true;
+       }
+   }
+
+   return false;
+   ```
+
+   `make()` gets the secret as a third parameter. Remove the old secret when no event has used it for a day.
+   </details>
+
+7. **Stretch:** cancel orders that nobody paid for an hour. What can go wrong?
+
+   <details>
+   <summary>Solution</summary>
+
+   Settle first, cancel second, and cancel only what is still pending:
+
+   ```php
+   Order::where('status', 'pending')->where('created_at', '<', now()->subHour())
+       ->eachById(function (Order $order) {
+           $order->payments->each(fn ($payment) => app(SettlePayment::class)->handle($payment));
+
+           Order::whereKey($order->id)->where('status', 'pending')->update(['status' => 'cancelled']);
+       });
+   ```
+
+   The customer can still pay one second later. `SettlePayment` then finds an order that is not `pending`, and marks the payment for review. That is why `needs_review` exists.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="The customer returns to /payment/success. What should the server do?"
+  options={[
+    'Mark the order as paid, because the gateway redirected them',
+    'Ask the gateway for the state of this payment, and trust only that answer',
+    'Wait for the customer to upload a receipt',
+  ]}
+  answer={1}
+>
+A redirect is only a URL. Anybody can type it.
+</Quiz>
+
+<Quiz
+  question="Your webhook endpoint needs 25 seconds, because it creates a PDF. What happens?"
+  options={[
+    'Nothing, webhooks have no time limit',
+    'The gateway gives up, marks the delivery as failed, and sends it again, so the work may run several times',
+    'The gateway cancels the payment',
+  ]}
+  answer={1}
+>
+Save the event, answer 2xx at once, and do the slow work in a queue.
+</Quiz>
+
+<Quiz
+  question="createCheckout() timed out. You do not know if the gateway created the payment. What is safe?"
+  options={[
+    'Create a new reference and try again',
+    'Try again with the same reference',
+    'Tell the customer that the payment failed',
+  ]}
+  answer={1}
+>
+With the same idempotency key the gateway returns the existing payment, if there is one. A new reference could charge twice.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-07-teachback" prompt="In 3–5 sentences, name the three paths that can mark an order as paid, and explain why it is safe when all three run at the same moment." revealLabel="Compare with a model answer">
+*Model answer:* The return page, the webhook job and the reconciliation command all call `SettlePayment`. It fetches the current state from the gateway, then locks the payment row, so the three callers take turns. The first one moves the payment from `pending` to `succeeded` and the order from `pending` to `paid`. The others find that `succeeded` cannot become `succeeded` and stop. The amount, currency and reference are compared before anything changes, and a mismatch goes to a person and not to the warehouse.
+</Think>
+
+**Next:** [8 · Imports, Exports & Reports](../08-imports-exports-and-reports/): move thousands of rows in and out without a timeout.

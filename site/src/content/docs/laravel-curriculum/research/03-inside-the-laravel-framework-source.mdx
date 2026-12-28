@@ -1,0 +1,509 @@
+---
+title: Inside the Laravel Framework Source
+description: A guided tour of laravel/framework 13. Follow one real HTTP request and one real Eloquent query through the files with recorded stack traces, learn how facades, the container and the pipeline fit together, and take a short look into the C code of php-src.
+sidebar:
+  label: '3 · Inside laravel/framework'
+  order: 3
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
+
+You already have the complete source code of Laravel on your computer. It is in `vendor/laravel/framework` in every project, in normal readable PHP. Most developers never open it. The ones who do solve in ten minutes what others search for all afternoon.
+
+[Mastery Lesson 2](../../mastery/02-request-lifecycle-and-container-internals/) explained the request lifecycle as a concept. Here we look at the actual files, with traces that we recorded from a running Laravel **13.49.0** application. Line numbers belong to that version. In yours they may be a few lines away.
+
+<Aside type="tip" title="Plain-English Intuition First">
+Reading a framework is like **following a parcel through a post office**. You do not study the whole building. You take one parcel, put a camera on it, and write down every desk it passes. After two parcels you know the important desks, and the rest of the building is only storage.
+
+Our two parcels are one HTTP request and one database query. The camera is a PHP function called `debug_backtrace()`.
+</Aside>
+
+## 1. The map
+
+`src/Illuminate` contains 1,764 PHP files in version 13.49.0. **Illuminate** is the name of the namespace for all framework code. Each folder is one **component**, and most can be installed alone (`composer require illuminate/collections`).
+
+<FileTree>
+- vendor/laravel/framework/
+  - config/ the default configuration files
+  - src/Illuminate/
+    - Foundation/ glues everything into one application: `Application`, HTTP kernel, bootstrapping
+    - Container/ creates objects and their dependencies
+    - Contracts/ interfaces only, no logic
+    - Pipeline/ runs middleware, three small files
+    - Routing/ router, routes, controllers, model binding
+    - Http/ request, response, API resources, HTTP client
+    - Database/
+      - Eloquent/ models, relationships
+      - Query/ the query builder and the SQL grammars
+      - Schema/ migrations and table definitions
+    - View/ Blade compiler
+    - Support/ facades, `Str`, service provider base class, helpers
+    - Collections/ `Collection`, `LazyCollection`, `Arr`
+    - Validation/ rules and messages
+    - Queue/ jobs, workers
+</FileTree>
+
+The size of a component tells you how hard it is to read:
+
+| Component | PHP files | Lines | First visit? |
+| --- | --- | --- | --- |
+| Pipeline | 3 | 460 | Yes, one short evening |
+| Container | 24 | 2,953 | Yes, `Container.php` is the heart of Laravel |
+| Collections | 11 | 8,660 | Yes, every method stands alone |
+| Routing | 64 | 11,454 | After the container |
+| Validation | 82 | 14,261 | When you have a question |
+| Queue | 131 | 15,297 | When you have a question |
+| Foundation | 273 | 37,212 | Only `Application.php` and `Http/Kernel.php` first |
+| Database | 255 | 60,984 | Never from start to end; follow one query |
+
+<Aside type="note" title="Three things that look strange at first">
+- **`protected` everywhere, almost no `private` or `final`.** Laravel wants you to extend its classes. The price is that many "internal" methods cannot change without breaking somebody.
+- **PHPDoc instead of native types.** Much of the code was written before PHP had these types. Adding a type to a `protected` method breaks child classes, so it is done slowly, in major versions.
+- **No `strict_types` in nearly all files.** That is why the route parameter `"5"` arrives as an `int` in `show(int $id)`: PHP converts it when the framework calls your method.
+</Aside>
+
+## 2. Parcel one: an HTTP request
+
+Add this route to any Laravel app. It prints the list of functions that are waiting at the moment your code runs. That list is called the **call stack**, and PHP gives it to you with `debug_backtrace()`.
+
+```php title="routes/web.php"
+Route::get('/trace', function () {
+    $lines = [];
+
+    foreach (array_reverse(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS)) as $frame) {
+        if (str_contains($frame['function'], '{closure')) {
+            continue;
+        }
+
+        $lines[] = sprintf(
+            '%-45s %s:%s',
+            class_basename($frame['class'] ?? '').'::'.$frame['function'],
+            basename($frame['file'] ?? '-'),
+            $frame['line'] ?? '-',
+        );
+    }
+
+    return response(implode("\n", $lines), headers: ['Content-Type' => 'text/plain']);
+});
+```
+
+Open `http://127.0.0.1:8000/trace`. Each line shows a method, and the file and line that **called** it:
+
+```text title="Output (Laravel 13.49.0)"
+::require_once                                server.php:23
+Application::handleRequest                    index.php:20
+Kernel::handle                                Application.php:1223
+Kernel::sendRequestThroughRouter              Kernel.php:146
+Pipeline::then                                Kernel.php:177
+ValidatePathEncoding::handle                  Pipeline.php:220
+InvokeDeferredCallbacks::handle               Pipeline.php:220
+TrustProxies::handle                          Pipeline.php:220
+HandleCors::handle                            Pipeline.php:220
+PreventRequestsDuringMaintenance::handle      Pipeline.php:220
+ValidatePostSize::handle                      Pipeline.php:220
+TrimStrings::handle                           Pipeline.php:220
+TransformsRequest::handle                     TrimStrings.php:52
+ConvertEmptyStringsToNull::handle             Pipeline.php:220
+TransformsRequest::handle                     ConvertEmptyStringsToNull.php:30
+Router::dispatch                              Kernel.php:202
+Router::dispatchToRoute                       Router.php:758
+Router::runRoute                              Router.php:768
+Router::runRouteWithinStack                   Router.php:802
+Pipeline::then                                Router.php:821
+EncryptCookies::handle                        Pipeline.php:220
+AddQueuedCookiesToResponse::handle            Pipeline.php:220
+StartSession::handle                          Pipeline.php:220
+StartSession::handleStatefulRequest           StartSession.php:62
+ShareErrorsFromSession::handle                Pipeline.php:220
+PreventRequestForgery::handle                 Pipeline.php:220
+SubstituteBindings::handle                    Pipeline.php:220
+Route::run                                    Router.php:822
+Route::runCallable                            Route.php:226
+CallableDispatcher::dispatch                  Route.php:261
+```
+
+Your list can be longer, because packages may add their own middleware. In our test app `laravel/mcp` was installed too, and it added two lines that we left out here.
+
+Read it slowly once. You see that **`Pipeline::then` appears two times**. The first pipeline holds the global middleware, the second one the middleware of the `web` group. Between them the router finds the route. That is the reason why global middleware cannot know the matched route yet: it runs before the search.
+
+<Stepper
+  caption="One request, desk by desk"
+  steps={[
+    {
+      title: '1. public/index.php',
+      art: `  browser --> index.php
+                 |
+                 v
+     Application::handleRequest()
+        1. make the HTTP kernel
+        2. handle the request, send the response
+        3. terminate`,
+      note: 'Three steps in a very short method in Foundation/Application.php. Everything else happens inside step 2.'
+    },
+    {
+      title: '2. Bootstrapping',
+      art: `  Kernel::sendRequestThroughRouter()
+     |
+     +- load .env
+     +- load config/
+     +- set the error handler
+     +- register facades
+     +- register() of all service providers
+     +- boot()     of all service providers`,
+      note: 'Six small bootstrapper classes, in this order. First all register() methods, then all boot() methods. Now you know why boot() may use other services and register() may not.'
+    },
+    {
+      title: '3. First pipeline: global middleware',
+      art: `  request
+    -> TrustProxies -> HandleCors -> TrimStrings -> ...
+                                          |
+                                          v
+                                       Router`,
+      note: 'Each middleware calls the next one. The stack in the trace grows with every layer.'
+    },
+    {
+      title: '4. The router finds the route',
+      art: `  Router::findRoute()
+     GET /trace
+        |  compare with the registered routes
+        v
+     Route object  -->  event RouteMatched`,
+      note: 'With "php artisan route:cache" the comparison uses one prepared pattern for many routes instead of a loop.'
+    },
+    {
+      title: '5. Second pipeline: route middleware',
+      art: `  EncryptCookies -> StartSession -> PreventRequestForgery
+        -> SubstituteBindings -> your code
+                 |
+          {product} becomes a Product model here`,
+      note: 'SubstituteBindings runs last in the group. Route model binding is a middleware, not magic in the controller.'
+    },
+    {
+      title: '6. The answer goes back',
+      art: `  your return value
+     string  -> Response (HTML)
+     array   -> JsonResponse
+     Model   -> JsonResponse (201 if just created)
+        |
+        v
+  back through every middleware, last one first`,
+      note: 'Router::toResponse() turns your value into a response. Then the layers finish in reverse order, for example StartSession saves the session.'
+    }
+  ]}
+/>
+
+### The onion in a few lines
+
+Both pipelines run the same method. This is the core of `Pipeline::then()`, a little shortened:
+
+```php title="src/Illuminate/Pipeline/Pipeline.php (shortened)"
+public function then(Closure $destination)
+{
+    $pipeline = array_reduce(
+        array_reverse($this->pipes()), $this->carry(), $this->prepareDestination($destination)
+    );
+
+    return $pipeline($this->passable);
+}
+```
+
+`array_reduce()` starts with the destination, which is the router or your controller. It wraps the **last** middleware around it, then the one before, and so on. The result is one single closure. When you call it, you enter the outermost layer. In [Lesson 6](../06-build-a-mini-laravel-and-roadmap/) you will write this yourself.
+
+### The two directions of a value
+
+A small piece of `Router::toResponse()` answers a question that many beginners have ("why does my array become JSON?"):
+
+```php title="src/Illuminate/Routing/Router.php (shortened)"
+} elseif ($response instanceof Model && $response->wasRecentlyCreated) {
+    $response = new JsonResponse($response, 201);
+}
+```
+
+If you return a model that was created in this request, the status is **201 Created**. No documentation page has to tell you that. The code does.
+
+<Quiz
+  question="You write a global middleware and call $request->route('product') before $next($request). It returns null, although the URL is /products/5. Why?"
+  options={[
+    "Global middleware may not read the request",
+    "The route is matched only after the global middleware, inside the first pipeline's destination",
+    "You need to run php artisan route:cache first",
+    "Route parameters are only available in Blade"
+  ]}
+  answer={1}
+>
+  In the trace all global middleware stands above <code>Router::dispatch</code>. Before <code>$next()</code> the router has not searched yet. Move the middleware to the route or to the <code>web</code> group, or read the route <em>after</em> <code>$next($request)</code>.
+</Quiz>
+
+## 3. Parcel two: an Eloquent query
+
+Now this line, with one user in the database:
+
+```php
+User::where('email', 'like', '%@example%')->orderBy('id')->limit(2)->get();
+```
+
+We registered a listener with `DB::listen()` and printed the call stack when the query ran:
+
+```text title="Output (Laravel 13.49.0, method, then the place that called it)"
+select * from "users" where "email" like ? order by "id" asc limit 2   ["%@example%"]
+
+ 1  Eloquent\Builder->get          your code
+ 2  Eloquent\Builder->getModels    Database/Eloquent/Builder.php:941
+ 3  Query\Builder->get             Database/Eloquent/Builder.php:959
+ 4  Query\Builder->runSelect       Database/Query/Builder.php:3671
+ 5  Connection->select             Database/Query/Builder.php:3687
+ 6  Connection->run                Database/Connection.php:441
+ 7  Connection->logQuery           Database/Connection.php:829
+ 8  Connection->event              Database/Connection.php:916
+```
+
+There are **two builders**. This is the most useful thing to know about Eloquent:
+
+| | `Eloquent\Builder` | `Query\Builder` |
+| --- | --- | --- |
+| Knows about | Models, relationships, scopes | Tables, columns, SQL |
+| `get()` returns | A collection of models | A collection of plain objects |
+| You get it from | `User::query()` | `DB::table('users')`, or `->toBase()` on the first one |
+| File | `Database/Eloquent/Builder.php` | `Database/Query/Builder.php` |
+
+The Eloquent builder holds a query builder inside and forwards most calls to it.
+
+```mermaid
+sequenceDiagram
+  participant Y as Your code
+  participant M as Model
+  participant E as Eloquent Builder
+  participant Q as Query Builder
+  participant G as SQL Grammar
+  participant C as Connection (PDO)
+  Y->>M: User::where(...)
+  M->>E: __callStatic creates a new builder
+  E->>Q: where, orderBy, limit are stored
+  Y->>E: get()
+  E->>Q: get()
+  Q->>G: toSql()
+  G-->>Q: "select * from users where ..."
+  Q->>C: select(sql, bindings)
+  C-->>E: rows
+  E-->>Y: hydrate: each row becomes a User
+```
+
+**Step by step:**
+
+1. `User` has no static method `where()`. PHP calls `Model::__callStatic()`, which creates an empty model and calls `where()` on it. That method does not exist either, so `__call()` forwards it to a new builder.
+2. `where()`, `orderBy()` and `limit()` run no SQL. They only fill arrays such as `$wheres` and `$orders`.
+3. `get()` starts the work. The **grammar** builds the SQL text. There is one grammar class for each database, because MySQL puts names in backticks and PostgreSQL uses double quotes.
+4. The connection prepares the statement, sends the values separately (that is why SQL injection has no chance here), and measures the time.
+5. **Hydration** turns every row into a model object.
+6. Only now relationships from `with()` are loaded, each with its own query.
+
+How does the grammar know the order "select, from, where, order by, limit"? From a simple list:
+
+```php title="src/Illuminate/Database/Query/Grammars/Grammar.php (shortened)"
+protected $selectComponents = [
+    'aggregate', 'columns', 'from', 'indexHint', 'joins', 'wheres',
+    'groups', 'havings', 'orders', 'limit', 'offset', 'lock',
+];
+```
+
+A loop goes through the list and calls `compileWheres()`, `compileOrders()` and so on for the parts you used. So you may write `->limit(2)->where(...)` in any order in PHP, and the SQL is still correct.
+
+<Quiz
+  question="What is the difference between User::where('active', true)->first() and User::where('active', true)->get()->first()?"
+  options={[
+    "None, both produce the same SQL",
+    "The first adds 'limit 1' to the SQL; the second loads and hydrates every matching user first",
+    "The second is faster because collections are cached",
+    "The first returns an array and the second returns a model"
+  ]}
+  answer={1}
+>
+  On the builder, <code>first()</code> changes the query before it runs. After <code>get()</code> you hold a collection, and <code>first()</code> only picks from memory. With 50,000 active users the second version creates 50,000 objects to use one.
+</Quiz>
+
+## 4. The magic, explained
+
+<Tabs>
+  <TabItem label="Facades">
+    `Cache::get('x')` looks static, but `Cache` has no method `get()`. The base class catches the call:
+
+    ```php title="src/Illuminate/Support/Facades/Facade.php (shortened)"
+    public static function __callStatic($method, $args)
+    {
+        $instance = static::getFacadeRoot();
+
+        return $instance->$method(...$args);
+    }
+    ```
+
+    `getFacadeRoot()` asks the container for the real object. To find the class behind a facade, ask it: `get_class(Cache::getFacadeRoot())` prints `Illuminate\Cache\CacheManager`.
+  </TabItem>
+  <TabItem label="Container">
+    `Container::make()` calls `resolve()`. If nothing is bound, `build()` reads the constructor with **reflection**, PHP's ability to look at its own classes. For each parameter with a class type it calls `make()` again. At the end it runs `new $concrete(...$instances)`.
+
+    Start in `Container/Container.php` at `build()`, and read down to `resolveDependencies()`. The method keeps a `$buildStack`, a list of classes that are being built right now. It is used for contextual bindings and for the error message about circular dependencies.
+  </TabItem>
+  <TabItem label="Macros">
+    `Collection::macro('toUpper', fn () => ...)` adds a method at runtime. The trait `Macroable` stores the closure in a static array and finds it in `__call()`. This is why your editor may not know a method that exists: search for `::macro('name'`.
+  </TabItem>
+  <TabItem label="Blade">
+    `View/Compilers/BladeCompiler.php` turns a template into PHP text, and the result is a normal file in `storage/framework/views`. Open one. `{{ $name }}` has become `<?php echo e($name); ?>`. The traits in `Compilers/Concerns` each handle one family: `CompilesLoops`, `CompilesConditionals`, `CompilesEchos`.
+  </TabItem>
+</Tabs>
+
+## 5. How to find anything in one minute
+
+You do not need to remember files. You need a search method.
+
+| Question | Tool |
+| --- | --- |
+| Where is this method? | Ctrl+click in the editor, or `ReflectionMethod` (below) |
+| Which class is behind this facade? | `get_class(Cache::getFacadeRoot())` in `php artisan tinker` |
+| Which SQL runs? | `->toRawSql()` or `DB::listen()` |
+| Who calls my code? | `debug_backtrace()`, or a breakpoint in Xdebug |
+| Which class did I get from the container? | `get_class(app('router'))` |
+| Why was it written like this? | The "Blame" button on GitHub leads to the pull request with the discussion |
+
+```php title="php artisan tinker"
+$m = new ReflectionMethod(Illuminate\Support\Collection::class, 'groupBy');
+echo $m->getFileName().':'.$m->getStartLine();
+// .../src/Illuminate/Collections/Collection.php:556
+```
+
+The tests are the second-best documentation. They are not in your `vendor` folder, but in the [GitHub repository](https://github.com/laravel/framework/tree/13.x/tests). If you wonder what `Str::limit()` does with Chinese text, look at `tests/Support/SupportStrTest.php`. Somebody has already asked.
+
+<Think id="laravel-research-03-vendor-edit" prompt="To understand a bug, you add a dd() inside vendor/laravel/framework. It helps. Then you find the wrong line, and a small edit there fixes your bug. Why must this edit not stay, and what are your real options?">
+
+`vendor` is not in Git, so your colleagues and the production server never receive the edit. The next `composer install` deletes it without a message, and the bug returns months later, when nobody remembers why.
+
+Editing `vendor` for ten minutes to **learn** is fine. To clean up, delete `vendor/laravel/framework` and run `composer install`. For a real fix you can: send a pull request ([Lesson 4](../04-contributing-to-laravel-step-by-step/)), extend the class and bind your version in a service provider, or avoid the problem in your own code with a comment and a link to the pull request.
+</Think>
+
+## 6. One floor below: php-src
+
+Laravel is PHP code, and PHP itself is a C program. You rarely need to go there. It is still good to know what is in the building.
+
+| Folder in [`php/php-src`](https://github.com/php/php-src) | Content |
+| --- | --- |
+| `Zend/` | The language itself: reading code, compiling, running, memory, classes |
+| `ext/standard/` | Functions such as `strlen`, `array_map`, `password_hash` |
+| `ext/` (others) | Extensions: `pdo`, `json`, `opcache`, `uri`, `spl` and many more |
+| `sapi/` | The ways to start PHP: `cli` (terminal), `fpm` (behind Nginx), `embed` (inside another program) |
+| `main/` | Startup, configuration, output, streams |
+| `*.phpt` files | Tests, in `tests/` and next to each part |
+
+A PHP file passes four stations in `Zend/`:
+
+```mermaid
+flowchart LR
+  A["PHP text"] -->|"zend_language_scanner.l"| B["Tokens"]
+  B -->|"zend_language_parser.y"| C["Syntax tree"]
+  C -->|"zend_compile.c"| D["Opcodes"]
+  D -->|"zend_vm_def.h"| E["The virtual machine runs them"]
+```
+
+**Opcodes** are the small instructions that PHP really runs. You can look at them without any C code. Save this file, wait a few seconds (OPcache ignores files that are younger than two seconds), and run it with a debug option:
+
+```php title="op.php"
+<?php
+function add(int $a, int $b): int { return $a + $b; }
+echo add(2, 3);
+```
+
+```bash
+php -d opcache.enable_cli=1 -d opcache.opt_debug_level=0x10000 op.php
+```
+
+```text title="Output (function add only, before optimisation)"
+add:
+     ; (lines=7, args=2, vars=2, tmps=1)
+0000 CV0($a) = RECV 1
+0001 CV1($b) = RECV 2
+0002 T2 = ADD CV0($a) CV1($b)
+0003 VERIFY_RETURN_TYPE T2
+0004 RETURN T2
+0005 VERIFY_RETURN_TYPE
+0006 RETURN null
+```
+
+You can read this now: receive two arguments, add them, check the return type, return. The last two lines belong to a hidden `return` that PHP adds at the end of every function. The optimiser removes them later. More about this is in [Mastery Lesson 1](../../mastery/01-php-engine-opcache-and-fpm/).
+
+To find a C function, search for `PHP_FUNCTION(` and the name. `PHP_FUNCTION(array_map)` is in `ext/standard/array.c`.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Laravel Request Lifecycle Explained](https://www.youtube.com/watch?v=e59gsQLS5pk) (Code Step By Step): the same journey, drawn on the screen.
+- **Read:** [Request Lifecycle](https://laravel.com/docs/13.x/lifecycle) and [Service Container](https://laravel.com/docs/13.x/container): the official explanation of what you just saw in code.
+- **Read:** [php-src internals documentation](https://php.github.io/php-src/): written by the developers of the engine.
+</Aside>
+
+## Hands-On Research Exercise
+
+### Warm-up: read your own trace
+
+Add the `/trace` route to one of your apps and answer with the output:
+
+1. How many middleware run before the router?
+2. Move the route from `routes/web.php` to `routes/api.php` (the URL becomes `/api/trace`). Which lines disappear, and what does that mean for login sessions?
+3. Which line shows the place where a `{product}` in the URL becomes a model?
+
+<details>
+<summary>Hint</summary>
+
+If you have no `routes/api.php`, run `php artisan install:api`. For question 1, count the lines between the first `Pipeline::then` and `Router::dispatch`. `TransformsRequest::handle` is the parent class of the line before it, not another middleware.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. Eight in a fresh app: `ValidatePathEncoding`, `InvokeDeferredCallbacks`, `TrustProxies`, `HandleCors`, `PreventRequestsDuringMaintenance`, `ValidatePostSize`, `TrimStrings`, `ConvertEmptyStringsToNull`.
+2. The cookie, session, error and request-forgery lines disappear. The `api` group contains only `SubstituteBindings` by default. So there is no session: an API route cannot know who is logged in from a session cookie, unless you add Sanctum's stateful middleware. That is why API clients send a token.
+3. `SubstituteBindings::handle`. It is the last middleware before `Route::run`.
+
+Remove the route when you are done. It shows visitors how your application works inside.
+</details>
+
+### Stretch: follow a query of your own
+
+Find out, with proof from the source, what happens for `User::findOrFail(999)`:
+
+1. Which class contains `findOrFail()`, and how does the static call get there?
+2. Which exception is thrown, and in which file does it become an HTTP 404?
+
+<details>
+<summary>Hint</summary>
+
+Use `ReflectionMethod` with `Illuminate\Database\Eloquent\Builder::class`. For part 2, search the folder `Foundation/Exceptions` for the name of the exception.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. `Illuminate\Database\Eloquent\Builder` contains it. `User::findOrFail()` goes through `Model::__callStatic()`, then `Model::__call()`, which forwards to a new builder. The method calls `find()`, and if the result is missing it throws.
+2. It throws `ModelNotFoundException`. In `Foundation/Exceptions/Handler.php` the method `prepareException()` converts it into a `NotFoundHttpException`, which has the status 404:
+
+```php title="src/Illuminate/Foundation/Exceptions/Handler.php (one line)"
+$e instanceof ModelNotFoundException => new NotFoundHttpException($e->getMessage(), $e),
+```
+
+So Eloquent knows nothing about HTTP. It only reports "not found", and the web layer decides that this means 404. The same model works in a queue job, where a 404 would make no sense. This separation is worth copying in your own code.
+</details>
+
+## Key Takeaways
+
+- The source is already in your `vendor` folder. Follow **one** request or **one** query, not the whole building.
+- A request passes **two pipelines**: global middleware, then the router, then route middleware.
+- Eloquent has two builders. The outer one knows models, the inner one knows SQL. Nothing runs until `get()`, `first()` or a similar method.
+- Facades, macros and static model calls are the same trick: `__callStatic()` and `__call()` forward to a real object.
+- `ReflectionMethod`, `toRawSql()`, `DB::listen()` and `debug_backtrace()` answer most "where?" questions.
+
+## Key Primary Sources
+
+- [laravel/framework, branch 13.x](https://github.com/laravel/framework/tree/13.x/src/Illuminate)
+- [Laravel documentation: Request Lifecycle](https://laravel.com/docs/13.x/lifecycle)
+- [PHP manual: `debug_backtrace()`](https://www.php.net/manual/en/function.debug-backtrace.php) and [Reflection](https://www.php.net/manual/en/book.reflection.php)
+- [php/php-src](https://github.com/php/php-src)
+
+Next up: [Lesson 4: Contributing to Laravel, Step by Step](../04-contributing-to-laravel-step-by-step/), where you change this code.

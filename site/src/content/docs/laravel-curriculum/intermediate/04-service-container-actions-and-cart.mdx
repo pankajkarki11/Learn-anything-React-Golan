@@ -1,0 +1,1375 @@
+---
+title: Service Container, Actions & the Cart
+description: Understand Laravel's service container, dependency injection, service providers and facades by building ShopStack's cart. A guest cart in the session, a user cart in the database, one interface for both, plus coupons.
+sidebar:
+  label: '4 · Container, Actions & Cart'
+  order: 4
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+- [How session login works](../03-authentication-and-authorization/#how-session-login-works-under-the-hood): the guest cart lives in the session
+- [Money is integer cents](../01-shopstack-architecture-and-setup/#money-is-integer-cents) and [Config vs env](../01-shopstack-architecture-and-setup/#config-vs-env-two-files-two-jobs)
+- [Interfaces and constructor promotion](../../basic/03-modern-oop-in-php/)
+</Aside>
+
+A guest puts headphones in the cart, goes for lunch, comes back, creates an account, and expects the headphones to be there. Simple for her, awkward for us: a guest has no user row, so her cart must live in the **session**. A logged-in customer wants the same cart on laptop and phone, so it must live in the **database**.
+
+You could write `if (Auth::check())` in every cart method. This lesson shows a better way. It is also the best possible excuse to understand the part of Laravel that looks most like magic: the **service container**.
+
+## Dependency Injection: Ask, Do Not Build
+
+A **dependency** is an object your class needs to do its job. There are two ways to get one:
+
+```php
+// 1. Build it yourself
+class Checkout
+{
+    public function pay(): void
+    {
+        $gateway = new StripeGateway(config('services.stripe.key'), new HttpClient);
+        // …
+    }
+}
+
+// 2. Ask for it
+class Checkout
+{
+    public function __construct(private PaymentGateway $gateway) {}
+}
+```
+
+Version 1 is glued to Stripe. A test would charge a real card, and switching to eSewa or Khalti means editing `Checkout`. Version 2 says "give me something that can take payments". Who builds it is not its problem. That is all **dependency injection** (DI) means: dependencies are handed in from outside.
+
+Think of a restaurant. The cook asks for tomatoes. The cook does not drive to the farm.
+
+## The Service Container: a Factory That Reads Type Hints
+
+If every class only asks, someone has to do the building. That someone is the **service container**. When Laravel needs an object, it reads the constructor's type hints, builds each dependency first, and then the object itself.
+
+You have been using it all along. In `public function store(Request $request)` nobody in your code creates the `Request`. Laravel calls your controller through the container.
+
+Try it in tinker with two throwaway classes:
+
+```php
+> class Clock { public function now() { return date('H:i'); } }
+> class Greeter { public function __construct(public Clock $clock) {} }
+
+> app(Greeter::class)->clock->now()
+= "14:05"
+```
+
+You never told Laravel how to make a `Greeter`. It looked at the constructor, saw `Clock`, made one, and passed it in. This is called **autowiring**, and for ordinary classes it needs no configuration.
+
+It cannot guess in two cases:
+
+| The constructor asks for | Why the container is stuck | Your answer |
+| --- | --- | --- |
+| An interface, `CartStore` | An interface cannot be created. Which class do you mean? | `bind(CartStore::class, …)` |
+| A plain value, `int $taxPercent` | Any number would fit | The `#[Config('shop.tax_percent')]` attribute |
+
+```mermaid
+flowchart TD
+  A["Route calls CartController"] --> B["Container reads the type hint: CartService"]
+  B --> C["CartService needs CartStore + PriceCalculator"]
+  C --> D{"CartStore is an interface. Is there a binding?"}
+  D -->|"user logged in"| E["DatabaseCartStore"]
+  D -->|"guest"| F["SessionCartStore"]
+  C --> G["PriceCalculator needs 3 ints from config/shop.php"]
+  E --> H["Finished CartService"]
+  F --> H
+  G --> H
+```
+
+Let's build exactly this picture.
+
+## The CartStore Interface and Its Two Implementations
+
+An **interface** is a promise: "any class that signs this has these methods". What must a cart store be able to do? Remember quantities per product, and remember one coupon code.
+
+```php title="app/Contracts/CartStore.php"
+<?php
+
+namespace App\Contracts;
+
+interface CartStore
+{
+    /** @return array<int, int> product id => quantity */
+    public function quantities(): array;
+
+    /** Set the quantity of one product. Zero removes it. */
+    public function put(int $productId, int $quantity): void;
+
+    public function couponCode(): ?string;
+
+    public function setCouponCode(?string $code): void;
+
+    public function clear(): void;
+}
+```
+
+Notice what is *not* stored: no price, no product name. A cart holds ids and quantities. Prices are read fresh from the database each time, so a cart from last week shows today's price.
+
+```php title="app/Services/SessionCartStore.php"
+<?php
+
+namespace App\Services;
+
+use App\Contracts\CartStore;
+use Illuminate\Contracts\Session\Session;
+
+/** The cart of a guest. */
+class SessionCartStore implements CartStore
+{
+    public function __construct(private Session $session) {}
+
+    public function quantities(): array
+    {
+        return $this->session->get('cart.items', []);
+    }
+
+    public function put(int $productId, int $quantity): void
+    {
+        $items = $this->quantities();
+
+        if ($quantity > 0) {
+            $items[$productId] = $quantity;
+        } else {
+            unset($items[$productId]);
+        }
+
+        $this->session->put('cart.items', $items);
+    }
+
+    public function couponCode(): ?string
+    {
+        return $this->session->get('cart.coupon');
+    }
+
+    public function setCouponCode(?string $code): void
+    {
+        $this->session->put('cart.coupon', $code);
+    }
+
+    public function clear(): void
+    {
+        $this->session->forget('cart');
+    }
+}
+```
+
+The database version needs tables:
+
+```bash
+php artisan make:model Cart -m
+php artisan make:model CartItem -m
+php artisan make:model Coupon -mf
+```
+
+```php title="database/migrations/xxxx_create_carts_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('carts', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->unique()->constrained()->cascadeOnDelete();
+            $table->string('coupon_code', 40)->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('carts');
+    }
+};
+```
+
+```php title="database/migrations/xxxx_create_cart_items_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('cart_items', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('cart_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('product_id')->constrained()->cascadeOnDelete();
+            $table->unsignedInteger('quantity');
+            $table->timestamps();
+
+            $table->unique(['cart_id', 'product_id']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('cart_items');
+    }
+};
+```
+
+The two `unique` rules carry business facts: one cart per user, and one row per product in a cart. Even if two browser tabs add the same product at the same moment, the database will not accept a second row.
+
+```php title="app/Models/Cart.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+#[Fillable(['user_id', 'coupon_code'])]
+class Cart extends Model
+{
+    /** @return HasMany<CartItem, $this> */
+    public function items(): HasMany
+    {
+        return $this->hasMany(CartItem::class);
+    }
+}
+```
+
+```php title="app/Models/CartItem.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['cart_id', 'product_id', 'quantity'])]
+class CartItem extends Model
+{
+    //
+}
+```
+
+```php title="app/Models/User.php (add this method)"
+use Illuminate\Database\Eloquent\Relations\HasOne;
+
+/** @return HasOne<Cart, $this> */
+public function cart(): HasOne
+{
+    return $this->hasOne(Cart::class);
+}
+```
+
+```php title="app/Services/DatabaseCartStore.php"
+<?php
+
+namespace App\Services;
+
+use App\Contracts\CartStore;
+use App\Models\Cart;
+use App\Models\User;
+
+/** The cart of a logged-in customer. Follows them to every device. */
+class DatabaseCartStore implements CartStore
+{
+    public function __construct(private User $user) {}
+
+    public function quantities(): array
+    {
+        return $this->cart()?->items()->orderBy('id')->pluck('quantity', 'product_id')->all() ?? [];
+    }
+
+    public function put(int $productId, int $quantity): void
+    {
+        if ($quantity > 0) {
+            $this->cartOrCreate()->items()->updateOrCreate(
+                ['product_id' => $productId],
+                ['quantity' => $quantity],
+            );
+        } else {
+            $this->cart()?->items()->where('product_id', $productId)->delete();
+        }
+    }
+
+    public function couponCode(): ?string
+    {
+        return $this->cart()?->coupon_code;
+    }
+
+    public function setCouponCode(?string $code): void
+    {
+        $this->cartOrCreate()->update(['coupon_code' => $code]);
+    }
+
+    public function clear(): void
+    {
+        $this->cart()?->delete();
+    }
+
+    private function cart(): ?Cart
+    {
+        return $this->user->cart()->first();
+    }
+
+    private function cartOrCreate(): Cart
+    {
+        return $this->user->cart()->firstOrCreate();
+    }
+}
+```
+
+`?->` is PHP's null-safe operator: "if there is no cart yet, stop here and give me `null`".
+
+## Service Providers: Where You Answer the Container's Questions
+
+A **service provider** is a class Laravel runs at startup. It has two methods with different jobs:
+
+- **`register()`**: only put answers into the container ("when someone asks for X, do this").
+- **`boot()`**: runs after *every* provider has registered. Here you may use other services: gates, rate limiters, view composers.
+
+You already have an `AppServiceProvider`. Shop bindings get their own:
+
+```bash
+php artisan make:provider ShopServiceProvider
+```
+
+The command also adds the class to `bootstrap/providers.php`.
+
+```php title="app/Providers/ShopServiceProvider.php"
+<?php
+
+namespace App\Providers;
+
+use App\Contracts\CartStore;
+use App\Models\User;
+use App\Services\CartService;
+use App\Services\DatabaseCartStore;
+use App\Services\SessionCartStore;
+use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Contracts\View\View as ViewContract;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\View;
+use Illuminate\Support\ServiceProvider;
+
+class ShopServiceProvider extends ServiceProvider
+{
+    public function register(): void
+    {
+        $this->app->bind(CartStore::class, function (Application $app): CartStore {
+            $user = Auth::user();
+
+            return $user instanceof User
+                ? new DatabaseCartStore($user)
+                : new SessionCartStore($app->make('session.store'));
+        });
+    }
+
+    public function boot(): void
+    {
+        // The header shows the number of items in the cart on every page.
+        View::composer('components.layout', function (ViewContract $view): void {
+            $view->with('cartCount', $this->app->make(CartService::class)->count());
+        });
+    }
+}
+```
+
+```php title="bootstrap/providers.php"
+<?php
+
+use App\Providers\AppServiceProvider;
+use App\Providers\ShopServiceProvider;
+
+return [
+    AppServiceProvider::class,
+    ShopServiceProvider::class,
+];
+```
+
+This is the only `if` about guests and users in the entire cart. Every other class asks for a `CartStore` and works with whatever it gets.
+
+There are three ways to bind, and the difference is how long the object lives:
+
+| Method | You get | Use it for |
+| --- | --- | --- |
+| `bind()` | A new object every time | The default. Cheap, stateless classes, or answers that can change (like ours after login) |
+| `scoped()` | One object per request or queued job | Something expensive that belongs to one request |
+| `singleton()` | One object for the whole life of the PHP process | Truly shared, stateless things such as a configured API client |
+
+<Aside type="caution" title="Never keep a user in a singleton">
+With classic PHP-FPM the process forgets everything after a request, so a singleton looks harmless. Queue workers and [Octane](../../mastery/04-octane-and-long-running-php/) keep the process alive for hours. A singleton that remembers "the current user" then serves Maya's cart to the next customer.
+</Aside>
+
+## Prices, Totals and Coupons
+
+A coupon has a type, a value and some conditions. These are the same three codes as in the React course.
+
+```php title="app/Enums/CouponType.php"
+<?php
+
+namespace App\Enums;
+
+enum CouponType: string
+{
+    case Percent = 'percent';
+    case Fixed = 'fixed';
+    case FreeShipping = 'free_shipping';
+}
+```
+
+```php title="database/migrations/xxxx_create_coupons_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('coupons', function (Blueprint $table) {
+            $table->id();
+            $table->string('code', 40)->unique();
+            $table->string('type', 20);
+            $table->unsignedInteger('value')->default(0); // percent, or cents for "fixed"
+            $table->unsignedInteger('min_subtotal_cents')->default(0);
+            $table->unsignedInteger('max_uses')->nullable();
+            $table->unsignedInteger('used_count')->default(0);
+            $table->timestamp('expires_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('coupons');
+    }
+};
+```
+
+```php title="app/Models/Coupon.php"
+<?php
+
+namespace App\Models;
+
+use App\Enums\CouponType;
+use App\Support\Money;
+use Database\Factories\CouponFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
+
+#[Fillable(['code', 'type', 'value', 'min_subtotal_cents', 'max_uses', 'used_count', 'expires_at'])]
+class Coupon extends Model
+{
+    /** @use HasFactory<CouponFactory> */
+    use HasFactory;
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'type' => CouponType::class,
+            'expires_at' => 'datetime',
+        ];
+    }
+
+    /** Customers type " save10 ". We store SAVE10. */
+    public static function normalize(string $code): string
+    {
+        return Str::upper(trim($code));
+    }
+
+    /** Why this coupon cannot be used right now, or null if it can. */
+    public function problemFor(Money $subtotal): ?string
+    {
+        $minimum = Money::fromCents($this->min_subtotal_cents);
+
+        return match (true) {
+            $this->expires_at?->isPast() === true => "Coupon {$this->code} has expired.",
+            $this->max_uses !== null && $this->used_count >= $this->max_uses => "Coupon {$this->code} has been used up.",
+            ! $subtotal->isAtLeast($minimum) => "Coupon {$this->code} needs an order of at least {$minimum}.",
+            default => null,
+        };
+    }
+
+    public function discountOn(Money $subtotal): Money
+    {
+        return match ($this->type) {
+            CouponType::Percent => $subtotal->percent($this->value),
+            CouponType::Fixed => Money::fromCents(min($this->value, $subtotal->cents)),
+            CouponType::FreeShipping => Money::fromCents(0),
+        };
+    }
+}
+```
+
+`match (true)` runs down the list and stops at the first line that is true. It reads like the list of conditions a shop owner would tell you.
+
+```php title="database/factories/CouponFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Enums\CouponType;
+use App\Models\Coupon;
+use Illuminate\Database\Eloquent\Factories\Factory;
+use Illuminate\Support\Str;
+
+/**
+ * @extends Factory<Coupon>
+ */
+class CouponFactory extends Factory
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function definition(): array
+    {
+        return [
+            'code' => Str::upper(fake()->unique()->bothify('????##')),
+            'type' => CouponType::Percent,
+            'value' => 10,
+        ];
+    }
+}
+```
+
+The calculation itself knows nothing about carts, sessions or HTTP. It receives a subtotal and maybe a coupon, and returns all five numbers:
+
+```php title="app/Support/OrderTotals.php"
+<?php
+
+namespace App\Support;
+
+final readonly class OrderTotals
+{
+    public function __construct(
+        public Money $subtotal,
+        public Money $discount,
+        public Money $shipping,
+        public Money $tax,
+        public Money $total,
+    ) {}
+}
+```
+
+```php title="app/Services/PriceCalculator.php"
+<?php
+
+namespace App\Services;
+
+use App\Enums\CouponType;
+use App\Models\Coupon;
+use App\Support\Money;
+use App\Support\OrderTotals;
+use Illuminate\Container\Attributes\Config;
+
+class PriceCalculator
+{
+    public function __construct(
+        #[Config('shop.tax_percent')] private int $taxPercent,
+        #[Config('shop.shipping_cents')] private int $shippingCents,
+        #[Config('shop.free_shipping_from_cents')] private int $freeShippingFromCents,
+    ) {}
+
+    public function totals(Money $subtotal, ?Coupon $coupon = null): OrderTotals
+    {
+        $discount = $coupon?->discountOn($subtotal) ?? Money::fromCents(0);
+        $discounted = $subtotal->minus($discount);
+
+        $shipsFree = $discounted->cents === 0
+            || $discounted->cents >= $this->freeShippingFromCents
+            || $coupon?->type === CouponType::FreeShipping;
+
+        $shipping = Money::fromCents($shipsFree ? 0 : $this->shippingCents);
+        $tax = $discounted->percent($this->taxPercent);
+
+        return new OrderTotals(
+            subtotal: $subtotal,
+            discount: $discount,
+            shipping: $shipping,
+            tax: $tax,
+            total: $discounted->plus($shipping)->plus($tax),
+        );
+    }
+}
+```
+
+`#[Config('shop.tax_percent')]` tells the container to fill that parameter from the config file. In a unit test you skip the container and write `new PriceCalculator(8, 999, 15000)`. Same class, no framework needed. That is the reward for asking instead of building.
+
+## Expected Errors Deserve Their Own Exceptions
+
+"This coupon has expired" and "only 2 left" are not bugs. They are normal answers in a shop. We give them one base class that knows how to turn itself into a response, for browsers and for the API of Lesson 5:
+
+```php title="app/Exceptions/ShopException.php"
+<?php
+
+namespace App\Exceptions;
+
+use Illuminate\Contracts\Debug\ShouldntReport;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use RuntimeException;
+
+/** An expected "no" from the shop. Shown to the customer, not written to the error log. */
+class ShopException extends RuntimeException implements ShouldntReport
+{
+    public function __construct(
+        string $message,
+        public readonly string $errorCode,
+        public readonly int $status = 422,
+    ) {
+        parent::__construct($message);
+    }
+
+    public static function couponRejected(string $reason): self
+    {
+        return new self($reason, 'COUPON_REJECTED');
+    }
+
+    public static function outOfStock(string $productName, int $left): self
+    {
+        return new self(
+            $left > 0 ? "Only {$left} of {$productName} left." : "{$productName} is sold out.",
+            'OUT_OF_STOCK',
+            409,
+        );
+    }
+
+    public function render(Request $request): JsonResponse|RedirectResponse
+    {
+        return $request->expectsJson() || $request->is('api/*')
+            ? response()->json(['message' => $this->getMessage(), 'code' => $this->errorCode], $this->status)
+            : back()->withInput()->withErrors(['shop' => $this->getMessage()]);
+    }
+}
+```
+
+Laravel calls `render()` on an exception if it has one. Your actions can now `throw ShopException::outOfStock(…)` and forget about HTTP.
+
+## The Cart Service
+
+Now the pieces come together. `CartService` is what the rest of the app talks to:
+
+```php title="app/Support/CartLine.php"
+<?php
+
+namespace App\Support;
+
+use App\Models\Product;
+
+final readonly class CartLine
+{
+    public function __construct(
+        public Product $product,
+        public int $quantity,
+    ) {}
+
+    public function total(): Money
+    {
+        return $this->product->price()->times($this->quantity);
+    }
+}
+```
+
+```php title="app/Services/CartService.php"
+<?php
+
+namespace App\Services;
+
+use App\Contracts\CartStore;
+use App\Exceptions\ShopException;
+use App\Models\Coupon;
+use App\Models\Product;
+use App\Support\CartLine;
+use App\Support\Money;
+use App\Support\OrderTotals;
+use Illuminate\Support\Collection;
+
+class CartService
+{
+    public function __construct(
+        private CartStore $store,
+        private PriceCalculator $prices,
+    ) {}
+
+    public function add(Product $product, int $quantity = 1): void
+    {
+        $inCart = $this->store->quantities()[$product->id] ?? 0;
+
+        $this->setQuantity($product, $inCart + $quantity);
+    }
+
+    public function setQuantity(Product $product, int $quantity): void
+    {
+        if ($quantity > $product->stock) {
+            throw ShopException::outOfStock($product->name, $product->stock);
+        }
+
+        $this->store->put($product->id, $quantity);
+    }
+
+    /** @return Collection<int, CartLine> */
+    public function lines(): Collection
+    {
+        $quantities = $this->store->quantities();
+        $products = Product::query()->active()->findMany(array_keys($quantities))->keyBy('id');
+
+        // Products that were hidden or deleted since they were added are skipped.
+        return collect($quantities)
+            ->filter(fn (int $quantity, int $id) => $products->has($id))
+            ->map(fn (int $quantity, int $id) => new CartLine($products->get($id), $quantity))
+            ->values();
+    }
+
+    public function count(): int
+    {
+        return array_sum($this->store->quantities());
+    }
+
+    public function subtotal(): Money
+    {
+        return Money::fromCents($this->lines()->sum(fn (CartLine $line) => $line->total()->cents));
+    }
+
+    public function applyCoupon(string $code): void
+    {
+        $coupon = Coupon::firstWhere('code', Coupon::normalize($code));
+
+        if ($coupon === null) {
+            throw ShopException::couponRejected('This coupon code does not exist.');
+        }
+
+        if ($problem = $coupon->problemFor($this->subtotal())) {
+            throw ShopException::couponRejected($problem);
+        }
+
+        $this->store->setCouponCode($coupon->code);
+    }
+
+    public function removeCoupon(): void
+    {
+        $this->store->setCouponCode(null);
+    }
+
+    /** The stored coupon, but only while it is still valid for this cart. */
+    public function coupon(): ?Coupon
+    {
+        $code = $this->store->couponCode();
+        $coupon = $code === null ? null : Coupon::firstWhere('code', $code);
+
+        return $coupon?->problemFor($this->subtotal()) === null ? $coupon : null;
+    }
+
+    public function totals(): OrderTotals
+    {
+        return $this->prices->totals($this->subtotal(), $this->coupon());
+    }
+
+    public function clear(): void
+    {
+        $this->store->clear();
+    }
+}
+```
+
+`coupon()` checks the rules again on every read. Someone who adds $120 of goods, applies `WELCOME20` (minimum $100) and then removes half the cart must lose the discount.
+
+## Actions: One Operation, One Class
+
+`CartService` is a **service**: several small methods around one topic. An **action** is a single business operation with one public method. Merging a guest cart into a user's cart is a good first example.
+
+What should happen if she had 1 pair of headphones in her account's cart, and adds 2 as a guest on her phone? We add them up, but never beyond the stock.
+
+```php title="app/Actions/MergeGuestCart.php"
+<?php
+
+namespace App\Actions;
+
+use App\Models\Product;
+use App\Models\User;
+use App\Services\DatabaseCartStore;
+use App\Services\SessionCartStore;
+
+class MergeGuestCart
+{
+    public function __construct(private SessionCartStore $guestCart) {}
+
+    public function handle(User $user): void
+    {
+        $guestItems = $this->guestCart->quantities();
+        $userCart = new DatabaseCartStore($user);
+        $userItems = $userCart->quantities();
+
+        foreach (Product::query()->findMany(array_keys($guestItems)) as $product) {
+            $wanted = $guestItems[$product->id] + ($userItems[$product->id] ?? 0);
+
+            $userCart->put($product->id, min($wanted, $product->stock));
+        }
+
+        if ($this->guestCart->couponCode() !== null) {
+            $userCart->setCouponCode($this->guestCart->couponCode());
+        }
+
+        $this->guestCart->clear();
+    }
+}
+```
+
+This action asks for `SessionCartStore` **by class**, not for the interface. At this moment the user is already logged in, so the interface would give us the database cart. We explicitly want the guest one.
+
+Call it in both places where a guest becomes a user. Controllers can ask for dependencies directly in a method:
+
+```php title="app/Http/Controllers/Auth/SessionController.php (replace the store method)"
+use App\Actions\MergeGuestCart;
+
+public function store(Request $request, MergeGuestCart $mergeGuestCart): RedirectResponse
+{
+    $credentials = $request->validate([
+        'email' => ['required', 'string', 'email'],
+        'password' => ['required', 'string'],
+    ]);
+
+    if (! Auth::attempt($credentials, $request->boolean('remember'))) {
+        throw ValidationException::withMessages([
+            'email' => 'These credentials do not match our records.',
+        ]);
+    }
+
+    $request->session()->regenerate();
+    $mergeGuestCart->handle(Auth::user());
+
+    return redirect()->intended(route('orders.index'));
+}
+```
+
+```php title="app/Http/Controllers/Auth/RegisterController.php (replace the store method)"
+use App\Actions\MergeGuestCart;
+
+public function store(Request $request, MergeGuestCart $mergeGuestCart): RedirectResponse
+{
+    $data = $request->validate([
+        'name' => ['required', 'string', 'max:255'],
+        'email' => ['required', 'string', 'lowercase', 'email', 'max:255', 'unique:users'],
+        'password' => ['required', 'confirmed', Password::defaults()],
+    ]);
+
+    $user = User::create($data);
+
+    Auth::login($user);
+    $request->session()->regenerate();
+    $mergeGuestCart->handle($user);
+
+    return redirect()->route('orders.index')->with('status', 'Welcome to ShopStack.');
+}
+```
+
+<Stepper
+  caption="A cart's journey from guest to customer"
+  steps={[
+    {
+      title: '1. Guest adds headphones',
+      art: `CartStore → SessionCartStore\nsession: { cart.items: { 2: 1 } }\ncart_items table: (nothing for this person)`,
+      note: 'Product 2, quantity 1. There is no user row yet, so there is nothing to attach a database cart to.',
+    },
+    {
+      title: '2. She logs in',
+      art: `Auth::attempt()        → user 7\nsession()->regenerate() → new id, same data\nsession: { cart.items: { 2: 1 } }   still here`,
+      note: 'regenerate() keeps the contents. invalidate() would have thrown the cart away.',
+    },
+    {
+      title: '3. MergeGuestCart runs',
+      art: `session:     { 2: 1 }\nuser 7 cart: { 2: 2, 5: 1 }      (added last week on her laptop)\n──────────────────────────\nresult:      { 2: 3, 5: 1 }      capped at the stock`,
+      note: 'The session cart is cleared, otherwise the next login would add everything again.',
+    },
+    {
+      title: '4. From now on',
+      art: `CartStore → DatabaseCartStore(user 7)\nlaptop and phone show the same cart`,
+      note: 'CartController and CartService did not change at all. They only ever knew the interface.',
+    },
+  ]}
+/>
+
+## Controllers, Routes and Views
+
+```php title="app/Http/Controllers/CartController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Product;
+use App\Services\CartService;
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+class CartController extends Controller
+{
+    public function __construct(private CartService $cart) {}
+
+    public function index(): View
+    {
+        return view('cart.index', [
+            'lines' => $this->cart->lines(),
+            'coupon' => $this->cart->coupon(),
+            'totals' => $this->cart->totals(),
+        ]);
+    }
+
+    public function store(Request $request, Product $product): RedirectResponse
+    {
+        abort_unless($product->is_active, 404);
+        $request->validate(['quantity' => ['integer', 'between:1,20']]);
+
+        $this->cart->add($product, $request->integer('quantity', 1));
+
+        return redirect()->route('cart.index')->with('status', "{$product->name} is in your cart.");
+    }
+
+    public function update(Request $request, Product $product): RedirectResponse
+    {
+        $request->validate(['quantity' => ['required', 'integer', 'between:0,20']]);
+
+        $this->cart->setQuantity($product, $request->integer('quantity'));
+
+        return redirect()->route('cart.index');
+    }
+}
+```
+
+```php title="app/Http/Controllers/CouponController.php"
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Services\CartService;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+
+class CouponController extends Controller
+{
+    public function store(Request $request, CartService $cart): RedirectResponse
+    {
+        $request->validate(['code' => ['required', 'string', 'max:40']]);
+
+        $cart->applyCoupon($request->string('code')->value());
+
+        return redirect()->route('cart.index')->with('status', 'Coupon applied.');
+    }
+
+    public function destroy(CartService $cart): RedirectResponse
+    {
+        $cart->removeCoupon();
+
+        return redirect()->route('cart.index');
+    }
+}
+```
+
+Add these routes to `routes/web.php`, together with the two `use` lines at the top (`App\Http\Controllers\CartController` and `CouponController`). Here is the whole file, so you can compare:
+
+```php title="routes/web.php"
+<?php
+
+use App\Http\Controllers\Admin;
+use App\Http\Controllers\Auth\RegisterController;
+use App\Http\Controllers\Auth\SessionController;
+use App\Http\Controllers\CartController;
+use App\Http\Controllers\CouponController;
+use App\Http\Controllers\OrderController;
+use App\Http\Controllers\ProductController;
+use Illuminate\Support\Facades\Route;
+
+Route::redirect('/', '/products')->name('home');
+
+Route::get('/products', [ProductController::class, 'index'])->name('products.index');
+Route::get('/products/{product}', [ProductController::class, 'show'])->name('products.show');
+
+Route::get('/cart', [CartController::class, 'index'])->name('cart.index');
+Route::post('/cart/coupon', [CouponController::class, 'store'])->name('coupon.store');
+Route::delete('/cart/coupon', [CouponController::class, 'destroy'])->name('coupon.destroy');
+Route::post('/cart/{product}', [CartController::class, 'store'])->name('cart.store');
+Route::patch('/cart/{product}', [CartController::class, 'update'])->name('cart.update');
+
+Route::middleware('guest')->group(function () {
+    Route::get('/register', [RegisterController::class, 'create'])->name('register');
+    Route::post('/register', [RegisterController::class, 'store'])->middleware('throttle:login');
+    Route::get('/login', [SessionController::class, 'create'])->name('login');
+    Route::post('/login', [SessionController::class, 'store'])->middleware('throttle:login');
+});
+
+Route::middleware('auth')->group(function () {
+    Route::delete('/logout', [SessionController::class, 'destroy'])->name('logout');
+
+    Route::get('/orders', [OrderController::class, 'index'])->name('orders.index');
+    Route::get('/orders/{order}', [OrderController::class, 'show'])->name('orders.show');
+});
+
+Route::middleware(['auth', 'can:access-admin'])
+    ->prefix('admin')
+    ->name('admin.')
+    ->group(function () {
+        Route::resource('products', Admin\ProductController::class)->only(['index', 'edit', 'update']);
+    });
+```
+
+`/cart/coupon` stands **before** `/cart/{product}`. Laravel takes the first route that matches, and `{product}` would happily match the word "coupon" and answer 404.
+
+```blade title="resources/views/cart/index.blade.php"
+<x-layout title="Your cart">
+    <h1 class="mb-6 text-2xl font-bold">Your cart</h1>
+
+    @error('shop')
+        <p class="mb-6 rounded-lg bg-red-100 px-4 py-3 text-red-900">{{ $message }}</p>
+    @enderror
+
+    @if ($lines->isEmpty())
+        <p>Your cart is empty. <a class="underline" href="{{ route('products.index') }}">Browse the catalog</a></p>
+    @else
+        <table class="mb-6 w-full rounded-xl bg-white text-left">
+            @foreach ($lines as $line)
+                <tr class="border-b border-slate-200">
+                    <td class="p-3">{{ $line->product->name }}</td>
+                    <td class="p-3">
+                        <form method="POST" action="{{ route('cart.update', $line->product) }}" class="flex gap-2">
+                            @csrf
+                            @method('PATCH')
+                            <input type="number" name="quantity" min="0" max="20" value="{{ $line->quantity }}"
+                                aria-label="Quantity of {{ $line->product->name }}" class="w-20 rounded-lg border border-slate-300 px-2 py-1">
+                            <button class="underline">Update</button>
+                        </form>
+                    </td>
+                    <td class="p-3 text-right">{{ $line->total() }}</td>
+                </tr>
+            @endforeach
+        </table>
+
+        @if ($coupon)
+            <form method="POST" action="{{ route('coupon.destroy') }}" class="mb-6">
+                @csrf
+                @method('DELETE')
+                Coupon <strong>{{ $coupon->code }}</strong> applied. <button class="underline">Remove</button>
+            </form>
+        @else
+            <form method="POST" action="{{ route('coupon.store') }}" class="mb-6 flex items-end gap-3">
+                @csrf
+                <x-field name="code" label="Coupon code" required />
+                <x-button>Apply</x-button>
+            </form>
+        @endif
+
+        <x-totals :totals="$totals" />
+    @endif
+</x-layout>
+```
+
+```blade title="resources/views/components/totals.blade.php"
+@props(['totals'])
+<dl class="max-w-xs space-y-1 rounded-xl bg-white p-4">
+    <div class="flex justify-between"><dt>Subtotal</dt><dd>{{ $totals->subtotal }}</dd></div>
+    @if ($totals->discount->cents > 0)
+        <div class="flex justify-between text-emerald-700"><dt>Discount</dt><dd>-{{ $totals->discount }}</dd></div>
+    @endif
+    <div class="flex justify-between"><dt>Shipping</dt><dd>{{ $totals->shipping->cents === 0 ? 'Free' : $totals->shipping }}</dd></div>
+    <div class="flex justify-between"><dt>Tax</dt><dd>{{ $totals->tax }}</dd></div>
+    <div class="flex justify-between border-t border-slate-200 pt-1 font-bold"><dt>Total</dt><dd>{{ $totals->total }}</dd></div>
+</dl>
+```
+
+Three small edits finish the user interface. In `components/layout.blade.php`, after the `<span class="ml-auto"></span>` line, add the link that uses `$cartCount` from the view composer:
+
+```blade title="resources/views/components/layout.blade.php (excerpt)"
+<a href="{{ route('cart.index') }}">Cart ({{ $cartCount }})</a>
+```
+
+In `products/show.blade.php`, below the description, add the button:
+
+```blade title="resources/views/products/show.blade.php (excerpt)"
+@if ($product->stock > 0)
+    <form method="POST" action="{{ route('cart.store', $product) }}" class="mt-6">
+        @csrf
+        <x-button>Add to cart</x-button>
+    </form>
+@else
+    <p class="mt-6 text-red-700">Sold out</p>
+@endif
+```
+
+And seed the coupons:
+
+```php title="database/seeders/CouponSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Enums\CouponType;
+use App\Models\Coupon;
+use Illuminate\Database\Seeder;
+
+class CouponSeeder extends Seeder
+{
+    public function run(): void
+    {
+        Coupon::create(['code' => 'SAVE10', 'type' => CouponType::Percent, 'value' => 10]);
+        Coupon::create(['code' => 'WELCOME20', 'type' => CouponType::Fixed, 'value' => 2000, 'min_subtotal_cents' => 10000]);
+        Coupon::create(['code' => 'FREESHIP', 'type' => CouponType::FreeShipping]);
+    }
+}
+```
+
+In `DatabaseSeeder::run()`, change the first line to `$this->call([CatalogSeeder::class, CouponSeeder::class]);`. Then run `php artisan migrate:fresh --seed`.
+
+### Checkpoint
+
+As a guest, add the $149.00 keyboard and apply `SAVE10`. The numbers must be:
+
+```text
+Subtotal   $149.00
+Discount   -$14.90
+Shipping     $9.99     (134.10 is below 150)
+Tax         $10.73     (8% of 134.10 = 10.728)
+Total      $154.82
+```
+
+The React cart shows the same numbers for the same cart. Then log in as Maya: the keyboard is still there.
+
+## Facades Explained
+
+You have written `Auth::attempt()`, `Hash::make()` and `Gate::authorize()`. They look like static methods, which would normally mean "global function, impossible to replace in a test". They are not static at all. A **facade** is a short nickname for an object in the container.
+
+```php
+> echo Hash::getFacadeRoot()::class;
+Illuminate\Hashing\HashManager
+
+> app('hash') === Hash::getFacadeRoot()
+= true
+```
+
+The whole trick is PHP's magic method `__callStatic`, which is called when a static method does not exist. In simplified form:
+
+```php
+abstract class Facade
+{
+    public static function __callStatic(string $method, array $args): mixed
+    {
+        $object = app(static::getFacadeAccessor()); // "hash" for the Hash facade
+
+        return $object->$method(...$args);
+    }
+}
+```
+
+So `Hash::make('x')` means "get the `hash` object from the container and call `make('x')` on it". Because it goes through the container, `Mail::fake()` can swap the object in a test.
+
+| Style | Example | Good for |
+| --- | --- | --- |
+| Injection | `__construct(private CartService $cart)` | Your own classes, and anything central to what the class does. The constructor shows what it needs. |
+| Facade | `Cache::remember(…)` | Framework services used in passing |
+| Helper | `config('shop.low_stock')`, `route('home')` | One-liners in views and controllers |
+
+A practical rule: **inject your own services, use facades for Laravel's**.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Laravel From Scratch: Part 24, The Service Container](https://www.youtube.com/watch?v=GqVdt6OWN-Y) (*Laracasts*). Older Laravel version, but the idea is explained very clearly and has not changed.
+- **Video:** [Understanding the Laravel Service Container](https://www.youtube.com/watch?v=VO6Sm3GbCUk) (*Program With Gio*). Goes one level deeper, with the source code open.
+- **Article:** [Laravel: Service container](https://laravel.com/docs/13.x/container). All binding types and attributes.
+</Aside>
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| `Target [App\Contracts\CartStore] is not instantiable` | You asked for an interface without a binding, or the provider is not in `bootstrap/providers.php` | Bind it, and check that the provider is listed |
+| `new CartService(…)` in a controller | You must build all its dependencies by hand | Type-hint it |
+| An interface for every class | Twice the files, no benefit | Interfaces only where a second implementation exists or is certain |
+| Storing prices in the cart | Customers buy at last month's price | Store ids and quantities only |
+| Using a service in `register()` of a provider | It may not exist yet | Do it in `boot()` |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: What Would It Cost?
+
+Write an Artisan command `shop:quote {slug} {quantity=1} {--coupon=}` that prints the totals for a product without touching any cart. It must reuse `PriceCalculator`.
+
+<details>
+<summary>Hint</summary>
+
+`php artisan make:command QuoteCommand`. The `handle()` method of a command is called through the container, so you can type-hint `PriceCalculator` there.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Console/Commands/QuoteCommand.php"
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\Coupon;
+use App\Models\Product;
+use App\Services\PriceCalculator;
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
+use Illuminate\Console\Command;
+
+#[Signature('shop:quote {slug} {quantity=1} {--coupon=}')]
+#[Description('Show what an order would cost')]
+class QuoteCommand extends Command
+{
+    public function handle(PriceCalculator $prices): int
+    {
+        $product = Product::firstWhere('slug', $this->argument('slug'));
+
+        if ($product === null) {
+            $this->error('No such product.');
+
+            return self::FAILURE;
+        }
+
+        $code = $this->option('coupon');
+        $coupon = $code ? Coupon::firstWhere('code', Coupon::normalize($code)) : null;
+        $totals = $prices->totals($product->price()->times((int) $this->argument('quantity')), $coupon);
+
+        $this->table(
+            ['Subtotal', 'Discount', 'Shipping', 'Tax', 'Total'],
+            [[$totals->subtotal, $totals->discount, $totals->shipping, $totals->tax, $totals->total]],
+        );
+
+        return self::SUCCESS;
+    }
+}
+```
+
+```text
+$ php artisan shop:quote tactile-75-mechanical-keyboard --coupon=SAVE10
++----------+----------+----------+--------+---------+
+| Subtotal | Discount | Shipping | Tax    | Total   |
++----------+----------+----------+--------+---------+
+| $149.00  | $14.90   | $9.99    | $10.73 | $154.82 |
++----------+----------+----------+--------+---------+
+```
+
+No HTTP request, same numbers. This is the "could a console command do it?" test from Lesson 1.
+</details>
+
+### Stretch: Write a Tiny Container
+
+To lose the last bit of fear, build a container in about 25 lines of plain PHP that can `bind()` an interface and autowire classes. Make `make(Greeter::class)` work, where `Greeter` needs a `Clock` interface.
+
+<details>
+<summary>Hint</summary>
+
+`new ReflectionClass($id)` tells you about a class. `getConstructor()?->getParameters()` lists the parameters, and `$parameter->getType()->getName()` gives the class name to build next. Call `make()` recursively.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="tiny-container.php"
+<?php
+
+class TinyContainer
+{
+    /** @var array<string, Closure> */
+    private array $bindings = [];
+
+    public function bind(string $id, Closure $factory): void
+    {
+        $this->bindings[$id] = $factory;
+    }
+
+    public function make(string $id): object
+    {
+        if (isset($this->bindings[$id])) {
+            return $this->bindings[$id]($this);
+        }
+
+        $class = new ReflectionClass($id);
+
+        if (! $class->isInstantiable()) {
+            throw new RuntimeException("Target [$id] is not instantiable.");
+        }
+
+        $dependencies = array_map(
+            fn (ReflectionParameter $p) => $this->make($p->getType()->getName()),
+            $class->getConstructor()?->getParameters() ?? [],
+        );
+
+        return $class->newInstance(...$dependencies);
+    }
+}
+
+interface Clock { public function now(): string; }
+class FixedClock implements Clock { public function now(): string { return '09:00'; } }
+class Greeter { public function __construct(public Clock $clock) {} }
+
+$container = new TinyContainer;
+$container->bind(Clock::class, fn () => new FixedClock);
+
+echo $container->make(Greeter::class)->clock->now(), PHP_EOL; // 09:00
+```
+
+Remove the `bind()` line and run it again. You get the same words that Laravel uses: "Target [Clock] is not instantiable." Laravel's container does more (singletons, attributes, contextual bindings), but this is its heart. [Mastery Lesson 2](../../mastery/02-request-lifecycle-and-container-internals/) reads the real one.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="CartService asks for a CartStore. What decides whether it receives the session or the database version?"
+  options={[
+    "CartController, by passing the right class",
+    "The binding in ShopServiceProvider, which looks at who is logged in when the object is built",
+    "The order of the classes in app/Services",
+    "The CartStore interface itself",
+  ]}
+  answer={1}
+>
+  The controller and the service only know the interface. The one `if` about guests and users is in the provider, so there is exactly one place to change.
+</Quiz>
+
+<Quiz
+  question="Why is CartStore bound with bind() and not with singleton()?"
+  options={[
+    "Singletons are slower",
+    "The right answer can change (after login), and in a long-running process a singleton would keep one user's cart for the next customer",
+    "Interfaces cannot be singletons",
+    "Because the session store is already a singleton",
+  ]}
+  answer={1}
+>
+  An object that depends on "who is asking" must not outlive the question. `bind()` builds a fresh one each time, and building it costs almost nothing.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-04-service-vs-action"
+  prompt="CartService has eight methods and MergeGuestCart has one. When would you add a method to a service, and when would you write a new action class? Decide for 'cancel an order'."
+>
+  A service groups small, related operations on the same thing (add, remove, count: all "about the cart"). An action is one meaningful business operation, usually with several steps, its own rules and its own tests, that is called from different places. Cancelling an order checks the status, gives stock back, maybe refunds and notifies, and is called by the customer, by staff and by a scheduled command. That is an action: `CancelOrder`. If a service class grows past a few hundred lines, it usually contains several actions that want to get out.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Service container](https://laravel.com/docs/13.x/container)
+- [Laravel: Service providers](https://laravel.com/docs/13.x/providers)
+- [Laravel: Facades](https://laravel.com/docs/13.x/facades)
+- [PHP manual: Attributes](https://www.php.net/manual/en/language.attributes.php)
+
+**Next: [Lesson 5 · REST APIs, resources and Sanctum](../05-rest-apis-resources-and-sanctum/)**

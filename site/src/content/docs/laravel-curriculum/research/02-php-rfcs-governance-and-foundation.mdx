@@ -1,0 +1,518 @@
+---
+title: PHP RFCs, Governance, and the PHP Foundation
+description: How a change gets into PHP, step by step. RFC rules, the two-thirds vote, cooldown periods, the yearly release cycle, what the PHP Foundation does and does not control, lessons from landmark RFCs, and how Laravel decides in a completely different way.
+sidebar:
+  label: '2 · RFCs & PHP Foundation'
+  order: 2
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+In [Lesson 1](../01-php-and-laravel-frontiers/) you saw proposals marked "accepted", "declined" and "under discussion". Who decides that? For PHP the answer is a public process with written rules and counted votes. For Laravel the answer is a small group of maintainers at one company. Both work. They reward very different contributors, so it pays to know the rules before you spend a weekend on an idea.
+
+<Aside type="tip" title="Plain-English Intuition First">
+PHP is like a **village committee**. Anybody may write a proposal and read it aloud at the meeting. Everybody may argue. Then the members vote, and two out of three must say yes. Nobody owns the village.
+
+Laravel is like a **good restaurant**. You may suggest a dish, you may even cook it and bring it in. The head chef tastes it and decides if it goes on the menu, because the chef will have to cook it every night afterwards.
+
+New words are explained as they appear. The [Glossary](../../glossary/) has them all in one place.
+</Aside>
+
+## 1. Who runs what
+
+There is no company called PHP. The language is written by volunteers and paid developers who work in the public repository [`php/php-src`](https://github.com/php/php-src). They talk on a mailing list named **internals** (`internals@lists.php.net`). "Internals" is also the everyday name for the group of people who write there.
+
+| Body | What it does | What it does **not** do |
+| --- | --- | --- |
+| **internals** (mailing list) | Discusses and votes on RFCs | Does not employ anyone |
+| **Release managers** | Volunteers elected for each version; they schedule releases and decide what may still go in late | Do not choose the features |
+| **The PHP Foundation** | Collects money and pays developers to work on PHP | Does not control RFC votes |
+| **php-src maintainers** | Review and merge code; many own one extension | Cannot merge a language change without an RFC |
+| **Laravel** (a company) | Owns and decides on Laravel | Has no special vote in PHP |
+
+```mermaid
+flowchart TB
+  C["You and other contributors"] -->|"RFC, code, tests"| I["internals mailing list"]
+  I -->|"2/3 vote"| S["php/php-src master"]
+  RM["Release managers"] -->|"branch and tag"| R["PHP 8.x release"]
+  S --> R
+  F["The PHP Foundation"] -->|"pays developers"| C
+  SP["Sponsors and donors"] -->|"money"| F
+  R --> L["Laravel sets a minimum PHP version"]
+  L -.->|"real-world feedback"| I
+```
+
+<Aside type="note" title="What is an RFC?">
+**RFC** means Request for Comments. It is a design document on [wiki.php.net/rfc](https://wiki.php.net/rfc) that explains one change: the problem, the exact behaviour, what breaks, and the question to vote on. The habit comes from the documents that define the internet, where HTTP and email also started as RFCs.
+</Aside>
+
+## 2. When you need an RFC, and when you do not
+
+| Your change | RFC? | Where you go |
+| --- | --- | --- |
+| New syntax, new function, new class in PHP itself | Yes | Mailing list, then wiki |
+| Any backward incompatible change that users can see | Yes, always | Same |
+| A deprecation (a warning before removal) | Yes; small ones are collected in one yearly "Deprecations" RFC | Same |
+| Bug fix | No | Pull request to the lowest actively supported branch |
+| Speed work or refactoring inside the engine | No, unless a core developer objects | Pull request to `master` |
+| Mistake in the manual | No | Pull request to [`php/doc-en`](https://github.com/php/doc-en) |
+
+**Backward incompatible** (also "a BC break") means that code which worked yesterday stops working or gives a different result today.
+
+## 3. The life of an RFC
+
+The current rules are in one readable file, [`feature-proposals.rst`](https://github.com/php/policies/blob/main/feature-proposals.rst), in the `php/policies` repository. Here is the whole journey.
+
+<Stepper
+  caption="From an idea to a PHP release"
+  steps={[
+    {
+      title: '1. Test the idea',
+      art: `  you ---- short email ----> internals
+        "Has this been tried? Would you want it?"
+
+  wiki.php.net/rfc  <-- search old RFCs first`,
+      note: 'Informal discussion is allowed and encouraged. It does not count towards the official discussion time. Search the wiki too: many ideas have a declined RFC that tells you exactly what went wrong.'
+    },
+    {
+      title: '2. Write it on the wiki',
+      art: `  wiki account  ->  ask for edit permission
+        |
+        v
+  Status: Draft
+  Introduction | Proposal | Examples | BC breaks
+  PHP version  | Impact   | Voting choices`,
+      note: 'The wiki has a template. An implementation is not strictly required on day one, but RFCs with a working patch and tests are much easier to trust.'
+    },
+    {
+      title: '3. Start the discussion',
+      art: `  Subject: [RFC] array_partition()
+  Status: Under Discussion
+
+  day 0 ........................ day 14
+  |<------ cooldown (major) ------->|
+            no vote may open here`,
+      note: 'The first [RFC] email counts as a major change, so it starts a 14-day cooldown. That is the minimum discussion time for every RFC.'
+    },
+    {
+      title: '4. Change it in public',
+      art: `  major change (syntax, behaviour)   -> 14 days
+  minor change (examples, clarity)   ->  7 days
+  editorial change (typo)            ->  0 days
+
+  the periods overlap; the latest end date counts`,
+      note: 'Every major or minor change must be announced in the thread. If nobody writes for 42 days the discussion is inactive, and a new message starts another cooldown.'
+    },
+    {
+      title: '5. Intent to Vote',
+      art: `  "I plan to open the vote on Tuesday"
+
+  |-- 2 days min --|........ 7 days max --|
+                   ^ vote may open here  ^`,
+      note: 'A last call. If this message brings up a real problem and you change the RFC, the clock starts again.'
+    },
+    {
+      title: '6. The vote',
+      art: `  Subject: [VOTE] array_partition()
+  open for 14 to 28 days
+
+   Yes [##############]  24
+   No  [#######       ]  12
+   Abstain                5
+
+   24 >= 12 x 2  -> accepted`,
+      note: 'The numbers in this frame are an example. The rule is real: Yes must be at least twice No. Abstain is shown but not counted.'
+    },
+    {
+      title: '7. Merge and release',
+      art: `  accepted -> code review -> master
+                               |
+   feature freeze (beta 1) ----+--> 8.x.0 in November`,
+      note: 'Winning the vote is not the end. The code still needs review, and the vote must have ended before the feature freeze of that year.'
+    }
+  ]}
+/>
+
+### The vote, in code
+
+People often say "two-thirds majority" and then calculate it wrongly, usually because of the abstentions. The policy says it in one line: *Yes* votes must be greater than or equal to *No* votes multiplied by two. Let us check that against real votes from the wiki.
+
+```php title="vote.php"
+<?php
+
+function rfcResult(int $yes, int $no, int $abstain): string
+{
+    // Abstain is recorded, but it is not part of the calculation.
+    return $yes >= $no * 2 ? 'accepted' : 'declined';
+}
+
+$votes = [
+    'Property hooks (8.4)'             => [42, 2, 0],
+    'Scalar types v5 (7.0)'            => [108, 48, 0],
+    'Pipe operator v2 (2021)'          => [11, 17, 0],
+    'Pipe operator v3 (8.5)'           => [33, 7, 0],
+    'Asymmetric visibility v1 (2023)'  => [14, 12, 0],
+    'Asymmetric visibility v2 (8.4)'   => [24, 7, 0],
+    'Partial application v1 (2021)'    => [29, 20, 0],
+    'Partial application v2 (8.6)'     => [33, 0, 0],
+    'Bound-erased generics (2026)'     => [7, 19, 10],
+];
+
+foreach ($votes as $name => [$yes, $no, $abstain]) {
+    $share = round(100 * $yes / ($yes + $no));
+    printf("%-34s %3d-%-3d %3d%%  %s\n", $name, $yes, $no, $share, rfcResult($yes, $no, $abstain));
+}
+```
+
+```text title="Output"
+Property hooks (8.4)                42-2    95%  accepted
+Scalar types v5 (7.0)              108-48   69%  accepted
+Pipe operator v2 (2021)             11-17   39%  declined
+Pipe operator v3 (8.5)              33-7    83%  accepted
+Asymmetric visibility v1 (2023)     14-12   54%  declined
+Asymmetric visibility v2 (8.4)      24-7    77%  accepted
+Partial application v1 (2021)       29-20   59%  declined
+Partial application v2 (8.6)        33-0   100%  accepted
+Bound-erased generics (2026)         7-19   27%  declined
+```
+
+Look at the pairs. Pipe operator, asymmetric visibility and partial application all **failed first and passed later**. A declined RFC is often the first draft of an accepted one. If you come back with the same text you must wait six months. If you make substantial changes you may return sooner.
+
+An RFC can also have **secondary votes** for details, such as the name of a function. There the most popular option normally wins, and the result counts only if the primary vote passed.
+
+<Quiz
+  question="An RFC ends with 20 Yes, 11 No and 15 Abstain. What happens?"
+  options={[
+    "Accepted, because Yes has the most votes",
+    "Declined, because 20 is less than 11 times 2",
+    "Accepted, because abstentions count as half a Yes",
+    "It must be voted on again because too many people abstained"
+  ]}
+  answer={1}
+>
+  Yes must be at least twice No: <code>11 * 2 = 22</code>, and 20 is smaller. A simple majority is not enough, and the 15 abstentions do not change the calculation at all. Two more Yes votes would have saved it.
+</Quiz>
+
+### Who can vote?
+
+The policy names two groups: people with a php.net account who have contributed code to PHP, and representatives of the PHP community chosen by them (for example lead developers of frameworks and tools). In practice the first group is by far the larger one. An RFC called [Who Can Vote](https://wiki.php.net/rfc/who_can_vote) wants to make this clearer, but at the time of writing (December 2026) it is still a draft.
+
+You do not need a vote to have influence. A clear real-world example, a bug found in the proposed patch, or a table of how other languages solve the problem can change a design. All of that is open to you today.
+
+## 4. The yearly release cycle
+
+PHP ships one new minor version every year, normally in **November**. The work before it follows a fixed calendar that starts in July.
+
+| Phase | When (roughly) | What may still change |
+| --- | --- | --- |
+| Open development | Until summer | Everything that is accepted |
+| Alpha 1 to 3 | July | New features may still be merged |
+| **Beta 1: feature freeze** | Mid August | Every RFC for this version must have passed its vote. Later features need the agreement of the release managers |
+| Beta 2 and 3 | August to September | Bug fixes |
+| Release candidates (RC) 1 to 4 | September to November | Serious bugs only. The version gets its own branch at RC1 |
+| General availability (GA) | November | Released |
+
+Each version then gets **two years of bug fixes** and **two more years of security fixes**, both ending on 31 December.
+
+| Version | Bug fixes until | Security fixes until |
+| --- | --- | --- |
+| 8.3 | ended | 31 Dec 2027 |
+| 8.4 | 31 Dec 2026 | 31 Dec 2028 |
+| 8.5 | 31 Dec 2027 | 31 Dec 2029 |
+| 8.6 | 31 Dec 2028 | 31 Dec 2030 |
+
+PHP 8.2 reaches the end of its security support on 31 December 2026. The [supported versions page](https://www.php.net/supported-versions.php) is always current, so check it there before you plan an upgrade.
+
+Now count backwards. To reach a November release, the vote must be finished before mid August. A vote takes at least 14 days, and the discussion before it takes at least 14 more. So an RFC sent in the middle of July is already very tight, and most successful ones start in spring or earlier.
+
+<Think id="laravel-research-02-late-rfc" prompt="It is 1 August. You have a finished patch for a small, useful function and you want it in this November's PHP. What do the rules say, and what would you do?">
+
+The first email starts a 14-day cooldown, so the vote can open on 15 August at the earliest. It then runs for at least 14 days and ends around 29 August. Feature freeze was in the middle of August, so this version is closed for you.
+
+The calm answer is to aim for next year. You get months to collect feedback, and there is no pressure to answer criticism with "but the freeze is coming", which is a sentence that costs votes. Meanwhile you can publish the function as a small Composer package. Real users and download numbers are a strong argument in the RFC.
+</Think>
+
+## 5. The PHP Foundation
+
+For many years a small number of people carried PHP. In November 2021 one of the most active core developers, Nikita Popov, announced that he would move his main work to another project. That showed how fragile the situation was. In the same month JetBrains and other companies [announced the PHP Foundation](https://blog.jetbrains.com/phpstorm/2021/11/the-php-foundation/).
+
+**The PHP Foundation** is a non-profit organisation. Companies and individuals give money, and the foundation uses it to pay developers who work on PHP.
+
+Some numbers from its [report about 2025](https://thephp.foundation/blog/2026/05/27/impact-and-transparency-report-2025/):
+
+- It received about **$730,000** and spent about **$784,000**.
+- It had **536** sponsors and individual donors.
+- Its contractors wrote about **42%** of the commits in `php-src` that year.
+- It also helps projects around the language, such as **PIE** (the new installer for PHP extensions), **FrankenPHP** (an application server, now in the `php` organisation on GitHub), and the official PHP SDK for **MCP** (a protocol that connects AI tools to software).
+
+In February 2026 the foundation [named Elizabeth Barron as Executive Director](https://thephp.foundation/blog/2026/02/27/welcoming-elizabeth-barron-new-executive-director/). A board with seats for large sponsors, other sponsors and community representatives oversees the work.
+
+<CardGrid>
+  <Card title="Money side">
+    The foundation decides who gets paid and which maintenance work is urgent. Its reports are public.
+  </Card>
+  <Card title="Technical side">
+    internals decides what goes into the language. A paid developer writes an RFC and needs two-thirds, like anybody else.
+  </Card>
+</CardGrid>
+
+This separation is real, not only on paper. The generics RFC of 2026 had a complete implementation and a lot of support in the community, and it was still declined by 19 votes to 7. No sponsor can buy a language feature.
+
+<Quiz
+  question="A company becomes a top sponsor of the PHP Foundation. What does it get?"
+  options={[
+    "A guaranteed place for its features in the next PHP version",
+    "The right to cancel an RFC that hurts its product",
+    "Influence on how the foundation is run, but no power over RFC votes",
+    "Extra votes on internals, one per 10,000 dollars"
+  ]}
+  answer={2}
+>
+  Large sponsors can have a seat on the foundation's board, which looks after money and people. Language changes are decided by the RFC vote on internals, and the foundation has no control over that vote.
+</Quiz>
+
+## 6. What landmark RFCs teach
+
+| RFC | Result | Lesson |
+| --- | --- | --- |
+| [Scalar types v5](https://wiki.php.net/rfc/scalar_type_hints_v5) (PHP 7.0) | 108–48, accepted | Two groups wanted opposite rules. `declare(strict_types=1)` was the compromise: each file chooses. Offer a path for both sides. |
+| [Enumerations](https://wiki.php.net/rfc/enumerations) (8.1) | 44–7, accepted | A long and careful text with a comparison to many other languages. Research earns trust. |
+| [Property hooks](https://wiki.php.net/rfc/property-hooks) (8.4) | 42–2, accepted | Dated December 2022, released in November 2024. Big features take years. |
+| [Asymmetric visibility v2](https://wiki.php.net/rfc/asymmetric-visibility-v2) (8.4) | v1 14–12, v2 24–7 | The first version failed with a majority in favour. The authors listened, reduced the friction and came back. |
+| [Pipe operator v3](https://wiki.php.net/rfc/pipe-operator-v3) (8.5) | v2 11–17, v3 33–7 | A smaller proposal won. Extra ideas moved to "Future Scope". |
+| [Bound-erased generics](https://wiki.php.net/rfc/bound_erased_generic_types) | 7–19, declined | "Everybody wants it" does not mean "everybody wants *this* design". |
+| [PHP Technical Committee](https://wiki.php.net/rfc/php_technical_committee) | 10–21, declined | Even the rules about who decides go through the same vote. |
+
+Read one accepted and one declined RFC completely. You will learn more about API design from that hour than from most books on the topic.
+
+### Why good ideas are declined
+
+- **It can live in a package.** If normal PHP code can do it, voters ask why it must be in the language.
+- **The name is taken.** A new global function `array_group()` breaks every project that already defines a function with that name.
+- **The cost lands on others.** New syntax means work for IDEs, PHPStan, Pint and every other tool that reads PHP.
+- **Too many ideas in one RFC.** Each extra detail gives somebody a reason to vote No.
+- **The author disappears.** Unanswered questions in the thread look like an unmaintained feature.
+
+## 7. How Laravel decides
+
+Laravel has no RFC process and no vote. It was created by Taylor Otwell in 2011 and is developed by the company Laravel, which [took a $57 million investment from Accel](https://laravel.com/blog/accel-invests-57m-into-laravel) in September 2024. You send a pull request. A maintainer merges it, changes it, or closes it, often within a few days.
+
+| Question | PHP | Laravel |
+| --- | --- | --- |
+| Who decides? | Voters on internals, two-thirds needed | Maintainers, in the end Taylor Otwell |
+| Where do ideas go? | Mailing list and wiki | A pull request with code; a GitHub discussion for ideas |
+| How long does a new feature take? | Months to years | Days to weeks |
+| Big release | One minor version each November | One major version a year, about the first quarter |
+| Small releases | Patch releases, roughly once a month | Minor and patch releases, often weekly |
+| Bug fixes and security | 2 years + 2 years | 18 months of bug fixes, security until 2 years after release |
+| BC promise | Breaks need an RFC; removal normally only in a major version, after a deprecation | Semantic versioning; breaks only in a major version |
+| Typical reason for "no" | "This design has a problem" | "We do not want to maintain this. Please release it as a package" |
+
+**Semantic versioning** means the numbers carry a promise. In `13.49.0`, the 13 changes when something breaks, the 49 when a feature is added, and the 0 when only bugs are fixed. One Laravel detail surprises people: **parameter names are not part of the promise**. If you call a framework method with named arguments, a minor release may rename the parameter and break your call.
+
+<Tabs>
+  <TabItem label="Good fit for a PHP RFC">
+    - Impossible or slow in normal PHP code
+    - Useful to WordPress, Symfony, Laravel and plain scripts alike
+    - You can defend it for a year
+    - Example: `#[\NoDiscard]`, which needs help from the engine
+  </TabItem>
+  <TabItem label="Good fit for a Laravel PR">
+    - Small, and it removes a daily annoyance in Laravel apps
+    - Fits the existing style and names
+    - Breaks nothing, and has tests
+    - Example: a missing method on an existing fluent class
+  </TabItem>
+  <TabItem label="Good fit for a package">
+    - Strong opinions or many options
+    - Useful to a smaller group
+    - You want to decide and release alone
+    - Example: a payment gateway for one country
+  </TabItem>
+</Tabs>
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [PHP Feature Implementation: RFCs and Source Code Process](https://www.youtube.com/watch?v=SSqjQwmLaHA) (PHP Architect): how an idea becomes C code.
+- **Video:** [How to contribute to PHP - Gina Banyard](https://www.youtube.com/watch?v=s-0pWt4gpFk) (PHP UK Conference): a core developer explains the ways in.
+- **Video:** [How Taylor Otwell decides which pull requests to merge into Laravel](https://www.youtube.com/watch?v=031dcGrQ9_I) (OfferZen Origins): the other model, in the words of the person who decides.
+- **Read:** [externals.io](https://externals.io), a comfortable way to read the internals mailing list in the browser.
+</Aside>
+
+## 8. An RFC template you can copy
+
+This follows the sections of the [official wiki template](https://wiki.php.net/rfc/template), with a short instruction in each one. It is also a good format for design documents at work.
+
+```markdown title="my-rfc.md"
+# PHP RFC: <name of the feature>
+
+* Version: 0.1
+* Date: YYYY-MM-DD
+* Author: <name, email>
+* Status: Draft
+* Implementation: <link to the pull request, or "tbd">
+
+## Introduction
+The problem in one paragraph. Show the code people must write today.
+
+## Proposal
+The exact behaviour: signature, return value, errors, edge cases
+(empty array, null, references, string keys).
+
+## Examples
+From the simplest to the strangest one.
+
+## Backward Incompatible Changes
+Which existing code breaks? Search public code for the new name.
+
+## Proposed PHP Version(s)
+Next PHP 8.x
+
+## RFC Impact
+Ecosystem (IDEs, static analysers), existing extensions, SAPIs.
+
+## Open Issues
+Questions you have not answered yet.
+
+## Future Scope
+Good ideas that are deliberately not part of this RFC.
+
+## Voting Choices
+Implement <feature> as outlined in the RFC? Yes / No / Abstain
+
+## Patches and Tests / Implementation / References
+
+## Rejected Features
+What was suggested in the discussion, and why it is not here.
+
+## Changelog
+```
+
+"Future Scope" and "Rejected Features" look unimportant, but they keep the discussion short. When the tenth person asks "why not also X?", you can answer with a link.
+
+## Hands-On Research Exercise
+
+### Warm-up: plan a vote
+
+You announced the last **major** change to your RFC on 20 November 2026 at 12:00 UTC, and the last **minor** change on 30 November at 12:00 UTC. The policy also says that a vote must not start and must not end between 17 December 00:00 UTC and 10 January 00:00 UTC.
+
+1. When may the vote open at the earliest?
+2. If it opens then, when can it end?
+3. What do you do?
+
+<details>
+<summary>Hint</summary>
+
+The cooldown periods overlap: calculate both end dates and take the later one. A vote runs for 14 days at least and 28 days at most. Check both ends of that range against the holiday rule.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="dates.php"
+<?php
+
+$utc = new DateTimeZone('UTC');
+$majorChange = new DateTimeImmutable('2026-11-20 12:00', $utc);
+$minorChange = new DateTimeImmutable('2026-11-30 12:00', $utc);
+
+$cooldownEnds = max($majorChange->modify('+14 days'), $minorChange->modify('+7 days'));
+
+echo 'Vote may open: ', $cooldownEnds->format('D j M Y H:i'), "\n";
+echo 'Earliest end:  ', $cooldownEnds->modify('+14 days')->format('D j M Y H:i'), "\n";
+echo 'Latest end:    ', $cooldownEnds->modify('+28 days')->format('D j M Y H:i'), "\n";
+```
+
+```text title="Output"
+Vote may open: Mon 7 Dec 2026 12:00
+Earliest end:  Mon 21 Dec 2026 12:00
+Latest end:    Mon 4 Jan 2027 12:00
+```
+
+1. On 7 December, if the Intent to Vote was posted between 30 November and 5 December. The minor change decides, not the major one.
+2. Between 21 December and 4 January. Every possible end date is inside the holiday period, so this vote is not allowed.
+3. Keep the discussion going and open the vote on or after 10 January. Send a new Intent to Vote 2 to 7 days before. Also watch the 42-day rule: if nobody writes in the thread for that long, a new cooldown starts.
+</details>
+
+### Stretch: prepare an RFC for `array_group()`
+
+Laravel collections have `groupBy()`. Plain PHP has nothing similar for arrays. Do the preparation work of an RFC author, without sending anything:
+
+1. Search [wiki.php.net/rfc](https://wiki.php.net/rfc) for earlier attempts. What is their status?
+2. Write the function in normal PHP. Decide what happens with the original keys.
+3. Fill in **Introduction**, **Proposal**, **Backward Incompatible Changes** and **Voting Choices** from the template.
+4. Write down the strongest argument *against* your own RFC.
+
+<details>
+<summary>Hint</summary>
+
+Look for `array_group` in the RFC index. There are two earlier proposals. For the keys, compare `array_filter()` (keeps keys) with `array_map()` on several arrays (does not). For the argument against, ask what a voter from a large WordPress company would say about a new global function name.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+1. The index lists a proposal from 2021 and one from 2023 ([array_group](https://wiki.php.net/rfc/array_group)). The 2023 page is still a draft and never came to a vote. By the policy you should first contact the original author. If there is no agreement or no answer, you create a new page with its own title.
+
+2. A version in PHP:
+
+```php title="array_group.php"
+<?php
+
+/** Group the elements by the string or integer that $callback returns. Keys are not kept. */
+function array_group(array $array, callable $callback): array
+{
+    $groups = [];
+
+    foreach ($array as $value) {
+        $groups[$callback($value)][] = $value;
+    }
+
+    return $groups;
+}
+
+$orders = [
+    ['id' => 1, 'status' => 'paid'],
+    ['id' => 2, 'status' => 'pending'],
+    ['id' => 3, 'status' => 'paid'],
+];
+
+foreach (array_group($orders, fn (array $o) => $o['status']) as $status => $group) {
+    echo $status, ': ', implode(', ', array_column($group, 'id')), "\n";
+}
+```
+
+```text title="Output"
+paid: 1, 3
+pending: 2
+```
+
+3. A short sketch:
+   - **Introduction:** grouping needs a temporary variable and a loop today, or a library such as Laravel's collections.
+   - **Proposal:** `array_group(array $array, callable $callback): array`. The callback must return `int` or `string`; anything else throws a `TypeError`. Original keys are dropped. An empty input gives an empty array.
+   - **Backward Incompatible Changes:** projects that define a global `array_group()` get a fatal error.
+   - **Voting Choices:** one primary vote. "Keep the original keys?" could be a secondary vote.
+
+4. The strongest argument against: the PHP version is five lines, it is not slow, and a package can offer it today without a name conflict. Your answer needs evidence. Count how often real projects write this loop, and point to the RFC for [`array_partition()`](https://wiki.php.net/rfc/array_partition) (under discussion in December 2026), which deals with a very similar question.
+</details>
+
+## Key Takeaways
+
+- PHP changes through **public RFCs**. Yes votes must be at least twice the No votes, and abstentions do not count.
+- The discussion lasts at least 14 days, and every major change starts another 14. A vote is open for 14 to 28 days.
+- One minor version a year, normally in November. **Feature freeze in mid August** is the date that matters for RFC authors.
+- The PHP Foundation pays for work. It does not control the language.
+- A declined RFC is useful research, and several of the best features in modern PHP needed a second or third try.
+- Laravel is faster because maintainers decide. Bring small, tested pull requests there, and release bigger ideas as packages.
+
+## Key Primary Sources
+
+- [php/policies: how feature proposals work](https://github.com/php/policies/blob/main/feature-proposals.rst)
+- [php/policies: release process](https://github.com/php/policies/blob/main/release-process.rst)
+- [PHP RFC index](https://wiki.php.net/rfc)
+- [The PHP Foundation: governance](https://thephp.foundation/governance)
+- [Laravel release notes and support policy](https://laravel.com/docs/13.x/releases)
+
+Next up: [Lesson 3: Inside the Laravel Framework Source](../03-inside-the-laravel-framework-source/), where we follow one request and one query through the real code.

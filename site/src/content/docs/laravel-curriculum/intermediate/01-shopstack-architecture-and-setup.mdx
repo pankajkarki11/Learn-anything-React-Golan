@@ -1,0 +1,1096 @@
+---
+title: ShopStack Architecture & Setup
+description: Design the ShopStack backend in Laravel 13. Folders by responsibility, a money value object, an OrderStatus enum, migrations with foreign keys and indexes, factories, seeders, and the difference between config and env.
+sidebar:
+  label: '1 · Architecture & Setup'
+  order: 1
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps, Tabs, TabItem, FileTree } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Basic Refreshers">
+New to static analysis, `dd()` or tinker? **Start with [Lesson 0: Debugging & Typed PHP Bridge](../00-debugging-and-typed-php-bridge/) first.** Also skim any of these if they feel rusty:
+- [Decoding 8 scary Laravel errors](../00-debugging-and-typed-php-bridge/#decoding-8-scary-laravel-errors)
+- [Routes and controllers](../../basic/05-laravel-setup-routes-and-controllers/)
+- [Migrations and Eloquent basics](../../basic/07-migrations-and-eloquent-basics/)
+- [Enums and modern classes in PHP](../../basic/03-modern-oop-in-php/)
+</Aside>
+
+InkPost, your Basic project, had one kind of user and a handful of tables. If a blog post showed the wrong date, nobody lost money. A shop is different. Two customers can want the last item at the same moment. A price can change between "add to cart" and "pay". A rounding mistake repeats on every order.
+
+Over the next nine lessons you will build **ShopStack**: the backend of the same shop the React course builds as a frontend. It has a Blade storefront, an admin area, and a versioned JSON API that the React ShopStack can call.
+
+This lesson lays the foundation: where code goes, how the tables look, and how money is stored.
+
+## What You Will Build
+
+```mermaid
+flowchart LR
+  Browser["Browser (Blade pages)"] --> Web["routes/web.php"]
+  React["React ShopStack"] --> Api["routes/api.php (/api/v1)"]
+  Web --> C["Controllers (thin)"]
+  Api --> C
+  C --> A["Actions: PlaceOrder, CancelOrder"]
+  A --> M["Models + database"]
+  A --> G["PaymentGateway (interface)"]
+  A --> Q["Queue: mail, warehouse sync"]
+```
+
+Both doors, web and API, lead to the same rooms. The rule "you cannot buy more than we have in stock" is written once, inside an action, and both doors obey it.
+
+## Folders by Responsibility
+
+Laravel gives you `app/Http`, `app/Models` and `app/Providers`. That is enough for a small app. In a bigger app, people start asking "where does the business rule go?" and the answer is too often "in the controller, because it was open".
+
+A controller has one job: translate HTTP into a call, and translate the result back into HTTP. Everything else has its own home:
+
+| Folder | Responsibility | ShopStack example |
+| --- | --- | --- |
+| `app/Http/Controllers` | Read the request, call something, return a response | `CheckoutController` |
+| `app/Http/Requests` | Check that input has the right shape | `CheckoutRequest` |
+| `app/Actions` | One business operation, one class, one `handle()` method | `PlaceOrder` |
+| `app/Models` | A table row, its relationships, its query scopes | `Product` |
+| `app/Enums` | A closed list of allowed values, plus rules about them | `OrderStatus` |
+| `app/Support` | Small value objects with no database and no HTTP | `Money` |
+| `app/Services` | Longer-lived helpers with several related methods | `CartService` |
+| `app/Contracts` | Interfaces, so an implementation can be swapped | `PaymentGateway` |
+
+A useful test: **could an Artisan command do the same operation without faking a web request?** If yes, the rule lives in the right place. If the rule reads `$request` directly, it is stuck in the web layer.
+
+<Aside type="caution" title="Do not create empty folders on day one">
+Folders are created when the first file needs them. An app with `Repositories/`, `Interfaces/`, `Managers/` and `Helpers/` that are all empty is not architecture. It is furniture in an empty house. We add each folder in the lesson that needs it.
+</Aside>
+
+You will also meet **vertical slicing** (folders by feature: `Catalog/`, `Checkout/`), which is what the React course used. Both work. Laravel's generators (`make:model`, `make:policy`) expect the default layout, so we stay with it. Slicing a large Laravel app into modules is a topic for [Mastery: modular monoliths](../../mastery/09-modular-monoliths-packages-and-multi-tenancy/).
+
+## Creating the Project
+
+<Tabs>
+<TabItem label="Laravel installer">
+
+```bash
+laravel new shopstack --database=sqlite --pest --npm --no-boost
+cd shopstack
+```
+
+If it asks about a starter kit, choose **None**. In Lesson 3 you write login by hand once, so that the starter kits stop being magic.
+
+</TabItem>
+<TabItem label="Composer only">
+
+```bash
+composer create-project laravel/laravel shopstack
+cd shopstack
+npm install
+composer remove phpunit/phpunit --dev --no-update
+composer require pestphp/pest pestphp/pest-plugin-laravel --dev --with-all-dependencies
+./vendor/bin/pest --init
+```
+
+Use this if you do not have the `laravel` command. The first line also creates `.env`, the SQLite file and the starting tables. Pest brings its own PHPUnit version, so the skeleton's PHPUnit line is removed first.
+
+</TabItem>
+</Tabs>
+
+Add static analysis now, while there is no code to complain about. You met Larastan in [Lesson 0](../00-debugging-and-typed-php-bridge/#larastan-a-reviewer-that-never-sleeps):
+
+```bash
+composer require larastan/larastan --dev
+```
+
+```yaml title="phpstan.neon"
+includes:
+    - vendor/larastan/larastan/extension.neon
+
+parameters:
+    level: 6
+    paths:
+        - app
+        - database
+    parseModelCastsMethod: true
+```
+
+The last line tells Larastan to read the `casts()` method of your models. Without it, Larastan thinks that a date column is only a string.
+
+Then set the name of the app in `.env`. Laravel uses it in the page title, in emails and in the name of the session cookie:
+
+```ini title=".env (change)"
+APP_NAME=ShopStack
+```
+
+Start the app with `composer run dev` (PHP server, queue worker and Vite in one terminal) and open `http://localhost:8000`. If the browser shows the Laravel welcome page, commit. A clean commit before real work is the cheapest undo button you will ever have.
+
+## Config vs Env: Two Files, Two Jobs
+
+ShopStack has numbers that the business may change: tax, shipping price, the free-shipping limit. They should not be scattered through the code.
+
+- **`.env`** holds what differs **between machines**: passwords, URLs, debug on or off. It is never committed.
+- **`config/*.php`** holds what the application **is**. It is committed, reviewed and has defaults. It may read from `.env`.
+
+```php title="config/shop.php"
+<?php
+
+return [
+
+    // Whole percent. 8 means 8%.
+    'tax_percent' => (int) env('SHOP_TAX_PERCENT', 8),
+
+    // Money is always integer cents.
+    'shipping_cents' => (int) env('SHOP_SHIPPING_CENTS', 999),
+    'free_shipping_from_cents' => (int) env('SHOP_FREE_SHIPPING_FROM_CENTS', 15000),
+
+    // A product with this many or fewer pieces shows "Only N left".
+    'low_stock' => 5,
+
+    // A pending order older than this is cancelled and its stock returned.
+    'abandoned_after_minutes' => 30,
+
+];
+```
+
+Read it anywhere with `config('shop.tax_percent')`. These are the same numbers the React cart uses for its preview: 8% tax, $9.99 shipping, free from $150.
+
+<Aside type="caution" title="Call env() only inside config files">
+In production you run `php artisan config:cache`. It freezes all config into one file, and after that **Laravel no longer loads `.env` at all**. A call to `env('SHOP_TAX_PERCENT')` inside a controller works on your laptop and returns `null` in production. `config('shop.tax_percent')` works in both.
+</Aside>
+
+Notice the `(int)` cast. Everything in `.env` is text, so without the cast you would get the string `"8"`.
+
+## Money Is Integer Cents
+
+Open tinker (`php artisan tinker`) and try the classic:
+
+```php
+> 0.1 + 0.2 === 0.3
+= false
+
+> 19.99 * 100
+= 1999.0
+
+> (int) (19.99 * 100)
+= 1998
+
+> var_dump(19.99 * 100);
+float(1998.9999999999998)
+```
+
+A float cannot store most decimal fractions exactly, in PHP, JavaScript, C or Java. The second answer looks right only because tinker rounds for display. The third one just lost a cent. So the rule for this whole course, front and back, is: **money is an integer number of cents.** $149.00 is `14900`. Columns end in `_cents`, so nobody has to guess the unit.
+
+Plain integers still have a weakness: `$price + $quantity` is legal PHP and nonsense. A **value object** fixes that. It is a tiny immutable class that represents one value and knows the rules for it.
+
+```php title="app/Support/Money.php"
+<?php
+
+namespace App\Support;
+
+use InvalidArgumentException;
+use Stringable;
+
+/**
+ * An amount in integer cents. Never changes after creation:
+ * every operation returns a new Money.
+ */
+final readonly class Money implements Stringable
+{
+    private function __construct(public int $cents) {}
+
+    public static function fromCents(int $cents): self
+    {
+        return new self($cents);
+    }
+
+    /**
+     * Turn form input such as "149", "149.5" or "149.50" into cents,
+     * without ever going through a float.
+     */
+    public static function fromDecimal(string $amount): self
+    {
+        if (! preg_match('/^(\d{1,9})(?:\.(\d{1,2}))?$/', trim($amount), $match)) {
+            throw new InvalidArgumentException("[{$amount}] is not a valid amount.");
+        }
+
+        return new self((int) $match[1] * 100 + (int) str_pad($match[2] ?? '', 2, '0'));
+    }
+
+    public function plus(self $other): self
+    {
+        return new self($this->cents + $other->cents);
+    }
+
+    /** Subtract, but never go below zero. */
+    public function minus(self $other): self
+    {
+        return new self(max(0, $this->cents - $other->cents));
+    }
+
+    public function times(int $quantity): self
+    {
+        return new self($this->cents * $quantity);
+    }
+
+    /** A whole percentage, rounded half up, using integers only. */
+    public function percent(int $percent): self
+    {
+        return new self(intdiv($this->cents * $percent + 50, 100));
+    }
+
+    public function isAtLeast(self $other): bool
+    {
+        return $this->cents >= $other->cents;
+    }
+
+    public function toDecimal(): string
+    {
+        return number_format($this->cents / 100, 2, '.', '');
+    }
+
+    public function __toString(): string
+    {
+        return '$'.number_format($this->cents / 100, 2);
+    }
+}
+```
+
+Three decisions to notice:
+
+1. **`readonly` and a private constructor.** A `Money` cannot change after it is made, and the only ways in are the named constructors. `Money::fromCents(500)` cannot be confused with 500 dollars.
+2. **`percent()` never touches a float.** `intdiv(x + 50, 100)` is "divide by 100 and round half up". The React cart uses `Math.round`, which gives the same answer for positive numbers, so both sides agree to the cent.
+3. **`__toString()`** means Blade can print it directly: `{{ $total }}` shows `$149.00`. Dividing by 100 for *display* is fine. The number is never used for arithmetic again.
+
+Try it:
+
+```php
+> use App\Support\Money;
+> echo Money::fromDecimal('19.99')->times(3);
+$59.97
+
+> echo Money::fromCents(14900)->percent(8);
+$11.92
+```
+
+## The Order's Life: a Backed Enum
+
+An order is `pending`, then `paid`, then `shipped`, then `delivered`, or it is `cancelled`. If the status is a plain string, then `'Paid'`, `'payed'` and `'paid '` are all accepted by PHP and all wrong.
+
+A **backed enum** is a closed list where each case has a stored value. It can also carry behaviour, which makes it the natural home for the rule "which status may follow which":
+
+```php title="app/Enums/OrderStatus.php"
+<?php
+
+namespace App\Enums;
+
+enum OrderStatus: string
+{
+    case Pending = 'pending';
+    case Paid = 'paid';
+    case Shipped = 'shipped';
+    case Delivered = 'delivered';
+    case Cancelled = 'cancelled';
+
+    public function label(): string
+    {
+        return ucfirst($this->value);
+    }
+
+    /**
+     * @return list<self>
+     */
+    public function next(): array
+    {
+        return match ($this) {
+            self::Pending => [self::Paid, self::Cancelled],
+            self::Paid => [self::Shipped, self::Cancelled],
+            self::Shipped => [self::Delivered],
+            self::Delivered, self::Cancelled => [],
+        };
+    }
+
+    public function canBecome(self $next): bool
+    {
+        return in_array($next, $this->next(), strict: true);
+    }
+}
+```
+
+`match` has no `default` on purpose. If someone adds a `Refunded` case and forgets this method, Larastan reports the gap before a customer finds it. This is the same trick as the `never` check in the React cart reducer.
+
+```mermaid
+stateDiagram-v2
+  [*] --> pending
+  pending --> paid
+  pending --> cancelled
+  paid --> shipped
+  paid --> cancelled
+  shipped --> delivered
+```
+
+## Designing the Tables
+
+Draw the tables before typing any migration. Changing a drawing takes seconds. Changing a table that has real orders in it takes an evening.
+
+```mermaid
+erDiagram
+  CATEGORIES ||--o{ PRODUCTS : has
+  USERS ||--o{ ORDERS : places
+  ORDERS ||--|{ ORDER_ITEMS : contains
+  PRODUCTS |o--o{ ORDER_ITEMS : "sold as"
+  PRODUCTS {
+    int id PK
+    int category_id FK
+    string slug UK
+    int price_cents
+    int stock
+    bool is_active
+  }
+  ORDERS {
+    int id PK
+    string number UK
+    int user_id FK
+    string status
+    int total_cents
+    json shipping_address
+  }
+  ORDER_ITEMS {
+    int order_id FK
+    int product_id FK
+    string product_name
+    int unit_price_cents
+    int quantity
+  }
+```
+
+Carts and coupons join in Lesson 4, tags in Lesson 2, payment columns in Lesson 6. A real schema grows the same way, one migration at a time.
+
+### Why does `order_items` copy the name and the price?
+
+It looks like duplicated data, which your database course told you to avoid. But it is not the same fact. `products.price_cents` answers "what does it cost **today**?". `order_items.unit_price_cents` answers "what did this customer agree to pay **that day**?". If you only stored `product_id`, raising a price in January would silently rewrite every invoice from last year. Copying values at the moment of sale is called a **snapshot**.
+
+### The migrations
+
+Generate a model, its migration and its factory together, in this order (parents before children):
+
+```bash
+php artisan make:model Category -mf
+php artisan make:model Product -mf
+php artisan make:model Order -mf
+php artisan make:model OrderItem -mf
+```
+
+```php title="database/migrations/xxxx_create_categories_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('categories', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('slug')->unique();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('categories');
+    }
+};
+```
+
+```php title="database/migrations/xxxx_create_products_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('products', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('category_id')->constrained()->restrictOnDelete();
+            $table->string('name');
+            $table->string('slug')->unique();
+            $table->text('description');
+            $table->string('image_url')->nullable();
+            $table->unsignedInteger('price_cents');
+            $table->unsignedInteger('compare_at_price_cents')->nullable();
+            $table->unsignedInteger('stock')->default(0);
+            $table->boolean('is_active')->default(true);
+            $table->boolean('is_featured')->default(false);
+            $table->timestamps();
+
+            $table->index(['is_active', 'category_id', 'price_cents']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('products');
+    }
+};
+```
+
+```php title="database/migrations/xxxx_create_orders_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('orders', function (Blueprint $table) {
+            $table->id();
+            $table->string('number', 20)->unique();
+            $table->foreignId('user_id')->constrained()->restrictOnDelete();
+            $table->string('status', 20)->default('pending');
+            $table->unsignedInteger('subtotal_cents');
+            $table->unsignedInteger('discount_cents')->default(0);
+            $table->unsignedInteger('shipping_cents')->default(0);
+            $table->unsignedInteger('tax_cents')->default(0);
+            $table->unsignedInteger('total_cents');
+            $table->string('coupon_code', 40)->nullable();
+            $table->json('shipping_address');
+            $table->timestamps();
+
+            $table->index(['user_id', 'created_at']);
+            $table->index(['status', 'created_at']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('orders');
+    }
+};
+```
+
+```php title="database/migrations/xxxx_create_order_items_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('order_items', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('order_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('product_id')->nullable()->constrained()->nullOnDelete();
+            $table->string('product_name');
+            $table->unsignedInteger('unit_price_cents');
+            $table->unsignedInteger('quantity');
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('order_items');
+    }
+};
+```
+
+A **foreign key** is a promise the database keeps for you: this `category_id` really exists in `categories`. The part after it says what happens when the parent is deleted. This is a business decision, not a technical one:
+
+| Rule | Where | In plain English |
+| --- | --- | --- |
+| `restrictOnDelete()` | product → category, order → user | "You cannot delete a category that still has products." |
+| `cascadeOnDelete()` | order item → order | "An item without its order means nothing. Remove it too." |
+| `nullOnDelete()` | order item → product | "The product is gone, but the sale happened. Keep the row." |
+
+An **index** is like the index of a book: a sorted list that lets the database jump to the right rows instead of reading every page. We add one for each question the shop asks often: "active products in this category, by price", "this user's orders, newest first", "orders with this status". Column order matters: an index on `(is_active, category_id, price_cents)` helps a query that filters on the first column, or the first two, but not one that filters only on price. More in [Mastery: database performance](../../mastery/03-database-performance-and-locking/).
+
+<Aside type="caution" title="Why did my order_items migration run before orders?">
+Migrations run in file-name order, and the name starts with a timestamp in seconds. If two files are created in the same second, the letters decide, and `order_items` sorts before `orders` because `_` comes before `s`. MySQL then stops with an error about a missing `orders` table. Rename one file so its timestamp is one second later.
+</Aside>
+
+## Models: Fillable and Casts
+
+A model's `casts()` method tells Eloquent how to translate a raw column into a useful PHP type and back. This is where the enum meets the database.
+
+```php title="app/Models/Category.php"
+<?php
+
+namespace App\Models;
+
+use Database\Factories\CategoryFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['name', 'slug'])]
+class Category extends Model
+{
+    /** @use HasFactory<CategoryFactory> */
+    use HasFactory;
+}
+```
+
+```php title="app/Models/Product.php"
+<?php
+
+namespace App\Models;
+
+use App\Support\Money;
+use Database\Factories\ProductFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\RouteKey;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable([
+    'category_id', 'name', 'slug', 'description', 'image_url', 'price_cents',
+    'compare_at_price_cents', 'stock', 'is_active', 'is_featured',
+])]
+#[RouteKey('slug')]
+class Product extends Model
+{
+    /** @use HasFactory<ProductFactory> */
+    use HasFactory;
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'is_active' => 'boolean',
+            'is_featured' => 'boolean',
+        ];
+    }
+
+    public function price(): Money
+    {
+        return Money::fromCents($this->price_cents);
+    }
+}
+```
+
+```php title="app/Models/Order.php"
+<?php
+
+namespace App\Models;
+
+use App\Enums\OrderStatus;
+use App\Support\Money;
+use Database\Factories\OrderFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\RouteKey;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
+
+#[Fillable([
+    'number', 'user_id', 'status', 'subtotal_cents', 'discount_cents', 'shipping_cents',
+    'tax_cents', 'total_cents', 'coupon_code', 'shipping_address',
+])]
+#[RouteKey('number')]
+class Order extends Model
+{
+    /** @use HasFactory<OrderFactory> */
+    use HasFactory;
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'status' => OrderStatus::class,
+            'shipping_address' => 'array',
+        ];
+    }
+
+    /** A number that is easy to read out, and does not reveal how many orders we have. */
+    public static function newNumber(): string
+    {
+        return 'SS-'.Str::upper(Str::random(10));
+    }
+
+    public function total(): Money
+    {
+        return Money::fromCents($this->total_cents);
+    }
+}
+```
+
+```php title="app/Models/OrderItem.php"
+<?php
+
+namespace App\Models;
+
+use App\Support\Money;
+use Database\Factories\OrderItemFactory;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+
+#[Fillable(['order_id', 'product_id', 'product_name', 'unit_price_cents', 'quantity'])]
+class OrderItem extends Model
+{
+    /** @use HasFactory<OrderItemFactory> */
+    use HasFactory;
+
+    public function lineTotal(): Money
+    {
+        return Money::fromCents($this->unit_price_cents)->times($this->quantity);
+    }
+}
+```
+
+`#[RouteKey('slug')]` tells route model binding to look products up by slug, so URLs read `/products/studio-anc-headphones`. Orders use their random `number`. With plain ids, a customer who sees `/orders/57` knows you have sold 57 things, and will try `/orders/56`.
+
+<Stepper
+  caption="One status value travelling from the database to your code and back"
+  steps={[
+    {
+      title: '1. The row in the database',
+      art: `orders\nid | number         | status\n 1 | SS-4KQ2…       | 'paid'      ← plain text`,
+      note: 'The database only knows text. That is good: any tool can read it.',
+    },
+    {
+      title: '2. Eloquent hydrates the model',
+      art: `$order = Order::first();\n\n'paid'  ──cast──▶  OrderStatus::Paid`,
+      note: 'The cast calls OrderStatus::from(). A value that is not in the enum throws a ValueError at once.',
+    },
+    {
+      title: '3. Your code uses the enum',
+      art: `$order->status === OrderStatus::Paid      // true\n$order->status === 'paid'                 // false!\n$order->status->label()                   // "Paid"\n$order->status->canBecome(OrderStatus::Shipped) // true`,
+      note: 'Comparing with a string is the most common mistake. Compare with the case.',
+    },
+    {
+      title: '4. Saving turns it back into text',
+      art: `$order->status = OrderStatus::Shipped;\n$order->save();\n\nupdate orders set status = 'shipped' …`,
+      note: 'You never write ->value yourself when saving through the model.',
+    },
+  ]}
+/>
+
+## Factories and Seeders
+
+A **factory** is a recipe for a believable fake row. Tests and seeders both use it. A **seeder** fills the database with a known starting state.
+
+```php title="database/factories/CategoryFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Category;
+use Illuminate\Database\Eloquent\Factories\Factory;
+use Illuminate\Support\Str;
+
+/**
+ * @extends Factory<Category>
+ */
+class CategoryFactory extends Factory
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function definition(): array
+    {
+        $name = Str::title(fake()->unique()->words(2, asText: true));
+
+        return [
+            'name' => $name,
+            'slug' => Str::slug($name),
+        ];
+    }
+}
+```
+
+```php title="database/factories/ProductFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Category;
+use App\Models\Product;
+use Illuminate\Database\Eloquent\Factories\Factory;
+use Illuminate\Support\Str;
+
+/**
+ * @extends Factory<Product>
+ */
+class ProductFactory extends Factory
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function definition(): array
+    {
+        $name = Str::title(fake()->unique()->words(3, asText: true));
+
+        return [
+            'category_id' => Category::factory(),
+            'name' => $name,
+            'slug' => Str::slug($name),
+            'description' => fake()->paragraph(),
+            'image_url' => null,
+            'price_cents' => fake()->numberBetween(1500, 60000),
+            'compare_at_price_cents' => null,
+            'stock' => fake()->numberBetween(1, 40),
+            'is_active' => true,
+            'is_featured' => false,
+        ];
+    }
+
+    public function outOfStock(): static
+    {
+        return $this->state(['stock' => 0]);
+    }
+
+    public function inactive(): static
+    {
+        return $this->state(['is_active' => false]);
+    }
+}
+```
+
+```php title="database/factories/OrderFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Enums\OrderStatus;
+use App\Models\Order;
+use App\Models\User;
+use Illuminate\Database\Eloquent\Factories\Factory;
+
+/**
+ * @extends Factory<Order>
+ */
+class OrderFactory extends Factory
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function definition(): array
+    {
+        $subtotal = fake()->numberBetween(2000, 60000);
+
+        return [
+            'number' => Order::newNumber(),
+            'user_id' => User::factory(),
+            'status' => OrderStatus::Pending,
+            'subtotal_cents' => $subtotal,
+            'total_cents' => $subtotal,
+            'shipping_address' => [
+                'name' => fake()->name(),
+                'email' => fake()->safeEmail(),
+                'street' => fake()->streetAddress(),
+                'city' => fake()->city(),
+                'postal_code' => fake()->postcode(),
+                'country' => 'US',
+            ],
+        ];
+    }
+
+    public function status(OrderStatus $status): static
+    {
+        return $this->state(['status' => $status]);
+    }
+}
+```
+
+```php title="database/factories/OrderItemFactory.php"
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\Product;
+use Illuminate\Database\Eloquent\Factories\Factory;
+
+/**
+ * @extends Factory<OrderItem>
+ */
+class OrderItemFactory extends Factory
+{
+    /**
+     * @return array<string, mixed>
+     */
+    public function definition(): array
+    {
+        return [
+            'order_id' => Order::factory(),
+            'product_id' => Product::factory(),
+            'product_name' => fake()->words(3, asText: true),
+            'unit_price_cents' => fake()->numberBetween(1500, 60000),
+            'quantity' => fake()->numberBetween(1, 3),
+        ];
+    }
+}
+```
+
+The catalog seeder creates the same four hero products as the React course's mock data, then forty random ones so that pagination has something to do:
+
+```php title="database/seeders/CatalogSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Category;
+use App\Models\Product;
+use Illuminate\Database\Seeder;
+
+class CatalogSeeder extends Seeder
+{
+    public function run(): void
+    {
+        $categories = collect(['Keyboards', 'Audio', 'Monitors', 'Accessories'])
+            ->mapWithKeys(fn (string $name) => [
+                $name => Category::create(['name' => $name, 'slug' => strtolower($name)]),
+            ]);
+
+        $heroes = [
+            ['Keyboards', 'tactile-75-mechanical-keyboard', 'Tactile 75 Mechanical Keyboard', 14900, 17900, 18, 'Hot-swappable 75% aluminum board with a gasket mount and PBT keycaps.'],
+            ['Audio', 'studio-anc-headphones', 'Studio ANC Headphones', 22900, null, 9, 'Wireless over-ear headphones tuned for focus and clear calls.'],
+            ['Monitors', 'ultrawide-34-ips-monitor', 'UltraWide 34" IPS Monitor', 49900, 56900, 4, 'A 3440×1440 IPS display with 90W USB-C power delivery.'],
+            ['Accessories', 'braided-usb-c-hub-dock', 'Braided USB-C 8-in-1 Hub', 5900, null, 35, 'A compact dock with HDMI, Ethernet, an SD reader and pass-through power.'],
+        ];
+
+        foreach ($heroes as [$category, $slug, $name, $price, $compareAt, $stock, $description]) {
+            Product::create([
+                'category_id' => $categories[$category]->id,
+                'slug' => $slug,
+                'name' => $name,
+                'description' => $description,
+                'price_cents' => $price,
+                'compare_at_price_cents' => $compareAt,
+                'stock' => $stock,
+                'is_featured' => true,
+            ]);
+        }
+
+        Product::factory(40)
+            ->recycle($categories->values())
+            ->create();
+    }
+}
+```
+
+`recycle()` is worth remembering. Without it, each of the forty products would call `Category::factory()` and you would end up with forty new categories. With it, the factory picks one of the four you already have.
+
+```php title="database/seeders/DatabaseSeeder.php"
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\User;
+use Illuminate\Database\Seeder;
+
+class DatabaseSeeder extends Seeder
+{
+    public function run(): void
+    {
+        User::factory()->create([
+            'name' => 'Maya Customer',
+            'email' => 'maya@example.com',
+        ]);
+
+        $this->call(CatalogSeeder::class);
+    }
+}
+```
+
+Rebuild everything from zero:
+
+```bash
+php artisan migrate:fresh --seed
+```
+
+`migrate:fresh` **drops every table first**. It is perfect on your laptop and a disaster anywhere else.
+
+## Checkpoint: Ask the Database Questions
+
+```bash
+php artisan tinker
+```
+
+```php
+> App\Models\Product::count()
+= 44
+
+> App\Models\Category::pluck('slug')
+= Illuminate\Support\Collection {#6620
+    all: [
+      "accessories",
+      "audio",
+      "keyboards",
+      "monitors",
+    ],
+  }
+
+> echo App\Models\Product::firstWhere('slug', 'studio-anc-headphones')->price();
+$229.00
+
+> App\Enums\OrderStatus::Shipped->canBecome(App\Enums\OrderStatus::Cancelled)
+= false
+```
+
+Now test one of the database's promises. Try to delete a category that has products:
+
+```php
+> App\Models\Category::first()->delete()
+   Illuminate\Database\QueryException  SQLSTATE[23000]: Integrity constraint violation:
+   19 FOREIGN KEY constraint failed (…)
+```
+
+An error is the correct result here. The database refused to orphan your products, no matter which code asked.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Article:** [Laravel: Eloquent factories](https://laravel.com/docs/13.x/eloquent-factories). The full list of factory tricks, including `recycle`, `has` and `for`.
+- **Article:** [Laravel: Foreign key constraints](https://laravel.com/docs/13.x/migrations#foreign-key-constraints). What each `onDelete` option does.
+- **Article:** [Martin Fowler: Value Object](https://martinfowler.com/bliki/ValueObject.html). The short original explanation of the idea behind `Money`.
+</Aside>
+
+## Common Mistakes
+
+| Mistake | What happens | Do this instead |
+| --- | --- | --- |
+| `$table->float('price')` | Totals are off by a cent now and then | `unsignedInteger('price_cents')` |
+| `if ($order->status === 'paid')` | Always false, because the cast returns an enum | `=== OrderStatus::Paid` |
+| Editing a migration that already ran | Nothing happens; the migration is marked as done | New migration, or `migrate:fresh` if the data is throwaway |
+| `env()` inside `app/` | `null` in production after `config:cache` | `config('shop…')` |
+| Business rules in a controller | The API and the console cannot reuse them | An action in `app/Actions` |
+
+## Hands-On ShopStack Practice
+
+### Warm-up: Show the Saving
+
+Add a method `savingPercent(): ?int` to `Product`. For the keyboard (now $149, before $179) it returns `16`. When there is no "compare at" price, or it is not higher than the price, it returns `null`.
+
+<details>
+<summary>Hint</summary>
+
+Saving = `(compare_at - price) / compare_at * 100`. You can stay with integers: multiply by 100 first, then use `intdiv`. Rounding down is the honest choice here: never claim a bigger saving than the real one.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Models/Product.php (add this method)"
+public function savingPercent(): ?int
+{
+    $before = $this->compare_at_price_cents;
+
+    if ($before === null || $before <= $this->price_cents) {
+        return null;
+    }
+
+    return intdiv(($before - $this->price_cents) * 100, $before);
+}
+```
+
+```php
+> App\Models\Product::firstWhere('slug', 'tactile-75-mechanical-keyboard')->savingPercent()
+= 16
+```
+
+The exact value is 16.76%. Rounding to 17 would promise the customer more than they get.
+</details>
+
+### Stretch: Split Money Without Losing a Cent
+
+Three friends split a $100.00 order. `intdiv(10000, 3)` is 3333, and `3333 * 3` is 9999. One cent has vanished. Add `Money::split(int $parts): array` that returns a list of `Money` whose sum is always exactly the original.
+
+<details>
+<summary>Hint</summary>
+
+Compute the base share with `intdiv` and the leftover cents with `%`. Give one extra cent to the first `$leftover` people.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="app/Support/Money.php (add this method)"
+/**
+ * @return list<self>
+ */
+public function split(int $parts): array
+{
+    if ($parts < 1) {
+        throw new InvalidArgumentException('Split into at least one part.');
+    }
+
+    $share = intdiv($this->cents, $parts);
+    $leftover = $this->cents % $parts;
+
+    return array_map(
+        fn (int $i) => new self($share + ($i < $leftover ? 1 : 0)),
+        range(0, $parts - 1),
+    );
+}
+```
+
+```php
+> echo implode(' + ', App\Support\Money::fromCents(10000)->split(3));
+$33.34 + $33.33 + $33.33
+```
+
+The same idea is used when an order-level discount has to be shared between invoice lines.
+</details>
+
+## Check Your Understanding
+
+<Quiz
+  question="Your controller calls env('SHOP_TAX_PERCENT'). It works locally but gives null in production. Why?"
+  options={[
+    "The .env file must be committed to Git first",
+    "After php artisan config:cache, Laravel does not load .env any more, so only config() works",
+    "env() can only read variables that start with APP_",
+    "SQLite does not support environment variables",
+  ]}
+  answer={1}
+>
+  Caching the config writes the final values into one PHP file and skips `.env` on every request. Read `env()` only inside `config/*.php`, and use `config('shop.tax_percent')` everywhere else.
+</Quiz>
+
+<Quiz
+  question="A product is deleted from the catalog. What should happen to old order_items rows that point to it?"
+  options={[
+    "Delete them too with cascadeOnDelete, to keep the database tidy",
+    "Keep them: set product_id to null and rely on the copied name and price",
+    "Set their quantity to 0",
+    "Nothing, foreign keys only matter for inserts",
+  ]}
+  answer={1}
+>
+  The sale happened, and accounting needs the row. `nullOnDelete()` removes the dead link, and the snapshot (`product_name`, `unit_price_cents`) still tells the full story.
+</Quiz>
+
+<Think
+  id="laravel-intermediate-01-where-rule-lives"
+  prompt="A teammate puts the rule 'an order can only be cancelled before it ships' into OrderController::cancel(). Name two other places in ShopStack that will need this rule, and say where you would put it instead."
+>
+  The admin area, the API and a scheduled command that cancels abandoned orders all need it. If it lives in one controller, the other three will each invent their own version. The rule about *which status may follow which* belongs in `OrderStatus::canBecome()`. The operation (check the rule, change the status, give stock back) belongs in an action class such as `CancelOrder`, which every entry point calls.
+</Think>
+
+## Primary Sources & Further Reading
+
+- [Laravel: Configuration](https://laravel.com/docs/13.x/configuration)
+- [Laravel: Migrations](https://laravel.com/docs/13.x/migrations)
+- [Laravel: Enum casting](https://laravel.com/docs/13.x/eloquent-mutators#enum-casting)
+- [Laravel: Eloquent factories](https://laravel.com/docs/13.x/eloquent-factories)
+- [PHP manual: Backed enumerations](https://www.php.net/manual/en/language.enumerations.backed.php)
+
+**Next: [Lesson 2 · Eloquent relationships and queries](../02-eloquent-relationships-and-queries/)**

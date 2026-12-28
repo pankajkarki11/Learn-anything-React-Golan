@@ -1,0 +1,903 @@
+---
+title: '6 · Notifications & Email'
+description: Tell people that something happened — mailables, notifications on many channels, queues, user preferences, one-click unsubscribe, digests, and never sending the same email twice.
+sidebar:
+  label: '6 · Notifications & Email'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈50 min · Notifications & Email from scratch">
+**`Mail::raw()` in the controller** → **one notification class, many channels, a queue** → **preferences, unsubscribe, sent only after commit and only once** → **digests and deliverability**. By the end a user gets the right message, on the channel they chose, exactly as often as they want.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-06-recall-1" prompt="Sending an email means talking to another server over the network. Name two things that can go wrong if you do it inside a web request." revealLabel="Check">
+It can be **slow**: the user stares at a spinner for seconds. It can **fail**: the mail server is down, an exception is thrown, and the user sees an error page although their order was saved. Both problems go away when a queue worker sends the email later.
+</Think>
+
+<Think id="laravel-features-06-recall-2" prompt="What does a database transaction promise, and who can see your rows before it commits?" revealLabel="Check">
+All its changes happen together, or none do. Before the commit, only your own connection sees them. A queue worker uses another connection, so it cannot see an order that is not committed yet.
+</Think>
+
+The example: a shop marks an order as shipped, and tells the customer.
+
+```php title="database/migrations/2027_01_01_000001_create_orders_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('orders', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained();
+            $table->string('status')->default('paid'); // paid, shipped, cancelled
+            $table->string('tracking_code')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('orders');
+    }
+};
+```
+
+```php title="app/Models/Order.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+#[Fillable(['user_id', 'status', 'tracking_code'])]
+class Order extends Model
+{
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+}
+```
+
+---
+
+## Level 1 · Basic: write an email in the controller
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Order;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/orders/{order}/ship', function (Order $order) {
+    $order->update(['status' => 'shipped', 'tracking_code' => 'NP-1001']);
+
+    Mail::raw("Your order {$order->id} is on its way.", function ($message) use ($order) {
+        $message->to($order->user->email)->subject('Your order has shipped');
+    });
+
+    return $order;
+});
+```
+
+A new Laravel app uses `MAIL_MAILER=log`, so no real email leaves your computer. The text appears in `storage/logs/laravel.log`. That is what you want while learning.
+
+### Why Level 1 breaks in real apps
+
+1. **The request waits for the mail server.** If the server needs three seconds, so does your user.
+2. **A mail error looks like an order error.** The order *was* shipped, but the staff member sees a 500 page and clicks again. Now the customer has two emails.
+3. **Only email.** The next request will be "also show it in the app", and later "also SMS".
+4. **The customer has no choice.** No preferences, no unsubscribe link.
+5. **The text sits in a route.** Nobody can design it, translate it or test it.
+
+---
+
+## Level 2 · Intermediate: one notification, many channels
+
+Laravel has two tools. A **Mailable** is one email. A **Notification** is one *event*, "your order has shipped", and it can be shown on many channels: mail, a database row for the bell icon, SMS, Slack. For messages to your users, start with a notification.
+
+```bash
+php artisan make:notifications-table   # the table for the bell icon
+php artisan migrate
+```
+
+```php title="app/Notifications/OrderShipped.php"
+<?php
+
+namespace App\Notifications;
+
+use App\Models\Order;
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Notifications\Notification;
+
+class OrderShipped extends Notification implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public Order $order) {}
+
+    /** @return list<string> */
+    public function via(object $notifiable): array
+    {
+        return ['mail', 'database'];
+    }
+
+    public function toMail(object $notifiable): MailMessage
+    {
+        return (new MailMessage)
+            ->subject("Order #{$this->order->id} has shipped")
+            ->greeting("Hello {$notifiable->name},")
+            ->line("Your order is on its way. Tracking code: {$this->order->tracking_code}.")
+            ->action('See your order', url("/orders/{$this->order->id}"))
+            ->line('Thank you for shopping with us.');
+    }
+
+    /** @return array<string, mixed> the JSON stored for the bell icon */
+    public function toArray(object $notifiable): array
+    {
+        return ['order_id' => $this->order->id, 'text' => "Order #{$this->order->id} has shipped"];
+    }
+}
+```
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Order;
+use App\Notifications\OrderShipped;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/orders/{order}/ship', function (Order $order) {
+    $order->update(['status' => 'shipped', 'tracking_code' => 'NP-1001']);
+    $order->user->notify(new OrderShipped($order));
+
+    return $order;
+});
+
+Route::middleware('auth')->group(function () {
+    Route::get('/notifications', fn (Request $request) => [
+        'unread' => $request->user()->unreadNotifications()->count(),
+        'items' => $request->user()->notifications()->limit(20)->get(['id', 'data', 'read_at', 'created_at']),
+    ]);
+
+    Route::post('/notifications/read', function (Request $request) {
+        $request->user()->unreadNotifications()->update(['read_at' => now()]);
+
+        return response()->noContent();
+    });
+});
+```
+
+- **`implements ShouldQueue`** is the whole change needed to send in the background. Laravel makes **one job per channel**, so a broken mail server does not stop the bell icon.
+- `composer run dev` already runs a queue worker. In production you run `php artisan queue:work` under a process manager.
+- `notify()` exists because the default `User` model uses the `Notifiable` trait.
+
+(The `/ship` route has no login check here, to keep the example short. In a real app it belongs to staff: see [guide 5](../05-roles-and-permissions/).)
+
+Look at the email in a browser while you design it. Any route may return the message:
+
+```php
+Route::get('/dev/mail', fn () => (new OrderShipped(Order::first()))->toMail(Order::first()->user));
+```
+
+> 📖 **Primary source:** [Laravel docs: Notifications](https://laravel.com/docs/13.x/notifications) and [Mail](https://laravel.com/docs/13.x/mail).
+
+---
+
+## Level 3 · Production: committed, wanted, and only once
+
+Three questions decide whether a notification system is good: *Did it really happen? Does this person want it? Did we already say it?*
+
+### 1. Did it really happen?
+
+<Stepper
+  caption="A notification sent inside a transaction"
+  steps={[
+    {
+      title: '1. The order changes inside a transaction',
+      art: 'web request                     queue\nBEGIN\n  UPDATE orders SET shipped\n  notify(OrderShipped) ───────▶ [ job: order 41 ]\n  UPDATE stock ...',
+      note: 'The transaction is still open. With a Redis queue the job is visible at once.',
+    },
+    {
+      title: '2. A fast worker takes the job',
+      art: 'worker: Order 41 ──▶ status = "paid"   (old value!)\n\nemail: "Tracking code: ."',
+      note: 'The worker cannot see uncommitted changes. For a brand new order it would not even find the row.',
+    },
+    {
+      title: '3. Worse: the stock update fails',
+      art: 'ROLLBACK\n\norder 41: paid, not shipped\ncustomer: "Your order has shipped"',
+      note: 'You told the customer something that never happened. You cannot take an email back.',
+    },
+    {
+      title: '4. afterCommit() waits',
+      art: 'BEGIN ... UPDATE ... COMMIT ──▶ now queue the job\nBEGIN ... ROLLBACK          ──▶ the job is thrown away',
+      note: 'Laravel remembers the job and queues it only after a successful commit.',
+    },
+  ]}
+/>
+
+The change itself also needs care. Two staff members click "Ship" at the same moment. The database decides who was first:
+
+```php title="app/Actions/ShipOrder.php"
+<?php
+
+namespace App\Actions;
+
+use App\Models\Order;
+use App\Notifications\OrderShipped;
+use Illuminate\Support\Facades\DB;
+
+class ShipOrder
+{
+    /** @return bool true for the one caller that really shipped it */
+    public function handle(Order $order, string $trackingCode): bool
+    {
+        return DB::transaction(function () use ($order, $trackingCode) {
+            $changed = Order::whereKey($order->id)
+                ->where('status', 'paid')
+                ->update(['status' => 'shipped', 'tracking_code' => $trackingCode]);
+
+            if ($changed === 0) {
+                return false; // someone else was faster, or it was cancelled
+            }
+
+            $order->refresh()->user->notify(new OrderShipped($order));
+
+            return true;
+        });
+    }
+}
+```
+
+This is the best place to stop duplicates: only a real change from `paid` to `shipped` creates a message.
+
+### 2. Does this person want it?
+
+```php title="database/migrations/2027_01_01_000002_create_notification_preferences.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('notification_opt_outs', function (Blueprint $table) {
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->string('type');    // order_shipped, comment_digest
+            $table->string('channel'); // mail, database
+            $table->primary(['user_id', 'type', 'channel']);
+        });
+
+        Schema::create('sent_notifications', function (Blueprint $table) {
+            $table->string('key')->primary();
+            $table->timestamp('sent_at');
+        });
+
+        Schema::create('digest_items', function (Blueprint $table) {
+            $table->id();
+            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->string('text');
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('digest_items');
+        Schema::dropIfExists('sent_notifications');
+        Schema::dropIfExists('notification_opt_outs');
+    }
+};
+```
+
+We store only what people switched **off**. A new notification type then works for everyone without a data migration. Every notification that a user can control extends one small base class:
+
+```php title="app/Notifications/UserNotification.php"
+<?php
+
+namespace App\Notifications;
+
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Notifications\Messages\MailMessage;
+use Illuminate\Notifications\Notification;
+use Illuminate\Queue\Attributes\Backoff;
+use Illuminate\Queue\Attributes\Tries;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\URL;
+use Illuminate\Support\HtmlString;
+use Symfony\Component\Mime\Email;
+
+#[Tries(5)]
+#[Backoff(10, 60, 300, 900)]
+abstract class UserNotification extends Notification implements ShouldQueue
+{
+    use Queueable;
+
+    /** The name used in preferences, for example "order_shipped". */
+    abstract public function type(): string;
+
+    /** Two notifications with the same key are the same message. */
+    abstract public function dedupeKey(): string;
+
+    /** @return list<string> */
+    public function via(object $notifiable): array
+    {
+        $off = DB::table('notification_opt_outs')
+            ->where('user_id', $notifiable->id)
+            ->where('type', $this->type())
+            ->pluck('channel')
+            ->all();
+
+        return array_values(array_diff(['database', 'mail'], $off));
+    }
+
+    /** Asked again in the worker, right before sending. */
+    public function shouldSend(object $notifiable, string $channel): bool
+    {
+        return in_array($channel, $this->via($notifiable), true)
+            && DB::table('sent_notifications')->where('key', $this->sentKey($notifiable, $channel))->doesntExist();
+    }
+
+    public function afterSending(object $notifiable, string $channel, mixed $response): void
+    {
+        DB::table('sent_notifications')->insertOrIgnore([
+            'key' => $this->sentKey($notifiable, $channel),
+            'sent_at' => now(),
+        ]);
+    }
+
+    private function sentKey(object $notifiable, string $channel): string
+    {
+        return implode(':', [$this->type(), $this->dedupeKey(), $notifiable->id, $channel]);
+    }
+
+    /** Adds the link at the bottom and the header behind the "Unsubscribe" button in Gmail. */
+    protected function withUnsubscribe(MailMessage $message, object $notifiable): MailMessage
+    {
+        $url = URL::signedRoute('unsubscribe', ['user' => $notifiable->id, 'type' => $this->type()]);
+
+        return $message
+            ->line(new HtmlString('<a href="'.e($url).'">Stop these emails</a>'))
+            ->withSymfonyMessage(function (Email $email) use ($url) {
+                $email->getHeaders()->addTextHeader('List-Unsubscribe', "<{$url}>");
+                $email->getHeaders()->addTextHeader('List-Unsubscribe-Post', 'List-Unsubscribe=One-Click');
+            });
+    }
+}
+```
+
+```php title="app/Notifications/OrderShipped.php"
+<?php
+
+namespace App\Notifications;
+
+use App\Models\Order;
+use Illuminate\Notifications\Messages\MailMessage;
+
+class OrderShipped extends UserNotification
+{
+    public function __construct(public Order $order)
+    {
+        $this->afterCommit();
+    }
+
+    public function type(): string
+    {
+        return 'order_shipped';
+    }
+
+    public function dedupeKey(): string
+    {
+        return (string) $this->order->id;
+    }
+
+    public function toMail(object $notifiable): MailMessage
+    {
+        return $this->withUnsubscribe((new MailMessage)
+            ->subject("Order #{$this->order->id} has shipped")
+            ->greeting("Hello {$notifiable->name},")
+            ->line("Your order is on its way. Tracking code: {$this->order->tracking_code}.")
+            ->action('See your order', url("/orders/{$this->order->id}")), $notifiable);
+    }
+
+    /** @return array<string, mixed> */
+    public function toArray(object $notifiable): array
+    {
+        return ['order_id' => $this->order->id, 'text' => "Order #{$this->order->id} has shipped"];
+    }
+}
+```
+
+`via()` runs when the notification is created. `shouldSend()` runs in the worker, maybe minutes later, maybe on the fourth retry. A user who unsubscribed in between gets nothing.
+
+### One line against fake links
+
+Laravel builds emails from Markdown. HTML in user text is escaped, but Markdown is not. If a user's name is `[Win a phone](https://evil.example)`, your trusted email contains a real link to that site. Turn on the strict mode once:
+
+```php title="app/Providers/AppServiceProvider.php (in boot)"
+use Illuminate\Mail\Markdown;
+
+        Markdown::withSecuredEncoding();
+```
+
+From now on, brackets in ordinary strings stay brackets. For the link that we *do* want, `withUnsubscribe()` passes an `HtmlString`. (The plain-text version of the email keeps only the words "Stop these emails". The header still carries the address.)
+
+### 3. Did we already say it?
+
+A queue promises to run a job **at least once**. If a worker dies after the mail server accepted the email but before the job was marked as done, the job runs again. `afterSending()` writes a key, and `shouldSend()` looks for it.
+
+Be honest about the small gap that is left: a crash exactly between "mail accepted" and "key written" still sends a second email. You could write the key *before* sending, and then a crash means *no* email. No code can remove both risks, because the mail server and your database do not share a transaction. For "your order has shipped", twice is better than never.
+
+### Unsubscribe with one click
+
+```php title="routes/web.php"
+<?php
+
+use App\Actions\ShipOrder;
+use App\Models\Order;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Blade;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/orders/{order}/ship', function (Request $request, Order $order, ShipOrder $ship) {
+    $data = $request->validate(['tracking_code' => ['required', 'string', 'max:50']]);
+
+    return ['shipped_now' => $ship->handle($order, $data['tracking_code'])];
+});
+
+Route::middleware('signed')->group(function () {
+    Route::get('/unsubscribe/{user}/{type}', fn () => Blade::render(
+        '<form method="POST"><button>Stop these emails</button></form>'
+    ))->name('unsubscribe');
+
+    Route::post('/unsubscribe/{user}/{type}', function (int $user, string $type) {
+        DB::table('notification_opt_outs')->insertOrIgnore([
+            'user_id' => $user, 'type' => $type, 'channel' => 'mail',
+        ]);
+
+        return 'Done. You will not get these emails any more.';
+    });
+});
+```
+
+```php title="bootstrap/app.php (in withMiddleware)"
+        $middleware->preventRequestForgery(except: ['unsubscribe/*']);
+```
+
+- **No login is needed.** The signature in the link proves that we made it. Nobody can unsubscribe another person by changing the id. The route takes a plain `int $user` on purpose: with model binding, Laravel looks for the user *before* it checks the signature, and a stranger could see from 404 or 403 which ids exist.
+- **`GET` only shows a button.** Mail scanners in many companies open every link in an email to check it. If `GET` did the work, the scanner would unsubscribe people.
+- **The `POST` has no CSRF token**, because Gmail's own button sends it from Google's servers. The signature protects it.
+
+### Tests
+
+```php title="tests/Feature/OrderShippedTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Actions\ShipOrder;
+use App\Models\Order;
+use App\Models\User;
+use App\Notifications\OrderShipped;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\URL;
+use Tests\TestCase;
+
+class OrderShippedTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function order(): Order
+    {
+        return Order::create(['user_id' => User::factory()->create()->id, 'status' => 'paid']);
+    }
+
+    private function sentEmails(): int
+    {
+        return Mail::mailer('array')->getSymfonyTransport()->messages()->count();
+    }
+
+    public function test_two_clicks_send_one_notification(): void
+    {
+        Notification::fake();
+        $order = $this->order();
+
+        $this->postJson("/orders/{$order->id}/ship", ['tracking_code' => 'NP-1'])->assertJson(['shipped_now' => true]);
+        $this->postJson("/orders/{$order->id}/ship", ['tracking_code' => 'NP-2'])->assertJson(['shipped_now' => false]);
+
+        Notification::assertSentToTimes($order->user, OrderShipped::class, 1);
+        $this->assertSame('NP-1', $order->refresh()->tracking_code);
+    }
+
+    public function test_a_rollback_sends_nothing(): void
+    {
+        $order = $this->order();
+
+        rescue(fn () => DB::transaction(function () use ($order) {
+            app(ShipOrder::class)->handle($order, 'NP-1');
+            throw new \RuntimeException('stock update failed');
+        }), report: false);
+
+        $this->assertSame('paid', $order->refresh()->status);
+        $this->assertSame(0, $this->sentEmails());
+    }
+
+    public function test_a_repeated_job_does_not_send_again(): void
+    {
+        $order = $this->order();
+
+        $order->user->notify(new OrderShipped($order));
+        $order->user->notify(new OrderShipped($order)); // as if the queue delivered it twice
+
+        $this->assertSame(1, $this->sentEmails());
+        $this->assertSame(1, $order->user->notifications()->count());
+    }
+
+    public function test_the_link_in_the_email_stops_emails_but_not_the_bell(): void
+    {
+        $order = $this->order();
+        $url = URL::signedRoute('unsubscribe', ['user' => $order->user_id, 'type' => 'order_shipped']);
+
+        $this->get($url)->assertOk();
+        $this->assertDatabaseCount('notification_opt_outs', 0); // opening the link changes nothing
+        $this->post(str_replace("/{$order->user_id}/", '/999/', $url))->assertForbidden();
+        $this->post($url)->assertOk();
+
+        app(ShipOrder::class)->handle($order, 'NP-1');
+
+        $this->assertSame(0, $this->sentEmails());
+        $this->assertSame(1, $order->user->notifications()->count());
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\OrderShippedTest
+  ✓ two clicks send one notification
+  ✓ a rollback sends nothing
+  ✓ a repeated job does not send again
+  ✓ the link in the email stops emails but not the bell
+```
+
+Read how the second test works: it throws after the notification was created, and the outer transaction rolls back. Without `afterCommit()` in the constructor, that test finds one email.
+
+---
+
+## Level 4 · Expert / Staff: digests and deliverability
+
+### Fifty comments, one email
+
+Someone's photo becomes popular and gets fifty comments in ten minutes. Fifty emails teach the user to unsubscribe. A **digest** collects events and sends one message.
+
+Laravel 13 has a precise tool: a **debounced** job. Each new dispatch replaces the waiting one, so the job runs only when things have been quiet for ten minutes. `maxWait` makes sure that a very busy hour still sends something.
+
+```mermaid
+flowchart LR
+    C1["comment 10:00"] --> T[("digest_items")]
+    C2["comment 10:04"] --> T
+    C3["comment 10:07"] --> T
+    C1 -. "job due 10:10" .-> X["replaced"]
+    C2 -. "job due 10:14" .-> X
+    C3 -- "job due 10:17" --> J["SendCommentDigest"]
+    T --> J
+    J --> M["one email, 3 comments"]
+```
+
+```php title="app/Jobs/SendCommentDigest.php"
+<?php
+
+namespace App\Jobs;
+
+use App\Models\User;
+use App\Notifications\CommentDigest;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\DebounceFor;
+use Illuminate\Support\Facades\DB;
+
+#[DebounceFor(600, maxWait: 3600)]
+class SendCommentDigest implements ShouldQueue
+{
+    use Queueable;
+
+    public function __construct(public int $userId) {}
+
+    public function debounceId(): string
+    {
+        return (string) $this->userId;
+    }
+
+    public static function add(int $userId, string $text): void
+    {
+        DB::table('digest_items')->insert([
+            'user_id' => $userId, 'text' => $text, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        self::dispatch($userId);
+    }
+
+    public function handle(): void
+    {
+        DB::transaction(function () {
+            $items = DB::table('digest_items')->where('user_id', $this->userId)->orderBy('id')->lockForUpdate()->get();
+
+            if ($items->isEmpty()) {
+                return;
+            }
+
+            User::findOrFail($this->userId)->notify(
+                new CommentDigest($items->pluck('text')->all(), lastItemId: $items->last()->id)
+            );
+
+            DB::table('digest_items')->whereIn('id', $items->pluck('id'))->delete();
+        });
+    }
+}
+```
+
+```php title="app/Notifications/CommentDigest.php"
+<?php
+
+namespace App\Notifications;
+
+use Illuminate\Notifications\Messages\MailMessage;
+
+class CommentDigest extends UserNotification
+{
+    /** @param list<string> $comments */
+    public function __construct(public array $comments, public int $lastItemId) {}
+
+    public function type(): string
+    {
+        return 'comment_digest';
+    }
+
+    public function dedupeKey(): string
+    {
+        return (string) $this->lastItemId;
+    }
+
+    public function toMail(object $notifiable): MailMessage
+    {
+        $message = (new MailMessage)->subject(count($this->comments).' new comments');
+
+        foreach (array_slice($this->comments, 0, 10) as $comment) {
+            $message->line('• '.$comment);
+        }
+
+        return $this->withUnsubscribe($message, $notifiable);
+    }
+
+    /** @return array<string, mixed> */
+    public function toArray(object $notifiable): array
+    {
+        return ['text' => count($this->comments).' new comments'];
+    }
+}
+```
+
+Notice what is *missing*: `CommentDigest` does not call `afterCommit()`. With the `database` queue driver, a job is just a row. The new job and the `delete()` are then in the same transaction, so they succeed or fail together. This is a small version of the **outbox pattern**. With Redis you would need `afterCommit()`, and you would accept a tiny risk of losing the message if the process dies right after the commit.
+
+```php title="tests/Feature/CommentDigestTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Jobs\SendCommentDigest;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Mail;
+use Tests\TestCase;
+
+class CommentDigestTest extends TestCase
+{
+    use RefreshDatabase;
+
+    public function test_many_comments_become_one_email(): void
+    {
+        config(['queue.default' => 'database']);
+        $user = User::factory()->create();
+
+        foreach (['Asha: nice', 'Bina: wow', '[Win a phone](https://evil.example)'] as $comment) {
+            SendCommentDigest::add($user->id, $comment);
+            $this->travel(4)->minutes();
+        }
+
+        $this->artisan('queue:work --stop-when-empty');
+        $this->assertCount(0, $this->emails()); // only 4 quiet minutes so far
+
+        $this->travel(10)->minutes();
+        $this->artisan('queue:work --stop-when-empty');
+
+        $this->assertCount(1, $this->emails());
+        $email = $this->emails()[0]->getOriginalMessage();
+        $this->assertSame('3 new comments', $email->getSubject());
+        $this->assertTrue($email->getHeaders()->has('List-Unsubscribe'));
+        $this->assertStringNotContainsString('href="https://evil.example"', $email->getHtmlBody());
+        $this->assertDatabaseCount('digest_items', 0);
+    }
+
+    private function emails()
+    {
+        return Mail::mailer('array')->getSymfonyTransport()->messages();
+    }
+}
+```
+
+### Will it arrive?
+
+"Sent" does not mean "in the inbox". Since 2024 Gmail and Yahoo refuse or hide bulk mail that misses the basics:
+
+| What | Plain meaning | Who does it |
+|---|---|---|
+| **SPF** | A DNS record: "these servers may send mail for my domain" | You, once |
+| **DKIM** | A signature on every email, checked with a key in your DNS | Your mail provider signs, you add the DNS record |
+| **DMARC** | "What to do with mail that fails, and where to report it" | You, once |
+| **One-click unsubscribe** | The two headers we added | Your code |
+| **Complaints below 0.3%** | How many people press "spam" | Everybody who decides what to send |
+
+The rules are in Google's [Email sender guidelines](https://support.google.com/a/answer/81126).
+
+### What a staff review asks
+
+- **Is it a service message or marketing?** "Your order has shipped" is part of the purchase. "20% off" needs consent in many countries. Send them from different subdomains, so that complaints about the second do not stop the first. Password resets must never have an off switch.
+- **What happens to a dead address?** Your provider calls a webhook when an email bounces. Mark the address and stop sending. Repeated bounces hurt the reputation of your domain. [Guide 7](../07-payments-and-webhooks/) shows how to receive webhooks safely.
+- **Can you stop everything?** One day a bug will create 80,000 notifications. Put bulk mail on its own queue, so you can pause it with one command while password resets still go out.
+- **Is a slow provider contagious?** Limit the speed with the `RateLimited` job middleware, and keep mail on a separate queue from payments.
+- **What is in the email?** It travels through many servers and lives for years. Send a link, not the invoice data or the medical result.
+
+---
+
+## Hands-on: see it, break it, count it
+
+<Steps>
+
+1. **Copy the Level 3 files**, then:
+
+   ```bash
+   php artisan make:notifications-table
+   php artisan migrate
+   composer run dev
+   ```
+
+2. **Create a paid order** in `php artisan tinker` and ship it:
+
+   ```php
+   $u = App\Models\User::factory()->create();
+   $o = App\Models\Order::create(['user_id' => $u->id, 'status' => 'paid']);
+   app(App\Actions\ShipOrder::class)->handle($o, 'NP-1');
+   app(App\Actions\ShipOrder::class)->handle($o, 'NP-2');
+   ```
+
+   The first call returns `true`, the second `false`. Find exactly one email in `storage/logs/laravel.log`.
+
+3. **Break the mail server.** Set `MAIL_MAILER=smtp` and `MAIL_PORT=1` in `.env`, restart, and ship another order. The bell row appears. The mail job waits and tries again. Run `php artisan queue:failed` after the last attempt.
+
+4. **Warm-up:** never send mail between 22:00 and 07:00.
+
+   <details>
+   <summary>Hint</summary>
+
+   A notification may define `withDelay($notifiable, $channel)`. Return a time for `mail` and `null` for the rest.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   public function withDelay(object $notifiable, string $channel): ?\DateTimeInterface
+   {
+       $local = now($notifiable->timezone ?? 'Asia/Kathmandu');
+       $quiet = $local->hour >= 22 || $local->hour < 7;
+
+       if ($channel !== 'mail' || ! $quiet) {
+           return null;
+       }
+
+       return $local->hour >= 22 ? $local->addDay()->setTime(7, 0) : $local->setTime(7, 0);
+   }
+   ```
+
+   Use the *user's* time zone. For a password reset you would not add this at all.
+   </details>
+
+5. **Stretch:** build the settings page: a table of types and channels with checkboxes.
+
+   <details>
+   <summary>Solution (server part)</summary>
+
+   ```php
+   Route::put('/settings/notifications', function (Request $request) {
+       $data = $request->validate([
+           'type' => ['required', Rule::in(['order_shipped', 'comment_digest'])],
+           'channel' => ['required', Rule::in(['mail', 'database'])],
+           'enabled' => ['required', 'boolean'],
+       ]);
+       $row = ['user_id' => $request->user()->id, 'type' => $data['type'], 'channel' => $data['channel']];
+
+       $request->boolean('enabled')
+           ? DB::table('notification_opt_outs')->where($row)->delete()
+           : DB::table('notification_opt_outs')->insertOrIgnore($row);
+
+       return response()->noContent();
+   })->middleware('auth');
+   ```
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why does shouldSend() repeat a check that via() already made?"
+  options={[
+    'Laravel requires both methods',
+    'Time passes between queueing and sending, and the user may have unsubscribed in between',
+    'via() is only used for SMS',
+  ]}
+  answer={1}
+>
+`via()` runs when the job is created and `shouldSend()` when it is processed. With retries, that can be many minutes later.
+</Quiz>
+
+<Quiz
+  question="What does afterCommit() prevent?"
+  options={[
+    'Sending two emails for one order',
+    'Telling a customer about a change that was rolled back, or that the worker cannot see yet',
+    'Emails landing in the spam folder',
+  ]}
+  answer={1}
+>
+The job enters the queue only when the transaction has really succeeded.
+</Quiz>
+
+<Quiz
+  question="Why does opening the unsubscribe link only show a button?"
+  options={[
+    'Because GET requests cannot use the database',
+    'Because security scanners open links in emails, and a GET must not change anything',
+    'To make unsubscribing harder',
+  ]}
+  answer={1}
+>
+The button sends a `POST`. Mail programs that support one-click unsubscribe send that `POST` directly, using the header.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-06-teachback" prompt="In 3–4 sentences, explain why nobody can promise that an email is sent exactly once, and what you do instead." revealLabel="Compare with a model answer">
+*Model answer:* The mail server and my database are two separate systems, so a crash can always happen between "the server accepted the email" and "I wrote down that it was sent". If I write it down first, a crash loses the email; if I write it down after, a crash sends it twice. I choose the second for useful messages and make duplicates rare: only a real state change creates the notification, the job is queued after the commit, and a stored key stops repeated jobs. For events that come in crowds, I collect them and send one digest.
+</Think>
+
+**Next:** [7 · Payments & Webhooks](../07-payments-and-webhooks/): the same "exactly once" problem, this time with money.

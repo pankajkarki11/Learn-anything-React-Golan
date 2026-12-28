@@ -1,0 +1,489 @@
+---
+title: "Security, Resilience & Observability"
+description: "Defend, survive and understand a production Laravel app: a threat model, SQL injection, XSS, CSRF, SSRF, mass assignment, IDOR and unsafe unserialize with their fixes, signed URLs, key rotation, timeouts, retries, circuit breakers, structured logs with Context, Pulse, OpenTelemetry and health checks."
+sidebar:
+  label: "08 · Security & Resilience"
+  order: 8
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, Steps } from '@astrojs/starlight/components';
+
+<Aside type="note" title="Prerequisites & Foundations">
+You should know [authentication and policies](../../intermediate/03-authentication-and-authorization/), [Form Requests](../../basic/08-forms-validation-and-crud/) and [idempotency keys](../05-queues-and-distributed-workflows/#idempotent-jobs).
+</Aside>
+
+<Aside type="tip" title="Plain-English Intuition First">
+Think of a **bank branch**. *Security* is the door, the guard and the rule that a clerk may open only his own drawer. *Resilience* is what the branch does when the power fails: it keeps serving some customers instead of closing. *Observability* is the camera and the logbook, so that you can answer "what happened at 14:05?" on the next day. A bank needs all three, and each one is weak without the others.
+</Aside>
+
+---
+
+## Start with a Threat Model
+
+A **threat model** is a short answer to four questions. Write it before you build a feature, in ten minutes, on one page:
+
+1. **What do we have that is valuable?** Money, personal data, the ability to send email.
+2. **Who might attack, and through which entry?** A normal user with a changed URL, a bot, a former employee, a stolen laptop, a package from Composer.
+3. **What stops them today?**
+4. **What do we do about the rest?** Fix it, detect it, or accept it in writing.
+
+Mark the **trust boundaries**: the places where data moves from somebody you do not control into your code.
+
+```mermaid
+flowchart LR
+  U["Browser: untrusted"] -->|"input, cookies, files"| A["Laravel"]
+  W["Payment webhook: untrusted until the signature is checked"] --> A
+  A -->|"SQL"| D[("Database")]
+  A -->|"URL given by a user"| X["Other servers"]
+  A -->|"HTML"| U
+```
+
+Nearly every attack below has the same form: **data crosses a boundary and is treated as code or as permission**.
+
+---
+
+## Attacks and Their Fixes
+
+Each example ran in a small Laravel app, and the output is real. Try such things only on your own machine.
+
+### Injection: data becomes SQL
+
+```php
+$status = "paid' OR '1'='1";                                         // typed by a visitor
+
+DB::select("select * from orders where status = '$status'");         // 3 rows: everything
+DB::table('orders')->where('status', $status)->get();                // 0 rows: safe
+```
+
+The query builder sends the value separately from the SQL (a **binding**). You leave that protection when you use `DB::raw`, `whereRaw`, `orderByRaw` with a variable inside the string. Use placeholders: `whereRaw('total_cents > ?', [$min])`. Column names cannot be bound, so choose them from a list: `in_array($sort, ['price_cents', 'created_at'], true)`.
+
+### XSS: data becomes JavaScript
+
+```blade
+{{ $name }}      {{-- &lt;script&gt;steal()&lt;/script&gt;   shown as text --}}
+{!! $name !!}    {{-- <script>steal()</script>             executed --}}
+```
+
+Use `{!! !!}` only for HTML that you made or cleaned with a sanitizer such as `symfony/html-sanitizer`. One case is not covered by `{{ }}`:
+
+```html
+<a href="javascript:steal()">site</a>     <!-- output of <a href="{{ $user->website }}"> -->
+```
+
+Escaping makes text safe, not URLs. Validate with `'website' => ['url:https']`. As a second wall, send a `Content-Security-Policy` header that forbids inline scripts.
+
+### CSRF: another site uses your user's cookie
+
+A page on `evil.example` contains a form that posts to your app. The browser may add your user's session cookie. Laravel 13's `PreventRequestForgery` middleware first looks at the `Sec-Fetch-Site` header, which the browser sets and JavaScript cannot change. `same-origin` is accepted. Otherwise the request needs the CSRF token. A cross-site `PATCH` in the test got **419**.
+
+You are responsible for two things: never change data in a `GET` route, and when you exclude a webhook from this middleware, check its signature instead.
+
+### Mass assignment: data becomes a column
+
+A profile form has one field, `name`. A curious user adds `is_staff=1` to the request:
+
+```php
+$user->update($request->all());         // {"name":"Asha R","is_staff":1}   now an employee
+$user->update($request->validated());   // {"name":"Asha R","is_staff":0}
+```
+
+Use `validated()` or `$request->safe()`, and keep `#[Fillable]` short. Set fields such as `is_staff` or `user_id` with a normal assignment in an action.
+
+### IDOR: an id becomes permission
+
+**IDOR** means *insecure direct object reference*. The user changes `/orders/1` to another number, and the app shows it. It is the most common serious bug in web apps, because the code looks completely normal:
+
+```text title="User 2 asks for an order of user 1"
+Route::get('/orders/{order}', fn (Order $order) => $order)    200  {"id":1,"user_id":1}
+Order::where('user_id', $request->user()->id)->findOrFail()   404
+```
+
+Route model binding finds a row. It does **not** ask whether this user may see it. For every route with an id: a policy (`$this->authorize`, `can:view,order`), or a query that starts from the user (`$request->user()->orders()->findOrFail($id)`). Prefer 404 to 403 when even the existence of the record is private. And write the "other user" test for each endpoint, because no tool will find this for you.
+
+### SSRF: your server becomes the attacker's browser
+
+"Import a product image from a URL" sounds harmless. But your server sits *inside* your network. An attacker gives it `http://169.254.169.254/...`, the address where cloud providers offer credentials to the machine. This is **server-side request forgery**.
+
+```php title="app/Support/SafeUrl.php"
+public static function resolve(string $url, ?callable $dns = null): string
+{
+    $parts = parse_url($url);
+
+    if (($parts['scheme'] ?? '') !== 'https' || empty($parts['host']) || isset($parts['user'])) {
+        throw new InvalidArgumentException('Only plain https URLs are allowed.');
+    }
+
+    if (($parts['port'] ?? 443) !== 443) {
+        throw new InvalidArgumentException('Only port 443 is allowed.');
+    }
+
+    $ips = ($dns ?? gethostbynamel(...))($parts['host']) ?: [];
+
+    foreach ($ips as $ip) {
+        if (! filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_GLOBAL_RANGE)) {
+            throw new InvalidArgumentException('That host is not on the public internet.');
+        }
+    }
+
+    return $ips[0] ?? throw new InvalidArgumentException('That host does not exist.');
+}
+```
+
+```text title="Output"
+https://cdn.example.com/a.png       ok -> 93.184.216.34
+http://cdn.example.com/a.png        Only plain https URLs are allowed.
+https://127.0.0.1/                  That host is not on the public internet.
+https://metadata.evil.test/latest   That host is not on the public internet.
+https://intranet.evil.test/         That host is not on the public internet.
+https://user@cdn.example.com/       Only plain https URLs are allowed.
+```
+
+Checking the URL once is not enough. A redirect can lead to a private address, and a DNS name can change its answer between your check and the request. So connect to exactly the address that you checked, and do not follow redirects:
+
+```php
+$ip = SafeUrl::resolve($url);
+$host = parse_url($url, PHP_URL_HOST);
+
+$response = Http::timeout(5)
+    ->withoutRedirecting()
+    ->withOptions(['curl' => [CURLOPT_RESOLVE => ["{$host}:443:{$ip}"]]])
+    ->get($url);
+```
+
+Better still, run such downloads on a machine whose firewall blocks internal addresses. If users only need ten known sites, use a list of allowed hosts and forget the rest.
+
+### Unsafe deserialization: data becomes objects
+
+```php
+$cookie = 'O:8:"TempFile":1:{s:4:"path";s:9:"/etc/data";}';
+
+unserialize($cookie);                                  // __destruct would delete /etc/data
+unserialize($cookie, ['allowed_classes' => false]);    // __PHP_Incomplete_Class, harmless
+```
+
+`unserialize()` can create objects of any class in your project, including those in `vendor/`, and PHP later runs their `__destruct()`. Attackers build chains out of such classes. **Never call `unserialize()` on data from outside.** Use JSON. This is also why a leaked `APP_KEY` is so serious: with the key, an attacker can produce valid encrypted payloads.
+
+<Aside type="caution" title="The boring list that prevents most incidents">
+`APP_DEBUG=false` in production. `.env` never in Git and never below `public/`. `composer audit` in CI. Rate limits on login, OTP and password reset. Uploaded files get a new random name, a checked type, and are stored outside `public/`. Admin panels need two-factor login. Backups are tested by restoring them.
+</Aside>
+
+---
+
+## Signed URLs, Encryption & Key Rotation
+
+A **signed URL** lets somebody without an account open one thing for a limited time:
+
+```php
+$url = URL::temporarySignedRoute('invoices.show', now()->addMinutes(30), ['id' => 7]);
+
+Route::get('/invoices/{id}', [InvoiceController::class, 'show'])
+    ->name('invoices.show')
+    ->middleware('signed');
+```
+
+The signature is an HMAC of the whole URL. Changing 7 to 8 gave **403**. It is not secret, however: whoever gets the link can open it. Keep the time short, and require login for sensitive documents.
+
+**Encryption** protects columns such as an API secret or a citizenship number when the database is stolen. In a model: `'merchant_secret' => 'encrypted'`. An encrypted column cannot be searched or indexed. If you must search, store a second column with `hash_hmac('sha256', $value, $key)` and search there. Passwords are **hashed**, never encrypted.
+
+**Key rotation.** A former employee knows `APP_KEY`. If you simply replace it, everything encrypted becomes unreadable and all users are logged out:
+
+```text
+DecryptException: The MAC is invalid.          <- new key only
+eSewa merchant secret                          <- new key + APP_PREVIOUS_KEYS
+```
+
+<Steps>
+
+1. Generate a new key with `php artisan key:generate --show`.
+2. Set `APP_KEY` to the new one, and put the old one into `APP_PREVIOUS_KEYS`. New data uses the new key, and old data can still be read.
+3. Re-encrypt old rows in the background: read each model with `lazyById()` and save the value again.
+4. Remove the old key. If the key was really **stolen**, do step 3 quickly and also change the secrets themselves, because the attacker may already have read them.
+
+</Steps>
+
+---
+
+## Timeouts, Retries & Circuit Breakers
+
+Your checkout calls a payment provider. The provider is not down, only slow: 30 seconds per answer. Every PHP worker that calls it now waits for 30 seconds. After a minute all workers are busy, and your *home page* is down too, although it never calls the provider. This is a **cascading failure**, and three tools stop it.
+
+**1. Timeouts.** Laravel's HTTP client waits up to 30 seconds by default. For a web request that is far too long. Choose the number from your page budget.
+
+**2. Retries**, but only when repeating is safe and could help:
+
+```php title="app/Services/PaymentGateway.php"
+$response = Http::baseUrl(config('services.payments.url'))
+    ->connectTimeout(2)
+    ->timeout(5)
+    ->withHeaders(['Idempotency-Key' => "order-{$order->id}-charge"])
+    ->retry(
+        3,
+        fn (int $attempt) => random_int(0, 200 * 2 ** $attempt),       // backoff with jitter
+        fn (Throwable $e) => $e instanceof ConnectionException
+            || ($e instanceof RequestException && $e->response->serverError()),
+    )
+    ->post('/charges', ['amount' => $order->total_cents]);
+```
+
+With a fake provider that answers 503 twice, this returned `200 after 3 attempts`, always with the same key `order-77-charge`. Without the idempotency key, a retry after a timeout could charge twice. A timeout does not mean "it failed". It means "I do not know".
+
+- **Do not retry 4xx.** "Card declined" will not change in 400 ms.
+- **Jitter** is a random part of the delay. Without it, 1,000 clients that failed together will also come back together.
+- **Multiply the layers.** 3 tries in the client × 3 tries of the job × 2 clicks of the user = 18 calls to a service that is already in trouble. Retry in one layer only.
+- **Add up the worst case.** 3 tries × 5 seconds + waiting is more than 15 seconds. Is the user still there? If not, move the call to a queue.
+
+**3. A circuit breaker.** After several failures, stop calling for a while. It is like the breaker in your house: it opens to protect the rest.
+
+```php title="app/Support/CircuitBreaker.php (core)"
+public function call(Closure $request): mixed
+{
+    if ($this->cache->has("circuit:{$this->service}:open")) {
+        throw new CircuitOpen("{$this->service} is resting. Try again soon.");
+    }
+
+    try {
+        $result = $request();
+    } catch (Throwable $e) {
+        $this->recordFailure();      // after 3 failures: put the "open" key for 30 seconds
+        throw $e;
+    }
+
+    $this->cache->forget("circuit:{$this->service}:failures");
+
+    return $result;
+}
+```
+
+```text title="Output with maxFailures: 3, openSeconds: 30"
+call 1: ConnectionException - timed out
+call 2: ConnectionException - timed out
+call 3: ConnectionException - timed out
+call 4: CircuitOpen - khalti is resting. Try again soon.
+call 5: CircuitOpen - khalti is resting. Try again soon.
+after 31 s: 200
+```
+
+<Stepper
+  caption="The three states of a circuit breaker"
+  steps={[
+    { title: 'Closed: normal', art: `your app  ----->  payment API
+failures: 0 1 2`, note: 'Calls go through. Failures are counted.' },
+    { title: 'Open: resting', art: `your app  --X    payment API
+answer in 1 ms: CircuitOpen`, note: 'No worker waits any more. The other service gets time to recover.' },
+    { title: 'Half-open: one test', art: `after 30 s
+your app  --1-->  payment API
+success -> closed      failure -> open again`, note: 'The small version above lets all calls through after 30 seconds. A complete one allows only one test call, for example with a cache lock.' }
+  ]}
+/>
+
+Then decide what the user sees. This is **graceful degradation**: hide the recommendations, show the last known exchange rate with its time, offer cash on delivery, or accept the order and say "we will confirm the payment in a few minutes". Deciding this is a product question. Ask it before the outage.
+
+---
+
+## Observability: Answering "What Happened?"
+
+| Signal | Question | Tools |
+| :--- | :--- | :--- |
+| **Logs** | What exactly happened to order 77? | JSON logs, a log search |
+| **Metrics** | How many, how fast, since when? | Pulse, Prometheus, CloudWatch |
+| **Traces** | Where did the time go, across services? | OpenTelemetry |
+
+### Logs with context
+
+`Log::info("Order 7 placed by Asha")` is hard to search. Use a constant message plus data. And put facts that belong to the whole request into **Context** once:
+
+```php title="app/Http/Middleware/AddTraceContext.php"
+public function handle(Request $request, Closure $next): Response
+{
+    Context::add('trace_id', $request->header('X-Request-Id') ?? (string) Str::uuid());
+    Context::addHidden('ip', $request->ip());      // available in code, never written to logs
+
+    return $next($request);
+}
+```
+
+`Log::info('order placed', ['order_id' => 7])` in the request and another log line inside a queued job then produced:
+
+```json title="storage/logs, JSON formatter, shortened"
+{"message":"order placed","context":{"order_id":7},"extra":{"trace_id":"7f3c9a"}}
+{"message":"warehouse told","context":{"order_id":7},"extra":{"trace_id":"7f3c9a"}}
+```
+
+The second line comes from another process, minutes later perhaps, and still has the same `trace_id`. Laravel stores the context in the job's payload. One search now shows the complete story.
+
+Never log passwords, tokens, full card or citizenship numbers, or complete request bodies. Logs are copied to many places and read by many people.
+
+### Metrics, traces and alerts
+
+**[Laravel Pulse](https://laravel.com/docs/13.x/pulse)** is a dashboard inside your app for slow queries, slow jobs, slow outgoing requests, exceptions, cache hits and the heaviest users. It is the best first step for a single application. In high traffic, use sampling or the Redis ingest driver, so that measuring does not slow the app.
+
+**OpenTelemetry** is an open standard for traces. A trace is a tree of timed steps (spans) through all services. For PHP there is automatic instrumentation with a PECL extension plus Composer packages, including one for Laravel. Use it when a request crosses more than two services.
+
+**Alert on what users feel**, not on every technical detail. Define a target, called an **SLO** (service level objective): "99.5% of checkouts succeed within 2 seconds, over 30 days". That allows 0.5% failure. With 40,000 checkouts per month, it is 200. Page a person when this budget is being used up quickly. "CPU is 85%" is information for the morning, not a reason to wake someone.
+
+### Health checks
+
+Laravel's `/up` route answers 200 when the application boots. You can add checks:
+
+```php title="app/Providers/AppServiceProvider.php"
+Event::listen(DiagnosingHealth::class, fn () => DB::select('select 1'));
+```
+
+With a broken database, `/up` now returns **500**. Think before you do this. If the load balancer removes every server whose `/up` fails, a short database problem removes *all* servers at once, including the pages that would still work from the cache. Use two endpoints: a **liveness** check without dependencies for the load balancer, and a **deep** check for your monitoring.
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Bulletproof Coding: Essential Security](https://www.youtube.com/watch?v=vZyioMO6SWo) (Stephen Rees-Carter, Laracon AU 2024), a Laravel security specialist.
+- **Read:** [OWASP Top 10](https://owasp.org/Top10/) and the [SSRF prevention cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html).
+- **Read:** [Addressing cascading failures](https://sre.google/sre-book/addressing-cascading-failures/) and [Service level objectives](https://sre.google/sre-book/service-level-objectives/) (Google SRE book).
+</Aside>
+
+---
+
+## Key Takeaways
+
+<CardGrid>
+  <Card title="Finding a row is not permission" icon="warning">
+    Every route with an id needs a policy or a query that starts from the user, and a test with another user.
+  </Card>
+  <Card title="Data stays data" icon="setting">
+    Bind it for SQL, escape it for HTML, validate URLs, use `validated()` for columns, and never unserialize it.
+  </Card>
+  <Card title="Slow is worse than down" icon="rocket">
+    Short timeouts, few retries with jitter and an idempotency key, then a circuit breaker.
+  </Card>
+  <Card title="One trace id everywhere" icon="magnifier">
+    Context follows the request into the queue. JSON logs make it searchable.
+  </Card>
+</CardGrid>
+
+<Think id="laravel-mastery-08-idor-report" prompt="A customer writes: when I change the number in the invoice link, I see the invoices of other people. You are on call. Write down what you do in the first hour, the first day, and the first week.">
+**First hour.** Stop the leak before you look for the elegant fix. Close the route or add the ownership check, and deploy. Thank the customer and do not blame them. Save the access logs, because they may be deleted after some days. Tell your manager now, not later.
+
+**First day.** Find out how much was seen: which accounts opened invoices that were not theirs, and since which deploy. A `trace_id` and `user_id` in the logs make this possible. Without them you must assume the worst. Search for the same mistake in all other routes with an id. Ask your legal contact which people and authorities must be informed, and by when.
+
+**First week.** Write the "other user" test for every endpoint. Add an architecture or review rule. Hold a blameless review: why did our process allow this? Inform the affected customers honestly.
+
+Changing ids to UUIDs helps a little against guessing, but it is not the fix. The missing permission check is.
+</Think>
+
+<Quiz
+  question="A call to the payment API timed out after 5 seconds. What do you know?"
+  options={[
+    "The payment failed, so a retry is safe",
+    "The payment succeeded",
+    "Nothing certain. Ask for the status or repeat with the same idempotency key",
+    "The API is down"
+  ]}
+  answer={2}
+>
+The request may have arrived and the answer may have been lost. Only the provider knows.
+</Quiz>
+
+<Quiz
+  question="Which check is missing in: Route::delete('/addresses/{address}', fn (Address $address) => $address->delete())->middleware('auth')?"
+  options={[
+    "CSRF protection",
+    "Whether the logged-in user owns this address",
+    "SQL injection protection",
+    "Validation of the id"
+  ]}
+  answer={1}
+>
+`auth` proves who the user is. It does not say what they may do. Any logged-in user can delete any address here.
+</Quiz>
+
+---
+
+## Hands-On Staff Practice Drill
+
+### Drill 1: Security review
+
+Find at least five problems in this controller and fix them.
+
+```php
+public function import(Request $request)
+{
+    $csv = file_get_contents($request->url_to_import);
+    $name = $request->file('logo')->getClientOriginalName();
+    $request->file('logo')->move(public_path('logos'), $name);
+
+    $shop = Shop::find($request->shop_id);
+    $shop->update($request->all());
+
+    $rows = DB::select("select * from products where shop_id = {$request->shop_id} order by {$request->sort}");
+    Log::info('import', $request->all());
+
+    return view('import', ['message' => "Imported by <b>{$request->name}</b>", 'rows' => $rows]);
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+Follow each piece of request data to the place where it is used: network, disk, database, log, HTML.
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+1. **SSRF and local file reading.** `file_get_contents` accepts internal addresses and even `file:///var/www/.env`. Use `SafeUrl` and the HTTP client, with a size and time limit, in a queued job.
+2. **Upload of executable files.** `logo.php` in `public/` can be run by anybody. Validate `['image', 'max:2048']` and use `$file->store('logos')`, which creates a random name.
+3. **IDOR.** Nothing checks that the shop belongs to the user.
+4. **Mass assignment** by `$request->all()`.
+5. **SQL injection** in two places: `shop_id` needs a binding, and `sort` must come from a fixed list.
+6. **Secrets in logs.** `$request->all()` may contain tokens.
+7. **XSS**, if the view prints `$message` with `{!! !!}`, which the `<b>` suggests.
+
+```php
+public function import(ImportRequest $request, Shop $shop): View
+{
+    Gate::authorize('update', $shop);
+
+    $data = $request->validated();
+    $shop->update(['name' => $data['name'], 'logo_path' => $request->file('logo')->store('logos')]);
+
+    ImportProducts::dispatch($shop->id, $data['url_to_import']);     // checks SafeUrl inside the job
+    Log::info('import requested', ['shop_id' => $shop->id]);
+
+    return view('import', [
+        'importedBy' => $data['name'],                               // {{ }} in the template
+        'rows' => $shop->products()->orderBy($data['sort'])->paginate(50),
+    ]);
+}
+// ImportRequest: 'sort' => ['required', Rule::in(['name', 'price_cents', 'created_at'])]
+```
+</details>
+
+### Drill 2: Survive a slow provider
+
+Checkout calls a fraud-check API: normally 200 ms, today 25 seconds. You have 40 PHP workers and 12 checkouts per second. Calculate how long the site survives, then design the protection.
+
+<details>
+<summary>Hint</summary>
+
+How many workers does each second take? What should happen to an order that could not be checked?
+</details>
+
+<details>
+<summary>Model Solution</summary>
+
+Each second, 12 more workers start waiting. After 40 / 12 ≈ 3.3 seconds all are busy, and the whole site is down.
+
+- **Timeout** of 1 second (five times the normal time). Still 12 × 1 = 12 busy workers, so the site survives but checkout feels slow.
+- **Circuit breaker** after 5 failures: now nobody waits.
+- **Degradation**: a business rule for orders without an answer. For example, up to 5,000 rupees is accepted, and above that the order is stored as `pending_review` and a job repeats the check later. The owner of the fraud risk decides this, not the developer.
+- **Alert** on "share of orders without a fraud check > 5%", because the site now looks healthy while a protection is missing.
+- **Test it**: put a fake provider with a 25-second delay on staging and run the load test.
+</details>
+
+---
+
+## Primary Sources
+
+- [Laravel docs: CSRF](https://laravel.com/docs/13.x/csrf), [Encryption](https://laravel.com/docs/13.x/encryption), [HTTP Client](https://laravel.com/docs/13.x/http-client), [Context](https://laravel.com/docs/13.x/context) and [Pulse](https://laravel.com/docs/13.x/pulse)
+- [Timeouts, retries and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) (Amazon Builders' Library) and [Circuit Breaker](https://martinfowler.com/bliki/CircuitBreaker.html) (Martin Fowler)
+- [OpenTelemetry for PHP](https://opentelemetry.io/docs/languages/php/)
+- Next: [09 · Modular Monoliths, Packages & Multi-Tenancy →](../09-modular-monoliths-packages-and-multi-tenancy/)

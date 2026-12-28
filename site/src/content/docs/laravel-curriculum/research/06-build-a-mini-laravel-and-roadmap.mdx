@@ -1,0 +1,1593 @@
+---
+title: Build a Mini-Laravel, Benchmark It, and Plan Your 90 Days
+description: Build a complete small framework in plain PHP with a container, router, middleware pipeline, Blade-like templates and an active-record model on SQLite. Test it, measure it honestly, publish a package on Packagist, and follow a 90-day contributor roadmap.
+sidebar:
+  label: '6 · Mini-Laravel Lab & Roadmap'
+  order: 6
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Card, CardGrid, FileTree, Steps } from '@astrojs/starlight/components';
+
+Richard Feynman, a physicist, had this sentence on his blackboard: "What I cannot create, I do not understand." In this last research lesson you create a framework. It is small, but it is complete: it answers real HTTP requests, talks to a real database, and has tests.
+
+You will leave with four things:
+
+1. **Mini**, a working framework without any dependency, and a small notes app that runs on it.
+2. A **benchmark method** that does not lie to you.
+3. A **package** that is ready for Packagist.
+4. A **90-day plan** to become a contributor.
+
+<Aside type="tip" title="Plain-English Intuition First">
+You can drive a car for ten years without knowing why the clutch exists. Then you build a **go-kart** in the garage from an old engine, four wheels and a rope for steering. It is slow, it is loud, and you would not take it on the highway. But from that day you understand every sound your real car makes.
+
+Mini is our go-kart. Please do not deploy it.
+</Aside>
+
+## 1. Build lab: Mini
+
+The framework is 11 files with 638 lines. Without empty lines and comments, about 490 lines remain. You need PHP 8.3 or newer with `pdo_sqlite`, and nothing else: no Composer, no `vendor` folder.
+
+<FileTree>
+- mini-laravel/
+  - src/ the framework, namespace `Mini`
+    - autoload.php
+    - Container.php
+    - Request.php
+    - Response.php
+    - HttpException.php
+    - Pipeline.php
+    - Router.php
+    - View.php
+    - Query.php
+    - Model.php
+    - App.php
+  - views/
+    - layout.mini.php
+    - notes.mini.php
+    - note.mini.php
+  - public/
+    - index.php
+  - app.php the notes application
+  - test.php
+  - bench.php
+</FileTree>
+
+```mermaid
+flowchart LR
+  B["Browser"] --> I["public/index.php"]
+  I --> A["App::handle()"]
+  A --> P1["Pipeline: global middleware"]
+  P1 --> R["Router"]
+  R --> P2["Pipeline: route middleware"]
+  P2 --> C["Controller, built by the Container"]
+  C --> M["Model and Query"]
+  M --> D[("SQLite")]
+  C --> V["View"]
+  C --> S["Response"]
+  S --> B
+```
+
+Compare this picture with the trace in [Lesson 3](../03-inside-the-laravel-framework-source/). It is the same journey with fewer desks. Create the folders `src`, `views` and `public`, and then type the files one after the other. Typing teaches more than copying.
+
+### 1.1 Autoloading
+
+```php title="src/autoload.php"
+<?php
+
+// PSR-4 in five lines: Mini\Router lives in src/Router.php
+spl_autoload_register(function (string $class): void {
+    if (str_starts_with($class, 'Mini\\')) {
+        require __DIR__.'/'.str_replace('\\', '/', substr($class, 5)).'.php';
+    }
+});
+```
+
+PHP calls this function when it meets an unknown class. `Mini\Router` becomes `src/Router.php`. Composer does the same with your PSR-4 settings, only for many namespaces and with a cache.
+
+### 1.2 The container
+
+A **container** is an object that builds other objects. **Autowiring** means it reads the constructor and finds out by itself what is needed.
+
+```php title="src/Container.php"
+<?php
+
+namespace Mini;
+
+use Closure;
+use ReflectionClass;
+use ReflectionFunction;
+use ReflectionFunctionAbstract;
+use ReflectionNamedType;
+use RuntimeException;
+
+class Container
+{
+    private array $bindings = [];
+    private array $instances = [];
+    private array $building = [];
+
+    public function bind(string $id, Closure|string|null $concrete = null, bool $shared = false): void
+    {
+        unset($this->instances[$id]);
+        $this->bindings[$id] = ['concrete' => $concrete ?? $id, 'shared' => $shared];
+    }
+
+    public function singleton(string $id, Closure|string|null $concrete = null): void
+    {
+        $this->bind($id, $concrete, shared: true);
+    }
+
+    public function instance(string $id, object $object): void
+    {
+        $this->instances[$id] = $object;
+    }
+
+    public function make(string $id): object
+    {
+        if (isset($this->instances[$id])) {
+            return $this->instances[$id];
+        }
+
+        if (isset($this->building[$id])) {
+            $chain = implode(' -> ', [...array_keys($this->building), $id]);
+            throw new RuntimeException("Circular dependency: $chain");
+        }
+
+        $this->building[$id] = true;
+
+        try {
+            $concrete = $this->bindings[$id]['concrete'] ?? $id;
+            $object = match (true) {
+                $concrete instanceof Closure => $concrete($this),
+                $concrete !== $id => $this->make($concrete),   // interface -> class
+                default => $this->build($id),                  // autowiring
+            };
+        } finally {
+            unset($this->building[$id]);
+        }
+
+        if ($this->bindings[$id]['shared'] ?? false) {
+            $this->instances[$id] = $object;
+        }
+
+        return $object;
+    }
+
+    /** Call any function or [Class, 'method'] and inject what it asks for. */
+    public function call(callable|array $target, array $parameters = []): mixed
+    {
+        if (is_array($target) && is_string($target[0])) {
+            $target[0] = $this->make($target[0]);
+        }
+
+        return $target(...$this->arguments(new ReflectionFunction($target(...)), $parameters));
+    }
+
+    private function build(string $class): object
+    {
+        if (! class_exists($class) || ! ($reflector = new ReflectionClass($class))->isInstantiable()) {
+            throw new RuntimeException("Cannot build [$class]. Did you forget to bind it?");
+        }
+
+        $constructor = $reflector->getConstructor();
+
+        return $constructor ? new $class(...$this->arguments($constructor)) : new $class;
+    }
+
+    private function arguments(ReflectionFunctionAbstract $function, array $given = []): array
+    {
+        $arguments = [];
+
+        foreach ($function->getParameters() as $parameter) {
+            $name = $parameter->getName();
+            $type = $parameter->getType();
+            $isClass = $type instanceof ReflectionNamedType && ! $type->isBuiltin();
+
+            $arguments[] = match (true) {
+                array_key_exists($name, $given) => $given[$name],
+                $parameter->isDefaultValueAvailable() => $parameter->getDefaultValue(),
+                $isClass => $this->make($type->getName()),
+                default => throw new RuntimeException("Cannot resolve \${$name} in {$function->getName()}()"),
+            };
+        }
+
+        return $arguments;
+    }
+}
+```
+
+Follow `make('NoteController')` once with your finger:
+
+1. No stored instance, not under construction, no binding. So `build()` runs.
+2. Reflection finds the constructor parameter `View $view`. `arguments()` calls `make(View::class)`.
+3. `View` has a binding with a closure. The closure runs and creates it.
+4. `View` was registered as a singleton, so the object is stored. The controller receives it.
+
+The array `$building` is the safety rope. If a hen needs an egg and the egg needs the hen, we report the full chain instead of running until the memory is full.
+
+### 1.3 Request and response
+
+```php title="src/Request.php"
+<?php
+
+namespace Mini;
+
+final class Request
+{
+    public function __construct(
+        public readonly string $method,
+        public readonly string $path,
+        public readonly array $query = [],
+        public readonly array $body = [],
+        public readonly array $headers = [],   // lower-case names
+    ) {}
+
+    /** From PHP's superglobals (public/index.php). */
+    public static function capture(): self
+    {
+        $headers = array_change_key_case(getallheaders());
+        $isJson = str_contains($headers['content-type'] ?? '', 'json');
+        $body = $isJson ? json_decode(file_get_contents('php://input'), true) : $_POST;
+
+        return self::create($_SERVER['REQUEST_METHOD'], $_SERVER['REQUEST_URI'], is_array($body) ? $body : [], $headers);
+    }
+
+    /** By hand (tests). */
+    public static function create(string $method, string $uri, array $body = [], array $headers = []): self
+    {
+        parse_str((string) parse_url($uri, PHP_URL_QUERY), $query);
+        $path = '/'.trim(rawurldecode((string) parse_url($uri, PHP_URL_PATH)), '/');
+
+        return new self(strtoupper($method), $path, $query, $body, array_change_key_case($headers));
+    }
+
+    public function input(string $key, mixed $default = null): mixed
+    {
+        return $this->body[$key] ?? $this->query[$key] ?? $default;
+    }
+
+    public function header(string $name): ?string
+    {
+        return $this->headers[strtolower($name)] ?? null;
+    }
+
+    public function wantsJson(): bool
+    {
+        return str_contains($this->header('accept') ?? '', 'json');
+    }
+}
+```
+
+```php title="src/Response.php"
+<?php
+
+namespace Mini;
+
+final class Response
+{
+    public function __construct(
+        public string $content = '',
+        public int $status = 200,
+        public array $headers = ['Content-Type' => 'text/html; charset=utf-8'],
+    ) {}
+
+    /** Whatever a controller returned becomes a Response. */
+    public static function from(mixed $result): self
+    {
+        return match (true) {
+            $result instanceof self => $result,
+            is_string($result) => new self($result),
+            default => self::json($result),
+        };
+    }
+
+    public static function json(mixed $data, int $status = 200): self
+    {
+        return new self(json_encode($data, JSON_THROW_ON_ERROR), $status, ['Content-Type' => 'application/json']);
+    }
+
+    public static function redirect(string $to): self
+    {
+        return new self('', 303, ['Location' => $to]);
+    }
+
+    public function send(): void
+    {
+        http_response_code($this->status);
+
+        foreach ($this->headers as $name => $value) {
+            header("$name: $value");
+        }
+
+        echo $this->content;
+    }
+}
+```
+
+```php title="src/HttpException.php"
+<?php
+
+namespace Mini;
+
+final class HttpException extends \RuntimeException
+{
+    public function __construct(public readonly int $status, string $message)
+    {
+        parent::__construct($message);
+    }
+}
+```
+
+`Request` has two entrances. `capture()` reads what the web server gives us. `create()` builds a request by hand, and that is what makes the whole framework testable without a browser. `Response::from()` is the reason a controller may return a string or an array.
+
+### 1.4 The pipeline
+
+```php title="src/Pipeline.php"
+<?php
+
+namespace Mini;
+
+use Closure;
+
+final class Pipeline
+{
+    public function __construct(private Container $container) {}
+
+    /** Wrap $destination in every middleware, last one first, then run the result. */
+    public function run(Request $request, array $middleware, Closure $destination): Response
+    {
+        $onion = array_reduce(
+            array_reverse($middleware),
+            fn (Closure $next, string $class) =>
+                fn (Request $request) => $this->container->make($class)->handle($request, $next),
+            $destination,
+        );
+
+        return $onion($request);
+    }
+}
+```
+
+This is the shortest file and the hardest one. `array_reduce()` begins with the destination and wraps one middleware around it in every round:
+
+<Stepper
+  caption="Building the onion for [MeasureTime, BlockCrossSiteForms]"
+  steps={[
+    {
+      title: 'Start',
+      art: `  $next = router`,
+      note: 'The destination is the innermost part. The middleware list was reversed, so the last middleware comes first.'
+    },
+    {
+      title: 'Round 1: wrap BlockCrossSiteForms',
+      art: `  $next = Block( router )`,
+      note: 'The result is a new closure. It has not run yet. It only remembers what to call.'
+    },
+    {
+      title: 'Round 2: wrap MeasureTime',
+      art: `  $next = Measure( Block( router ) )`,
+      note: 'Now the first middleware of the list is the outermost layer. This is the finished onion.'
+    },
+    {
+      title: 'Call it: the way in',
+      art: `  request
+    |  Measure: remember the start time
+    |     Block: is the form from our site?
+    v        router -> controller -> Response`,
+      note: 'Each middleware runs its code before $next($request) on the way in.'
+    },
+    {
+      title: 'The way out',
+      art: `             Response
+          Block: nothing to do
+       Measure: add the Server-Timing header
+    |
+    v
+  browser`,
+      note: 'The code after $next($request) runs on the way out, in reverse order. If Block throws an exception, the router is never called.'
+    }
+  ]}
+/>
+
+### 1.5 The router
+
+```php title="src/Router.php"
+<?php
+
+namespace Mini;
+
+use Closure;
+
+final class Router
+{
+    private array $routes = [];
+
+    public function __construct(private Container $container) {}
+
+    public function get(string $uri, Closure|array $action, array $middleware = []): void
+    {
+        $this->add('GET', $uri, $action, $middleware);
+    }
+
+    public function post(string $uri, Closure|array $action, array $middleware = []): void
+    {
+        $this->add('POST', $uri, $action, $middleware);
+    }
+
+    public function add(string $method, string $uri, Closure|array $action, array $middleware = []): void
+    {
+        // "/notes/{id}" becomes "#^/notes/(?<id>[^/]+)$#D"
+        $quoted = preg_quote('/'.trim($uri, '/'), '#');
+        $regex = preg_replace('/\\\\\{(\w+)\\\\\}/', '(?<$1>[^/]+)', $quoted);
+
+        $this->routes[] = ['regex' => "#^$regex$#D"] + compact('method', 'action', 'middleware');
+    }
+
+    public function dispatch(Request $request): Response
+    {
+        $allowed = [];
+
+        foreach ($this->routes as $route) {
+            if (! preg_match($route['regex'], $request->path, $matches)) {
+                continue;
+            }
+
+            if ($route['method'] !== $request->method) {
+                $allowed[] = $route['method'];
+                continue;
+            }
+
+            $parameters = array_filter($matches, is_string(...), ARRAY_FILTER_USE_KEY);
+
+            return (new Pipeline($this->container))->run(
+                $request,
+                $route['middleware'],
+                fn (Request $request) => Response::from($this->container->call($route['action'], $parameters)),
+            );
+        }
+
+        throw $allowed
+            ? new HttpException(405, 'Method Not Allowed. Use '.implode(', ', $allowed))
+            : new HttpException(404, 'Not Found');
+    }
+}
+```
+
+The route `/notes/{id}` is turned into the regular expression `#^/notes/(?<id>[^/]+)$#D`. The named group `(?<id>...)` puts the value in `$matches['id']`, and the container gives it to the parameter with the name `$id`. When the path fits but the method does not, the honest answer is 405 (Method Not Allowed), not 404.
+
+### 1.6 Templates
+
+```php title="src/View.php"
+<?php
+
+namespace Mini;
+
+use RuntimeException;
+
+final class View
+{
+    private array $sections = [];
+    private array $open = [];
+    private ?string $layout = null;
+
+    public function __construct(private string $viewPath, private string $cachePath) {}
+
+    public function render(string $name, array $data = []): string
+    {
+        $this->sections = $this->open = [];
+
+        // Render the page, then its layout, then the layout's layout...
+        do {
+            $this->layout = null;
+            $html = $this->evaluate($this->compiledPath($name), $data);
+            $name = $this->layout;
+        } while ($name !== null);
+
+        return $html;
+    }
+
+    /** Compile a template string into plain PHP. */
+    public function compile(string $template): string
+    {
+        $php = preg_replace('/\{\{--.*?--\}\}/s', '', $template);
+        $php = preg_replace('/\{!!\s*(.+?)\s*!!\}/s', '<?php echo $1; ?>', $php);
+        $php = preg_replace('/\{\{\s*(.+?)\s*\}\}/s', '<?php echo \\Mini\\View::e($1); ?>', $php);
+
+        // Directives with arguments, then directives without. (?2) matches nested parentheses.
+        return preg_replace_callback(
+            '/@(if|elseif|foreach|extends|section|yield)\s*(\((?:[^()]++|(?2))*\))|@(else|endif|endforeach|endsection)\b/',
+            fn (array $m) => '<?php '.match ($m[3] ?? $m[1]) {
+                'extends' => "\$this->layout = $m[2];",
+                'section' => "\$this->start$m[2];",
+                'endsection' => '$this->stop();',
+                'yield' => "echo \$this->sections[$m[2]] ?? '';",
+                'else' => 'else:',
+                'endif', 'endforeach' => "$m[3];",
+                default => "$m[1] $m[2]:",
+            }.' ?>',
+            $php,
+        );
+    }
+
+    public static function e(mixed $value): string
+    {
+        return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    private function start(string $section): void
+    {
+        $this->open[] = $section;
+        ob_start();
+    }
+
+    private function stop(): void
+    {
+        $this->sections[array_pop($this->open)] = ob_get_clean();
+    }
+
+    /** Compile only when the template is newer than the compiled file. */
+    private function compiledPath(string $name): string
+    {
+        $source = "$this->viewPath/$name.mini.php";
+        $target = "$this->cachePath/".hash('xxh128', $source).'.php';
+
+        if (! is_file($source)) {
+            throw new RuntimeException("View [$name] not found.");
+        }
+
+        if (! is_file($target) || filemtime($target) < filemtime($source)) {
+            is_dir($this->cachePath) || mkdir($this->cachePath, 0755, true);
+            file_put_contents($target, $this->compile(file_get_contents($source)), LOCK_EX);
+        }
+
+        return $target;
+    }
+
+    private function evaluate(string $__path, array $__data): string
+    {
+        $__level = ob_get_level();
+        ob_start();
+
+        try {
+            extract($__data, EXTR_SKIP);
+            include $__path;
+
+            return ob_get_contents();
+        } finally {
+            while (ob_get_level() > $__level) {   // also cleans up after an exception
+                ob_end_clean();
+            }
+        }
+    }
+}
+```
+
+A template engine sounds like a big thing. It is a **translator**: text in, PHP out. Three replacements handle comments and echoes, and one handles the directives. The strange part `(?2)` calls the second group again inside itself. This way the pattern can find the matching bracket in `@if (count($notes) > 0)`.
+
+The most important word in this file is `htmlspecialchars`. `{{ }}` escapes by default. If you had to remember it each time, you would forget it once, and once is enough for an attack.
+
+### 1.7 The database layer
+
+```php title="src/Query.php"
+<?php
+
+namespace Mini;
+
+use InvalidArgumentException;
+use PDO;
+
+final class Query
+{
+    private array $wheres = [];
+    private array $bindings = [];
+    private string $order = '';
+    private string $limit = '';
+
+    public function __construct(private PDO $pdo, private string $table, private string $model) {}
+
+    public function where(string $column, mixed $operator, mixed $value = null): self
+    {
+        if (func_num_args() === 2) {
+            [$operator, $value] = ['=', $operator];
+        }
+
+        if (! in_array($operator, ['=', '!=', '<', '<=', '>', '>=', 'like'], true)) {
+            throw new InvalidArgumentException("Bad operator [$operator].");
+        }
+
+        $this->wheres[] = $this->wrap($column)." $operator ?";
+        $this->bindings[] = $value;
+
+        return $this;
+    }
+
+    public function orderBy(string $column, string $direction = 'asc'): self
+    {
+        $this->order = ' order by '.$this->wrap($column).(strtolower($direction) === 'desc' ? ' desc' : ' asc');
+
+        return $this;
+    }
+
+    public function limit(int $count): self
+    {
+        $this->limit = " limit $count";
+
+        return $this;
+    }
+
+    public function toSql(string $select = '*'): string
+    {
+        $where = $this->wheres ? ' where '.implode(' and ', $this->wheres) : '';
+
+        return "select $select from {$this->wrap($this->table)}$where$this->order$this->limit";
+    }
+
+    public function get(): array
+    {
+        $rows = $this->run($this->toSql())->fetchAll(PDO::FETCH_ASSOC);
+
+        return array_map($this->model::hydrate(...), $rows);
+    }
+
+    public function first(): ?Model
+    {
+        return $this->limit(1)->get()[0] ?? null;
+    }
+
+    public function find(int|string $id): ?Model
+    {
+        return $this->where('id', $id)->first();
+    }
+
+    public function count(): int
+    {
+        return (int) $this->run($this->toSql('count(*)'))->fetchColumn();
+    }
+
+    public function insert(array $values): int
+    {
+        $columns = implode(', ', array_map($this->wrap(...), array_keys($values)));
+        $marks = implode(', ', array_fill(0, count($values), '?'));
+        $this->bindings = array_values($values);
+        $this->run("insert into {$this->wrap($this->table)} ($columns) values ($marks)");
+
+        return (int) $this->pdo->lastInsertId();
+    }
+
+    public function update(array $values): int
+    {
+        $set = implode(', ', array_map(fn ($column) => $this->wrap($column).' = ?', array_keys($values)));
+        $this->bindings = [...array_values($values), ...$this->bindings];
+
+        return $this->run("update {$this->wrap($this->table)} set $set where ".implode(' and ', $this->wheres))->rowCount();
+    }
+
+    private function run(string $sql): \PDOStatement
+    {
+        $statement = $this->pdo->prepare($sql);
+        $statement->execute($this->bindings);
+
+        return $statement;
+    }
+
+    /** Names cannot be bound with "?", so quote them. */
+    private function wrap(string $name): string
+    {
+        return '"'.str_replace('"', '""', $name).'"';
+    }
+}
+```
+
+```php title="src/Model.php"
+<?php
+
+namespace Mini;
+
+use JsonSerializable;
+use PDO;
+
+abstract class Model implements JsonSerializable
+{
+    protected static string $table;
+    protected static array $fillable = [];
+    private static PDO $pdo;
+
+    private array $attributes = [];
+    private array $original = [];
+
+    public static function connect(PDO $pdo): void
+    {
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        self::$pdo = $pdo;
+    }
+
+    public static function query(): Query
+    {
+        return new Query(self::$pdo, static::$table, static::class);
+    }
+
+    /** Note::where(...) is really Note::query()->where(...) */
+    public static function __callStatic(string $method, array $arguments): mixed
+    {
+        return static::query()->$method(...$arguments);
+    }
+
+    public static function create(array $input): static
+    {
+        // Mass-assignment protection: ignore keys that are not fillable.
+        $model = new static;
+        $model->attributes = array_intersect_key($input, array_flip(static::$fillable));
+
+        return $model->save();
+    }
+
+    public static function hydrate(array $row): static
+    {
+        $model = new static;
+        $model->attributes = $model->original = $row;
+
+        return $model;
+    }
+
+    public function save(): static
+    {
+        // "Dirty" = the attributes that changed since the last load or save.
+        $dirty = array_udiff_assoc($this->attributes, $this->original, fn ($a, $b) => $a === $b ? 0 : 1);
+
+        if ($dirty && isset($this->original['id'])) {
+            static::query()->where('id', $this->original['id'])->update($dirty);
+        } elseif ($dirty) {
+            $this->attributes['id'] = static::query()->insert($dirty);
+        }
+
+        $this->original = $this->attributes;
+
+        return $this;
+    }
+
+    public function __get(string $key): mixed
+    {
+        return $this->attributes[$key] ?? null;
+    }
+
+    public function __set(string $key, mixed $value): void
+    {
+        $this->attributes[$key] = $value;
+    }
+
+    public function __isset(string $key): bool
+    {
+        return isset($this->attributes[$key]);
+    }
+
+    public function jsonSerialize(): array
+    {
+        return $this->attributes;
+    }
+}
+```
+
+Two security rules live in these files:
+
+- **Values** go through `?` placeholders and are never part of the SQL text. **Names** of columns cannot be bound, so `wrap()` puts them in quotes, and operators must be on a fixed list.
+- `create()` keeps only the `$fillable` keys. A visitor who adds `id=999` to the form is ignored. This attack is called **mass assignment**.
+
+`save()` is smarter than it looks. It compares `$attributes` with `$original` and writes only what changed. Laravel calls the changed attributes **dirty**.
+
+### 1.8 The application class
+
+```php title="src/App.php"
+<?php
+
+namespace Mini;
+
+use Throwable;
+
+final class App extends Container
+{
+    /** Middleware that runs on every request. */
+    public array $middleware = [];
+
+    public function __construct(string $basePath, private bool $debug = false)
+    {
+        $this->instance(Container::class, $this);
+        $this->instance(self::class, $this);
+        $this->singleton(Router::class);
+        $this->singleton(View::class, fn () => new View("$basePath/views", "$basePath/cache"));
+    }
+
+    public function handle(Request $request): Response
+    {
+        $this->instance(Request::class, $request);
+
+        try {
+            return (new Pipeline($this))->run($request, $this->middleware, $this->make(Router::class)->dispatch(...));
+        } catch (Throwable $e) {
+            return $this->renderException($request, $e);
+        }
+    }
+
+    private function renderException(Request $request, Throwable $e): Response
+    {
+        $status = $e instanceof HttpException ? $e->status : 500;
+
+        if ($status === 500) {
+            error_log((string) $e);
+        }
+
+        // Never show internal messages to visitors unless we are debugging.
+        $message = $status === 500 && ! $this->debug ? 'Server Error' : $e->getMessage();
+
+        return $request->wantsJson()
+            ? Response::json(['message' => $message], $status)
+            : new Response("<h1>$status</h1><p>".View::e($message).'</p>', $status);
+    }
+}
+```
+
+In Laravel, too, the application **is** the container: `Illuminate\Foundation\Application` extends `Container`. Look at the last method. In debug mode it shows the message of an unexpected error. For real visitors it says only "Server Error" and writes the details into the log.
+
+### 1.9 The notes app
+
+```php title="app.php"
+<?php
+
+use Mini\App;
+use Mini\HttpException;
+use Mini\Model;
+use Mini\Request;
+use Mini\Response;
+use Mini\Router;
+use Mini\View;
+
+require_once __DIR__.'/src/autoload.php';
+
+// A model
+class Note extends Model
+{
+    protected static string $table = 'notes';
+    protected static array $fillable = ['title', 'body'];
+}
+
+// Two middleware
+class MeasureTime
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $start = hrtime(true);
+        $response = $next($request);
+        $response->headers['Server-Timing'] = 'app;dur='.round((hrtime(true) - $start) / 1e6, 2);
+
+        return $response;
+    }
+}
+
+class BlockCrossSiteForms
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $site = $request->header('Sec-Fetch-Site');
+
+        if ($request->method !== 'GET' && in_array($site, ['cross-site', 'same-site'], true)) {
+            throw new HttpException(403, 'This form was sent from another website.');
+        }
+
+        return $next($request);
+    }
+}
+
+// A controller. The container injects View into the constructor.
+class NoteController
+{
+    public function __construct(private View $view) {}
+
+    public function index(): string
+    {
+        return $this->view->render('notes', ['notes' => Note::query()->orderBy('id', 'desc')->get()]);
+    }
+
+    public function show(int $id): string
+    {
+        $note = Note::find($id) ?? throw new HttpException(404, "Note $id does not exist.");
+
+        return $this->view->render('note', ['note' => $note]);
+    }
+
+    public function store(Request $request): Response
+    {
+        if (trim((string) $request->input('title')) === '') {
+            throw new HttpException(422, 'The title is required.');
+        }
+
+        $note = Note::create($request->body);
+
+        return Response::redirect("/notes/$note->id");
+    }
+}
+
+// Boot the application, connect the database, register routes, return the app.
+return function (string $database, bool $debug = false): App {
+    $app = new App(__DIR__, $debug);
+    $app->middleware = [MeasureTime::class, BlockCrossSiteForms::class];
+
+    $pdo = new PDO("sqlite:$database");
+    $pdo->exec('create table if not exists notes (id integer primary key, title text not null, body text)');
+    Model::connect($pdo);
+
+    $router = $app->make(Router::class);
+    $router->get('/', [NoteController::class, 'index']);
+    $router->get('/notes/{id}', [NoteController::class, 'show']);
+    $router->post('/notes', [NoteController::class, 'store']);
+    $router->get('/api/notes', fn () => Note::query()->get());
+
+    return $app;
+};
+```
+
+```php title="public/index.php"
+<?php
+
+use Mini\Request;
+
+$app = (require __DIR__.'/../app.php')(__DIR__.'/../database.sqlite', debug: true);
+
+$app->handle(Request::capture())->send();
+```
+
+```blade title="views/layout.mini.php"
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>@yield('title') | Mini Notes</title>
+</head>
+<body>
+    <h1><a href="/">Mini Notes</a></h1>
+    @yield('content')
+</body>
+</html>
+```
+
+```blade title="views/notes.mini.php"
+@extends('layout')
+
+@section('title') All notes @endsection
+
+@section('content')
+    <form method="post" action="/notes">
+        <input name="title" placeholder="Title" required>
+        <input name="body" placeholder="Body">
+        <button>Save</button>
+    </form>
+
+    @if (count($notes) > 0)
+        <ul>
+            @foreach ($notes as $note)
+                <li><a href="/notes/{{ $note->id }}">{{ $note->title }}</a></li>
+            @endforeach
+        </ul>
+    @else
+        <p>No notes yet.</p>
+    @endif
+@endsection
+```
+
+```blade title="views/note.mini.php"
+@extends('layout')
+
+@section('title') {{ $note->title }} @endsection
+
+@section('content')
+    {{-- {{ }} escapes, so user text can never become HTML --}}
+    <h2>{{ $note->title }}</h2>
+    <p>{{ $note->body }}</p>
+@endsection
+```
+
+### 1.10 Run it
+
+```bash
+php -S 127.0.0.1:8000 -t public public/index.php
+```
+
+Open `http://127.0.0.1:8000` and save a note with the title `Hello <b>world</b>`. Then look at the answers in a second terminal (in PowerShell write `curl.exe`):
+
+```bash
+curl -i http://127.0.0.1:8000/api/notes
+curl -i -H "Accept: application/json" http://127.0.0.1:8000/notes/77
+curl -s -o /dev/null -w "%{http_code}" -H "Sec-Fetch-Site: cross-site" -d "title=x" http://127.0.0.1:8000/notes
+```
+
+```text title="Output (shortened)"
+HTTP/1.1 200 OK
+Content-Type: application/json
+Server-Timing: app;dur=0.33
+
+[{"id":1,"title":"Hello <b>world<\/b>","body":"My first note"}]
+
+HTTP/1.1 404 Not Found
+Content-Type: application/json
+
+{"message":"Note 77 does not exist."}
+
+403
+```
+
+The JSON contains the raw title, and the HTML page shows it as harmless text. That is correct: you escape at the **output**, for the place where the text goes. Also open one file in the new `cache` folder and read what your compiler wrote.
+
+### 1.11 Test it
+
+A test needs no browser and no server, because `App::handle()` takes a request and returns a response. The database `:memory:` is new for each run.
+
+```php title="test.php"
+<?php
+
+use Mini\App;
+use Mini\Container;
+use Mini\Request;
+use Mini\View;
+
+ini_set('error_log', sys_get_temp_dir().'/mini-laravel-test.log');
+
+$app = (require __DIR__.'/app.php')(':memory:');
+$failed = 0;
+
+function check(string $name, bool $ok): void
+{
+    global $failed;
+    $failed += $ok ? 0 : 1;
+    echo $ok ? 'PASS' : 'FAIL', "  $name\n";
+}
+
+function throws(Closure $code, string $message): bool
+{
+    try {
+        $code();
+    } catch (Throwable $e) {
+        return str_contains($e->getMessage(), $message);
+    }
+
+    return false;
+}
+
+// Container
+interface Clock {}
+class SystemClock implements Clock {}
+class Report { public function __construct(public Clock $clock) {} }
+class Hen { public function __construct(Egg $egg) {} }
+class Egg { public function __construct(Hen $hen) {} }
+
+$container = new Container;
+check('container explains an unbound interface', throws(fn () => $container->make(Report::class), 'Cannot build [Clock]'));
+$container->singleton(Clock::class, SystemClock::class);
+check('container builds nested dependencies', $container->make(Report::class)->clock instanceof SystemClock);
+check('singleton returns the same object', $container->make(Clock::class) === $container->make(Clock::class));
+check('container detects circular dependencies', throws(fn () => $container->make(Hen::class), 'Hen -> Egg -> Hen'));
+
+// Routing and responses
+$get = fn (string $uri, array $headers = []) => $app->handle(Request::create('GET', $uri, [], $headers));
+$post = fn (array $body, array $headers = []) => $app->handle(Request::create('POST', '/notes', $body, $headers));
+
+check('empty list renders', str_contains($get('/')->content, 'No notes yet.'));
+$created = $post(['title' => '<b>Hi</b>', 'body' => 'First', 'id' => 999]);
+check('store redirects to the new note', $created->status === 303 && $created->headers['Location'] === '/notes/1');
+check('title is escaped in HTML', str_contains($get('/notes/1')->content, '&lt;b&gt;Hi&lt;/b&gt;'));
+check('layout and title section are used', str_contains($get('/')->content, '<title> All notes  | Mini Notes</title>'));
+check('array becomes JSON', json_decode($get('/api/notes')->content, true)[0]['title'] === '<b>Hi</b>');
+check('unknown path is 404', $get('/nope')->status === 404);
+check('wrong method is 405', $get('/notes')->status === 405);
+check('missing note is 404 as JSON', $get('/notes/77', ['Accept' => 'application/json'])->content === '{"message":"Note 77 does not exist."}');
+check('empty title is 422', $post(['title' => ' '])->status === 422);
+check('middleware blocks cross-site forms', $post(['title' => 'x'], ['Sec-Fetch-Site' => 'cross-site'])->status === 403);
+check('middleware adds a header', isset($get('/')->headers['Server-Timing']));
+
+// Active record
+$note = Note::find(1);
+$note->title = 'Changed';
+$note->save();
+check('save() updates the row', Note::find(1)->title === 'Changed' && Note::query()->count() === 1);
+$note->body = null;
+$note->save();
+check('save() can store null', Note::find(1)->body === null);
+Note::create(['title' => 'Second']);
+check('where, orderBy and limit', Note::where('id', '>', 0)->orderBy('id', 'desc')->limit(1)->get()[0]->title === 'Second');
+check('values are bound, not glued into SQL', Note::where('title', "' or 1=1 --")->get() === []);
+check('column names are quoted', Note::query()->where('a"b', 1)->toSql() === 'select * from "notes" where "a""b" = ?');
+
+// Templates and errors
+$php = $app->make(View::class)->compile('@if (max(1, (2)) > 1){{ $x }}@endif');
+check('compiler handles nested parentheses', $php === '<?php if (max(1, (2)) > 1): ?><?php echo \Mini\View::e($x); ?><?php endif; ?>');
+$app->make(Mini\Router::class)->get('/boom', fn () => throw new LogicException('secret password'));
+check('500 hides the message', $get('/boom')->status === 500 && ! str_contains($get('/boom')->content, 'secret'));
+
+echo $failed ? "\n$failed failed\n" : "\nAll tests passed\n";
+exit($failed ? 1 : 0);
+```
+
+```bash
+php test.php
+```
+
+```text title="Output"
+PASS  container explains an unbound interface
+PASS  container builds nested dependencies
+PASS  singleton returns the same object
+PASS  container detects circular dependencies
+PASS  empty list renders
+PASS  store redirects to the new note
+PASS  title is escaped in HTML
+PASS  layout and title section are used
+PASS  array becomes JSON
+PASS  unknown path is 404
+PASS  wrong method is 405
+PASS  missing note is 404 as JSON
+PASS  empty title is 422
+PASS  middleware blocks cross-site forms
+PASS  middleware adds a header
+PASS  save() updates the row
+PASS  save() can store null
+PASS  where, orderBy and limit
+PASS  values are bound, not glued into SQL
+PASS  column names are quoted
+PASS  compiler handles nested parentheses
+PASS  500 hides the message
+
+All tests passed
+```
+
+<Aside type="tip" title="Confused? Watch & Read in Detail">
+- **Video:** [Building PHP MVC Framework from Scratch](https://www.youtube.com/watch?v=WKy-N0q3WRo) (The Codeholic): the first part of a long series, slower and with more explanation.
+- **Read:** [Service Container](https://laravel.com/docs/13.x/container) and [Middleware](https://laravel.com/docs/13.x/middleware): read them again now. They will feel different.
+</Aside>
+
+<Quiz
+  question="In Pipeline::run() the middleware list is reversed before array_reduce(). What happens if you forget array_reverse()?"
+  options={[
+    "Nothing changes, the order does not matter",
+    "The middleware run in the opposite order: the last one in the list becomes the outermost layer",
+    "Only the first middleware runs",
+    "PHP reports a circular dependency"
+  ]}
+  answer={1}
+>
+  Each round wraps a new layer around everything that exists. The layer that is added last is the outermost one and runs first. Without the reversal this would be the last middleware of the list. For Laravel that would mean: check the login before the session has started.
+</Quiz>
+
+## 2. Where real Laravel differs
+
+| Topic | Mini | Laravel 13 |
+| --- | --- | --- |
+| **Container** | Bindings, singletons, autowiring | Also contextual binding, tags, extenders, scoped objects, attributes such as `#[Config]`, cached reflection |
+| **Routing** | Tests every route in order | `route:cache` prepares one combined pattern; also groups, names, constraints, model binding |
+| **Bad parameter** | `/notes/abc` with `int $id` gives a `TypeError` and status 500 | The same, unless you use `whereNumber()` or model binding |
+| **Middleware** | Class names only | Parameters (`throttle:60,1`), groups, priorities, `terminate()` after the response |
+| **Forgery protection** | Trusts the browser header `Sec-Fetch-Site`; a missing header is allowed | `PreventRequestForgery` checks the header and otherwise requires a token from the session |
+| **Templates** | A few regular expressions. A bracket inside a string, such as `@if ($x === ')')`, breaks it | The compiler uses PHP's own tokenizer, has components, slots, stacks and much more |
+| **Queries** | `where`, `orderBy`, `limit` on SQLite | Joins, groups, subqueries, unions and one grammar for each database |
+| **Models** | Attributes and dirty check | Relationships, casts, events, scopes, timestamps, soft deletes, eager loading |
+| **Long-running servers** | `View` is a singleton with state. In a worker that serves many requests you must reset it | Octane resets framework state between requests |
+| **Everything else** | Missing | Validation, sessions, login, queues, mail, cache, commands, … |
+
+The last row is the real reason to use Laravel. The core ideas fit in one evening. The thousands of details, tests and security fixes took fifteen years.
+
+<Quiz
+  question="Why does Mini put column names through wrap() and values through ? placeholders?"
+  options={[
+    "Because quotes are faster than placeholders",
+    "Because SQLite does not support placeholders for text",
+    "Because a prepared statement can bind values only, so names need their own protection",
+    "Because Laravel has a function with the same name"
+  ]}
+  answer={2}
+>
+  A placeholder stands for a value, never for a part of the SQL grammar such as a table or a column. That is also true in Laravel: <code>orderBy($request->input('sort'))</code> with text from the user should always be checked against a list of allowed columns.
+</Quiz>
+
+## 3. Benchmarks that do not lie
+
+Now you have two implementations of the same ideas, and the temptation is great: "My framework is faster than Laravel!" Of course it is. It does almost nothing. This comparison is true and worthless.
+
+A **benchmark** is an experiment. It needs a question, a control, and numbers that somebody else can repeat.
+
+1. **Ask one question.** Not "is it fast?" but "how does the matching time grow with the number of routes?"
+2. **Warm up.** The first calls load files and fill caches. Do not measure them.
+3. **Measure batches.** One call takes a microsecond or less, and the clock itself needs time. Measure 2,000 calls together and divide.
+4. **Report the median and the 95th percentile (p95).** The **median** is the value in the middle. **p95** means that 95 of 100 batches were faster than this. One disturbance by the virus scanner can ruin an average.
+5. **Write down the environment:** PHP version, OPcache, Xdebug, operating system. Xdebug alone can make everything several times slower.
+6. **Ask if it matters.** Compare the result with one database query or one full request.
+
+```php title="bench.php"
+<?php
+
+use Mini\Container;
+use Mini\Request;
+use Mini\Router;
+
+require __DIR__.'/src/autoload.php';
+
+class Engine {}
+class Car { public function __construct(public Engine $engine) {} }
+
+/** Time $code in batches and print the median and the 95th percentile per call. */
+function bench(string $name, Closure $code, int $perBatch = 2_000, int $batches = 200): void
+{
+    for ($i = 0; $i < $perBatch * 5; $i++) {   // warm-up, not measured
+        $code();
+    }
+
+    $samples = [];
+
+    for ($b = 0; $b < $batches; $b++) {
+        $start = hrtime(true);
+        for ($i = 0; $i < $perBatch; $i++) {
+            $code();
+        }
+        $samples[] = (hrtime(true) - $start) / $perBatch / 1000;   // microseconds per call
+    }
+
+    sort($samples);
+    printf("%-34s median %7.3f us   p95 %7.3f us\n", $name, $samples[$batches / 2], $samples[(int) ($batches * 0.95)]);
+}
+
+function routerWith(int $routes): Router
+{
+    $router = new Router(new Container);
+    for ($i = 1; $i <= $routes; $i++) {
+        $router->get("/page-$i/{id}", fn (string $id) => $id);
+    }
+
+    return $router;
+}
+
+printf("PHP %s, opcache.enable_cli=%s, xdebug=%s\n\n", PHP_VERSION, ini_get('opcache.enable_cli') ?: '0', extension_loaded('xdebug') ? 'on' : 'off');
+
+$container = new Container;
+bench('new Car(new Engine)', fn () => new Car(new Engine));
+bench('$container->make(Car::class)', fn () => $container->make(Car::class));
+
+foreach ([10, 100, 500] as $n) {
+    $router = routerWith($n);
+    $last = Request::create('GET', "/page-$n/7");
+    bench("last of $n routes", fn () => $router->dispatch($last), perBatch: 200);
+}
+```
+
+```text title="Output (PHP 8.5.12, Windows 11, laptop with other programs running)"
+PHP 8.5.12, opcache.enable_cli=0, xdebug=off
+
+new Car(new Engine)                median   0.280 us   p95   0.374 us
+$container->make(Car::class)       median   3.368 us   p95   4.375 us
+last of 10 routes                  median   6.426 us   p95   7.931 us
+last of 100 routes                 median  36.870 us   p95  56.200 us
+last of 500 routes                 median 211.248 us   p95 322.565 us
+```
+
+How to read this honestly:
+
+- The container is about **twelve times slower** than `new`. That sounds terrible until you see the unit. It costs about 3 microseconds more. A request that builds 100 objects this way pays about 0.3 milliseconds. One simple database query often takes longer.
+- The router grows with the number of routes. From 100 to 500 routes (five times more), the time goes from 37 to 211 microseconds (almost six times more). This is **linear growth**, and it is a real design weakness. It explains why Laravel has a compiled route cache.
+- The numbers belong to this machine. On yours they will be different. The **shape** (constant or growing) should be the same.
+
+The question "which framework is faster?" needs a different experiment: the same application, the same database, the same server, production settings, and a load tool that reports percentiles. [Mastery Lesson 6](../../mastery/06-caching-and-performance-engineering/) shows that work.
+
+<Think id="laravel-research-06-benchmark-claim" prompt="A blog post says: 'We replaced Laravel's container with our own and object creation is now 5 times faster.' Which three questions do you ask before you believe that your app will profit?">
+
+First: **how much time does object creation take in a real request?** If it is 1 millisecond of 80, then five times faster saves 0.8 milliseconds, one percent. Second: **does the new container do the same work?** Contextual bindings, callbacks and error messages cost time, and maybe they were simply removed. Third: **how was it measured?** With warm-up, OPcache on, Xdebug off, several runs, and code that I can run myself?
+
+The rule behind it is Amdahl's law. A speed-up helps only in proportion to the part of the time that you improve.
+</Think>
+
+## 4. Publish your own package
+
+The most common answer to a feature request for Laravel is "please release it as a package". So let us do that. Our example formats money the Nepali way, with lakh grouping: Rs 1,23,456.00.
+
+```json title="composer.json"
+{
+    "name": "your-name/laravel-rupees",
+    "description": "Format Nepali rupees with lakh grouping, with a Blade directive.",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3",
+        "illuminate/support": "^12.0|^13.0"
+    },
+    "require-dev": {
+        "orchestra/testbench": "^10.0|^11.0",
+        "pestphp/pest": "^4.0|^5.0"
+    },
+    "autoload": {
+        "psr-4": { "YourName\\Rupees\\": "src/" }
+    },
+    "autoload-dev": {
+        "psr-4": { "YourName\\Rupees\\Tests\\": "tests/" }
+    },
+    "extra": {
+        "laravel": {
+            "providers": ["YourName\\Rupees\\RupeesServiceProvider"]
+        }
+    }
+}
+```
+
+```php title="src/Rupees.php"
+<?php
+
+namespace YourName\Rupees;
+
+final class Rupees
+{
+    /** 12345600 paisa becomes "Rs 1,23,456.00". */
+    public static function format(int $paisa): string
+    {
+        [$rupees, $rest] = explode('.', number_format(abs($paisa) / 100, 2, '.', ''));
+
+        $lastThree = substr($rupees, -3);
+        $head = substr($rupees, 0, -3);
+
+        // From the right, a comma after every two digits.
+        $head = preg_replace('/\B(?=(\d{2})+$)/', ',', $head);
+
+        return ($paisa < 0 ? '-' : '').'Rs '.($head === '' ? '' : "$head,")."$lastThree.$rest";
+    }
+}
+```
+
+```php title="src/RupeesServiceProvider.php"
+<?php
+
+namespace YourName\Rupees;
+
+use Illuminate\Support\Facades\Blade;
+use Illuminate\Support\ServiceProvider;
+
+class RupeesServiceProvider extends ServiceProvider
+{
+    public function boot(): void
+    {
+        Blade::directive('rupees', fn (string $expression) => "<?php echo \YourName\Rupees\Rupees::format($expression); ?>");
+    }
+}
+```
+
+The `extra.laravel.providers` part is called **package discovery**. Laravel reads it after `composer require` and registers the provider, so your users do not have to edit any file.
+
+**Try it in a real app before you publish.** Composer can install from a local folder:
+
+```bash
+composer config repositories.rupees path ../laravel-rupees
+composer require your-name/laravel-rupees:@dev
+php artisan tinker --execute="echo Blade::render('@rupees(12345600)');"
+```
+
+```text title="Output"
+Rs 1,23,456.00
+```
+
+### The way to Packagist
+
+[Packagist](https://packagist.org/about) is the public list where Composer looks for packages. It stores no code. It only knows the address of your Git repository.
+
+<Steps>
+
+1. **Choose the name carefully.** It is `vendor/package` in lower case, and you cannot change it later. After your first package nobody else may use your vendor name.
+
+2. **Run `composer validate --strict`.** It must say that `composer.json` is valid. Do **not** write a `version` in the file. Versions come from Git tags.
+
+3. **Push to a public GitHub repository** with a README, a LICENSE and tests. A README needs three things at the top: what it does in one sentence, the install command, and one example with its result.
+
+4. **Create an account on packagist.org, press Submit and enter the repository URL.** Then make sure that automatic updates from GitHub are connected, so that Packagist learns about every push.
+
+5. **Tag a version:**
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+6. **Install it in a fresh project** like a stranger would. You will find at least one missing sentence in the README.
+
+</Steps>
+
+Start with `0.x` while the design can still change. Version `1.0.0` is a promise: from then on, a breaking change needs `2.0.0`.
+
+For a package with migrations, views or a configuration file, do not begin with an empty folder. The official [laravel/package-skeleton](https://github.com/laravel/package-skeleton) contains tests, Larastan, Pint and a small demo application. For the tests it uses [Orchestra Testbench](https://github.com/orchestral/testbench), which starts a tiny Laravel app around your package. More about package design is in [Mastery Lesson 9](../../mastery/09-modular-monoliths-packages-and-multi-tenancy/).
+
+## 5. Your 90-day contributor roadmap
+
+This plan needs about five hours per week. With exams or a busy job, take 180 days. Being regular is more important than being fast.
+
+<CardGrid>
+  <Card title="Days 1 to 30: read and repair small things">
+    - Build Mini and solve both exercises below.
+    - Record your own request and query trace ([Lesson 3](../03-inside-the-laravel-framework-source/)).
+    - Read `Pipeline.php` and `Container.php` completely.
+    - Send **two documentation fixes**, to `laravel/docs` or `php/doc-en`.
+    - Read one accepted and one declined RFC.
+
+    **Goal:** two merged pull requests, of any size.
+  </Card>
+  <Card title="Days 31 to 60: one project, deeper">
+    - Choose **one** project from [Lesson 5](../05-laravel-open-source-ecosystem-directory/).
+    - Reproduce three open bug reports and post exact steps.
+    - Replay two merged framework fixes, as in [Lesson 4](../04-contributing-to-laravel-step-by-step/).
+    - Send one bug fix with a test that failed before.
+    - Publish one small package that **you** need.
+
+    **Goal:** one merged fix with a test, one package on Packagist.
+  </Card>
+  <Card title="Days 61 to 90: be useful to others">
+    - Send one framework pull request for a bug you really met.
+    - Test and review three open pull requests of other people.
+    - Follow one RFC and write one helpful message, with an example from a real app.
+    - Write one article about something you traced in the source.
+
+    **Goal:** people in one project know your name.
+  </Card>
+</CardGrid>
+
+Two warnings. Do not count green squares on your GitHub profile; ten typo fixes in ten projects teach you little. And do not take a closed pull request personally. In our count in Lesson 4, about four in ten were closed without a merge.
+
+## Hands-On Lab
+
+### Warm-up: delete a note
+
+Add a delete button to the note page. HTML forms can send only GET and POST, so use the trick that Laravel uses: a hidden field `_method` with the value `DELETE`.
+
+You need: a `delete()` method in `Query` and `Model`, a `delete()` method in `Router`, the `_method` rule in `Request::create()`, a controller method, a route, and the form.
+
+<details>
+<summary>Hint</summary>
+
+In `Request::create()`, change the method only when the real method is POST and `_method` is one of PUT, PATCH or DELETE. In `Query::delete()`, think about a call without any `where()`. What would the SQL do? Throw a `LogicException` instead.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+```php title="src/Query.php (add)"
+public function delete(): int
+{
+    if (! $this->wheres) {
+        throw new \LogicException('Refusing to delete every row.');
+    }
+
+    return $this->run("delete from {$this->wrap($this->table)} where ".implode(' and ', $this->wheres))->rowCount();
+}
+```
+
+```php title="src/Model.php (add)"
+public function delete(): void
+{
+    static::query()->where('id', $this->original['id'])->delete();
+}
+```
+
+```php title="src/Router.php (add)"
+public function delete(string $uri, Closure|array $action, array $middleware = []): void
+{
+    $this->add('DELETE', $uri, $action, $middleware);
+}
+```
+
+```php title="src/Request.php, in create(), before the return"
+if (strtoupper($method) === 'POST' && in_array($body['_method'] ?? '', ['PUT', 'PATCH', 'DELETE'], true)) {
+    $method = $body['_method'];
+}
+```
+
+```php title="app.php (controller method and route)"
+public function destroy(int $id): Response
+{
+    $note = Note::find($id) ?? throw new HttpException(404, "Note $id does not exist.");
+    $note->delete();
+
+    return Response::redirect('/');
+}
+
+// next to the other routes:
+$router->delete('/notes/{id}', [NoteController::class, 'destroy']);
+```
+
+```blade title="views/note.mini.php (inside the content section)"
+<form method="post" action="/notes/{{ $note->id }}">
+    <input type="hidden" name="_method" value="DELETE">
+    <button>Delete</button>
+</form>
+```
+
+```php title="test.php (add before the last block)"
+$deleted = $app->handle(Request::create('POST', '/notes/2', ['_method' => 'DELETE']));
+check('a form can delete a note', $deleted->status === 303 && Note::find(2) === null);
+check('delete() without where() is refused', throws(fn () => Note::query()->delete(), 'Refusing'));
+```
+
+Why not a simple link `/notes/2/delete`? Because GET must not change anything. A search engine or a browser that loads links in advance would delete your notes.
+</details>
+
+### Stretch: route model binding
+
+Make this controller work, with a 404 when the note does not exist. The URL `/notes/abc` must also be a 404 and no longer a 500.
+
+```php
+public function show(Note $note): string   // route: /notes/{note}
+{
+    return $this->view->render('note', ['note' => $note]);
+}
+```
+
+<details>
+<summary>Hint</summary>
+
+The router knows the action and the URL parameters **before** it calls the container. Look at the parameters of the action with `ReflectionMethod` or `ReflectionFunction`. When the name exists in the URL parameters and the type is a subclass of `Model`, replace the text with the found object. `is_subclass_of($className, Model::class)` works with class names.
+</details>
+
+<details>
+<summary>Solution</summary>
+
+In `dispatch()`, change the last closure:
+
+```php title="src/Router.php"
+fn (Request $request) => Response::from(
+    $this->container->call($route['action'], $this->bindModels($route['action'], $parameters))
+),
+```
+
+Add this method, and `use ReflectionFunction; use ReflectionMethod; use ReflectionNamedType;` at the top:
+
+```php title="src/Router.php (add)"
+/** show(Note $note) + {note} in the URL = find that note or answer 404. */
+private function bindModels(Closure|array $action, array $parameters): array
+{
+    $function = is_array($action) ? new ReflectionMethod(...$action) : new ReflectionFunction($action);
+
+    foreach ($function->getParameters() as $parameter) {
+        $name = $parameter->getName();
+        $type = $parameter->getType();
+
+        if (isset($parameters[$name])
+            && $type instanceof ReflectionNamedType
+            && is_subclass_of($type->getName(), Model::class)) {
+            $parameters[$name] = $type->getName()::find($parameters[$name])
+                ?? throw new HttpException(404, 'Not Found');
+        }
+    }
+
+    return $parameters;
+}
+```
+
+Change the route to `/notes/{note}` and the controller to the version above. The old test for a missing note must now expect the message `Not Found`. Then add:
+
+```php title="test.php (add)"
+check('letters in the URL are 404, not a crash', $get('/notes/abc')->status === 404);
+```
+
+You have just built Laravel's `SubstituteBindings` in twenty lines. The real one also supports other columns (`{post:slug}`), enums and nested models, and it runs as a middleware. Do you remember where it stood in the trace? Directly before your controller.
+</details>
+
+## Key Takeaways
+
+- A framework is a few clear ideas: a container builds objects, a pipeline wraps closures, a router matches patterns, a template compiler writes PHP, a model remembers what changed.
+- Good defaults are the real value: escaping, bound values, fillable lists, hidden error messages.
+- Benchmark one question at a time, with warm-up, batches, median and p95, and always ask if the result matters.
+- A package is a `composer.json`, a tested class and a Git tag. Packagist only points to your repository.
+- Contribute regularly to a few projects. In 90 days you can go from reader to known contributor.
+
+## Key Primary Sources
+
+- [Packagist: how to submit packages](https://packagist.org/about)
+- [Laravel package development](https://laravel.com/docs/13.x/packages)
+- [laravel/package-skeleton](https://github.com/laravel/package-skeleton)
+- [Semantic Versioning](https://semver.org)
+- [PHP manual: built-in web server](https://www.php.net/manual/en/features.commandline.webserver.php)
+
+## Where to go next
+
+You have finished the research part. Now use everything in real features:
+
+- [Part 5: Login and Registration](../../../laravel/all-about-features/01-login-and-registration/), the first of ten everyday features from basic to staff level
+- [Part 6: the Maths Duel project](../../../laravel/map/), a Laravel backend with a React client
+- [Research Lesson 1](../01-php-and-laravel-frontiers/), again in six months: check which drawings have become roads

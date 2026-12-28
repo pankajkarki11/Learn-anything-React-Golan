@@ -1,0 +1,801 @@
+---
+title: '9 · Audit Logs & Soft Deletes'
+description: Answer "who changed this?" and "can we get it back?" — soft deletes and their traps, an append-only audit log written in the same transaction, tamper evidence, retention, and privacy.
+sidebar:
+  label: '9 · Audit Logs & Soft Deletes'
+  order: 9
+---
+
+import Quiz from '../../../../components/Quiz.astro';
+import Think from '../../../../components/Think.astro';
+import Stepper from '../../../../components/Stepper.astro';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Aside type="tip" title="Today: 4 levels · ≈45 min · Audit Logs & Soft Deletes from scratch">
+**`updated_by` and `DELETE`** → **soft deletes, restore, and the unique-index trap** → **an audit log that cannot forget** → **append-only rules in the database, seals, retention and privacy**. By the end you can say who changed a price, when, from what to what, and prove that nobody edited the answer.
+</Aside>
+
+## Recall (from memory)
+
+<Think id="laravel-features-09-recall-1" prompt="What is a model event in Eloquent? Name two of them." revealLabel="Check">
+Eloquent announces what happens to a model: `creating`, `created`, `updating`, `updated`, `deleting`, `deleted` and more. You can run code when they fire. The "-ing" ones fire *before* the query and can still change things. The "-ed" ones fire after it.
+</Think>
+
+<Think id="laravel-features-09-recall-2" prompt="An order from last year contains a product that you now delete from the products table. What should happen to the order?" revealLabel="Check">
+Nothing. History must not change. With a real `DELETE`, a foreign key either blocks you or, with cascade, removes the order lines too. That is the main reason for "soft" deletes: hide the product from the shop, and keep the row.
+</Think>
+
+Two different features share this page, because they answer neighbouring questions:
+
+- **Soft delete**: *can we get it back?* The row stays, marked as deleted.
+- **Audit log**: *who did what, and when?* A separate table with one entry per change.
+
+---
+
+## Level 1 · Basic: `updated_by` and a real `DELETE`
+
+```php title="database/migrations/2027_01_01_000001_create_products_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('products', function (Blueprint $table) {
+            $table->id();
+            $table->string('sku');
+            $table->string('name');
+            $table->unsignedInteger('price_cents');
+            $table->string('supplier_phone')->nullable();
+            $table->foreignId('updated_by')->nullable()->constrained('users');
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('products');
+    }
+};
+```
+
+```php
+$product->update(['price_cents' => 100, 'updated_by' => auth()->id()]);
+$product->delete(); // gone for ever
+```
+
+`updated_by` is cheap, and it is better than nothing.
+
+### Why Level 1 breaks in real apps
+
+1. **It remembers only the last change.** On Monday someone sets the price to $1. On Tuesday someone fixes a typo in the name. The column now shows Tuesday's person.
+2. **It does not say what changed.** "Bina updated the product" is not an answer to "why did we sell 40 laptops for $1?".
+3. **A wrong click is final.** Your backup is from last night, and restoring it would also remove today's orders.
+4. **Everyone must remember to set it.** One forgotten line, and the wrong person is blamed.
+
+---
+
+## Level 2 · Intermediate: soft deletes
+
+```php title="database/migrations/2027_01_01_000002_add_soft_deletes_to_products.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('products', fn (Blueprint $table) => $table->softDeletes()); // adds deleted_at
+
+        // Unique among the products that are not deleted. Works on SQLite and PostgreSQL.
+        DB::statement('create unique index products_active_sku on products (sku) where deleted_at is null');
+    }
+
+    public function down(): void
+    {
+        DB::statement('drop index products_active_sku');
+        Schema::table('products', fn (Blueprint $table) => $table->dropSoftDeletes());
+    }
+};
+```
+
+```php title="app/Models/Product.php"
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
+
+#[Fillable(['sku', 'name', 'price_cents', 'supplier_phone'])]
+class Product extends Model
+{
+    use SoftDeletes;
+}
+```
+
+| Code | Meaning |
+|---|---|
+| `$product->delete()` | Sets `deleted_at` to now. The row stays. |
+| `Product::all()` | Only products that are not deleted. The trait adds this condition to every query. |
+| `Product::withTrashed()` | All of them |
+| `Product::onlyTrashed()` | The recycle bin |
+| `$product->restore()` | Sets `deleted_at` back to `NULL` |
+| `$product->forceDelete()` | A real `DELETE` |
+
+```php title="routes/web.php"
+<?php
+
+use App\Models\Product;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+use Illuminate\Validation\Rule;
+
+Route::middleware('auth')->group(function () {
+    Route::post('/products', fn (Request $request) => Product::create($request->validate([
+        'sku' => ['required', 'max:50', Rule::unique('products')->withoutTrashed()],
+        'name' => ['required', 'max:255'],
+        'price_cents' => ['required', 'integer', 'min:1'],
+    ])));
+
+    Route::put('/products/{product}', function (Request $request, Product $product) {
+        $product->update($request->validate(['price_cents' => ['required', 'integer', 'min:1']]));
+
+        return $product;
+    });
+
+    Route::delete('/products/{product}', function (Product $product) {
+        $product->delete();
+
+        return response()->noContent();
+    });
+
+    Route::post('/products/{product}/restore', function (Product $product) {
+        $product->restore();
+
+        return $product;
+    })->withTrashed(); // let the route find a deleted product
+});
+```
+
+### Four traps
+
+1. **The unique index.** You delete the product `LAMP-1` and create a new `LAMP-1`. A normal unique index refuses, because the old row still exists. The index above looks only at living rows. Do not try `unique(['sku', 'deleted_at'])`: two living rows both have `deleted_at = NULL`, and in SQL two `NULL`s count as different, so the index stops nothing. MySQL has no `where` in indexes. There you index a generated column that is `NULL` for deleted rows.
+2. **Old orders lose their product.** `$orderItem->product` becomes `null` for a deleted product. Write the relation as `belongsTo(Product::class)->withTrashed()`. Better still, copy name and price into the order line when the order is placed.
+3. **Children are not deleted.** A database `cascadeOnDelete()` never fires, because no `DELETE` happens. Handle children in a `deleting` event, or leave them on purpose.
+4. **Raw queries see the ghosts.** `DB::table('products')->count()` includes deleted rows. Only Eloquent adds the condition.
+
+> 📖 **Primary source:** [Laravel docs: Soft deleting](https://laravel.com/docs/13.x/eloquent#soft-deleting).
+
+---
+
+## Level 3 · Production: an audit log
+
+Each change becomes one row in a table where rows are only ever added:
+
+```php title="database/migrations/2027_01_01_000003_create_audit_logs_table.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::create('audit_logs', function (Blueprint $table) {
+            $table->id();
+            $table->string('event');                             // updated, deleted, ...
+            $table->string('subject_type');                      // product
+            $table->unsignedBigInteger('subject_id');
+            $table->json('changes');                             // {"price_cents": [4999, 100]}
+            $table->unsignedBigInteger('actor_id')->nullable();  // no foreign key, on purpose
+            $table->json('context');                             // request id, ip, command
+            $table->timestamp('created_at');
+
+            $table->index(['subject_type', 'subject_id', 'id']);
+            $table->index(['actor_id', 'id']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('audit_logs');
+    }
+};
+```
+
+There is no `updated_at`, because an entry never changes. There is no foreign key to `users`, because the log must survive when the user is deleted.
+
+### Who is acting?
+
+A change can come from a web request, a queued job, or a command at night. Laravel's `Context` is a small bag of data that travels with the work: add something during a request, and it is still there in the jobs that this request created.
+
+```php title="app/Http/Middleware/AddAuditContext.php"
+<?php
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Context;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\Response;
+
+class AddAuditContext
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        Context::add([
+            'actor_id' => $request->user()?->id,
+            'request_id' => (string) Str::uuid(),
+            'ip' => $request->ip(),
+        ]);
+
+        return $next($request);
+    }
+}
+```
+
+```php title="bootstrap/app.php (in withMiddleware)"
+        $middleware->web(append: [\App\Http\Middleware\AddAuditContext::class]);
+```
+
+Context also appears in every log line that Laravel writes. So you can take the `request_id` from an audit entry and find all log messages of the same request.
+
+### A trait for every model that needs it
+
+```php title="app/Models/Concerns/Audited.php"
+<?php
+
+namespace App\Models\Concerns;
+
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Context;
+use Illuminate\Support\Facades\DB;
+
+trait Audited
+{
+    public static function bootAudited(): void
+    {
+        static::created(fn (self $model) => $model->audit('created', array_map(
+            fn ($value) => [null, $value], $model->getAttributes(),
+        )));
+
+        static::updated(fn (self $model) => $model->audit('updated', Arr::map(
+            $model->getChanges(), fn ($new, $key) => [$model->getRawOriginal($key), $new],
+        )));
+
+        static::deleted(fn (self $model) => $model->audit(
+            method_exists($model, 'isForceDeleting') && ! $model->isForceDeleting() ? 'deleted' : 'destroyed', [],
+        ));
+    }
+
+    /** The change and its audit entry succeed together or fail together. */
+    public function save(array $options = []): bool
+    {
+        return $this->getConnection()->transaction(fn () => parent::save($options));
+    }
+
+    public function delete(): ?bool
+    {
+        return $this->getConnection()->transaction(fn () => parent::delete());
+    }
+
+    /** Fields whose values must not be copied into the log. */
+    protected function auditHidden(): array
+    {
+        return [];
+    }
+
+    public function audit(string $event, array $changes): void
+    {
+        $changes = Arr::except($changes, ['id', 'created_at', 'updated_at']);
+
+        foreach (array_intersect(array_keys($changes), $this->auditHidden()) as $field) {
+            $changes[$field] = '[changed]';
+        }
+
+        if ($event === 'updated' && $changes === []) {
+            return; // only touched
+        }
+
+        DB::connection($this->getConnectionName())->table('audit_logs')->insert([
+            'event' => $event,
+            'subject_type' => $this->getMorphClass(),
+            'subject_id' => $this->getKey(),
+            'changes' => json_encode($changes),
+            'actor_id' => Context::get('actor_id'),
+            'context' => json_encode(Context::only(['request_id', 'ip', 'command'])),
+            'created_at' => now(),
+        ]);
+    }
+}
+```
+
+```php title="app/Models/Product.php"
+<?php
+
+namespace App\Models;
+
+use App\Models\Concerns\Audited;
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Prunable;
+use Illuminate\Database\Eloquent\SoftDeletes;
+
+#[Fillable(['sku', 'name', 'price_cents', 'supplier_phone'])]
+class Product extends Model
+{
+    use Audited, Prunable, SoftDeletes;
+
+    protected function auditHidden(): array
+    {
+        return ['supplier_phone'];
+    }
+
+    /** Empty the recycle bin after 90 days. Used in Level 4. */
+    public function prunable()
+    {
+        return static::onlyTrashed()->where('deleted_at', '<', now()->subDays(90));
+    }
+}
+```
+
+```php title="app/Providers/AppServiceProvider.php (in boot)"
+use App\Models\Product;
+use Illuminate\Database\Eloquent\Relations\Relation;
+
+        Relation::enforceMorphMap(['product' => Product::class]);
+```
+
+The **morph map** stores the short name `product` in the log. Without it, the log contains `App\Models\Product`, and the history breaks when you move the class.
+
+The `save()` override deserves a second look. If the audit insert fails, for example because the disk is full, then the price change is rolled back as well. An important system prefers "the change did not happen" to "the change happened, and nobody knows who did it".
+
+<Stepper
+  caption="From one wrong click to the answer"
+  steps={[
+    {
+      title: '1. Monday 14:02: Bina changes a price',
+      art: 'PUT /products/7   price_cents: 4999 → 100\n\nContext: actor_id 12, request_id 9f2c…, ip 10.0.0.5',
+      note: 'The middleware filled the context before the controller ran.',
+    },
+    {
+      title: '2. One transaction writes both tables',
+      art: 'BEGIN\n  UPDATE products SET price_cents = 100 WHERE id = 7\n  INSERT INTO audit_logs  updated | product 7 | {"price_cents":[4999,100]} | actor 12\nCOMMIT',
+      note: 'There is no moment in which one exists without the other.',
+    },
+    {
+      title: '3. Tuesday: 40 laptops were sold for $1',
+      art: "SELECT * FROM audit_logs\nWHERE subject_type = 'product' AND subject_id = 7\nORDER BY id DESC",
+      note: 'The index on (subject_type, subject_id, id) makes this fast, also with millions of entries.',
+    },
+    {
+      title: '4. The answer',
+      art: 'Mon 14:02  updated  price_cents 4999 → 100   actor 12   request 9f2c…\nMon 09:00  created',
+      note: 'With the old value in the log, repairing the price is also easy.',
+    },
+  ]}
+/>
+
+<Aside type="caution" title="What the trait cannot see">
+Model events fire only when you work with a model object. `Product::where('category', 'audio')->update([...])` is one SQL statement, and no event fires. The same goes for `upsert()`, `DB::table()`, `increment()` on a query, and a person with a database client. For bulk changes, write **one** audit entry yourself that describes the whole action. If you must catch everything, use database triggers.
+</Aside>
+
+### Tests
+
+```php title="tests/Feature/AuditTest.php"
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Product;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Tests\TestCase;
+
+class AuditTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function product(): Product
+    {
+        return Product::create(['sku' => 'LAMP-1', 'name' => 'Lamp', 'price_cents' => 4999, 'supplier_phone' => '9800000000']);
+    }
+
+    private function lastLog(): object
+    {
+        return DB::table('audit_logs')->latest('id')->first();
+    }
+
+    public function test_a_change_records_who_what_and_the_old_value(): void
+    {
+        $product = $this->product();
+        $user = User::factory()->create();
+
+        $this->actingAs($user)->putJson("/products/{$product->id}", ['price_cents' => 100])->assertOk();
+
+        $log = $this->lastLog();
+        $this->assertSame('updated', $log->event);
+        $this->assertSame(['price_cents' => [4999, 100]], json_decode($log->changes, true));
+        $this->assertEquals($user->id, $log->actor_id);
+        $this->assertNotEmpty(json_decode($log->context)->request_id);
+    }
+
+    public function test_private_values_are_not_copied(): void
+    {
+        $this->product()->update(['supplier_phone' => '9811111111']);
+
+        $this->assertSame(['supplier_phone' => '[changed]'], json_decode($this->lastLog()->changes, true));
+        $this->assertStringNotContainsString('98000', DB::table('audit_logs')->pluck('changes')->implode(''));
+    }
+
+    public function test_no_log_means_no_change(): void
+    {
+        $product = $this->product();
+        Schema::rename('audit_logs', 'audit_logs_broken');
+
+        rescue(fn () => $product->update(['price_cents' => 1]), report: false);
+
+        $this->assertSame(4999, $product->fresh()->price_cents);
+        Schema::rename('audit_logs_broken', 'audit_logs');
+    }
+
+    public function test_delete_restore_and_reuse_of_a_sku(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $old = $this->product();
+
+        $this->deleteJson("/products/{$old->id}")->assertNoContent();
+        $this->assertSame('deleted', $this->lastLog()->event);
+        $this->postJson("/products/{$old->id}/restore")->assertOk();
+        $this->assertSame(['deleted_at'], array_keys(json_decode($this->lastLog()->changes, true)));
+
+        $this->postJson('/products', ['sku' => 'LAMP-1', 'name' => 'New', 'price_cents' => 5])->assertUnprocessable();
+        $old->fresh()->delete();
+        $this->postJson('/products', ['sku' => 'LAMP-1', 'name' => 'New', 'price_cents' => 5])->assertCreated();
+    }
+
+    public function test_the_log_cannot_be_edited(): void
+    {
+        $this->product();
+
+        foreach (['update audit_logs set actor_id = 1', 'delete from audit_logs'] as $sql) {
+            $this->assertThrows(fn () => DB::statement($sql), \Illuminate\Database\QueryException::class, 'append-only');
+        }
+    }
+
+    public function test_a_seal_reveals_a_change_made_behind_our_back(): void
+    {
+        $this->product();
+        $this->travel(10)->minutes();
+        $this->artisan('audit:seal')->assertSuccessful();
+        $this->artisan('audit:seal --verify')->assertSuccessful();
+
+        DB::statement('drop trigger audit_logs_no_update'); // someone with full database access
+        DB::table('audit_logs')->update(['actor_id' => 999]);
+
+        $this->artisan('audit:seal --verify')->assertFailed();
+    }
+
+    public function test_the_recycle_bin_is_emptied_after_90_days(): void
+    {
+        $product = $this->product();
+        $product->delete();
+
+        $this->artisan('model:prune')->assertSuccessful();
+        $this->assertSame(1, Product::onlyTrashed()->count());
+
+        $this->travel(91)->days();
+        $this->artisan('model:prune')->assertSuccessful();
+        $this->assertSame(0, Product::withTrashed()->count());
+        $this->assertSame('destroyed', $this->lastLog()->event);
+    }
+}
+```
+
+```text
+   PASS  Tests\Feature\AuditTest
+  ✓ a change records who what and the old value
+  ✓ private values are not copied
+  ✓ no log means no change
+  ✓ delete restore and reuse of a sku
+  ✓ the log cannot be edited
+  ✓ a seal reveals a change made behind our back
+  ✓ the recycle bin is emptied after 90 days
+
+  Tests:    7 passed (27 assertions)
+```
+
+The last three tests belong to Level 4.
+
+---
+
+## Level 4 · Expert / Staff: can we believe the log?
+
+### 1. Append-only, enforced by the database
+
+"We never edit the log" is a promise made by code, and code has bugs. Put the rule where no PHP can pass it. In production, first take away the rights: the app's database user gets `INSERT` and `SELECT` on `audit_logs`, and nothing else. SQLite has no users, so we use **triggers**, small programs that the database runs by itself:
+
+```php title="database/migrations/2027_01_01_000004_protect_audit_logs.php"
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        // SQLite syntax. On PostgreSQL and MySQL the idea is the same, the words differ.
+        DB::statement("
+            create trigger audit_logs_no_update before update on audit_logs
+            begin select raise(abort, 'audit_logs is append-only'); end
+        ");
+        DB::statement("
+            create trigger audit_logs_no_early_delete before delete on audit_logs
+            when old.created_at > datetime('now', '-2 years')
+            begin select raise(abort, 'audit_logs is append-only'); end
+        ");
+
+        Schema::create('audit_seals', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('last_log_id');
+            $table->string('hash', 64);
+            $table->timestamp('created_at');
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('audit_seals');
+        DB::statement('drop trigger audit_logs_no_early_delete');
+        DB::statement('drop trigger audit_logs_no_update');
+    }
+};
+```
+
+The second trigger also writes down the **retention** rule: two years. Older rows may be deleted. Keeping everything for ever is not careful. It is expensive, and often not legal.
+
+### 2. Tamper evidence
+
+An administrator can drop a trigger. You cannot stop a person with full power, but you can make sure that it *shows*. A **seal** is a fingerprint of all entries so far, and each seal includes the previous one, so nobody can change an old entry without breaking every seal after it:
+
+```mermaid
+flowchart LR
+    R1["entries 1–900"] --> S1["seal 1 = HMAC(entries)"]
+    R2["entries 901–2,100"] --> S2["seal 2 = HMAC(seal 1 + entries)"]
+    R3["entries 2,101–3,000"] --> S3["seal 3 = HMAC(seal 2 + entries)"]
+    S1 --> S2 --> S3
+    S3 -. "copy" .-> X["another system<br/>(write-once bucket)"]
+```
+
+```php title="app/Console/Commands/SealAuditLog.php"
+<?php
+
+namespace App\Console\Commands;
+
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
+use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
+
+#[Signature('audit:seal {--verify : Check the existing seals}')]
+#[Description('Seal the audit log, or check that nobody changed it')]
+class SealAuditLog extends Command
+{
+    public function handle(): int
+    {
+        return $this->option('verify') ? $this->verify() : $this->seal();
+    }
+
+    private function seal(): int
+    {
+        $last = DB::table('audit_seals')->latest('id')->first();
+        $from = $last->last_log_id ?? 0;
+
+        // Leave out the newest minutes: a slow transaction may still add a lower id.
+        $to = DB::table('audit_logs')->where('created_at', '<', now()->subMinutes(5))->max('id');
+
+        if ($to === null || $to <= $from) {
+            $this->info('Nothing new to seal.');
+
+            return self::SUCCESS;
+        }
+
+        $hash = $this->hash($last->hash ?? '', $from, $to);
+        DB::table('audit_seals')->insert(['last_log_id' => $to, 'hash' => $hash, 'created_at' => now()]);
+        $this->info("Sealed up to entry {$to}: {$hash}"); // send this line to another system
+
+        return self::SUCCESS;
+    }
+
+    private function verify(): int
+    {
+        $from = 0;
+        $previous = '';
+
+        foreach (DB::table('audit_seals')->orderBy('id')->get() as $seal) {
+            if (! hash_equals($seal->hash, $this->hash($previous, $from, $seal->last_log_id))) {
+                $this->error("Entries {$from} to {$seal->last_log_id} were changed.");
+
+                return self::FAILURE;
+            }
+
+            [$from, $previous] = [$seal->last_log_id, $seal->hash];
+        }
+
+        $this->info('All seals are intact.');
+
+        return self::SUCCESS;
+    }
+
+    private function hash(string $previous, int $from, int $to): string
+    {
+        $context = hash_init('sha256', HASH_HMAC, config('app.key'));
+        hash_update($context, $previous);
+
+        foreach (DB::table('audit_logs')->where('id', '>', $from)->where('id', '<=', $to)->lazyById(1000) as $row) {
+            hash_update($context, json_encode($row)."\n");
+        }
+
+        return hash_final($context);
+    }
+}
+```
+
+```php title="routes/console.php (add)"
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::command('audit:seal')->hourly()->withoutOverlapping();
+Schedule::command('model:prune')->daily();
+```
+
+Be clear about the limits. The seal proves nothing against someone who has both the database **and** the key, because they can calculate new seals. That is why the newest hash is copied to a place they cannot write to. Real systems use a separate key and not `APP_KEY`. And when you delete old entries after two years, begin verification at the first seal whose entries still exist.
+
+### 3. Privacy: the log is personal data too
+
+Audit logs and privacy laws pull in opposite directions. "Keep proof of everything" meets "delete my data". A design that serves both:
+
+- **Log ids, not names.** `actor_id: 12` is enough. When the user's account is erased, the log keeps a number that points to nobody.
+- **Log that a private field changed, not its value.** That is what `auditHidden()` does. Passwords, tokens and identity numbers must never appear.
+- **Soft delete is not erasure.** When a person asks you to remove their data, a hidden row still contains it. Overwrite the personal fields (`name = 'Deleted user'`, a random email) or use `forceDelete()`, and keep only what tax law requires.
+- **Reading can matter as well.** In a clinic or a bank, "who *looked at* this record?" is a question too. Log it in the controller, because a `SELECT` fires no model event you should rely on.
+
+### What a staff review asks
+
+- **Is this the right kind of log?** Row changes say `status: 2 → 5`. A **business event** says "Refund approved by manager, reason: damaged". For the actions that people argue about, write the business event explicitly in the action class, with the reason.
+- **Do we need soft deletes here at all?** They complicate every query, index and relation. Often a real status (`archived`) is clearer, because it has a meaning for users and you can give it its own rules.
+- **Who can read the log?** It shows who works when, and on what. Give it its own permission, and log access to it.
+- **How large will it be?** Estimate: changes per day × about 500 bytes. When it reaches many millions of rows, split the table by month (partitioning). Removing a month is then instant.
+
+> 📖 **Primary source:** [OWASP Logging Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html) and [Laravel docs: Pruning models](https://laravel.com/docs/13.x/eloquent#pruning-models). A ready-made package for this topic is [spatie/laravel-activitylog](https://spatie.be/docs/laravel-activitylog).
+
+---
+
+## Hands-on: play detective
+
+<Steps>
+
+1. **Copy the files** and run `php artisan migrate`.
+
+2. **Commit the crime** in `php artisan tinker`:
+
+   ```php
+   $p = App\Models\Product::create(['sku' => 'LAP-1', 'name' => 'Laptop', 'price_cents' => 99900]);
+   $p->update(['price_cents' => 100]);
+   $p->delete();
+   DB::table('audit_logs')->get(['event', 'changes', 'actor_id']);
+   ```
+
+   `actor_id` is empty, because there is no request. Step 4 improves that.
+
+3. **Cover your tracks.** Run `DB::table('audit_logs')->delete()`. The database refuses: *audit_logs is append-only*.
+
+4. **Warm-up:** record the command name when a change comes from the console.
+
+   <details>
+   <summary>Hint</summary>
+
+   Laravel fires `Illuminate\Console\Events\CommandStarting` before each command.
+   </details>
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   // AppServiceProvider::boot()
+   Event::listen(fn (CommandStarting $event) => Context::add('command', $event->command));
+   ```
+
+   The trait already stores `command` from the context. The entry of a nightly price import now says `"command":"prices:import"`.
+   </details>
+
+5. **Stretch:** build an "undo" for the last update of a product.
+
+   <details>
+   <summary>Solution</summary>
+
+   ```php
+   Route::post('/products/{product}/undo', function (Product $product) {
+       $log = DB::table('audit_logs')
+           ->where('subject_type', 'product')->where('subject_id', $product->id)
+           ->where('event', 'updated')->latest('id')->firstOrFail();
+
+       $changes = array_filter(json_decode($log->changes, true), 'is_array'); // skip "[changed]"
+
+       foreach ($changes as $field => [$old, $new]) {
+           abort_if($product->getRawOriginal($field) !== $new, 409, 'It was changed again in the meantime.');
+       }
+
+       $product->forceFill(array_map(fn (array $pair) => $pair[0], $changes))->save();
+
+       return $product;
+   })->middleware('auth');
+   ```
+
+   An undo is a new change with its own audit entry. It never removes the old one. The 409 protects a change that somebody made after the mistake.
+   </details>
+
+</Steps>
+
+---
+
+## Check yourself
+
+<Quiz
+  question="Why is the audit entry written in the same transaction as the change?"
+  options={[
+    'It is faster',
+    'So that no change can exist without its entry, and no entry without its change',
+    'Because Eloquent events need a transaction',
+  ]}
+  answer={1}
+>
+A queued audit job can be lost, or can describe a change that was rolled back.
+</Quiz>
+
+<Quiz
+  question="Product::where('category', 'audio')->update(['price_cents' => 100]) changed 300 prices. How many audit entries did the trait write?"
+  options={['300', '1', '0']}
+  answer={2}
+>
+The query builder sends one SQL statement and loads no models, so no model events fire. Write one entry yourself that describes the bulk action.
+</Quiz>
+
+<Quiz
+  question="A customer legally asks you to erase their personal data. Is a soft delete enough?"
+  options={[
+    'Yes, the row is not visible any more',
+    'No, the data is still stored; overwrite or really delete the personal fields',
+    'Yes, if you also hide it from admins',
+  ]}
+  answer={1}
+>
+`deleted_at` only hides the row from Eloquent queries.
+</Quiz>
+
+---
+
+## Your turn
+
+<Think id="laravel-features-09-teachback" prompt="In 3–4 sentences, explain to a manager what your audit log can prove, and what it cannot." revealLabel="Compare with a model answer">
+*Model answer:* For every change made through the application's models, the log shows who did it, when, and the old and new value, because the change and its entry are saved together. It does not automatically see bulk SQL statements or people who work directly in the database, so we log bulk actions by hand and limit direct access. The database refuses edits, and hourly seals copied to another system make a hidden edit visible. It does not contain private values, and we delete entries after two years.
+</Think>
+
+**Next:** [10 · Rate Limits & API Keys](../10-rate-limits-and-api-keys/): open your API to other programs, and stay in control.

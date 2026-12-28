@@ -1,0 +1,168 @@
+---
+title: 'PHP & Laravel: Complete Guide (6 Parts)'
+description: A 6-part, 59-page PHP and Laravel course. PHP fundamentals and a first Laravel blog, the ShopStack e-commerce backend and API, staff-level mastery, open source, 10 everyday backend features, and the Maths Duel on Laravel.
+sidebar:
+  label: Overview & learning path
+  order: 0
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+This is the **PHP & Laravel** course: **59 pages in 6 parts**, built the same way as the [React course](../react-curriculum/). You start with zero PHP and finish with systems that handle money, load, and failure. There is this overview, a **[Preface](./preface/)**, a **[Glossary](./glossary/)**, **37 lessons** (11 Basic, 10 Intermediate, 10 Mastery, 6 Research), **11 pages on everyday backend features**, and **8 hands-on pages** where you build the Maths Duel game.
+
+```mermaid
+flowchart LR
+  P["0 · Preface: why Laravel, 20/80 rule"] --> B["1 · Pure Basic (11): PHP, then InkPost blog"]
+  B --> I["2 · Intermediate (10): ShopStack backend"]
+  I --> M["3 · Mastery (10): staff backend engineer"]
+  M --> R["4 · Research and open source (6)"]
+  B -.-> F["5 · All About Features (11): Level 1 to 4"]
+  B -.-> G["6 · Maths Duel + Laravel (8)"]
+```
+
+*New to PHP? Ignore Parts 3–6 until you have finished your first project in Part 1.*
+
+<Aside type="note" title="How much is PHP and how much is Laravel?">
+  **About 20% PHP and 80% Laravel.** Lessons 0–4 of Part 1 teach PHP itself: types, arrays, functions, classes, enums, Composer, and safe database access. From Lesson 5 on, everything is Laravel. Part 3 opens with one lesson on how PHP works inside. The [Preface](./preface/#how-much-php-how-much-laravel) explains why this split makes sense, and which parts of PHP you must not skip.
+</Aside>
+
+<Aside type="tip" title="Keep the glossary open">
+  The **[Glossary & cheat sheet](./glossary/)** explains 128 terms in plain English, with a list of 15 to read first and one-page tables for PHP, Artisan, Eloquent, Blade, and validation.
+</Aside>
+
+<Aside type="tip" title="Never stay stuck">
+  Lessons do not repeat earlier explanations. They link straight to the section that explains the idea, so you can refresh it in a minute and come back. Hard topics also link to checked videos and articles.
+</Aside>
+
+**Versions:** Laravel 13 on PHP 8.5, checked in December 2026. Anything that needs PHP 8.6 is marked.
+
+## Choose your starting point
+
+<CardGrid>
+  <Card title="1 · Pure Basic (PHP → First Laravel App)" icon="rocket">
+    **11 lessons · Zero → a tested blog.** Terminal, installation, and calm error reading first. Then PHP, then Laravel: routes, Blade, Eloquent, forms. You build **InkPost**, a blog and portfolio with an admin area, and learn how to put it online.
+  </Card>
+  <Card title="2 · Intermediate (E-Commerce Backend)" icon="laptop">
+    **10 lessons · Basics → production backend.** You build **ShopStack**, the backend of the same shop that the React course builds as a frontend: catalog, login, cart, API, safe checkout, queues, tests, and CI.
+  </Card>
+  <Card title="3 · Mastery (Staff Backend Engineer)" icon="setting">
+    **10 lessons · Practitioner → staff level.** PHP engine, container internals, database locking, Octane, distributed queues, caching, real time, security, modular monoliths, and three full system designs, including a digital wallet.
+  </Card>
+  <Card title="4 · Research & Open Source" icon="open-book">
+    **6 lessons · User → contributor.** Where PHP and Laravel are going, how decisions are made, a tour of the framework source, your first pull request, and a mini-Laravel that you write yourself.
+  </Card>
+  <Card title="5 · All About Features (Backend Kit)" icon="puzzle">
+    **11 pages · Level 1 → Level 4.** Login, uploads, search, pagination, permissions, email, payments, imports, audit logs, and API keys. Each guide climbs from a beginner version to a staff-level one.
+  </Card>
+  <Card title="6 · Hands-On Track: Maths Duel + Laravel" icon="random">
+    **8 pages · Laravel + React, live.** Optional. The same two-player game that this site builds in Go, now with a Laravel backend, Reverb for live updates, and a React client.
+  </Card>
+</CardGrid>
+
+## How to pick your path
+
+| If today you are… | Start at | You will reach |
+|---|---|---|
+| Curious why people still choose PHP | **[0 · Preface](./preface/)** | A clear idea of where Laravel fits and where it does not |
+| New to terminals and programming tools | **[Part 1 · Lesson 0](./basic/00-zero-to-ready-tools-and-debugging/)** | PHP installed and running, and no fear of error messages |
+| Comfortable with loops and functions in C, Java, Python, or JavaScript | **[Part 1 · Lesson 1](./basic/01-from-college-code-to-php/)** | A tested Laravel blog |
+| Good at PHP, new to Laravel | **[Part 1 · Lesson 5](./basic/05-laravel-setup-routes-and-controllers/)** | The same, in half the lessons |
+| Able to build a Laravel CRUD app | **[Part 2 · Lesson 0](./intermediate/00-debugging-and-typed-php-bridge/)** | A tested shop backend with an API |
+| Shipping Laravel at work | **[Part 3 · Lesson 1](./mastery/01-php-engine-opcache-and-fpm/)** | Confidence with scale, failure, and design reviews |
+| Ready to give something back | **[Part 4 · Lesson 1](./research/01-php-and-laravel-frontiers/)** | A mini-framework and a plan for your first pull requests |
+| Asked to "just add file upload" this week | **[Part 5 · All About Features](../laravel/all-about-features/)** | One feature, done properly |
+| Finished with React lesson 5 and missing a backend | **[Part 6 · Maths Duel](../laravel/)** | A live game in two browser tabs |
+
+## Complete syllabus
+
+### Part 1 · Pure Basic (PHP → First Laravel App)
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 0 | [Before Day 1: Tools & Debugging](./basic/00-zero-to-ready-tools-and-debugging/) | How a server website works, 10 terminal commands, installing PHP and Composer, switching on SQLite in Windows, reading PHP errors |
+| 1 | [From College Code to PHP](./basic/01-from-college-code-to-php/) | Variables, types, `==` vs `===`, falsy values, null operators, `match`, loops, strict types |
+| 2 | [Arrays, Functions, and Web Requests](./basic/02-arrays-functions-and-web-requests/) | Lists and maps, closures, `array_map` and friends, forms, escaping, POST-Redirect-GET, sessions |
+| 3 | [Modern OOP in PHP](./basic/03-modern-oop-in-php/) | Classes, `readonly`, value objects, interfaces, traits, enums, exceptions |
+| 4 | [Composer, PDO, and Why Frameworks Exist](./basic/04-composer-pdo-and-why-frameworks/) | Namespaces, autoloading, prepared statements, a hand-made router, and the pains that Laravel removes |
+| 5 | [Laravel Setup, Routes, and Controllers](./basic/05-laravel-setup-routes-and-controllers/) | Project tour, `.env`, Artisan, Tinker, routes, controllers, the life of a request, route model binding |
+| 6 | [Blade Templates and Components](./basic/06-blade-templates-and-components/) | Layouts, directives, components with props, Vite and Tailwind CSS |
+| 7 | [Migrations and Eloquent Basics](./basic/07-migrations-and-eloquent-basics/) | Tables, models, create/read/update/delete, factories, seeders, a first look at N+1 |
+| 8 | [Forms, Validation, and CRUD](./basic/08-forms-validation-and-crud/) | Validation, CSRF, Form Requests, resource controllers, a guarded admin area |
+| 9 | [Capstone: The Complete InkPost](./basic/09-capstone-inkpost-blog/) | Blog, category filter, projects, contact inbox, admin area, and tests |
+| 10 | [Deploy to Production](./basic/10-deploy-to-production/) | What production needs, hosting compared, automated tests on GitHub, a server walkthrough, fixing 500 errors |
+
+### Part 2 · Intermediate (E-Commerce Backend)
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 0 | [Bridge: Zero-Stress Debugging & Typed PHP](./intermediate/00-debugging-and-typed-php-bridge/) | PHPDoc generics, Larastan, Pint, stack traces, logs, Telescope, 8 scary Laravel errors decoded |
+| 1 | [ShopStack Architecture & Setup](./intermediate/01-shopstack-architecture-and-setup/) | Folders by responsibility, `Money` in cents, status enum, indexes and foreign keys, a seeded shop database |
+| 2 | [Eloquent Relationships & Queries](./intermediate/02-eloquent-relationships-and-queries/) | Relationships, eager loading, scopes, URL filters, pagination, aggregates; the product catalog |
+| 3 | [Authentication & Authorization](./intermediate/03-authentication-and-authorization/) | Sessions under the hood, hand-written login, hashing, middleware, gates, policies, starter kits compared |
+| 4 | [Service Container, Actions & the Cart](./intermediate/04-service-container-actions-and-cart/) | Dependency injection, interface binding, facades, actions; a guest cart that merges at login, plus coupons |
+| 5 | [REST APIs, Resources & Sanctum](./intermediate/05-rest-apis-resources-and-sanctum/) | Resources, versioning, one error format, tokens vs cookies, rate limits, CORS; an API for the React shop |
+| 6 | [Checkout, Transactions & Validation](./intermediate/06-checkout-transactions-and-validation/) | Server-side totals, transactions, locks, idempotency keys, a fake payment gateway; checkout that never oversells |
+| 7 | [Queues, Events, Mail & Caching](./intermediate/07-queues-events-mail-and-caching/) | Jobs, retries, events, mail, scheduler, `Cache::flexible` |
+| 8 | [Testing Laravel Apps](./intermediate/08-testing-laravel-apps/) | Pest, `RefreshDatabase`, fakes, policy and API tests; a suite of 64 tests |
+| 9 | [Capstone: Build & Deploy ShopStack](./intermediate/09-capstone-shopstack-build-and-deploy/) | Staff order desk, GitHub Actions CI, deploy script, zero-downtime migrations, checklist |
+
+### Part 3 · Mastery (Staff Backend Engineer)
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 1 | [PHP Engine, OPcache & FPM](./mastery/01-php-engine-opcache-and-fpm/) | Opcodes, copy-on-write, garbage collection, JIT, FPM; size `pm.max_children` for a real server |
+| 2 | [Request Lifecycle & Container Internals](./mastery/02-request-lifecycle-and-container-internals/) | Boot timeline, middleware pipeline, scoped bindings, deferred providers, facades |
+| 3 | [Database Performance & Locking](./mastery/03-database-performance-and-locking/) | EXPLAIN, composite indexes, keyset pagination, isolation, replicas; prove a race fix with parallel processes |
+| 4 | [Octane & Long-Running PHP](./mastery/04-octane-and-long-running-php/) | FrankenPHP, RoadRunner, Swoole, state leaks, fibers; repair a leaking provider |
+| 5 | [Queues & Distributed Workflows](./mastery/05-queues-and-distributed-workflows/) | At-least-once delivery, idempotent jobs, outbox, sagas, Horizon; a renewal job that cannot charge twice |
+| 6 | [Caching & Performance Engineering](./mastery/06-caching-and-performance-engineering/) | p95 budgets, stampedes, ETags, load tests; a plan for a 2.4-second request |
+| 7 | [Real-Time with Reverb & Broadcasting](./mastery/07-realtime-with-reverb-and-broadcasting/) | Polling vs SSE vs WebSocket, private and presence channels, catch-up after lost messages |
+| 8 | [Security, Resilience & Observability](./mastery/08-security-resilience-and-observability/) | Threat model, SSRF, IDOR, key rotation, timeouts, circuit breakers, health checks; review a real controller |
+| 9 | [Modular Monoliths, Packages & Multi-Tenancy](./mastery/09-modular-monoliths-packages-and-multi-tenancy/) | Module borders with tests, events between modules, writing a package, tenant isolation |
+| 10 | [Staff System Design & Capstone](./mastery/10-staff-backend-system-design-and-capstone/) | A six-step framework and three designs: digital wallet with a double-entry ledger, flash-sale tickets, SaaS billing |
+
+### Part 4 · Research & Open Source
+
+| # | Lesson | Core concepts & deliverable |
+|---|---|---|
+| 1 | [PHP and Laravel Frontiers](./research/01-php-and-laravel-frontiers/) | PHP 8.5 and 8.6, the real status of generics, pattern matching, and async, Laravel's AI tools, vector search |
+| 2 | [PHP RFCs, Governance, and the PHP Foundation](./research/02-php-rfcs-governance-and-foundation/) | How a proposal becomes PHP, the two-thirds vote, how Laravel decides; an RFC template |
+| 3 | [Inside the Laravel Framework Source](./research/03-inside-the-laravel-framework-source/) | Follow one request and one query through the real files; a short tour of php-src |
+| 4 | [Contributing to Laravel, Step by Step](./research/04-contributing-to-laravel-step-by-step/) | Local setup, minimal reproduction, regression tests, pull request manners, why PRs are closed |
+| 5 | [Laravel Open-Source Ecosystem Directory](./research/05-laravel-open-source-ecosystem-directory/) | 34 checked repositories in 6 layers, with ideas for a first contribution |
+| 6 | [Build a Mini-Laravel and Plan Your 90 Days](./research/06-build-a-mini-laravel-and-roadmap/) | Container, router, middleware, templates, and models in one small framework; honest benchmarks; a 90-day plan |
+
+### Part 5 · All About Features (Backend Kit)
+
+Levels 1–2 are fine right after Part 1. Levels 3–4 build on Part 2.
+
+| # | Guide | Core concepts & engineering patterns |
+|---|---|---|
+| – | [All about features (overview)](../laravel/all-about-features/) | How the four levels work, and five ideas that return in every guide |
+| 1 | [Login & Registration](../laravel/all-about-features/01-login-and-registration/) | Session fixation, two-way throttling, verified email, 2FA and passkeys with Fortify |
+| 2 | [File & Image Uploads](../laravel/all-about-features/02-file-and-image-uploads/) | Real type checks, private files, resizing in a queue, signed URLs, direct upload |
+| 3 | [Search, Filter & Sort](../laravel/all-about-features/03-search-filter-and-sort/) | Safe sorting, query objects, indexes, full-text search, Scout |
+| 4 | [Pagination & Large Lists](../laravel/all-about-features/04-pagination-and-large-lists/) | Offset vs cursor, tie-breakers, capped counts, streaming |
+| 5 | [Roles & Permissions](../laravel/all-about-features/05-roles-and-permissions/) | Role enum, policies, a role per team, limits on giving rights |
+| 6 | [Notifications & Email](../laravel/all-about-features/06-notifications-and-email/) | After commit, preferences, no duplicates, digests, one-click unsubscribe |
+| 7 | [Payments & Webhooks](../laravel/all-about-features/07-payments-and-webhooks/) | Idempotency, signatures, late and repeated events, reconciliation |
+| 8 | [Imports, Exports & Reports](../laravel/all-about-features/08-imports-exports-and-reports/) | Row errors, batches with progress, formula injection, time zones |
+| 9 | [Audit Logs & Soft Deletes](../laravel/all-about-features/09-audit-logs-and-soft-deletes/) | Append-only logs, tamper detection, privacy |
+| 10 | [Rate Limits & API Keys](../laravel/all-about-features/10-rate-limits-and-api-keys/) | Named limiters, hashed keys, scopes, rotation, quotas |
+
+### Part 6 · Hands-On Track: Maths Duel + Laravel
+
+| # | Page | Core concepts & deliverable |
+|---|---|---|
+| – | [Track overview](../laravel/) | Who should skip what, and the Go and Laravel backends compared |
+| – | [The knowledge map](../laravel/map/) | All 28 ideas, what each one rests on, and the lesson that teaches it |
+| 1 | [Routes and JSON responses](../laravel/0001-routes-and-json-responses/) | Status codes, one error shape; an API that answers `curl` |
+| 2 | [Modelling the duel](../laravel/0002-modelling-the-duel/) | Constraints, enums, hashed player tokens; tables that refuse a third player |
+| 3 | [Game rules and testing](../laravel/0003-game-rules-and-testing/) | Tests first; the whole game as plain PHP |
+| 4 | [The duel HTTP API](../laravel/0004-duel-http-api/) | Transactions, locks, a version guard, safe retries; a race you break and then fix |
+| 5 | [Live updates with Reverb](../laravel/0005-live-updates-with-reverb/) | Private channels, delayed jobs; two players who see every change |
+| 6 | [React client and shipping](../laravel/0006-react-client-and-shipping/) | Echo in a hook, polling as fallback; a duel in two browser tabs |
+
+<Aside type="note" title="Ready?">
+  Read the **[Preface](./preface/)** for the big picture, then open **[Part 1 · Lesson 0](./basic/00-zero-to-ready-tools-and-debugging/)**. If you already program, open **[Lesson 1](./basic/01-from-college-code-to-php/)**.
+</Aside>
